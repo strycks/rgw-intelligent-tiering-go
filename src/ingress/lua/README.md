@@ -1,82 +1,153 @@
-# Lua ingress prototype
+# Native librados CAS Lua Ingress
 
-`postrequest.lua` is the only runtime file. It is written for the pinned Ceph
-Reef v18.2.5 lab path and deliberately keeps the access counter prototype
-small:
+This directory implements the native Ceph Reef v18.2.5 Lua postrequest access tracking
+adapter with atomic compare-and-set (CAS) updates via `librados`.
 
-    successful get_obj (200/206 with HTTP Method GET)
-      -> served Request.Object.Instance identity (unpadded Base64url key, no prefix)
-      -> getomapval counter via pipe (rados getomapval <oid> <key> -)
-      -> if shard missing (ENOENT): rados create empty shard -> re-read getomapval
-      -> exact canonical nonnegative decimal int64 increment
-      -> setomapval counter
-      -> setomapval UTC-day schedule marker (single ASCII byte "1", 0x31)
+It replaces the previous shell/CLI prototype to eliminate fork/exec process overhead and
+prevent lost-update races observed under concurrent requests.
 
-Edit the trusted `cfg` table at the top of the script before installation.
-Paths, binaries, pools, namespace, shard count, and timeouts are not
-request configuration. The default configuration sets `ceph_identity` and
-`keyring_path` to `"CHANGE-ME"`; the operator must configure these with the
-appropriate CephX entity and absolute path inside the RGW container before
-enabling the script. Shard and pool names are unversioned (`cnt.shard.M`,
-`tiering-cnt`, `tiering-schedule`), while the namespace `tiering-v1` serves as
-the sole persisted format version marker.
+## 1. Architecture
 
-All CLI operations execute directly via `io.popen` pipes with merged output
-capture (`2>&1`) up to a bounded memory buffer; no temporary files, workspaces,
-or external disk directories are created during request processing.
+```text
+postrequest.lua
+  filter GET -> canonical identity -> Base64url -> DJB32 shard -> package.loadlib
+             -> native.open({ ...cluster/pools/namespace/timeouts... })
+             -> client:atomic_increment("cnt.shard.M", key, cas_retry_limit)
+             -> client:upsert_schedule("day.YYYY-MM-DD.shard.M", key)
+             -> client:close()
 
-Schedule markers are recorded as exactly one ASCII byte `"1"` (`0x31`), not
-binary `0x01`, boolean text (`"true"`/`"false"`), ASCII `"0"`, or text `"0x01"`.
-Key presence with value `"1"` indicates a pending evaluation job; completed
-entries are removed explicitly by the Scheduler/Worker rather than overwritten.
+rgw_tiering_rados.so
+  Lua 5.3 C API -> one librados cluster handle per request
+                -> counter ioctx: read + compound CAS loop (create idempotent + omap_cmp + omap_set)
+                -> lazy schedule ioctx: idempotent omap_set ("1")
+```
 
-Add the bucket's stable RGW identity to `bucket_modes` with value `"unversioned"`
-only when an empty instance is known to mean an unversioned object. A non-empty,
-non-`"null"` `Object.Instance` is used as the served version identity, including
-a latest GET without a `versionId` query parameter.
+### Components and Layout
 
-Identity keys use compact unpadded Base64url (RFC 4648 §5) directly on canonical
-identity bytes without prefix or leading schema byte. The routing hash remains a
-32-bit DJB hash calculated on canonical bytes. This prototype uses only this codec;
-no backward compatibility or migration for old keys is provided.
+- `postrequest.lua`: Lua request adapter, eligibility filtering, identity encoding,
+  DJB32 routing, and fail-open lifecycle boundary.
+- `native/CMakeLists.txt`: Standalone CMake build definition producing `rgw_tiering_rados.so`.
+- `native/rgw_tiering_rados.c`: Lua 5.3 C binding and librados CAS loop with exponential jittered backoff.
+- `native/counter_codec.h` / `counter_codec.c`: Pure C nonnegative `int64_t` decimal parser
+  and incrementer with strict syntax and overflow protection.
+- `tests/run.lua`: Contract tests validating eligibility, configuration bounds, Base64url
+  golden keys, fail-open paths, call sequences, and client cleanup.
+- `tests/native_counter_test.c`: Pure C boundary and edge-case unit tests for the decimal codec.
 
-The design ceiling is 10,000,000,000 shards, but this script deliberately
-accepts only 1..4,294,967,296 because its persisted routing hash has 32-bit
-output. With the current hash, shard IDs above 4,294,967,295 are unreachable;
-using the full ceiling needs a separately versioned hash and migration. A shard
-contains many identity records, so the ceiling is not an object-count promise.
-Counter shards are lazy-created on first access via `rados create <oid>` upon
-detecting exact ENOENT (`error getting omap value ...: (2) No such file or directory`).
-The object is created empty (without OMAP data) and re-read before incrementing.
+## 2. Persisted Contracts and Compatibility
 
-The script is disabled by default. Install it only in an explicitly chosen
-test RGW after placing the configured binaries, Ceph configuration, and keyring
-inside the RGW runtime environment:
+The native backend preserves existing persisted data contracts byte-for-byte:
 
-    radosgw-admin script put \
-      --infile=/path/postrequest.lua \
-      --context=postrequest
+- **Canonical Identity**: `u32be(#tenant) .. tenant .. u32be(#bucket) .. bucket .. u32be(#key) .. key .. version_kind .. u32be(#instance) .. instance`
+- **OMAP Key**: Compact unpadded Base64url (RFC 4648 §5) over canonical bytes without prefix.
+- **Shard Routing**: 32-bit unsigned DJB hash modulo `shard_count`.
+- **Counter Store**: Pool `tiering-cnt`, namespace `tiering-v1`, object `cnt.shard.M`.
+  Values are canonical nonnegative ASCII decimal `int64_t` strings (e.g. `"1"`, `"22"`).
+- **Schedule Store**: Pool `tiering-schedule`, namespace `tiering-v1`, object `day.YYYY-MM-DD.shard.M`.
+  Values are exactly one ASCII byte `"1"` (`0x31`).
+- **Ceiling**: The design ceiling is 10,000,000,000 shards, but configuration is bounded to
+  `1 <= shard_count <= 4,294,967,296` because the 32-bit DJB hash cannot reach shard IDs above 2^32.
 
-Run the local fake-I/O checks from the repository root. They use Vim's Lua
-runtime and do not contact Ceph:
+## 3. Building the Native Module
 
-    FAKE_RADOS_ROOT=/tmp/rgw-tiering-lua-test \
-      vim --clean -Nu NONE -n --not-a-term \
-      "+lua dofile('src/ingress/lua/tests/run.lua')" '+qa!'
+Build `rgw_tiering_rados.so` in an environment or container toolchain matching the host
+RGW Ceph Reef v18.2.5 release (Ubuntu 22.04 LTS, Lua 5.3 ABI, `librados-dev`):
 
-This is not a production ingress adapter. Known limitations:
-- Blind read-modify-write can lose increments or regress a counter; prototype only.
-- Shell/CLI creates a separate process and connection per invocation; throughput
-  differs substantially from a native adapter.
-- Timeout (124) or killed (137) counter outcomes are not retried, which can drop accesses.
-- Counter and schedule writes are not transactional; background repair belongs to
-  the future Scheduler/Reconciler contract.
-- Served version for normal RADOS GET has source-level evidence via `Request.Object.Instance`;
-  null-overwrite, delete-marker cleanup, and reshard lifecycle correctness are not
-  solved solely by reading `Instance`.
-- Pending GET requests still in progress are not visible until postrequest.
-- The counter requires Lua 5.3+ with native signed 64-bit integers, rejects values
-  above `INT64_MAX` instead of wrapping or resetting, and does not fall back to float
-  or bigint arithmetic.
-- A timeout may have committed its write on the cluster, so the runtime reports an
-  unknown outcome and leaves recovery to the reconciler contract.
+```sh
+cmake -B build -S src/ingress/lua/native
+cmake --build build
+ctest --test-dir build
+```
+
+The build produces `build/rgw_tiering_rados.so` with hidden symbol visibility, exporting
+only `luaopen_rgw_tiering_rados`.
+
+## 4. Configuration and Installation
+
+Edit the trusted `cfg` table at the top of `postrequest.lua`:
+
+```lua
+-- BEGIN TRUSTED CONFIG
+local cfg = {
+  enabled = true,
+  native_module_path = "/opt/rgw-tiering/rgw_tiering_rados.so",
+  ceph_cluster = "ceph",
+  ceph_conf = "/etc/ceph/ceph.conf",
+  ceph_identity = "client.rgw.tiering",
+  keyring_path = "/etc/ceph/ceph.client.rgw.tiering.keyring",
+  counter_pool = "tiering-cnt",
+  schedule_pool = "tiering-schedule",
+  namespace = "tiering-v1",
+  shard_count = 1000000,
+  cas_retry_limit = 32,
+  cas_backoff_base_us = 50,
+  cas_backoff_max_us = 5000,
+  rados_osd_op_timeout_seconds = 2,
+  rados_mon_op_timeout_seconds = 2,
+  max_identity_bytes = 4096,
+  bucket_modes = {
+    -- ["<bucket-id>"] = "unversioned",
+  },
+}
+-- END TRUSTED CONFIG
+```
+
+1. Authorize dedicated CephX credentials with minimal required caps:
+
+```sh
+ceph auth get-or-create client.rgw.tiering \
+  mon 'allow r' \
+  osd 'allow rwx pool=tiering-cnt namespace=tiering-v1, allow rwx pool=tiering-schedule namespace=tiering-v1' \
+  -o /etc/ceph/ceph.client.rgw.tiering.keyring
+```
+
+2. Bind-mount `rgw_tiering_rados.so`, `ceph.conf`, and `keyring` read-only into the RGW container.
+3. Install `postrequest.lua` into RGW:
+
+```sh
+radosgw-admin script put \
+  --infile=src/ingress/lua/postrequest.lua \
+  --context=postrequest
+```
+
+## 5. Local Testing
+
+Run pure C codec unit tests:
+
+```sh
+gcc -Wall -Wextra -Wpedantic -O2 \
+  src/ingress/lua/tests/native_counter_test.c \
+  src/ingress/lua/native/counter_codec.c \
+  -o /tmp/native_counter_test && /tmp/native_counter_test
+```
+
+Run Lua contract tests (using Vim's embedded Lua runtime without contacting Ceph):
+
+```sh
+vim --clean -Nu NONE -n --not-a-term \
+  "+lua dofile('src/ingress/lua/tests/run.lua')" '+qa!'
+```
+
+## 6. Known Limitations
+
+- **Per-request connection lifetime**: Version 1 initializes, connects, and shuts down a
+  `librados` cluster handle for each eligible GET request. Reusing connections across RGW
+  request lifetimes requires a separate concurrency-safe caching design.
+- **CAS contention**: The C CAS loop eliminates process and IPC overhead, but conflicts under
+  heavy write contention still incur OSD network round-trips. Throughput must be evaluated
+  under realistic workloads.
+- **Non-fetch-add semantics**: Generic librados compound operations do not provide a native
+  server-side fetch-and-add primitive; atomic increments rely on server-side compare before set.
+- **Unknown outcomes on timeout**: If a counter write times out (`-ETIMEDOUT`), the write may
+  have committed on the OSD. Retrying blindly could result in double counting, so the update
+  is marked unknown without retry or schedule, leaving repair to the background Reconciler.
+- **Librados timeouts**: `rados_osd_op_timeout` and `rados_mon_op_timeout` do not act as hard
+  watchdogs for all phases of `rados_connect` or `rados_shutdown`.
+- **Non-transactional stores**: Counter and schedule writes reside in separate RADOS pools/objects.
+  Atomicity is bounded to single RADOS objects; missing schedule markers are repaired by
+  the Reconciler contract.
+- **Served version resolution**: `Request.Object.Instance` provides the resolved instance for
+  standard RADOS GET requests, but lifecycle edge-cases (null overwrites, delete markers,
+  bucket resharding) require comprehensive lifecycle handling.
+- **In-flight requests**: Requests in progress are counted only upon successful completion at
+  the `postrequest` phase.
