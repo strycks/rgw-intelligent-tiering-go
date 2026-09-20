@@ -1,5 +1,5 @@
 #!/bin/sh
-# Small local fixture for tests/run.lua.  It is not a Ceph client and must not
+# Small local fixture for tests/run.lua. It is not a Ceph client and must not
 # be installed with the runtime script.
 
 set -u
@@ -80,19 +80,45 @@ key=$2
 third=$3
 
 if [ "$operation" = "getomapval" ]; then
+  # Assert that getomapval output_file is strictly "-"
+  [ "$third" = "-" ] || exit 64
   case "$mode" in
     found)
-      cat "$root/value" >"$third" || exit 125
-      printf 'Writing to %s\n' "$third" >&2
+      printf 'Writing to -\n' >&2
+      if [ -f "$root/value" ]; then
+        val=$(cat "$root/value")
+        printf '%s' "$val"
+      else
+        printf '21'
+      fi
+      exit 0
+      ;;
+    found-with-newline)
+      printf 'Writing to -\n' >&2
+      if [ -f "$root/value" ]; then
+        val=$(cat "$root/value")
+        printf '%s\n' "$val"
+      else
+        printf '21\n'
+      fi
       exit 0
       ;;
     found-empty)
-      : >"$third"
-      printf 'Writing to %s\n' "$third" >&2
+      printf 'Writing to -\n' >&2
+      exit 0
+      ;;
+    read-wrong-banner)
+      printf 'Writing to file\n' >&2
+      printf '%s' "21"
+      exit 0
+      ;;
+    large-output)
+      printf 'Writing to -\n' >&2
+      awk 'BEGIN { for (i = 0; i < 65536; i++) printf "x" }'
       exit 0
       ;;
     read-error)
-      printf '%s\n' 'permission denied' >&2
+      printf 'permission denied\n' >&2
       exit 1
       ;;
     missing-shard|missing-shard-eexist|missing-shard-read-error|create-fail|create-timeout|create-killed|create-wrong-diag)
@@ -101,8 +127,9 @@ if [ "$operation" = "getomapval" ]; then
           printf 'permission denied\n' >&2
           exit 1
         elif [ -f "$root/value" ]; then
-          cat "$root/value" >"$third" || exit 125
-          printf 'Writing to %s\n' "$third" >&2
+          printf 'Writing to -\n' >&2
+          val=$(cat "$root/value")
+          printf '%s' "$val"
           exit 0
         else
           printf 'No such key: %s/%s/%s\n' "$pool" "$oid" "$key"
