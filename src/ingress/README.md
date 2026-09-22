@@ -1,11 +1,12 @@
-# RGW Tiering Access Ingress (v2)
+# RGW Tiering Access Ingress (v3)
 
-This directory contains the implementation of the RGW Tiering Access Ingress pipeline (v2),
-replacing the v1 direct-librados CAS postrequest architecture.
+This directory contains the implementation of the RGW Tiering Access Ingress pipeline (v3)
+according to [AGENTS_PLAN v3](../../docs/week-5/AGENTS_PLAN%3Cingress-architecture-v3%3E.md).
 
-The v2 design completely decouples the Ceph RGW request serving path from `librados` I/O.
-Eligible data `GET` requests send a single non-blocking `AF_UNIX` datagram to a local Ingress daemon,
-which aggregates access deltas in memory and flushes cumulative totals in batches into dedicated replicated RADOS OMAP pools.
+The v3 design completely decouples client S3 request processing from `librados` I/O:
+- Eligible successful data `GET` requests emit a single non-blocking `AF_UNIX` datagram (`SOCK_DGRAM`) to a local Ingress daemon.
+- The Ingress daemon aggregates access counts in memory per object identity and flushes cumulative totals in batches into dedicated replicated RADOS OMAP pools.
+- When an eligible bucket is encountered for the first time, Ingress automatically bootstraps a Bucket Control record via a compound atomic operation in the state pool.
 
 ---
 
@@ -16,49 +17,55 @@ which aggregates access deltas in memory and flushes cumulative totals in batche
   Successful GET (get_obj, 200/206)
      -> Lua postrequest (pcall fail-open boundary)
      -> C native module: record_access(Request, cfg)
-        - Extracts tenant, bucket, key, instance
-        - Resolves version kind ('u' unversioned vs 'v' versioned)
-        - Serializes canonical identity & formats AccessEventV1 wire packet
-        - Non-blocking sendto(fd, packet, MSG_DONTWAIT) over AF_UNIX
-        - Closes socket, returns immediately without waiting for Ingress or RADOS
+        - Placement Gate FIRST: Bucket.PlacementRule.Name == "intelligent-tiering"
+        - Filter successful data GET: RGWOp == "get_obj", HTTP GET, status 200 or 206
+        - Extract tenant, bucket instance, bucket name, object name, served instance
+        - Normalize null/version: instance "" or "null" -> kind 'u'; version ID -> kind 'v'
+        - Format AccessEventV2 wire packet (12-byte header + N-byte payload)
+        - Non-blocking sendto(..., MSG_DONTWAIT) over AF_UNIX datagram socket
+        - Close socket and return immediately
                                      |
                           AF_UNIX Datagram Socket
                                      |
                                      v
 [ Ingress Service Daemon (Go) ]
-  Receiver loop (net.ListenUnixgram)
-     -> Validates wire header, truncation, and canonical fields
-     -> Computes h = DJB32(canonical)
-     -> Dispatches event non-blocking to worker[h % W].events (drops on queue full)
+  Receiver loop (net.ListenUnixgram):
+     -> Validate wire header (magic "RGWA", version 0x01 AccessEventV1, length bounds)
+     -> Construct storage key K: null -> object_name; version -> object_name || 0xFF || version_id
+     -> Compute worker_hash = DJB32(T || "." || B || "." || K)
+     -> Dispatch non-blocking to worker[worker_hash % W].events (drops on queue full)
                                      |
-  W Independent Worker Pairs (Counter + Flush Goroutines):
+  W Independent Worker Pairs (Counter Worker + Flush Worker):
      - Counter Worker i:
-         - Aggregates deltas into active[omap_key]
-         - On interval or memory cap, swaps active map into flushQueue[i]
-         - Complete transfer of map ownership; no shared mutable state
+         - Aggregates deltas into active[ObjectID] (checked addition preventing overflow)
+         - On interval or memory cap: transfers map ownership to flushQueue[i]
+         - Allocates a clean active map; no shared mutable state across threads
      - Flush Worker i:
-         - Dequeues frozen batch from flushQueue[i]
-         - Groups keys by omap_id = h % omap_shard_cnt
+         - Receives frozen batch from flushQueue[i]
+         - Resolves Bucket Control from cache (lazy load / auto-bootstrap on cache miss)
+         - Groups keys by full counter destination OID: T.B.V.I.S (S = DJB32(K) % M)
          - Chunks keys by batch_max_keys and batch_max_bytes
          - State Machine:
              1. UNREAD -> READ: reads existing totals from Ceph OMAP (absent -> 0)
              2. PREPARED: computes immutable new_total = checked_add(old, delta)
-             3. SET_RETRY: writes prepared totals via compound idempotent create + omap_set.
-                Retries on retryable errors with capped exponential backoff.
-                NEVER re-reads or re-adds delta upon write failure!
-             4. SCHEDULE_PENDING: upserts keys into day.YYYY-MM-DD.shard.<omap_id>
-                with ASCII "1" (frozen at counter commit time)
-             5. DONE: releases chunk memory and batch
+             3. SET_RETRY: writes prepared totals via CREATE_IDEMPOTENT + omap_set2.
+                Retries on transient errors with capped exponential backoff.
+                NEVER re-reads counter or re-adds delta upon write failure!
+             4. SCHEDULE_PENDING: writes hint into schedule pool OID D.T.B.V.S with ASCII "1"
+                (D = UTC epoch day frozen at counter commit time)
+             5. DONE: releases chunk and batch memory
                                      |
                                      v
 [ Dedicated Replicated RADOS OMAP Pools ]
+  Pool: tiering-state, namespace: tiering-v1
+    OID: <tenant>.<bucket_instance> (Bucket Control: 5 text OMAP fields)
   Pool: tiering-cnt, namespace: tiering-v1
-    OID: ingress_<ingress_id>.cnt.shard.<omap_id>
-    Key: Base64url_no_padding(canonical)
+    OID: <tenant>.<bucket_instance>.<shard_version>.<ingress_id>.<shard_number>
+    Key: K (exact bytes, delimited by raw 0xFF byte)
     Val: ASCII decimal int64 cumulative total
   Pool: tiering-schedule, namespace: tiering-v1
-    OID: day.<YYYY-MM-DD>.shard.<omap_id>
-    Key: Base64url_no_padding(canonical)
+    OID: <epoch_day>.<tenant>.<bucket_instance>.<shard_version>.<shard_number>
+    Key: K
     Val: ASCII "1" (0x31)
 ```
 
@@ -68,29 +75,29 @@ which aggregates access deltas in memory and flushes cumulative totals in batche
 
 ```text
 src/ingress/
-  README.md                              Pipeline overview, contracts, and runbook
-  protocol.md                            Wire protocol, canonical identity, and test vectors
+  README.md                              Architecture overview, pipeline design, and build instructions
+  protocol.md                            Wire protocol v2, key K codec, hashes, and OMAP layout
   lua/
-    postrequest.lua                      RGW postrequest adapter with fail-open boundary
-    README.md                            C sender build, test, and installation guide
+    postrequest.lua                      RGW postrequest adapter with pcall fail-open boundary
+    README.md                            C sender module build, test, and installation guide
     native/
-      CMakeLists.txt                     CMake build script for C sender and tests
-      access_wire.h / access_wire.c      Pure C wire formatting, parsing, DJB32, Base64url
+      CMakeLists.txt                     CMake build script for C sender and native tests
+      access_wire.h / access_wire.c      C library for wire v1 (AccessEventV1) framing, UTF-8 validation, and DJB32
       rgw_tiering_sender.c               Lua C module exporting luaopen_rgw_tiering_sender
     tests/
-      native_sender_test.c               Pure C unit tests (golden vectors, socket roundtrip)
-      run.lua                            Lua contract tests for request adapter and filters
+      native_sender_test.c               Pure C unit tests (golden vectors, UTF-8, FF delimiter checks)
+      run.lua                            Lua contract tests (placement gate short-circuit, filters)
   service/
     go.mod                               Go module definition (Go 1.18+)
     config.example.json                  Example strict JSON configuration file
-    README.md                            Go service documentation
-    cmd/rgw-tiering-ingress/main.go      Main daemon entrypoint, CLI, and signal handling
-    internal/config/                     Strict JSON configuration loader and ID validator
-    internal/protocol/                   Datagram decoding, identity parsing, and routing
-    internal/ingest/                     Receiver, process lock, stale socket cleaner, workers
-    internal/flush/                      Batch state machine, chunking, retry backoff
-    internal/store/                      Store interface, FakeStore, and LibradosStore (cgo)
-    internal/observability/              Thread-safe metrics and periodic logging
+    README.md                            Go ingress daemon documentation
+    cmd/rgw-tiering-ingress/main.go      Daemon entrypoint, signal handling, and ordered shutdown
+    internal/config/                     Configuration loader and ingress ID validator
+    internal/protocol/                   Wire v1 (AccessEventV1) decoder, storage key K codec, hashes, and OID builders
+    internal/ingest/                     Datagram receiver, process flock, workers, and lifecycle join
+    internal/flush/                      Batch state machine, chunking, and retry backoff
+    internal/store/                      Store interface, FakeStore, BucketControlCache, and LibradosStore
+    internal/observability/              Thread-safe metrics collector and periodic JSON logger
 ```
 
 ---
@@ -98,79 +105,22 @@ src/ingress/
 ## 3. Build and Test Commands
 
 ### 3.1. C Sender and Native Tests
-
-To build and run the pure C sender tests (no Ceph cluster or Lua headers required):
-
 ```sh
-cmake -S src/ingress/lua/native -B /tmp/rgw-tiering-sender-build
+cmake -S src/ingress/lua/native -B /tmp/rgw-tiering-sender-build -DLUA_INCLUDE_DIR=/usr/include/lua5.3
 cmake --build /tmp/rgw-tiering-sender-build
 ctest --test-dir /tmp/rgw-tiering-sender-build --output-on-failure
 ```
 
-To build `rgw_tiering_sender.so` for RGW (requires matching Lua headers):
-
-```sh
-cmake -S src/ingress/lua/native -B /tmp/rgw-tiering-sender-build \
-  -DLUA_INCLUDE_DIR=/usr/include/lua5.3
-cmake --build /tmp/rgw-tiering-sender-build
-```
-
-### 3.2. Go Ingress Service
-
-Pure Go unit tests with race detection (runs without Ceph or librados headers):
-
+### 3.2. Go Ingress Service Tests
 ```sh
 cd src/ingress/service
 go test -v ./...
-go test -v -race ./...
+go test -race ./...
 go vet ./...
 ```
 
-Production build (requires Ceph `librados` C headers and development library):
-
+### 3.3. Build Ingress Binary with librados
 ```sh
 cd src/ingress/service
 go build -tags librados -o /tmp/rgw-tiering-ingress ./cmd/rgw-tiering-ingress
 ```
-
----
-
-## 4. Persisted Contracts and Storage Layout
-
-| Resource | Scope / Naming | Format |
-|---|---|---|
-| Ingress Node ID | Read from `ingress_id_file` (e.g. `/etc/rgw-tiering/ingress-id`) | ASCII decimal integer `1..4294967295` |
-| Counter Pool | `tiering-cnt` | Replicated RADOS pool |
-| Schedule Pool | `tiering-schedule` | Replicated RADOS pool |
-| Namespace | `tiering-v1` | Fixed RADOS namespace |
-| Counter OID | `ingress_<id>.cnt.shard.<m>` | `m = DJB32(canonical) % omap_shard_cnt` |
-| Counter Key | `Base64url_no_padding(canonical)` | Compact unpadded Base64url (RFC 4648 §5) |
-| Counter Val | Decimal `int64` cumulative total | Non-negative ASCII string without leading zeros (e.g. `"107"`) |
-| Schedule OID | `day.<YYYY-MM-DD>.shard.<m>` | Current UTC date at confirmed counter flush |
-| Schedule Key | Same `omap_key` | Same encoded identity |
-| Schedule Val | ASCII `"1"` (`0x31`) | Exactly one byte |
-
----
-
-## 5. Consumer Contract (Future CounterReader)
-
-The Ingress service does NOT evaluate tiering policies or transition objects.
-A future Scheduler / CounterReader calculates the global cumulative access count for an object identity across all ingress instances:
-
-```text
-total(identity) = sum(read ingress_i.cnt.shard.m[encoded_identity] for i in S)
-```
-
-Where:
-- `S`: Operator-configured set of ingress node IDs (including retired nodes whose data is retained).
-- `m = DJB32(canonical) % omap_shard_cnt`.
-- If an identity is absent from an ingress OMAP shard, its contribution is `0`.
-- If reading a source encounters a store error, the aggregation is considered unavailable (errors are never treated as zero).
-
----
-
-## 6. Durability Scope and Limitations
-
-1. **Crash Loss**: Ingress does not implement a Write-Ahead Log (WAL). Unflushed deltas held in RAM or queued datagrams may be lost if the daemon crashes or is forcibly killed (`SIGKILL`). The committed values in Ceph OMAP remain monotonic and become the baseline for subsequent batches.
-2. **Single Writer Guarantee**: Each `ingress_id` MUST be uniquely allocated to a single active node/service instance within the cluster scope. The daemon enforces an exclusive non-blocking `flock` locally, but distributed fencing relies on operator configuration.
-3. **Fail-Open**: RGW request processing never blocks on Ingress service responsiveness or Ceph RADOS latency. If the datagram buffer is full or the socket is closed, events are dropped with metric accounting.

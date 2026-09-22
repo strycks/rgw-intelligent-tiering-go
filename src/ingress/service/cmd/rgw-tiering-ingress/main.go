@@ -32,38 +32,52 @@ func main() {
 		log.Fatalf("Fatal: failed to load ingress ID from %s: %v", cfg.IngressIDFile, err)
 	}
 
-	log.Printf("Starting rgw-tiering-ingress (ID: %d, Workers: %d, Shards: %d)...",
-		cfg.IngressID, cfg.WorkerShardCnt, cfg.OmapShardCnt)
+	log.Printf("Starting rgw-tiering-ingress (ID: %d, Workers: %d, StatePool: %s, CounterPool: %s, SchedulePool: %s)...",
+		cfg.IngressID, cfg.WorkerShardCnt, cfg.StatePool, cfg.CounterPool, cfg.SchedulePool)
 
 	collector := observability.NewCollector()
 
-	// Periodic observability summary logger
-	metricsTicker := time.NewTicker(10 * time.Second)
-	defer metricsTicker.Stop()
-	go func() {
-		for range metricsTicker.C {
-			collector.LogSummary()
-		}
-	}()
+	// 1. Acquire process flock before connecting to Ceph backend (sections 11.1, 25.5)
+	lock, err := ingest.AcquireProcessLock(cfg.LockPath)
+	if err != nil {
+		log.Fatalf("Fatal: process lock acquisition failed: %v", err)
+	}
 
 	st, err := initStore(cfg)
 	if err != nil {
+		_ = lock.Release()
 		log.Fatalf("Fatal: initialize store failed: %v", err)
 	}
-	defer st.Close()
 
 	mgr := ingest.NewManager(cfg, st, collector)
+	mgr.SetProcessLock(lock)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	if err := mgr.Start(ctx); err != nil {
+		_ = st.Close()
 		log.Fatalf("Fatal: failed to start ingest manager: %v", err)
 	}
 
+	// Periodic observability summary logger and pipeline metrics sampler
+	metricsTicker := time.NewTicker(10 * time.Second)
+	metricsDone := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-metricsTicker.C:
+				mgr.UpdatePipelineMetrics()
+				collector.LogSummary()
+			case <-metricsDone:
+				return
+			}
+		}
+	}()
+
 	log.Printf("Ingress service ready on socket: %s", cfg.SocketPath)
 
-	// Wait for OS termination signal
+	// Await termination signals from OS
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-sigChan
@@ -72,11 +86,33 @@ func main() {
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), cfg.ShutdownGrace())
 	defer stopCancel()
 
-	if err := mgr.Stop(stopCtx); err != nil {
-		log.Printf("Warning during stop: %v", err)
+	// Stop Manager: receiver -> counter workers -> flush workers -> JOIN (sections 17, 25.6, 26.5)
+	stopRes, stopErr := mgr.Stop(stopCtx)
+	if !stopRes.WorkersJoined {
+		metricsTicker.Stop()
+		close(metricsDone)
+		log.Printf("FATAL: shutdown deadline exceeded, workers still active: %v. Skipping store close to protect live handles.", stopErr)
+		os.Exit(1)
 	}
 
+	// Workers joined safely: close Store (sections 25.6, 26.5, 27.3)
+	if err := st.Close(); err != nil {
+		log.Printf("Warning during store close: %v", err)
+	}
+
+	// Release process flock strictly AFTER store is closed (sections 25.6, 27.3)
+	mgr.ReleaseProcessLock()
+
+	metricsTicker.Stop()
+	close(metricsDone)
+
 	collector.LogSummary()
+
+	if !stopRes.DrainCompleted || stopErr != nil {
+		log.Printf("ERROR: shutdown incomplete (pending work was cancelled or dropped): %v", stopErr)
+		os.Exit(2)
+	}
+
 	log.Println("Ingress service terminated cleanly.")
 	fmt.Println("Shutdown complete.")
 }

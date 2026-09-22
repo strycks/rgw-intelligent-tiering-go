@@ -1,11 +1,12 @@
--- RGW Lua postrequest access tracking adapter (v2)
+-- RGW Lua postrequest access tracking adapter (v3)
 --
--- This script runs inside Ceph RGW Lua postrequest context.
--- It forwards eligible data GET access events to the external local Ingress service
--- via the native rgw_tiering_sender C module over an AF_UNIX datagram socket.
+-- This script executes in Ceph RGW Lua postrequest context.
+-- It forwards valid data GET access events to the internal Ingress service
+-- via the native C module rgw_tiering_sender over an AF_UNIX datagram socket.
 --
--- All heavy filtering, identity encoding, packet formatting, and socket operations
--- are executed in C. This script serves purely as a safe, fail-open boundary.
+-- Placement rule checking, HTTP GET filtering, binary packet encoding,
+-- and non-blocking datagram transmission are executed in C to minimize overhead.
+-- This Lua script serves as a robust fail-open boundary (pcall).
 
 -- BEGIN TRUSTED CONFIG
 local cfg = {
@@ -13,10 +14,6 @@ local cfg = {
   native_module_path = "/opt/rgw-tiering/rgw_tiering_sender.so",
   socket_path = "/run/rgw-tiering/access.sock",
   max_identity_bytes = 4096,
-  bucket_modes = {
-    -- Map unversioned bucket IDs to "unversioned" mode:
-    -- ["my-bucket-id"] = "unversioned",
-  },
 }
 -- END TRUSTED CONFIG
 
@@ -29,7 +26,7 @@ local function run_tracking(req)
     return false, "unconfigured_module_path"
   end
 
-  -- Load the native C sender module dynamically
+  -- Dynamically load the native C module
   local loader, err = package.loadlib(cfg.native_module_path, "luaopen_rgw_tiering_sender")
   if not loader then
     return false, "loader_failed: " .. tostring(err)
@@ -40,13 +37,13 @@ local function run_tracking(req)
     return false, "invalid_native_module_interface"
   end
 
-  -- Delegate event filtering, canonical identity encoding, and non-blocking datagram send to C
+  -- Delegate placement rule filtering, identity extraction, and non-blocking socket send to C
   local ok, code, errno_val = native.record_access(req, cfg)
   return ok, code, errno_val
 end
 
--- Fail-open boundary: never let tracking logic interrupt or alter client S3 response
+-- Fail-open boundary: never alter, delay, or disrupt the client's S3 response
 local pcall_ok, result, code, errno_val = pcall(run_tracking, Request)
 if not pcall_ok then
-  -- Fail-open silently in production; optional debug printing can be inspected in lab
+  -- Fail-open silently in production
 end

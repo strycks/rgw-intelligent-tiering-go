@@ -1,28 +1,31 @@
-# RGW Tiering Access Sender (v2)
+# RGW Tiering Access Sender (v3)
 
-This directory contains the Lua request adapter and pure C datagram sender module (`rgw_tiering_sender.so`)
-running inside Ceph RGW (Ceph Reef v18.2.5).
+This directory contains the Lua request adapter and the native C sender module (`rgw_tiering_sender.so`)
+executing inside Ceph RGW (Ceph Reef v18.2.5).
 
-It replaces the v1 direct librados CAS module. By removing `librados` completely from the RGW request path,
-eligible data GET requests only perform lightweight in-memory filtering, canonical identity encoding, and a
-single non-blocking `AF_UNIX` datagram transmission (`SOCK_DGRAM`) to the local Ingress service.
+Key architectural decisions implemented in v3:
+- **Placement Gate First**: `Request.Bucket.PlacementRule.Name == "intelligent-tiering"` is evaluated first in C to short-circuit all subsequent parsing.
+- **Universal Null/Version Normalization**: Empty instance string `""` or literal `"null"` is mapped to kind `'u'` across all bucket modes; no manual `bucket_modes` table required.
+- **AccessEventV1 Wire Datagram**: Carries user-facing `bucket_name` to support automatic Bucket Control bootstrap without Admin API overhead.
+- **Strict Input Validation**: Validates UTF-8 encoding on object names and forbids NUL bytes and raw `0xFF` delimiter bytes in raw text fields.
+- **Fail-Open Non-blocking Socket**: Datagrams are transmitted via non-blocking `AF_UNIX` datagram sockets (`SOCK_DGRAM`) with `MSG_DONTWAIT`.
 
 ---
 
-## 1. Components
+## 1. Directory Structure
 
-- `postrequest.lua`: Fail-open Lua postrequest script executed by RGW.
-- `native/access_wire.h` / `native/access_wire.c`: Pure C canonical identity codec, wire packet formatter, DJB32 hashing, and Base64url encoding.
+- `postrequest.lua`: Lua postrequest script executed by RGW inside a `pcall` protected boundary.
+- `native/access_wire.h` / `native/access_wire.c`: C library for wire v1 (AccessEventV1) packet framing, UTF-8 validation, and DJB32 hashing.
 - `native/rgw_tiering_sender.c`: Lua C module exporting `luaopen_rgw_tiering_sender` with `record_access(Request, cfg)`.
-- `native/CMakeLists.txt`: CMake build script.
-- `tests/native_sender_test.c`: Pure C unit tests (protocol fixtures, golden vectors, rejection cases, socket roundtrip).
-- `tests/run.lua`: Lua boundary and filter contract tests.
+- `native/CMakeLists.txt`: CMake build configuration.
+- `tests/native_sender_test.c`: Standalone C unit tests (golden vectors from section 7.2, UTF-8 checks, raw FF rejection).
+- `tests/run.lua`: Lua contract tests (placement gate short-circuiting, method filtering, null/version normalization).
 
 ---
 
-## 2. Building
+## 2. Compilation
 
-### 2.1. Pure C Unit Tests (No Lua or Ceph headers required)
+### 2.1. Standalone C Unit Tests (No Lua or Ceph headers required)
 
 ```sh
 cmake -S src/ingress/lua/native -B /tmp/rgw-tiering-sender-build
@@ -32,32 +35,46 @@ ctest --test-dir /tmp/rgw-tiering-sender-build --output-on-failure
 
 ### 2.2. Native Shared Module (`rgw_tiering_sender.so`)
 
-Building the shared module requires Lua development headers matching the host RGW deployment (typically Lua 5.3 on Ubuntu 22.04 LTS / Ceph Reef):
+Ceph Reef official container images (`ceph/ceph:v18.2.5` on CentOS Stream 9 / RHEL) run Lua 5.4, whereas Ubuntu 22.04 LTS host environments provide Lua 5.3 or 5.4.
+CMake defaults to `LUA_VERSION=5.4` and probes multi-distro pkg-config identifiers (`lua-5.4`, `lua5.4`, `lua-5.3`, `lua5.3`, `lua`):
 
 ```sh
-cmake -S src/ingress/lua/native -B /tmp/rgw-tiering-sender-build \
-  -DLUA_INCLUDE_DIR=/usr/include/lua5.3
+# Default: targets Lua 5.4 (standard for CentOS / RHEL Ceph Reef containers)
+cmake -S src/ingress/lua/native -B /tmp/rgw-tiering-sender-build -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/rgw-tiering-sender-build
+
+# Or explicitly target Lua 5.3 if required:
+cmake -S src/ingress/lua/native -B /tmp/rgw-tiering-sender-build -DLUA_VERSION=5.3
 cmake --build /tmp/rgw-tiering-sender-build
 ```
 
-The resulting library `/tmp/rgw-tiering-sender-build/rgw_tiering_sender.so` exports only `luaopen_rgw_tiering_sender`.
+The output module is `/tmp/rgw-tiering-sender-build/rgw_tiering_sender.so`.
+
+> **Note on Cross-Distro Portability**: On Linux, `rgw_tiering_sender.so` is built without linking directly to `liblua.so`. Lua symbols (`lua_*`, `luaL_*`) are resolved at runtime from the hosting `radosgw` process. This avoids binding to distro-specific library sonames (e.g. `liblua5.4.so.0` on Ubuntu vs `liblua-5.4.so` on CentOS/RHEL).
 
 ---
 
-## 3. Testing
+## 3. Lua Contract Verification
 
-Run Lua contract tests against the built `.so`:
+Execute the contract test suite against the compiled shared library using Lua 5.4 (or 5.3):
 
 ```sh
+# For Lua 5.4 (default container target):
+lua5.4 src/ingress/lua/tests/run.lua /path/to/rgw_tiering_sender.so
+
+# For Lua 5.3:
 lua5.3 src/ingress/lua/tests/run.lua /path/to/rgw_tiering_sender.so
 ```
 
 ---
 
-## 4. RGW Deployment and Fail-Open
+## 4. Deployment and Fail-Open Properties
 
-1. Place `rgw_tiering_sender.so` at `/opt/rgw-tiering/rgw_tiering_sender.so`.
-2. Configure `postrequest.lua` with the target `socket_path` (e.g. `/run/rgw-tiering/access.sock`) and unversioned bucket mappings.
-3. Attach `postrequest.lua` to RGW via `radosgw-admin script put --context=postrequest --infile=postrequest.lua`.
+1. Copy `rgw_tiering_sender.so` to `/opt/rgw-tiering/rgw_tiering_sender.so`.
+2. Configure `postrequest.lua` with the target socket path (`/run/rgw-tiering/access.sock`).
+3. Register the script into Ceph RGW:
+   ```sh
+   radosgw-admin script put --context=postrequest --infile=postrequest.lua
+   ```
 
-The adapter runs inside a `pcall` protected boundary. Any configuration error, socket error, or transmission drop will fail open silently without impacting client S3 request latency or HTTP responses.
+All tracking logic executes within a `pcall` protected boundary. Any configuration error or socket buffer exhaustion fails open silently without impacting client S3 request latency or HTTP responses.

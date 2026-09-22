@@ -68,6 +68,23 @@ func TestConfigUnknownFields(t *testing.T) {
 	}
 }
 
+func TestConfigTrailingGarbage(t *testing.T) {
+	tmpDir := t.TempDir()
+	confPath := filepath.Join(tmpDir, "config.json")
+	// JSON document followed by trailing garbage
+	content := `{
+		"socket_path": "/run/rgw-tiering/access.sock"
+	} extra_garbage`
+	if err := os.WriteFile(confPath, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := LoadConfig(confPath)
+	if err == nil {
+		t.Fatal("expected error on trailing garbage, got nil")
+	}
+}
+
 func TestConfigValidation(t *testing.T) {
 	cfg := DefaultConfig()
 	if err := cfg.Validate(); err != nil {
@@ -85,6 +102,13 @@ func TestConfigValidation(t *testing.T) {
 	}
 	cfg.WorkerShardCnt = 4
 
+	// Test empty state_pool
+	cfg.StatePool = ""
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for empty state_pool")
+	}
+	cfg.StatePool = "tiering-state"
+
 	// Test placeholder ceph_identity
 	cfg.CephIdentity = "CHANGE-ME"
 	if err := cfg.Validate(); err == nil {
@@ -97,4 +121,131 @@ func TestConfigValidation(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Error("expected error for relative socket_path")
 	}
+	cfg.SocketPath = "/run/rgw-tiering/access.sock"
+
+	// Test bounded retry fields (Section 26.1)
+	cfg.HandoffMaxAttempts = 0
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for handoff_max_attempts = 0")
+	}
+	cfg.HandoffMaxAttempts = 5
+
+	cfg.HandoffMaxElapsedMs = 0
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for handoff_max_elapsed_ms = 0")
+	}
+	cfg.HandoffMaxElapsedMs = 10000
+
+	cfg.ControlMaxAttempts = 0
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for control_max_attempts = 0")
+	}
+	cfg.ControlMaxAttempts = 5
+
+	cfg.ControlMaxElapsedMs = -100
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for control_max_elapsed_ms < 0")
+	}
+	cfg.ControlMaxElapsedMs = 10000
+
+	cfg.CounterReadMaxAttempts = 0
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for counter_read_max_attempts = 0")
+	}
+	cfg.CounterReadMaxAttempts = 5
+
+	cfg.CounterReadMaxElapsedMs = 0
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for counter_read_max_elapsed_ms = 0")
+	}
+	cfg.CounterReadMaxElapsedMs = 10000
+
+	cfg.CounterSetMaxAttempts = 0
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for counter_set_max_attempts = 0")
+	}
+	cfg.CounterSetMaxAttempts = 5
+
+	cfg.CounterSetMaxElapsedMs = 0
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for counter_set_max_elapsed_ms = 0")
+	}
+	cfg.CounterSetMaxElapsedMs = 10000
+
+	cfg.ScheduleMaxAttempts = 0
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for schedule_max_attempts = 0")
+	}
+	cfg.ScheduleMaxAttempts = 3
+
+	cfg.ScheduleMaxElapsedMs = 0
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for schedule_max_elapsed_ms = 0")
+	}
+	cfg.ScheduleMaxElapsedMs = 10000
+
+	// Check duration helper conversions
+	if cfg.HandoffMaxElapsed().Milliseconds() != 10000 {
+		t.Errorf("HandoffMaxElapsed() = %v, want 10s", cfg.HandoffMaxElapsed())
+	}
+	if cfg.ControlMaxElapsed().Milliseconds() != 10000 {
+		t.Errorf("ControlMaxElapsed() = %v, want 10s", cfg.ControlMaxElapsed())
+	}
+	if cfg.CounterReadMaxElapsed().Milliseconds() != 10000 {
+		t.Errorf("CounterReadMaxElapsed() = %v, want 10s", cfg.CounterReadMaxElapsed())
+	}
+	if cfg.CounterSetMaxElapsed().Milliseconds() != 10000 {
+		t.Errorf("CounterSetMaxElapsed() = %v, want 10s", cfg.CounterSetMaxElapsed())
+	}
+	if cfg.ScheduleMaxElapsed().Milliseconds() != 10000 {
+		t.Errorf("ScheduleMaxElapsed() = %v, want 10s", cfg.ScheduleMaxElapsed())
+	}
+}
+
+func TestConfigDurationOverflow(t *testing.T) {
+	cfg := DefaultConfig()
+
+	// Safe max ms passes
+	cfg.FlushIntervalMs = int(maxSafeMs)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected maxSafeMs to be valid, got: %v", err)
+	}
+
+	// Beyond maxSafeMs fails
+	cfg.FlushIntervalMs = int(maxSafeMs) + 1 // if int can hold it
+	// On 64-bit int, test a huge value
+	hugeMs := int64(1) << 60
+	cfg.FlushIntervalMs = int(hugeMs)
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected validation error for huge FlushIntervalMs, got nil")
+	}
+	cfg.FlushIntervalMs = 5000
+
+	// Negative values fail
+	cfg.RetryBaseMs = -10
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error for negative RetryBaseMs")
+	}
+	cfg.RetryBaseMs = 100
+
+	// RetryMaxMs < RetryBaseMs fails
+	cfg.RetryMaxMs = 50
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error for RetryMaxMs < RetryBaseMs")
+	}
+	cfg.RetryMaxMs = 5000
+
+	// Negative timeouts in seconds fail
+	cfg.RadosOsdOpTimeoutSeconds = -1
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error for negative RadosOsdOpTimeoutSeconds")
+	}
+	cfg.RadosOsdOpTimeoutSeconds = 0
+
+	// Huge seconds fail
+	cfg.RadosOsdOpTimeoutSeconds = int(maxSafeSeconds) + 100000
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error for huge RadosOsdOpTimeoutSeconds")
+	}
+	cfg.RadosOsdOpTimeoutSeconds = 0
 }

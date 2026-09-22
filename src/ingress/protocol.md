@@ -1,214 +1,149 @@
-# RGW Tiering Access Ingress Protocol Specification (v2)
+# RGW Tiering Access Ingress Protocol Specification (v3)
 
-This document defines the canonical identity, wire datagram protocol, hash routing,
-and persisted OMAP layout for the RGW Tiering Access Ingress pipeline.
-
----
-
-## 1. Canonical Object Identity
-
-Every tracked object version in Ceph RGW is identified by a binary `canonical_identity` buffer.
-This format is byte-for-byte identical to the design specification:
-
-```text
-canonical = u32be(len(tenant))     || tenant
-         || u32be(len(bucket))     || bucket
-         || u32be(len(object_key)) || object_key
-         || kind                   # Exactly 1 raw byte ('u' or 'v'), no length prefix
-         || u32be(len(instance))   || instance
-```
-
-### 1.1. Field Definitions and Constraints
-
-| Field | Source in RGW Request | Rules |
-|---|---|---|
-| `tenant` | `Request.Bucket.Tenant` | Optional string. If nil/empty, length is 0 and payload is empty. |
-| `bucket` | `Request.Bucket.Id` (fallback `Request.Bucket.Marker`) | Required non-empty string. Never empty. |
-| `object_key` | `Request.Object.Name` | Required non-empty string. Raw UTF-8 bytes, no URL decoding. |
-| `kind` | Computed version kind | Exactly 1 byte: ASCII `'u'` (`0x75`) or ASCII `'v'` (`0x76`). |
-| `instance` | `Request.Object.Instance` | Served object version. If `kind == 'v'`, must be non-empty and not literal `"null"`. If `kind == 'u'`, length must be 0. |
-
-### 1.2. Version Kind Resolution Logic
-
-- If `instance` is non-empty and `instance != "null"`:
-  `kind = 'v'`, `instance` is preserved as-is.
-- If `instance` is empty (or nil) and `cfg.bucket_modes[bucket] == "unversioned"`:
-  `kind = 'u'`, `len(instance) = 0`, empty payload.
-- All other cases (e.g. empty instance on versioned bucket, literal `"null"`, missing bucket mode):
-  **Skip** tracking (indeterminate or delete-marker/unsupported state).
-
-Embedded NUL (`0x00`) bytes inside text fields (`tenant`, `bucket`, `object_key`, `instance`) are strictly rejected.
-Zero bytes occurring as part of the `u32be` length prefixes are valid and expected.
-
-Maximum `canonical_identity` length is bounded by `max_identity_bytes` (hard protocol limit: **4096 bytes**).
+This document defines the canonical wire datagram protocol v2, the `0xFF` byte storage key contract,
+two independent DJB32 hashing schemes, the Bucket Control schema, and the persisted RADOS OMAP storage layout
+according to [AGENTS_PLAN v3](../../docs/week-5/AGENTS_PLAN%3Cingress-architecture-v3%3E.md).
 
 ---
 
-## 2. Unix Datagram Wire Protocol (`AccessEventV1`)
+## 1. Unix Datagram Wire Protocol (`AccessEventV1`)
 
-The sender (C module inside RGW) formats eligible access events into an `AccessEventV1` datagram and transmits it over an `AF_UNIX` datagram socket (`SOCK_DGRAM`) to the Ingress service.
+The RGW access sender (a C native module executed inside RGW Lua postrequest context) serializes eligible
+access events into binary datagrams and transmits them over a local non-blocking `AF_UNIX` datagram socket (`SOCK_DGRAM`)
+to the Ingress service daemon running on the same host.
 
-### 2.1. Packet Layout
+> **Clean implementation contract**: There is only one active wire contract (`AccessEventV1`, byte `0x01`). No backward compatibility, no legacy probing, and no fallback branches exist.
+
+### 1.1. Packet Framing (12-byte Header + N-byte Payload)
 
 | Offset | Length (bytes) | Type | Field | Description |
 |---:|---:|---|---|---|
 | 0 | 4 | ASCII | `magic` | Exactly `"RGWA"` (`0x52, 0x47, 0x57, 0x41`) |
-| 4 | 1 | uint8 | `version` | Protocol wire version: `0x01` |
+| 4 | 1 | uint8 | `version` | Protocol wire version: `0x01` (`AccessEventV1`) |
 | 5 | 1 | uint8 | `flags` | Reserved flags: must be `0x00` |
 | 6 | 2 | uint16be | `reserved` | Reserved zero: must be `0x0000` |
-| 8 | 4 | uint32be | `canonical_len` | Unsigned big-endian length `N` of canonical identity |
-| 12 | N | bytes | `canonical` | Exact binary canonical identity bytes (12 <= 12 + N <= 4108) |
+| 8 | 4 | uint32be | `payload_len` | Payload length `N` in unsigned big-endian bytes |
+| 12 | N | bytes | `payload` | Binary payload containing identity fields (N <= 4096) |
 
-Total packet size: `12 + N` bytes.
-Maximum packet size: `12 + 4096 = 4108 bytes`.
+Total datagram length: `12 + N` bytes (bounded by 4108 bytes). Any packet violating header constants, flags,
+reserved zeros, or length bounds is strictly dropped by the receiver and recorded in metrics.
 
-### 2.2. Validation Rules
+### 1.2. Binary Payload Encoding
 
-A receiver MUST strictly validate incoming datagrams:
-1. Exact datagram length must equal `12 + N`.
-2. Flags and truncation: datagram must not be truncated (`MSG_TRUNC` check).
-3. Header validation:
-   - `magic == "RGWA"`
-   - `version == 0x01`
-   - `flags == 0x00`
-   - `reserved == 0x0000`
-   - `0 < N <= max_identity_bytes` (<= 4096)
-4. Canonical payload validation:
-   - Must consume exactly `N` bytes without trailing or missing bytes.
-   - `tenant_len + bucket_len + key_len + 1 + 4 + instance_len == N`.
-   - `bucket_len > 0`, `key_len > 0`.
-   - `kind` is `'u'` or `'v'`.
-   - If `kind == 'u'`: `instance_len == 0`.
-   - If `kind == 'v'`: `instance_len > 0` and `instance != "null"`.
-   - Text fields must not contain embedded NUL bytes.
+```text
+payload = LP(tenant)
+       || LP(bucket_instance_id)
+       || LP(bucket_name)
+       || LP(object_name)
+       || kind                         # Exactly 1 raw byte ('u' or 'v')
+       || LP(normalized_instance)
+LP(x)  = u32be(byte_length(x)) || exact_bytes(x)
+```
 
-Any packet failing validation MUST be dropped and recorded in observability metrics.
+- `tenant`: Tenant ID string (empty payload if un-tenanted; length prefix is 0).
+- `bucket_instance_id`: Unique bucket instance ID (from `Request.Bucket.Id` or fallback `Marker`).
+- `bucket_name`: User-facing bucket name (from `Request.Bucket.Name`), enabling automatic bootstrap of Bucket Control without calling Ceph Admin API.
+- `object_name`: Object name (from `Request.Object.Name`). Must be valid UTF-8, containing no NUL (`0x00`) and no raw `0xFF` bytes.
+- `kind`: Exactly 1 raw byte: ASCII `'u'` (`0x75`) for null/unversioned objects, or ASCII `'v'` (`0x76`) for versioned objects with a non-null ID.
+- `normalized_instance`: Served object version ID. For kind `'u'`, length must be 0. For kind `'v'`, must be non-empty and not literal `"null"`. Must contain no NUL or raw `0xFF` bytes.
 
 ---
 
-## 3. Hash Routing and Storage Keys
+## 2. Storage Key K: The `0xFF` Delimiter Contract
 
-### 3.1. DJB32 Hash
-
-The routing hash `h` is computed over the entire binary `canonical_identity`:
+The storage key `K` is the single authoritative OMAP key used across all tiering stores (`cnt`, `state`, `schedule`):
 
 ```text
-h = uint32(5381)
-for b in canonical_identity:
-    h = uint32(h * 33 + uint32(b))    # 32-bit unsigned overflow modulo 2^32
+normalized null / unversioned: K = object_name
+non-null version:             K = object_name || byte(0xFF) || version_id
 ```
 
-### 3.2. Worker and OMAP Shard Modulo
-
-```text
-worker_id = uint64(h) % worker_shard_cnt
-omap_id   = uint64(h) % omap_shard_cnt
-```
-
-- `worker_shard_cnt` ($W$): Number of in-memory counter/flush worker goroutine pairs (1..256).
-- `omap_shard_cnt` ($M$): Number of persisted RADOS OMAP shards (1..4294967296).
-- $W$ and $M$ are completely independent; $W$ does not need to equal or divide $M$.
-
-### 3.3. OMAP Key: Compact Base64url
-
-The OMAP key is the standard unpadded Base64url encoding (RFC 4648 §5, `[A-Za-z0-9-_]`) of the `canonical_identity` bytes:
-
-```text
-omap_key = Base64url_no_padding(canonical_identity)
-```
+### 2.1. Invariants and Collision Avoidance
+- The delimiter is the literal single raw byte `0xFF` (Go: `"\xff"`).
+- Base64 encoding and hex encoding are retired from persisted keys and hot-path execution. Keys are stored as exact byte strings.
+- Because valid UTF-8 never contains a solitary raw `0xFF` byte (RFC 3629), this contract guarantees:
+  - `report` and `report\xff123` never collide.
+  - An unversioned object named `report.123` or `reportÿ123` (UTF-8 bytes `0xC3 0xBF`) is distinct from version `123` of `report`.
+- Decoder validation:
+  1. No `0xFF`: Non-empty `K` is an unversioned/null object name.
+  2. Exactly one `0xFF`: Non-empty prefix is `object_name`; non-empty suffix is `version_id`.
+  3. More than one `0xFF`, or invalid UTF-8 prefix, or NUL bytes, or empty/`"null"` suffix: strictly rejected as a corrupt key.
 
 ---
 
-## 4. Persisted Layout and Conventions
+## 3. Two Independent Hashing Schemes
 
-### 4.1. Counter Store
+Let `T = tenant`, `B = bucket_instance_id`, `K = storage_key`, `W = NUM_WORKER`, and `M = cached_num_shards`.
 
-- **Pool**: `tiering-cnt`
-- **Namespace**: `tiering-v1`
-- **OID**: `ingress_<ingress_id>.cnt.shard.<omap_id>`
-- **Key**: `Base64url_no_padding(canonical_identity)`
-- **Value**: Canonical non-negative ASCII decimal `int64` cumulative total (e.g. `"1"`, `"107"`).
-  - Strictly no leading zeros (except `"0"`), no `+`/`-` signs, no whitespace, no trailing NUL.
-  - Value range: `0 .. 9223372036854775807` (`INT64_MAX`).
+### 3.1. Worker Routing Hash
+Routes events across in-memory worker goroutines in the local Go Ingress process:
 
-### 4.2. Schedule Store
+```text
+worker_input = T || "." || B || "." || K
+worker_hash  = DJB32(worker_input)
+worker_id    = uint64(worker_hash) % uint64(W)
+```
+*(If tenant is empty, `worker_input` begins with a leading dot: `.` || B || `.` || K)*
 
-- **Pool**: `tiering-schedule`
-- **Namespace**: `tiering-v1`
-- **OID**: `day.<YYYY-MM-DD>.shard.<omap_id>`
-  - Date is the UTC date at the moment the counter flush chunk is confirmed committed.
-- **Key**: Same `omap_key`.
-- **Value**: Exactly one ASCII byte `"1"` (`0x31`).
+### 3.2. Persisted Shard Hash
+Determines the durable RADOS OMAP shard number within Ceph storage:
+
+```text
+object_hash  = DJB32(K)
+shard_number = uint64(object_hash) % M
+```
+
+Both hashes use the unsigned 32-bit DJB32 algorithm (`h = (h * 33 + b) mod 2^32` starting from `5381`).
+The two hashing functions have distinct inputs and separate purposes; `worker_hash` is never reused to compute persisted shards.
 
 ---
 
-## 5. Golden Test Vectors
+## 4. Bucket Control Schema and Atomic Bootstrap
 
-### Vector 1: Unversioned Object without Tenant
+Each bucket managed by intelligent tiering has a single Bucket Control record located in the `state` pool at OID `T.B`.
 
-- **Tenant**: `""`
-- **Bucket**: `"my-bucket"`
-- **Key**: `"photos/cat.jpg"`
-- **Kind**: `'u'`
-- **Instance**: `""`
+### 4.1. Five OMAP Text Fields
 
-```text
-Canonical Len: 40 bytes
-Canonical Hex: 00000000000000096d792d6275636b65740000000e70686f746f732f6361742e6a70677500000000
-DJB32 Hash:    983394357 (0x3a9d6835)
-Worker ID (W=4): 1
-OMAP ID (M=1000000): 394357
-Base64URL Key: AAAAAAAAAAlteS1idWNrZXQAAAAOcGhvdG9zL2NhdC5qcGd1AAAAAA
-Wire Packet Len: 52 bytes
-Wire Packet Hex: 52475741010000000000002800000000000000096d792d6275636b65740000000e70686f746f732f6361742e6a70677500000000
-```
+| OMAP Key | Bootstrap Value | Read Validation |
+|---|---|---|
+| `bucket_name` | `Request.Bucket.Name` | Non-empty string, no NUL |
+| `shard_version` | `0` | Unsigned decimal uint64 |
+| `num_shards` | `65536` | Unsigned decimal uint64 (1..2^32) |
+| `reshard_status` | `ACTIVE` | Exactly `"ACTIVE"` or `"RESHARDING"` |
+| `target_num_shards` | `65536` | Unsigned decimal uint64 (1..2^32) |
 
-### Vector 2: Versioned Object with Tenant
+### 4.2. Atomic Load-or-Create Algorithm
+1. Read the 5 OMAP fields for OID `T.B`.
+2. If the object does not exist (`ENOENT`), execute a single compound atomic operation:
+   - `CREATE_EXCLUSIVE`
+   - `OMAP SET` all 5 bootstrap fields.
+3. If return code is 0: successfully initialized; publish snapshot to cache.
+4. If return code is `-EEXIST`: another ingress node created the control record concurrently. Read the actual existing control record and publish to cache. Never overwrite existing settings with defaults.
+5. If `reshard_status == "RESHARDING"`: writes for this bucket are blocked to prevent split routing across incompatible shard versions.
 
-- **Tenant**: `"tenant1"`
-- **Bucket**: `"data-bucket"`
-- **Key**: `"docs/report.pdf"`
-- **Kind**: `'v'`
-- **Instance**: `"3/L.abcdef1234"`
+### 4.3. Authoritative Bucket Name Repair (Section 25.4)
+`Request.Bucket.Name` from incoming requests is the authoritative source of truth:
+- If a valid existing control record contains an older bucket name, a compound **`assert-exists` + `omap_set2` on `bucket_name`** is executed.
+- All four routing fields (`shard_version`, `num_shards`, `target_num_shards`, `reshard_status`) are preserved completely untouched.
+- Cache snapshot is updated only after confirmed persistence.
 
-```text
-Canonical Len: 64 bytes
-Canonical Hex: 0000000774656e616e74310000000b646174612d6275636b65740000000f646f63732f7265706f72742e706466760000000e332f4c2e61626364656631323334
-DJB32 Hash:    2389143425 (0x8e676f81)
-Worker ID (W=4): 1
-OMAP ID (M=1000000): 143425
-Base64URL Key: AAAAB3RlbmFudDEAAAALZGF0YS1idWNrZXQAAAAPZG9jcy9yZXBvcnQucGRmdgAAAA4zL0wuYWJjZGVmMTIzNA
-Wire Packet Len: 76 bytes
-Wire Packet Hex: 5247574101000000000000400000000774656e616e74310000000b646174612d6275636b65740000000f646f63732f7265706f72742e706466760000000e332f4c2e61626364656631323334
-```
+---
 
-### Vector 3: UTF-8 Vietnamese Bucket and Key
+## 5. Persisted RADOS OMAP Storage Layout
 
-- **Tenant**: `""`
-- **Bucket**: `"bán-hàng"` (10 UTF-8 bytes)
-- **Key**: `"tài-liệu/đồ-thị.png"` (27 UTF-8 bytes)
-- **Kind**: `'u'`
-- **Instance**: `""`
+| Pool / Data Kind | OID Format | OMAP Key | OMAP Value |
+|---|---|---|---|
+| **state: control** | `T.B` | 5 text fields (Section 4.1) | Text values |
+| **state: algorithm** | `T.B.V.S` | K | Binary versioned algorithm state (future service) |
+| **cnt: counter** | `T.B.V.I.S` | K | Canonical non-negative decimal int64 cumulative total |
+| **schedule: hint** | `D.T.B.V.S` | K | Exactly 1 ASCII byte `"1"` (`0x31`) |
 
-```text
-Canonical Len: 54 bytes
-Canonical Hex: 000000000000000a62c3a16e2d68c3a06e670000001b74c3a0692d6c69e1bb87752fc491e1bb932d7468e1bb8b2e706e677500000000
-DJB32 Hash:    3211576208 (0xbf6cc390)
-Worker ID (W=4): 0
-OMAP ID (M=1000000): 576208
-Base64URL Key: AAAAAAAAAApiw6FuLWjDoG5nAAAAG3TDoGktbGnhu4d1L8SR4buTLXRo4buLLnBuZ3UAAAAA
-Wire Packet Len: 66 bytes
-Wire Packet Hex: 524757410100000000000036000000000000000a62c3a16e2d68c3a06e670000001b74c3a0692d6c69e1bb87752fc491e1bb932d7468e1bb8b2e706e677500000000
-```
+Where:
+- `T`: Tenant string (empty tenant retains the leading dot: `.B...`)
+- `B`: Bucket instance ID
+- `V`: Shard version (uint64 decimal from cached Bucket Control)
+- `I`: Ingress ID (uint32 decimal read from host persistent file)
+- `S`: Shard number (`DJB32(K) % M`)
+- `D`: UTC epoch day (`floor(unix_seconds / 86400)`)
 
-### Vector 4: Distinct Buckets with Same Key (Disjoint Identity Verification)
-
-**Version A**:
-- **Tenant**: `""`, **Bucket**: `"bucket-alpha"`, **Key**: `"common.dat"`, **Kind**: `'v'`, **Instance**: `"ver-001"`
-- Canonical Len: 46 bytes, DJB32: `3866380228` (`0xe67447c4`), W=4: 0, M=1000000: 380228
-- Base64URL Key: `AAAAAAAAAAxidWNrZXQtYWxwaGEAAAAKY29tbW9uLmRhdHYAAAAHdmVyLTAwMQ`
-
-**Version B**:
-- **Tenant**: `""`, **Bucket**: `"bucket-beta"`, **Key**: `"common.dat"`, **Kind**: `'v'`, **Instance**: `"ver-002"`
-- Canonical Len: 45 bytes, DJB32: `4169258298` (`0xf881d53a`), W=4: 2, M=1000000: 258298
-- Base64URL Key: `AAAAAAAAAAtidWNrZXQtYmV0YQAAAApjb21tb24uZGF0dgAAAAd2ZXItMDAy`
+> **Invalid Counter Value Baseline (Section 25.2)**: If present bytes in the counter pool are malformed (leading zeros, sign, whitespace, NUL, non-digit, or overflow > MaxInt64), the baseline is reset to 0, increment `invalid_counter_resets` is recorded, and the counter is written using the accumulated delta.

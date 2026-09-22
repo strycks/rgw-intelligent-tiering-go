@@ -2,163 +2,297 @@ package protocol
 
 import (
 	"encoding/hex"
+	"strings"
 	"testing"
 )
 
+// TestGoldenVectors verifies exact golden test vectors from Section 7.2 of AGENTS_PLAN v3
 func TestGoldenVectors(t *testing.T) {
-	// Vector 1: Unversioned Object without Tenant
-	id1 := CanonicalIdentity{
-		Tenant:    "",
-		Bucket:    "my-bucket",
-		ObjectKey: "photos/cat.jpg",
-		Kind:      'u',
-		Instance:  "",
-	}
+	const W = 4
+	const M = 65536
 
-	c1, err := EncodeCanonicalIdentity(id1)
+	// Vector 1: T="", B="bucket-instance", K="report" (hex 7265706f7274)
+	k1, err := BuildStorageKey("report", 'u', "")
 	if err != nil {
-		t.Fatalf("EncodeCanonicalIdentity 1: %v", err)
+		t.Fatalf("BuildStorageKey 1: %v", err)
 	}
-	if len(c1) != 40 {
-		t.Errorf("c1 len = %d; want 40", len(c1))
+	if hex.EncodeToString([]byte(k1)) != "7265706f7274" {
+		t.Errorf("k1 hex = %s; want 7265706f7274", hex.EncodeToString([]byte(k1)))
 	}
-	expectedHex1 := "00000000000000096d792d6275636b65740000000e70686f746f732f6361742e6a70677500000000"
-	if hex.EncodeToString(c1) != expectedHex1 {
-		t.Errorf("c1 hex = %s; want %s", hex.EncodeToString(c1), expectedHex1)
+	wInput1 := WorkerInput("", "bucket-instance", k1)
+	wHash1 := DJB32(wInput1)
+	if wHash1 != 1241032349 {
+		t.Errorf("wHash1 = %d; want 1241032349", wHash1)
 	}
-
-	h1 := DJB32(c1)
-	if h1 != 983394357 {
-		t.Errorf("h1 = %d; want 983394357", h1)
+	objHash1 := DJB32([]byte(k1))
+	if objHash1 != 422451489 {
+		t.Errorf("objHash1 = %d; want 422451489", objHash1)
 	}
-	if WorkerID(h1, 4) != 1 {
-		t.Errorf("WorkerID(h1, 4) = %d; want 1", WorkerID(h1, 4))
+	wID1 := WorkerID(wHash1, W)
+	if wID1 != 1 {
+		t.Errorf("wID1 = %d; want 1", wID1)
 	}
-	if OmapShardID(h1, 1000000) != 394357 {
-		t.Errorf("OmapShardID(h1, 1000000) = %d; want 394357", OmapShardID(h1, 1000000))
-	}
-	b64_1 := EncodeOMAPKey(c1)
-	if b64_1 != "AAAAAAAAAAlteS1idWNrZXQAAAAOcGhvdG9zL2NhdC5qcGd1AAAAAA" {
-		t.Errorf("b64_1 = %s; want AAAAAAAAAAlteS1idWNrZXQAAAAOcGhvdG9zL2NhdC5qcGd1AAAAAA", b64_1)
+	shard1 := ObjectShardID(objHash1, M)
+	if shard1 != 6433 {
+		t.Errorf("shard1 = %d; want 6433", shard1)
 	}
 
-	pkt1, err := FormatPacket(c1)
+	// Vector 2: T="", B="bucket-instance", K="report\xff123" (hex 7265706f7274ff313233)
+	k2, err := BuildStorageKey("report", 'v', "123")
 	if err != nil {
-		t.Fatalf("FormatPacket 1: %v", err)
+		t.Fatalf("BuildStorageKey 2: %v", err)
 	}
-	if len(pkt1) != 52 {
-		t.Errorf("pkt1 len = %d; want 52", len(pkt1))
+	if hex.EncodeToString([]byte(k2)) != "7265706f7274ff313233" {
+		t.Errorf("k2 hex = %s; want 7265706f7274ff313233", hex.EncodeToString([]byte(k2)))
 	}
-
-	ev1, parsedId1, err := DecodePacket(pkt1, 4096)
-	if err != nil {
-		t.Fatalf("DecodePacket 1: %v", err)
+	wInput2 := WorkerInput("", "bucket-instance", k2)
+	wHash2 := DJB32(wInput2)
+	if wHash2 != 1300322514 {
+		t.Errorf("wHash2 = %d; want 1300322514", wHash2)
 	}
-	if ev1.Canonical != string(c1) {
-		t.Errorf("ev1.Canonical mismatch")
+	objHash2 := DJB32([]byte(k2))
+	if objHash2 != 3346296150 {
+		t.Errorf("objHash2 = %d; want 3346296150", objHash2)
 	}
-	if ev1.Hash != h1 {
-		t.Errorf("ev1.Hash = %d; want %d", ev1.Hash, h1)
+	wID2 := WorkerID(wHash2, W)
+	if wID2 != 2 {
+		t.Errorf("wID2 = %d; want 2", wID2)
 	}
-	if parsedId1.Bucket != "my-bucket" || parsedId1.ObjectKey != "photos/cat.jpg" || parsedId1.Kind != 'u' {
-		t.Errorf("parsedId1 mismatch: %+v", parsedId1)
-	}
-
-	// Vector 2: Versioned Object with Tenant
-	id2 := CanonicalIdentity{
-		Tenant:    "tenant1",
-		Bucket:    "data-bucket",
-		ObjectKey: "docs/report.pdf",
-		Kind:      'v',
-		Instance:  "3/L.abcdef1234",
-	}
-	c2, err := EncodeCanonicalIdentity(id2)
-	if err != nil {
-		t.Fatalf("EncodeCanonicalIdentity 2: %v", err)
-	}
-	if len(c2) != 64 {
-		t.Errorf("c2 len = %d; want 64", len(c2))
-	}
-	h2 := DJB32(c2)
-	if h2 != 2389143425 {
-		t.Errorf("h2 = %d; want 2389143425", h2)
-	}
-	b64_2 := EncodeOMAPKey(c2)
-	if b64_2 != "AAAAB3RlbmFudDEAAAALZGF0YS1idWNrZXQAAAAPZG9jcy9yZXBvcnQucGRmdgAAAA4zL0wuYWJjZGVmMTIzNA" {
-		t.Errorf("b64_2 mismatch: %s", b64_2)
+	shard2 := ObjectShardID(objHash2, M)
+	if shard2 != 27990 {
+		t.Errorf("shard2 = %d; want 27990", shard2)
 	}
 
-	// Vector 3: UTF-8 Vietnamese
-	id3 := CanonicalIdentity{
-		Tenant:    "",
-		Bucket:    "bán-hàng",
-		ObjectKey: "tài-liệu/đồ-thị.png",
-		Kind:      'u',
-		Instance:  "",
+	// Verify OID formatting for Vector 2 with V=0, I=12, D=20717
+	ctrlOID := ControlOID("", "bucket-instance")
+	if ctrlOID != ".bucket-instance" {
+		t.Errorf("ctrlOID = %s; want .bucket-instance", ctrlOID)
 	}
-	c3, err := EncodeCanonicalIdentity(id3)
+	stOID := StateOID("", "bucket-instance", 0, 27990)
+	if stOID != ".bucket-instance.0.27990" {
+		t.Errorf("stOID = %s; want .bucket-instance.0.27990", stOID)
+	}
+	cntOID := CounterOID("", "bucket-instance", 0, 12, 27990)
+	if cntOID != ".bucket-instance.0.12.27990" {
+		t.Errorf("cntOID = %s; want .bucket-instance.0.12.27990", cntOID)
+	}
+	schOID, err := ScheduleOID(20717, "", "bucket-instance", 0, 27990)
 	if err != nil {
-		t.Fatalf("EncodeCanonicalIdentity 3: %v", err)
+		t.Fatalf("ScheduleOID: %v", err)
 	}
-	if len(c3) != 54 {
-		t.Errorf("c3 len = %d; want 54", len(c3))
+	if schOID != "20717..bucket-instance.0.27990" {
+		t.Errorf("schOID = %s; want 20717..bucket-instance.0.27990", schOID)
 	}
-	h3 := DJB32(c3)
-	if h3 != 3211576208 {
-		t.Errorf("h3 = %d; want 3211576208", h3)
+
+	// Vector 3: T="tenant1", B="zone.123.4", object_name="tài-liệu", version ID="V1"
+	// K hex: 74c3a0692d6c69e1bb8775ff5631
+	k3, err := BuildStorageKey("tài-liệu", 'v', "V1")
+	if err != nil {
+		t.Fatalf("BuildStorageKey 3: %v", err)
 	}
-	b64_3 := EncodeOMAPKey(c3)
-	if b64_3 != "AAAAAAAAAApiw6FuLWjDoG5nAAAAG3TDoGktbGnhu4d1L8SR4buTLXRo4buLLnBuZ3UAAAAA" {
-		t.Errorf("b64_3 mismatch: %s", b64_3)
+	if hex.EncodeToString([]byte(k3)) != "74c3a0692d6c69e1bb8775ff5631" {
+		t.Errorf("k3 hex = %s; want 74c3a0692d6c69e1bb8775ff5631", hex.EncodeToString([]byte(k3)))
+	}
+	wInput3 := WorkerInput("tenant1", "zone.123.4", k3)
+	wHash3 := DJB32(wInput3)
+	if wHash3 != 4251496254 {
+		t.Errorf("wHash3 = %d; want 4251496254", wHash3)
+	}
+	objHash3 := DJB32([]byte(k3))
+	if objHash3 != 3444832101 {
+		t.Errorf("objHash3 = %d; want 3444832101", objHash3)
+	}
+	wID3 := WorkerID(wHash3, W)
+	if wID3 != 2 {
+		t.Errorf("wID3 = %d; want 2", wID3)
+	}
+	shard3 := ObjectShardID(objHash3, M)
+	if shard3 != 63333 {
+		t.Errorf("shard3 = %d; want 63333", shard3)
+	}
+
+	// Vector 4: Minimal wire golden packet
+	// T="", B="b", bucket_name="n", object_name="o", raw Instance="null"
+	// normalized kind=u, normalized instance=""
+	// payload length = 24
+	// payload hex = 000000000000000162000000016e000000016f7500000000
+	// packet hex  = 524757410100000000000018000000000000000162000000016e000000016f7500000000
+	pkt4, err := FormatWirePacket("", "b", "n", "o", 'u', "")
+	if err != nil {
+		t.Fatalf("FormatWirePacket 4: %v", err)
+	}
+	expectedPacketHex4 := "524757410100000000000018000000000000000162000000016e000000016f7500000000"
+	if hex.EncodeToString(pkt4) != expectedPacketHex4 {
+		t.Errorf("pkt4 hex = %s; want %s", hex.EncodeToString(pkt4), expectedPacketHex4)
+	}
+	raw4, err := DecodeWirePacket(pkt4, 4096)
+	if err != nil {
+		t.Fatalf("DecodeWirePacket 4: %v", err)
+	}
+	if raw4.Tenant != "" || raw4.BucketInstance != "b" || raw4.BucketName != "n" ||
+		raw4.ObjectName != "o" || raw4.Kind != 'u' || raw4.Instance != "" {
+		t.Errorf("raw4 parsed mismatch: %+v", raw4)
+	}
+	k4, err := BuildStorageKey(raw4.ObjectName, raw4.Kind, raw4.Instance)
+	if err != nil {
+		t.Fatalf("BuildStorageKey 4: %v", err)
+	}
+	if hex.EncodeToString([]byte(k4)) != "6f" {
+		t.Errorf("k4 hex = %s; want 6f", hex.EncodeToString([]byte(k4)))
 	}
 }
 
-func TestDecodePacketErrors(t *testing.T) {
+// TestStorageKeyCodec verifies valid and invalid storage key K parsing and creation
+func TestStorageKeyCodec(t *testing.T) {
+	// Null/unversioned
+	k, err := BuildStorageKey("report", 'u', "")
+	if err != nil {
+		t.Fatalf("BuildStorageKey: %v", err)
+	}
+	name, inst, isVer, err := ParseStorageKey(k)
+	if err != nil {
+		t.Fatalf("ParseStorageKey: %v", err)
+	}
+	if name != "report" || inst != "" || isVer {
+		t.Errorf("unexpected parse result: %s, %s, %v", name, inst, isVer)
+	}
+
+	// Versioned
+	kVer, err := BuildStorageKey("report", 'v', "v1.2")
+	if err != nil {
+		t.Fatalf("BuildStorageKey versioned: %v", err)
+	}
+	nameV, instV, isVerV, err := ParseStorageKey(kVer)
+	if err != nil {
+		t.Fatalf("ParseStorageKey versioned: %v", err)
+	}
+	if nameV != "report" || instV != "v1.2" || !isVerV {
+		t.Errorf("unexpected parse result versioned: %s, %s, %v", nameV, instV, isVerV)
+	}
+
+	// Reject: multiple FF
+	_, _, _, err = ParseStorageKey("report\xff123\xffextra")
+	if err != ErrInvalidStorageKey {
+		t.Errorf("expected ErrInvalidStorageKey for multi-FF, got %v", err)
+	}
+
+	// Reject: raw FF in object name when building key
+	_, err = BuildStorageKey("rep\xffort", 'u', "")
+	if err != ErrRawFFNotAllowed {
+		t.Errorf("expected ErrRawFFNotAllowed, got %v", err)
+	}
+
+	// Reject: raw FF in version id when building key
+	_, err = BuildStorageKey("report", 'v', "12\xff3")
+	if err != ErrRawFFNotAllowed {
+		t.Errorf("expected ErrRawFFNotAllowed, got %v", err)
+	}
+
+	// Reject: invalid UTF-8 object name
+	_, err = BuildStorageKey("bad\x80utf8", 'u', "")
+	if err != ErrInvalidUTF8 {
+		t.Errorf("expected ErrInvalidUTF8, got %v", err)
+	}
+
+	// Reject: embedded NUL
+	_, err = BuildStorageKey("rep\x00ort", 'u', "")
+	if err != ErrEmbeddedNUL {
+		t.Errorf("expected ErrEmbeddedNUL, got %v", err)
+	}
+
+	// Reject: kind 'v' with "null"
+	_, err = BuildStorageKey("report", 'v', "null")
+	if err != ErrInvalidInstance {
+		t.Errorf("expected ErrInvalidInstance, got %v", err)
+	}
+}
+
+// TestWirePacketValidation verifies malformed wire datagram rejection
+func TestWirePacketValidation(t *testing.T) {
 	// Truncated header
-	short := []byte("RGWA\x01\x00")
-	if _, _, err := DecodePacket(short, 4096); err != ErrPacketTooShort {
+	short := []byte("RGWA\x02\x00")
+	if _, err := DecodeWirePacket(short, 4096); err != ErrPacketTooShort {
 		t.Errorf("expected ErrPacketTooShort, got %v", err)
 	}
 
 	// Bad magic
-	badMagic := []byte("BADM\x01\x00\x00\x00\x00\x00\x00\x01\x61")
-	if _, _, err := DecodePacket(badMagic, 4096); err != ErrBadMagic {
+	badMagic := []byte("BADM\x02\x00\x00\x00\x00\x00\x00\x01\x61")
+	if _, err := DecodeWirePacket(badMagic, 4096); err != ErrBadMagic {
 		t.Errorf("expected ErrBadMagic, got %v", err)
 	}
 
-	// Bad version
-	badVer := []byte("RGWA\x02\x00\x00\x00\x00\x00\x00\x01\x61")
-	if _, _, err := DecodePacket(badVer, 4096); err != ErrBadVersion {
-		t.Errorf("expected ErrBadVersion, got %v", err)
+	// Bad version: v0, v2, v3 are rejected! (Wire version 1 is required)
+	badVer2 := []byte("RGWA\x02\x00\x00\x00\x00\x00\x00\x01\x61")
+	if _, err := DecodeWirePacket(badVer2, 4096); err != ErrBadVersion {
+		t.Errorf("expected ErrBadVersion for v2, got %v", err)
+	}
+
+	badVer0 := []byte("RGWA\x00\x00\x00\x00\x00\x00\x00\x01\x61")
+	if _, err := DecodeWirePacket(badVer0, 4096); err != ErrBadVersion {
+		t.Errorf("expected ErrBadVersion for v0, got %v", err)
 	}
 
 	// Non-zero flags
 	badFlags := []byte("RGWA\x01\x01\x00\x00\x00\x00\x00\x01\x61")
-	if _, _, err := DecodePacket(badFlags, 4096); err != ErrBadFlags {
+	if _, err := DecodeWirePacket(badFlags, 4096); err != ErrBadFlags {
 		t.Errorf("expected ErrBadFlags, got %v", err)
 	}
 
 	// Non-zero reserved
 	badReserved := []byte("RGWA\x01\x00\x01\x00\x00\x00\x00\x01\x61")
-	if _, _, err := DecodePacket(badReserved, 4096); err != ErrBadReserved {
+	if _, err := DecodeWirePacket(badReserved, 4096); err != ErrBadReserved {
 		t.Errorf("expected ErrBadReserved, got %v", err)
 	}
 
 	// Length mismatch
 	mismatch := []byte("RGWA\x01\x00\x00\x00\x00\x00\x00\x05\x61\x62")
-	if _, _, err := DecodePacket(mismatch, 4096); err != ErrLengthMismatch {
+	if _, err := DecodeWirePacket(mismatch, 4096); err != ErrLengthMismatch {
 		t.Errorf("expected ErrLengthMismatch, got %v", err)
 	}
 }
 
-func TestOIDFormatting(t *testing.T) {
-	cntOID := CounterOID(12, 394357)
-	if cntOID != "ingress_12.cnt.shard.394357" {
-		t.Errorf("CounterOID = %s; want ingress_12.cnt.shard.394357", cntOID)
+// TestEpochDay verifies UTC epoch day calculation and clock sanity checks
+func TestEpochDay(t *testing.T) {
+	// 1970-01-01 00:00:00 UTC = 0
+	d0, err := EpochDay(0)
+	if err != nil || d0 != 0 {
+		t.Errorf("d0 = %d, err = %v; want 0", d0, err)
 	}
 
-	schOID := ScheduleOID("2026-09-21", 394357)
-	if schOID != "day.2026-09-21.shard.394357" {
-		t.Errorf("ScheduleOID = %s; want day.2026-09-21.shard.394357", schOID)
+	// 2026-09-21 (unix seconds ~ 1790000000)
+	// Day 20717 = 20717 * 86400 = 1789948800
+	d20717, err := EpochDay(1789948800)
+	if err != nil || d20717 != 20717 {
+		t.Errorf("d20717 = %d, err = %v; want 20717", d20717, err)
+	}
+
+	// Negative clock must fail
+	_, err = EpochDay(-1)
+	if err != ErrNegativeEpochDay {
+		t.Errorf("expected ErrNegativeEpochDay, got %v", err)
+	}
+}
+
+// TestNoCollision verifies absence of collision across varied key representations
+func TestNoCollision(t *testing.T) {
+	// report vs report.123 vs reportÿ123 vs report\xff123 vs report\xff456
+	k1, _ := BuildStorageKey("report", 'u', "")
+	k2, _ := BuildStorageKey("report.123", 'u', "")
+	k3, _ := BuildStorageKey("reportÿ123", 'u', "")
+	k4, _ := BuildStorageKey("report", 'v', "123")
+	k5, _ := BuildStorageKey("report", 'v', "456")
+
+	keys := []string{k1, k2, k3, k4, k5}
+	seen := make(map[string]bool)
+	for _, k := range keys {
+		if seen[k] {
+			t.Errorf("Collision detected for key: %s (hex: %s)", k, hex.EncodeToString([]byte(k)))
+		}
+		seen[k] = true
+	}
+
+	// Ensure UTF-8 'ÿ' encodes as c3 bf bytes, distinct from literal 0xFF
+	if !strings.Contains(hex.EncodeToString([]byte(k3)), "c3bf") {
+		t.Errorf("expected c3bf in k3 hex, got %s", hex.EncodeToString([]byte(k3)))
 	}
 }

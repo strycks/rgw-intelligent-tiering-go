@@ -23,6 +23,9 @@
 #define RGW_TIERING_EXPORT
 #endif
 
+#define PLACEMENT_TARGET_NAME "intelligent-tiering"
+#define PLACEMENT_TARGET_NAME_LEN 19
+
 static bool str_case_equals_ascii(const char *a, size_t a_len, const char *b) {
     size_t b_len = strlen(b);
     if (a_len != b_len) return false;
@@ -43,10 +46,30 @@ static int push_result(lua_State *L, bool ok, const char *code, int err_num) {
 
 /*
  * record_access(Request, cfg)
- * Returns:
- *   true, "sent", 0
+ *
+ * Implements native in-memory access event filtering and datagram dispatch.
+ * Filter sequence according to AGENTS_PLAN v3 (section 4.1):
+ * 1. PLACEMENT TARGET GATE FIRST: Request.Bucket.PlacementRule.Name == "intelligent-tiering"
+ *    If mismatch or missing, short-circuit immediately without reading HTTP or Object fields!
+ * 2. Successful data GET filters:
+ *    - Request.RGWOp == "get_obj"
+ *    - Request.HTTP.Method == "GET" (ASCII case-insensitive)
+ *    - Request.Response.HTTPStatusCode in {200, 206}
+ * 3. Extract and validate identity fields:
+ *    - Tenant: string or nil -> ""
+ *    - Bucket ID: Request.Bucket.Id (or fallback Marker)
+ *    - Bucket Name: Request.Bucket.Name (required for auto-bootstrapping Bucket Control)
+ *    - Object Name: Request.Object.Name (required, valid UTF-8, no NUL, no raw 0xFF)
+ *    - Instance: Request.Object.Instance (required string)
+ * 4. Universal null/version normalization (section 4.4):
+ *    - Instance == "" or "null" -> kind 'u', instance = ""
+ *    - Non-empty != "null" -> kind 'v', instance = raw instance
+ * 5. Format AccessEventV2 packet and transmit via non-blocking AF_UNIX datagram socket.
+ *
+ * Return values to Lua:
+ *   true,  "sent", 0
  *   false, "skipped", 0
- *   false, stable_error_code, positive_errno_or_0
+ *   false, stable_error_code, positive_POSIX_errno_or_0
  */
 static int l_record_access(lua_State *L) {
     if (lua_gettop(L) < 2) {
@@ -56,78 +79,119 @@ static int l_record_access(lua_State *L) {
         return push_result(L, false, "invalid_arguments", 0);
     }
 
-    /* 1. Filter: Request.RGWOp == "get_obj" */
-    lua_getfield(L, 1, "RGWOp");
-    size_t rgw_op_len = 0;
-    const char *rgw_op = lua_tolstring(L, -1, &rgw_op_len);
-    if (!rgw_op || rgw_op_len != 7 || memcmp(rgw_op, "get_obj", 7) != 0) {
-        lua_pop(L, 1);
-        return push_result(L, false, "skipped", 0);
-    }
-    lua_pop(L, 1);
-
-    /* 2. Filter: HTTP.Method == GET (case-insensitive) */
-    lua_getfield(L, 1, "HTTP");
-    if (!lua_istable(L, -1)) {
-        lua_pop(L, 1);
-        return push_result(L, false, "skipped", 0);
-    }
-    lua_getfield(L, -1, "Method");
-    size_t method_len = 0;
-    const char *method = lua_tolstring(L, -1, &method_len);
-    if (!method || !str_case_equals_ascii(method, method_len, "GET")) {
-        lua_pop(L, 2);
-        return push_result(L, false, "skipped", 0);
-    }
-    lua_pop(L, 2); /* pop Method, HTTP */
-
-    /* 3. Filter: Response.HTTPStatusCode == 200 or 206 */
-    lua_getfield(L, 1, "Response");
-    if (!lua_istable(L, -1)) {
-        lua_pop(L, 1);
-        return push_result(L, false, "skipped", 0);
-    }
-    lua_getfield(L, -1, "HTTPStatusCode");
-    int status_is_num = 0;
-    lua_Integer status_code = lua_tointegerx(L, -1, &status_is_num);
-    if (!status_is_num || (status_code != 200 && status_code != 206)) {
-        lua_pop(L, 2);
-        return push_result(L, false, "skipped", 0);
-    }
-    lua_pop(L, 2); /* pop HTTPStatusCode, Response */
-
-    /* 4. Extract Bucket info: Tenant, Id (or Marker) */
+    /*
+     * 1. FIRST BUSINESS CHECK IN C (section 4.1):
+     *    Request.Bucket.PlacementRule.Name == "intelligent-tiering"
+     *    Inspect only Bucket and PlacementRule.Name. Never read HTTP, Response, or Object
+     *    if this placement gate fails.
+     */
     lua_getfield(L, 1, "Bucket");
     if (!lua_istable(L, -1)) {
         lua_pop(L, 1);
         return push_result(L, false, "skipped", 0);
     }
 
-    /* Tenant (optional) */
-    lua_getfield(L, -1, "Tenant");
+    lua_getfield(L, -1, "PlacementRule");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 2); /* pop PlacementRule, Bucket */
+        return push_result(L, false, "skipped", 0);
+    }
+
+    lua_getfield(L, -1, "Name");
+    if (lua_type(L, -1) != LUA_TSTRING) {
+        lua_pop(L, 3); /* pop Name, PlacementRule, Bucket */
+        return push_result(L, false, "skipped", 0);
+    }
+
+    size_t rule_len = 0;
+    const char *rule = lua_tolstring(L, -1, &rule_len);
+    if (!rule || rule_len != PLACEMENT_TARGET_NAME_LEN ||
+        memcmp(rule, PLACEMENT_TARGET_NAME, PLACEMENT_TARGET_NAME_LEN) != 0) {
+        lua_pop(L, 3); /* pop Name, PlacementRule, Bucket */
+        return push_result(L, false, "skipped", 0);
+    }
+    lua_pop(L, 2); /* pop Name, PlacementRule. Keep Bucket at stack index 3 */
+
+    /*
+     * 2. Filter successful data GET operations:
+     *    RGWOp == "get_obj"
+     */
+    lua_getfield(L, 1, "RGWOp");
+    if (lua_type(L, -1) != LUA_TSTRING) {
+        lua_pop(L, 2); /* pop RGWOp, Bucket */
+        return push_result(L, false, "skipped", 0);
+    }
+    size_t rgw_op_len = 0;
+    const char *rgw_op = lua_tolstring(L, -1, &rgw_op_len);
+    if (!rgw_op || rgw_op_len != 7 || memcmp(rgw_op, "get_obj", 7) != 0) {
+        lua_pop(L, 2);
+        return push_result(L, false, "skipped", 0);
+    }
+    lua_pop(L, 1); /* pop RGWOp */
+
+    /* HTTP.Method == "GET" (ASCII case-insensitive) */
+    lua_getfield(L, 1, "HTTP");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 2); /* pop HTTP, Bucket */
+        return push_result(L, false, "skipped", 0);
+    }
+    lua_getfield(L, -1, "Method");
+    if (lua_type(L, -1) != LUA_TSTRING) {
+        lua_pop(L, 3); /* pop Method, HTTP, Bucket */
+        return push_result(L, false, "skipped", 0);
+    }
+    size_t method_len = 0;
+    const char *method = lua_tolstring(L, -1, &method_len);
+    if (!method || !str_case_equals_ascii(method, method_len, "GET")) {
+        lua_pop(L, 3);
+        return push_result(L, false, "skipped", 0);
+    }
+    lua_pop(L, 2); /* pop Method, HTTP */
+
+    /* Response.HTTPStatusCode in {200, 206} */
+    lua_getfield(L, 1, "Response");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 2); /* pop Response, Bucket */
+        return push_result(L, false, "skipped", 0);
+    }
+    lua_getfield(L, -1, "HTTPStatusCode");
+    int status_is_num = 0;
+    lua_Integer status_code = lua_tointegerx(L, -1, &status_is_num);
+    if (!status_is_num || (status_code != 200 && status_code != 206)) {
+        lua_pop(L, 3); /* pop HTTPStatusCode, Response, Bucket */
+        return push_result(L, false, "skipped", 0);
+    }
+    lua_pop(L, 2); /* pop HTTPStatusCode, Response */
+
+    /*
+     * 3. Extract Bucket fields:
+     *    Bucket table is currently at stack top (index 3).
+     */
+    /* Tenant (optional string; nil maps to empty "") */
+    lua_getfield(L, 3, "Tenant");
     size_t tenant_len = 0;
     const char *tenant = NULL;
-    if (lua_isstring(L, -1)) {
+    if (lua_type(L, -1) == LUA_TSTRING) {
         tenant = lua_tolstring(L, -1, &tenant_len);
     } else if (lua_isnil(L, -1)) {
         tenant = "";
         tenant_len = 0;
     } else {
-        lua_pop(L, 2);
+        lua_pop(L, 2); /* pop Tenant, Bucket */
         return push_result(L, false, "skipped", 0);
     }
 
-    /* Bucket Id (or Marker) */
-    lua_getfield(L, -2, "Id");
+    /* Bucket Id (fallback Marker if Id is nil or empty) */
+    lua_getfield(L, 3, "Id");
     size_t bucket_len = 0;
     const char *bucket = NULL;
-    if (lua_isstring(L, -1)) {
+    if (lua_type(L, -1) == LUA_TSTRING) {
         bucket = lua_tolstring(L, -1, &bucket_len);
     }
     if (!bucket || bucket_len == 0) {
         lua_pop(L, 1); /* pop Id */
-        lua_getfield(L, -2, "Marker");
-        if (lua_isstring(L, -1)) {
+        lua_getfield(L, 3, "Marker");
+        if (lua_type(L, -1) == LUA_TSTRING) {
             bucket = lua_tolstring(L, -1, &bucket_len);
         }
     }
@@ -136,67 +200,77 @@ static int l_record_access(lua_State *L) {
         return push_result(L, false, "skipped", 0);
     }
 
-    /* 5. Extract Object info: Name, Instance */
-    lua_getfield(L, 1, "Object");
-    if (!lua_istable(L, -1)) {
-        lua_pop(L, 3); /* pop Bucket subfields and Bucket */
+    /* Bucket Name (required for automatic Bucket Control bootstrap) */
+    lua_getfield(L, 3, "Name");
+    size_t bucket_name_len = 0;
+    const char *bucket_name = NULL;
+    if (lua_type(L, -1) == LUA_TSTRING) {
+        bucket_name = lua_tolstring(L, -1, &bucket_name_len);
+    }
+    if (!bucket_name || bucket_name_len == 0) {
+        lua_pop(L, 4); /* pop Name, Id/Marker, Tenant, Bucket */
         return push_result(L, false, "skipped", 0);
     }
 
-    lua_getfield(L, -1, "Name");
-    size_t object_key_len = 0;
-    const char *object_key = lua_tolstring(L, -1, &object_key_len);
-    if (!object_key || object_key_len == 0) {
+    /*
+     * 4. Extract Object fields: Name, Instance
+     */
+    lua_getfield(L, 1, "Object");
+    if (!lua_istable(L, -1)) {
         lua_pop(L, 5);
         return push_result(L, false, "skipped", 0);
     }
 
+    lua_getfield(L, -1, "Name");
+    if (lua_type(L, -1) != LUA_TSTRING) {
+        lua_pop(L, 7);
+        return push_result(L, false, "skipped", 0);
+    }
+    size_t object_key_len = 0;
+    const char *object_key = lua_tolstring(L, -1, &object_key_len);
+    if (!object_key || object_key_len == 0) {
+        lua_pop(L, 7);
+        return push_result(L, false, "skipped", 0);
+    }
+
     lua_getfield(L, -2, "Instance");
+    if (lua_type(L, -1) != LUA_TSTRING) {
+        lua_pop(L, 8);
+        return push_result(L, false, "skipped", 0);
+    }
     size_t instance_len = 0;
-    const char *instance = NULL;
-    if (lua_isstring(L, -1)) {
-        instance = lua_tolstring(L, -1, &instance_len);
-    } else if (lua_isnil(L, -1)) {
+    const char *instance = lua_tolstring(L, -1, &instance_len);
+    if (!instance) {
+        lua_pop(L, 8);
+        return push_result(L, false, "skipped", 0);
+    }
+
+    /*
+     * 5. Version normalization (section 4.4):
+     *    - "" or literal "null" -> kind 'u', normalized instance = ""
+     *    - Non-empty != "null" -> kind 'v', normalized instance = raw instance
+     */
+    char kind = 0;
+    if (instance_len == 0 || (instance_len == 4 && memcmp(instance, "null", 4) == 0)) {
+        kind = 'u';
         instance = "";
         instance_len = 0;
     } else {
-        lua_pop(L, 6);
-        return push_result(L, false, "skipped", 0);
-    }
-
-    /* 6. Version Kind Resolution */
-    char kind = 0;
-    if (instance_len > 0 && !(instance_len == 4 && memcmp(instance, "null", 4) == 0)) {
         kind = 'v';
-    } else if (instance_len == 0) {
-        /* Check cfg.bucket_modes[bucket] */
-        lua_getfield(L, 2, "bucket_modes");
-        if (lua_istable(L, -1)) {
-            lua_pushlstring(L, bucket, bucket_len);
-            lua_gettable(L, -2);
-            size_t mode_len = 0;
-            const char *mode = lua_tolstring(L, -1, &mode_len);
-            if (mode && mode_len == 11 && memcmp(mode, "unversioned", 11) == 0) {
-                kind = 'u';
-                instance = "";
-                instance_len = 0;
-            }
-            lua_pop(L, 1); /* pop table lookup result */
-        }
-        lua_pop(L, 1); /* pop bucket_modes */
     }
 
-    if (kind != 'u' && kind != 'v') {
-        lua_pop(L, 6);
-        return push_result(L, false, "skipped", 0);
-    }
-
-    /* 7. Read cfg settings */
+    /*
+     * 6. Sender configuration from cfg (table at stack index 2)
+     */
     lua_getfield(L, 2, "socket_path");
+    if (lua_type(L, -1) != LUA_TSTRING) {
+        lua_pop(L, 9);
+        return push_result(L, false, "invalid_socket_path", 0);
+    }
     size_t socket_path_len = 0;
     const char *socket_path = lua_tolstring(L, -1, &socket_path_len);
     if (!socket_path || socket_path_len == 0 || socket_path[0] != '/') {
-        lua_pop(L, 7);
+        lua_pop(L, 9);
         return push_result(L, false, "invalid_socket_path", 0);
     }
 
@@ -204,7 +278,7 @@ static int l_record_access(lua_State *L) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     if (socket_path_len >= sizeof(addr.sun_path)) {
-        lua_pop(L, 7);
+        lua_pop(L, 9);
         return push_result(L, false, "socket_path_too_long", 0);
     }
     memcpy(addr.sun_path, socket_path, socket_path_len);
@@ -213,7 +287,7 @@ static int l_record_access(lua_State *L) {
 
     lua_getfield(L, 2, "max_identity_bytes");
     size_t max_identity_bytes = RGW_TIERING_MAX_IDENTITY_BYTES;
-    if (lua_isinteger(L, -1)) {
+    if (lua_type(L, -1) == LUA_TNUMBER && lua_isinteger(L, -1)) {
         lua_Integer max_id = lua_tointeger(L, -1);
         if (max_id > 0 && max_id <= RGW_TIERING_MAX_IDENTITY_BYTES) {
             max_identity_bytes = (size_t)max_id;
@@ -221,12 +295,16 @@ static int l_record_access(lua_State *L) {
     }
     lua_pop(L, 1); /* pop max_identity_bytes */
 
-    /* 8. Encode canonical identity and format wire packet */
+    /*
+     * 7. Serialize canonical identity and format wire packet v2
+     */
     access_identity_t ident;
     ident.tenant = tenant;
     ident.tenant_len = tenant_len;
     ident.bucket = bucket;
     ident.bucket_len = bucket_len;
+    ident.bucket_name = bucket_name;
+    ident.bucket_name_len = bucket_name_len;
     ident.object_key = object_key;
     ident.object_key_len = object_key_len;
     ident.kind = kind;
@@ -244,7 +322,7 @@ static int l_record_access(lua_State *L) {
     );
 
     if (ws != WIRE_OK) {
-        lua_pop(L, 6);
+        lua_pop(L, 8);
         return push_result(L, false, "encode_error", (int)ws);
     }
 
@@ -252,14 +330,17 @@ static int l_record_access(lua_State *L) {
     size_t packet_len = 0;
     ws = format_wire_packet(canonical_buf, canonical_len, packet, sizeof(packet), &packet_len);
     if (ws != WIRE_OK) {
-        lua_pop(L, 6);
+        lua_pop(L, 8);
         return push_result(L, false, "format_error", (int)ws);
     }
 
-    /* Pop remaining Lua stack items holding string pointers */
-    lua_pop(L, 6);
+    /* Release Lua string reference pointers on stack before performing socket I/O */
+    lua_pop(L, 8);
 
-    /* 9. Send datagram nonblocking over AF_UNIX */
+    /*
+     * 8. Dispatch datagram non-blocking over AF_UNIX socket (section 4.5):
+     *    Open socket, issue sendto with MSG_DONTWAIT, and close immediately on all paths.
+     */
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return push_result(L, false, "socket_error", errno);

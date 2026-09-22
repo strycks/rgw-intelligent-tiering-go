@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math"
+	"math/rand"
 	"net"
 	"os"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	"github.com/strycks/rgw-tiering-ingress/internal/flush"
 	"github.com/strycks/rgw-tiering-ingress/internal/observability"
 	"github.com/strycks/rgw-tiering-ingress/internal/protocol"
+	"github.com/strycks/rgw-tiering-ingress/internal/retry"
 	"github.com/strycks/rgw-tiering-ingress/internal/store"
 )
 
@@ -27,25 +30,35 @@ type WorkerPair struct {
 	collector  *observability.Collector
 }
 
-type Manager struct {
-	cfg       *config.Config
-	store     store.Store
-	collector *observability.Collector
-	flusher   *flush.Flusher
-	workers   []*WorkerPair
-	listener  *net.UnixConn
-	lock      *ProcessLock
+type ShutdownResult struct {
+	WorkersJoined  bool  `json:"workers_joined"`
+	DrainCompleted bool  `json:"drain_completed"`
+	Err            error `json:"error"`
+}
 
-	cancelFn context.CancelFunc
-	wg       sync.WaitGroup
-	mu       sync.Mutex
-	stopped  bool
+type Manager struct {
+	cfg          *config.Config
+	store        store.Store
+	cache        *store.BucketControlCache
+	collector    *observability.Collector
+	workers      []*WorkerPair
+	listener     *net.UnixConn
+	lock         *ProcessLock
+	receiverDone chan struct{}
+
+	cancelFn   context.CancelFunc
+	workerWg   sync.WaitGroup
+	mu         sync.Mutex
+	stopOnce   sync.Once
+	stopResult ShutdownResult
+	stopDone   chan struct{}
 }
 
 func NewManager(cfg *config.Config, s store.Store, c *observability.Collector) *Manager {
-	fl := flush.NewFlusher(cfg, s, c)
+	cache := store.NewBucketControlCache(s, c)
 	workers := make([]*WorkerPair, cfg.WorkerShardCnt)
 	for i := 0; i < cfg.WorkerShardCnt; i++ {
+		fl := flush.NewFlusher(i, cfg, s, cache, c)
 		workers[i] = &WorkerPair{
 			id:         i,
 			events:     make(chan *protocol.AccessEvent, cfg.EventQueueCapacity),
@@ -57,28 +70,55 @@ func NewManager(cfg *config.Config, s store.Store, c *observability.Collector) *
 	}
 
 	return &Manager{
-		cfg:       cfg,
-		store:     s,
-		collector: c,
-		flusher:   fl,
-		workers:   workers,
+		cfg:          cfg,
+		store:        s,
+		cache:        cache,
+		collector:    c,
+		workers:      workers,
+		receiverDone: make(chan struct{}),
+		stopDone:     make(chan struct{}),
 	}
+}
+
+// ReleaseProcessLock releases the held flock if not already released (sections 25.6, 27.3).
+// In production, this must be called AFTER store.Close() finishes to ensure store handles
+// are not closed concurrently while another process acquires the lock.
+func (m *Manager) ReleaseProcessLock() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lock != nil {
+		_ = m.lock.Release()
+		m.lock = nil
+	}
+}
+
+var (
+	ErrShutdownDeadline   = errors.New("shutdown deadline exceeded: workers still active")
+	ErrShutdownIncomplete = errors.New("shutdown incomplete: drain grace period expired and pending work was dropped")
+)
+
+func (m *Manager) SetProcessLock(lock *ProcessLock) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lock = lock
 }
 
 func (m *Manager) Start(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// 1. Acquire process flock
-	lock, err := AcquireProcessLock(m.cfg.LockPath)
-	if err != nil {
-		return fmt.Errorf("process lock error: %w", err)
+	// 1. Acquire local process flock before connecting backend / binding socket (sections 11.1, 25.5)
+	if m.lock == nil {
+		lock, err := AcquireProcessLock(m.cfg.LockPath)
+		if err != nil {
+			return fmt.Errorf("process lock error: %w", err)
+		}
+		m.lock = lock
 	}
-	m.lock = lock
 
-	// 2. Clean stale socket path
+	// 2. Clean up stale socket file if left over from unclean shutdown
 	if err := CleanupStaleSocket(m.cfg.SocketPath); err != nil {
-		m.lock.Release()
+		_ = m.lock.Release()
 		return fmt.Errorf("cleanup stale socket: %w", err)
 	}
 
@@ -86,82 +126,149 @@ func (m *Manager) Start(ctx context.Context) error {
 	addr := &net.UnixAddr{Name: m.cfg.SocketPath, Net: "unixgram"}
 	conn, err := net.ListenUnixgram("unixgram", addr)
 	if err != nil {
-		m.lock.Release()
+		_ = m.lock.Release()
 		return fmt.Errorf("listen unixgram on %s: %w", m.cfg.SocketPath, err)
 	}
-	// Make socket accessible to RGW process
 	_ = os.Chmod(m.cfg.SocketPath, 0666)
 	m.listener = conn
 
 	workerCtx, cancel := context.WithCancel(ctx)
 	m.cancelFn = cancel
 
-	// 4. Start Flush workers (consumer of flushQueue)
+	// 4. Launch Flush workers (consumers of flushQueue)
 	for _, w := range m.workers {
-		m.wg.Add(1)
-		go w.runFlushWorker(workerCtx, &m.wg)
+		m.workerWg.Add(1)
+		go w.runFlushWorker(workerCtx, &m.workerWg)
 	}
 
-	// 5. Start Counter workers (consumer of events, producer of flushQueue)
+	// 5. Launch Counter workers (consumers of events, producers of flushQueue)
 	for _, w := range m.workers {
-		m.wg.Add(1)
-		go w.runCounterWorker(workerCtx, &m.wg)
+		m.workerWg.Add(1)
+		go w.runCounterWorker(workerCtx, &m.workerWg)
 	}
 
-	// 6. Start Datagram receiver loop
-	m.wg.Add(1)
-	go m.runReceiverLoop(&m.wg)
+	// 6. Launch Datagram receiver loop
+	go m.runReceiverLoop()
 
 	m.collector.SetReadyState(true)
 	return nil
 }
+// UpdatePipelineMetrics samples actual event queues and flush queue depths across all workers (section 28.1).
+func (m *Manager) UpdatePipelineMetrics() {
+	var totalEvents int64
+	var totalFrozen int64
 
-func (m *Manager) Stop(ctx context.Context) error {
-	m.mu.Lock()
-	if m.stopped {
-		m.mu.Unlock()
-		return nil
-	}
-	m.stopped = true
-	m.collector.SetReadyState(false)
-
-	// 1. Close listener so receiver terminates
-	if m.listener != nil {
-		_ = m.listener.Close()
-		_ = os.Remove(m.cfg.SocketPath)
-	}
-	m.mu.Unlock()
-
-	// 2. Close events channels to signal counter workers to drain and exit
 	for _, w := range m.workers {
-		close(w.events)
+		totalEvents += int64(len(w.events))
+		totalFrozen += int64(len(w.flushQueue))
 	}
 
-	// 3. Wait for workers to finish within context deadline
-	done := make(chan struct{})
-	go func() {
-		m.wg.Wait()
-		close(done)
-	}()
+	m.collector.SetEventQueueDepth(totalEvents)
+	m.collector.SetFrozenQueueDepth(totalFrozen)
+}
 
-	select {
-	case <-done:
-	case <-ctx.Done():
-		if m.cancelFn != nil {
-			m.cancelFn()
+// Stop executes sequential graceful shutdown lifecycle per sections 17, 25.6, 26.5, 27.3:
+// Close socket -> JOIN receiver -> close event channels -> drain counter workers -> close flushQueue -> drain flush workers.
+func (m *Manager) Stop(ctx context.Context) (ShutdownResult, error) {
+	m.stopOnce.Do(func() {
+		m.collector.SetReadyState(false)
+
+		// 1. Close datagram socket listener to unblock receiver
+		m.mu.Lock()
+		if m.listener != nil {
+			_ = m.listener.Close()
+			_ = os.Remove(m.cfg.SocketPath)
 		}
-	}
+		m.mu.Unlock()
 
-	// 4. Release process lock
-	if m.lock != nil {
-		_ = m.lock.Release()
-	}
+		// 2. CRITICAL INVARIANT (sections 17, 25.6, 27.3): Wait for receiver goroutine to exit completely
+		// to ensure no producers invoke DispatchEvent, preventing send-on-closed-channel panic!
+		select {
+		case <-m.receiverDone:
+		case <-ctx.Done():
+			m.stopResult = ShutdownResult{
+				WorkersJoined:  false,
+				DrainCompleted: false,
+				Err:            fmt.Errorf("%w: receiver goroutine failed to join", ErrShutdownDeadline),
+			}
+			close(m.stopDone)
+			return
+		}
 
-	return nil
+		// 3. Safe to close event channels now to signal counter workers to drain
+		for _, w := range m.workers {
+			close(w.events)
+		}
+
+		// 4. Wait for all counter workers and flush workers to drain within grace period
+		workersDone := make(chan struct{})
+		go func() {
+			m.workerWg.Wait()
+			close(workersDone)
+		}()
+
+		select {
+		case <-workersDone:
+			// Drain completed cleanly within grace
+			m.UpdatePipelineMetrics()
+			m.stopResult = ShutdownResult{
+				WorkersJoined:  true,
+				DrainCompleted: true,
+				Err:            nil,
+			}
+		case <-ctx.Done():
+			// Grace period expired: shutdown incomplete (sections 26.5, 27.3)
+			m.collector.IncShutdownIncomplete()
+			if m.cancelFn != nil {
+				m.cancelFn()
+			}
+			select {
+			case <-workersDone:
+				// Drain any leftover events in w.events after receiver joined and workers exited (section 27.3)
+				for _, w := range m.workers {
+					var leftover uint64
+					for {
+						select {
+						case _, ok := <-w.events:
+							if !ok {
+								goto eventsDrained
+							}
+							leftover++
+						default:
+							goto eventsDrained
+						}
+					}
+				eventsDrained:
+					if leftover > 0 {
+						m.collector.AddShutdownDroppedDelta(leftover)
+					}
+				}
+
+				m.UpdatePipelineMetrics()
+				m.stopResult = ShutdownResult{
+					WorkersJoined:  true,
+					DrainCompleted: false,
+					Err:            ErrShutdownIncomplete,
+				}
+			case <-time.After(50 * time.Millisecond):
+				// Workers still active! Do NOT claim workers joined!
+				m.UpdatePipelineMetrics()
+				m.stopResult = ShutdownResult{
+					WorkersJoined:  false,
+					DrainCompleted: false,
+					Err:            fmt.Errorf("%w: workers still outstanding after cancellation", ErrShutdownDeadline),
+				}
+			}
+		}
+		close(m.stopDone)
+	})
+
+	<-m.stopDone
+	return m.stopResult, m.stopResult.Err
 }
 
 func (m *Manager) DispatchEvent(event *protocol.AccessEvent) bool {
-	wID := protocol.WorkerID(event.Hash, m.cfg.WorkerShardCnt)
+	wID := protocol.WorkerID(event.WorkerHash, m.cfg.WorkerShardCnt)
 	w := m.workers[wID]
 
 	select {
@@ -174,8 +281,8 @@ func (m *Manager) DispatchEvent(event *protocol.AccessEvent) bool {
 	}
 }
 
-func (m *Manager) runReceiverLoop(wg *sync.WaitGroup) {
-	defer wg.Done()
+func (m *Manager) runReceiverLoop() {
+	defer close(m.receiverDone)
 
 	buf := make([]byte, protocol.MaxPacketSize+256)
 	oob := make([]byte, 128)
@@ -191,24 +298,66 @@ func (m *Manager) runReceiverLoop(wg *sync.WaitGroup) {
 
 		m.collector.IncReceivedPackets()
 
-		// Check truncation
+		// Verify packet truncation flags
 		if flags&syscall.MSG_TRUNC != 0 || (oobn > 0 && flags&syscall.MSG_CTRUNC != 0) {
 			m.collector.IncInvalidTruncatedPackets()
 			continue
 		}
 
-		event, _, err := protocol.DecodePacket(buf[:n], m.cfg.MaxIdentityBytes)
+		raw, err := protocol.DecodeWirePacket(buf[:n], m.cfg.MaxIdentityBytes)
 		if err != nil {
 			m.collector.IncInvalidTruncatedPackets()
 			continue
+		}
+
+		storageKey, err := protocol.BuildStorageKey(raw.ObjectName, raw.Kind, raw.Instance)
+		if err != nil {
+			m.collector.IncInvalidTruncatedPackets()
+			continue
+		}
+
+		// Compute two independent routing hashes (section 7)
+		workerInput := protocol.WorkerInput(raw.Tenant, raw.BucketInstance, storageKey)
+		workerHash := protocol.DJB32(workerInput)
+		objHash := protocol.DJB32([]byte(storageKey))
+
+		event := &protocol.AccessEvent{
+			ID: protocol.ObjectID{
+				Bucket: protocol.BucketID{Tenant: raw.Tenant, Instance: raw.BucketInstance},
+				Key:    storageKey,
+			},
+			BucketName: raw.BucketName,
+			WorkerHash: workerHash,
+			ObjectHash: objHash,
 		}
 
 		m.DispatchEvent(event)
 	}
 }
 
+func (w *WorkerPair) discardActive(active flush.DeltaBatch, activeBytes int, reason string) {
+	if len(active) == 0 {
+		return
+	}
+	var lostDelta uint64
+	for _, entry := range active {
+		lostDelta = retry.SaturatingAdd(lostDelta, uint64(entry.Count))
+	}
+
+	if reason == "handoff_exhausted" {
+		w.collector.IncHandoffRetryExhausted()
+		w.collector.AddDroppedDeltaHandoff(lostDelta)
+	} else if reason == "shutdown" {
+		w.collector.AddShutdownDroppedDelta(lostDelta)
+	}
+
+	w.collector.AddActiveKeys(-int64(len(active)))
+	w.collector.AddActiveIdentityBytes(-int64(activeBytes))
+}
+
 func (w *WorkerPair) runCounterWorker(ctx context.Context, wg *sync.WaitGroup) {
 	defer func() {
+		// Counter worker is the sole owner of flushQueue; close flushQueue upon exit (section 17)
 		close(w.flushQueue)
 		wg.Done()
 	}()
@@ -216,42 +365,130 @@ func (w *WorkerPair) runCounterWorker(ctx context.Context, wg *sync.WaitGroup) {
 	active := make(flush.DeltaBatch)
 	activeBytes := 0
 
+	var (
+		retrying      bool
+		handoffBudget *retry.RetryBudget
+		retryTimer    *time.Timer
+		retryTimerC   <-chan time.Time
+	)
+	rng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(w.id)))
+
+	stopRetryTimer := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+			retryTimerC = nil
+		}
+	}
+	defer stopRetryTimer()
+
 	ticker := time.NewTicker(w.cfg.FlushInterval())
 	defer ticker.Stop()
 
-	tryHandoff := func() {
+	attemptHandoff := func() {
 		if len(active) == 0 {
 			return
 		}
 
-		select {
-		case w.flushQueue <- active:
-			// Ownership transferred! Allocate a clean new map.
+		if handoffBudget == nil {
+			handoffBudget = retry.NewRetryBudget(
+				w.cfg.HandoffMaxAttempts,
+				w.cfg.HandoffMaxElapsed(),
+				w.cfg.RetryBase(),
+				w.cfg.RetryMax(),
+			)
+			retrying = false
+		}
+
+		// Check budget BEFORE attempt (section 27.5)
+		if !handoffBudget.CanAttempt() {
+			w.discardActive(active, activeBytes, "handoff_exhausted")
 			active = make(flush.DeltaBatch)
 			activeBytes = 0
-		default:
-			// Queue full: keep active map, continue aggregating
+			retrying = false
+			handoffBudget = nil
+			stopRetryTimer()
+			return
 		}
+
+		handoffBudget.RecordAttempt()
+		w.collector.IncHandoffRetryAttempts()
+
+		activeCount := len(active)
+		select {
+		case w.flushQueue <- active:
+			// Success! Ownership transferred to flush worker (section 26.2)
+			w.collector.AddActiveKeys(-int64(activeCount))
+			w.collector.AddActiveIdentityBytes(-int64(activeBytes))
+			active = make(flush.DeltaBatch)
+			activeBytes = 0
+			retrying = false
+			handoffBudget = nil
+			stopRetryTimer()
+			return
+		default:
+			// Queue is full
+		}
+
+		retrying = true
+		if !handoffBudget.CanAttempt() {
+			w.discardActive(active, activeBytes, "handoff_exhausted")
+			active = make(flush.DeltaBatch)
+			activeBytes = 0
+			retrying = false
+			handoffBudget = nil
+			stopRetryTimer()
+			return
+		}
+
+		delay := handoffBudget.NextDelay(rng)
+		if delay <= 0 {
+			w.discardActive(active, activeBytes, "handoff_exhausted")
+			active = make(flush.DeltaBatch)
+			activeBytes = 0
+			retrying = false
+			handoffBudget = nil
+			stopRetryTimer()
+			return
+		}
+
+		stopRetryTimer()
+		retryTimer = time.NewTimer(delay)
+		retryTimerC = retryTimer.C
 	}
 
 	for {
 		select {
 		case event, ok := <-w.events:
 			if !ok {
-				// Channel closed -> perform final drain handoff
+				// Channel closed -> final drain (sections 26.2, 27.3)
 				if len(active) > 0 {
-					// Blocking send on drain so pending deltas are not dropped if queue has space
-					select {
-					case w.flushQueue <- active:
-					case <-ctx.Done():
+					if !retrying {
+						attemptHandoff()
+					}
+					for retrying && len(active) > 0 {
+						select {
+						case <-retryTimerC:
+							attemptHandoff()
+						case <-ctx.Done():
+							// Shutdown timeout expired, drop remaining active delta (section 27.3)
+							w.discardActive(active, activeBytes, "shutdown")
+							active = nil
+							activeBytes = 0
+							retrying = false
+							break
+						}
 					}
 				}
 				return
 			}
 
-			omapKey := protocol.EncodeOMAPKey([]byte(event.Canonical))
-			entry, exists := active[omapKey]
-
+			entry, exists := active[event.ID]
 			if exists {
 				if entry.Count < math.MaxInt64 {
 					entry.Count++
@@ -259,45 +496,126 @@ func (w *WorkerPair) runCounterWorker(ctx context.Context, wg *sync.WaitGroup) {
 					w.collector.IncDeltaOverflowDrop()
 				}
 			} else {
-				// New key: verify memory caps
-				canonLen := len(event.Canonical)
-				if len(active) >= w.cfg.ActiveMaxKeys || (activeBytes+canonLen > w.cfg.ActiveMaxIdentityBytes && len(active) > 0) {
-					// Cap reached: try handoff first
-					tryHandoff()
-					// Check if still capped
-					if len(active) >= w.cfg.ActiveMaxKeys || (activeBytes+canonLen > w.cfg.ActiveMaxIdentityBytes && len(active) > 0) {
+				// New key: check bounds
+				keyLen := len(event.ID.Bucket.Tenant) + len(event.ID.Bucket.Instance) + len(event.ID.Key) + len(event.BucketName)
+				if len(active) >= w.cfg.ActiveMaxKeys || (activeBytes+keyLen > w.cfg.ActiveMaxIdentityBytes && len(active) > 0) {
+					if !retrying {
+						attemptHandoff()
+					}
+					// If still full or retrying, drop new key to bound memory
+					if len(active) >= w.cfg.ActiveMaxKeys || (activeBytes+keyLen > w.cfg.ActiveMaxIdentityBytes && len(active) > 0) {
 						w.collector.IncActiveLimitDrop()
 						continue
 					}
 				}
 
-				active[omapKey] = &flush.DeltaEntry{
-					Canonical: event.Canonical,
-					Hash:      event.Hash,
-					Count:     1,
+				active[event.ID] = &flush.DeltaEntry{
+					BucketName: event.BucketName,
+					Count:      1,
 				}
-				activeBytes += canonLen
+				activeBytes += keyLen
 				w.collector.AddActiveKeys(1)
-				w.collector.AddActiveIdentityBytes(int64(canonLen))
+				w.collector.AddActiveIdentityBytes(int64(keyLen))
 			}
 
-			if len(active) >= w.cfg.ActiveMaxKeys || activeBytes >= w.cfg.ActiveMaxIdentityBytes {
-				tryHandoff()
+			if !retrying && (len(active) >= w.cfg.ActiveMaxKeys || activeBytes >= w.cfg.ActiveMaxIdentityBytes) {
+				attemptHandoff()
 			}
 
 		case <-ticker.C:
-			tryHandoff()
+			if !retrying {
+				attemptHandoff()
+			}
+
+		case <-retryTimerC:
+			attemptHandoff()
 
 		case <-ctx.Done():
+			// Normal ctx.Done() drains active map, decrements gauges, and records ShutdownDroppedDelta (section 27.3)
+			w.discardActive(active, activeBytes, "shutdown")
+			active = nil
+			activeBytes = 0
 			return
 		}
 	}
 }
 
+func (w *WorkerPair) discardBatch(batch flush.DeltaBatch) {
+	if len(batch) == 0 {
+		return
+	}
+	var lostDelta uint64
+	for _, entry := range batch {
+		lostDelta = retry.SaturatingAdd(lostDelta, uint64(entry.Count))
+	}
+	w.collector.AddShutdownDroppedDelta(lostDelta)
+}
+
 func (w *WorkerPair) runFlushWorker(ctx context.Context, wg *sync.WaitGroup) {
 	defer wg.Done()
 
-	for batch := range w.flushQueue {
-		_ = w.flusher.FlushBatch(ctx, batch)
+	for {
+		select {
+		case batch, ok := <-w.flushQueue:
+			if !ok {
+				return
+			}
+
+			// Check context cancellation before starting batch (section 27.2)
+			if ctx.Err() != nil {
+				w.discardBatch(batch)
+				for remaining := range w.flushQueue {
+					w.discardBatch(remaining)
+				}
+				return
+			}
+
+			err := w.flusher.FlushBatch(ctx, batch)
+			if err != nil {
+				// Context cancellation during flush
+				if ctx.Err() != nil {
+					w.flusher.ReleasePreparedChunks()
+					w.discardBatch(batch)
+					for remaining := range w.flushQueue {
+						w.discardBatch(remaining)
+					}
+					return
+				}
+
+				// Any other non-nil error: permanent, corrupt control, unknown outcome, or unclassified (sections 28.2, 29.6)
+				errClass := "permanent"
+				if errors.Is(err, store.ErrUnknownOutcome) {
+					errClass = "unknown_outcome"
+				} else if !store.IsPermanent(err) && !errors.Is(err, store.ErrControlCorrupt) {
+					errClass = "unclassified"
+				}
+
+				phase := store.ExtractPhase(err)
+
+				// Log transition to parked exactly once (section 29.7)
+				log.Printf("worker parked: worker=%d phase=%s class=%s cause=%v action=await_shutdown_restart\n", w.id, phase, errClass, err)
+
+				w.collector.SetReadyState(false)
+				w.collector.IncPermanentErrors()
+				w.collector.AddParkedWorkers(1)
+
+				<-ctx.Done()
+
+				w.collector.AddParkedWorkers(-1)
+				w.flusher.ReleasePreparedChunks()
+				w.discardBatch(batch)
+				for remaining := range w.flushQueue {
+					w.discardBatch(remaining)
+				}
+				return
+			}
+
+		case <-ctx.Done():
+			// Flush worker canceled while waiting: drain any remaining queued jobs (sections 27.3, 28.2)
+			for remaining := range w.flushQueue {
+				w.discardBatch(remaining)
+			}
+			return
+		}
 	}
 }

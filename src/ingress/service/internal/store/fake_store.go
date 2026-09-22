@@ -2,74 +2,249 @@ package store
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"sync"
+
+	"github.com/strycks/rgw-tiering-ingress/internal/protocol"
 )
 
 type FakeStore struct {
 	mu sync.Mutex
 
-	// OID -> Key -> Total
+	// Bucket Controls: BucketID.String() -> BucketControl
+	Controls map[string]*BucketControl
+
+	// OID -> Key -> Total (Counter Pool)
 	Counters map[string]map[string]int64
-	// OID -> Key -> "1"
+	// OID -> Key -> Raw String (Allows testing malformed / invalid counter representations)
+	RawCounters map[string]map[string]string
+	// OID -> Key -> "1" (Schedule Pool)
 	Schedules map[string]map[string]string
 
 	// Call accounting
-	ReadCalls     int
-	SetCalls      int
-	ScheduleCalls int
+	ControlReadCalls   int
+	ControlCreateCalls int
+	NameRepairCalls    int
+	ReadCalls          int
+	SetCalls           int
+	ScheduleCalls      int
+	CloseCalls         int
 
 	// History of absolute totals passed to SetCounters
 	SetHistory []map[string]int64
 
 	// Fault injection controls
-	ReadFailuresLeft     int
-	ReadErrorToReturn    error
-	SetFailuresLeft      int
-	SetErrorToReturn     error
-	ApplyThenErrorOnSet  bool
-	ScheduleFailuresLeft int
+	ControlReadFailuresLeft    int
+	ControlReadErrorToReturn   error
+	ControlCreateFailuresLeft  int
+	ControlCreateErrorToReturn error
+	ControlCreateEexistTrigger bool
+	EexistControlToSet         *BucketControl
+
+	NameRepairFailuresLeft  int
+	NameRepairErrorToReturn error
+
+	ReadFailuresLeft      int
+	ReadErrorToReturn     error
+	SetFailuresLeft       int
+	SetErrorToReturn      error
+	ApplyThenErrorOnSet   bool
+	ScheduleFailuresLeft  int
 	ScheduleErrorToReturn error
+
+	FailControlReadForBucket string
+	FailRead                 bool
+	FailSched                bool
+
+	// Blocking channels for shutdown and concurrency tests (sections 25.6, 27.1)
+	BlockReadCh        chan struct{}
+	BlockControlReadCh chan struct{}
+
+	// Hooks
+	OnSetCounters func()
 }
 
 func NewFakeStore() *FakeStore {
 	return &FakeStore{
-		Counters:             make(map[string]map[string]int64),
-		Schedules:            make(map[string]map[string]string),
-		SetHistory:           make([]map[string]int64, 0),
-		ReadErrorToReturn:    ErrRetryable,
-		SetErrorToReturn:     ErrRetryable,
-		ScheduleErrorToReturn: ErrRetryable,
+		Controls:                make(map[string]*BucketControl),
+		Counters:                make(map[string]map[string]int64),
+		RawCounters:             make(map[string]map[string]string),
+		Schedules:               make(map[string]map[string]string),
+		SetHistory:              make([]map[string]int64, 0),
+		ControlReadErrorToReturn: ErrTransient,
+		ReadErrorToReturn:       ErrTransient,
+		SetErrorToReturn:        ErrTransient,
+		ScheduleErrorToReturn:   ErrTransient,
+		NameRepairErrorToReturn: ErrTransient,
 	}
 }
 
-func (f *FakeStore) ReadCounters(_ context.Context, oid string, keys []string) (map[string]int64, error) {
+func (f *FakeStore) GetSetCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.SetCalls
+}
+
+func (f *FakeStore) GetReadCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ReadCalls
+}
+
+func (f *FakeStore) ReadBucketControl(ctx context.Context, bucket protocol.BucketID) (*BucketControl, error) {
+	if f.BlockControlReadCh != nil {
+		<-f.BlockControlReadCh
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.ControlReadCalls++
+	if f.FailControlReadForBucket != "" && bucket.Instance == f.FailControlReadForBucket {
+		return nil, ErrTransient
+	}
+	if f.ControlReadFailuresLeft > 0 {
+		f.ControlReadFailuresLeft--
+		return nil, f.ControlReadErrorToReturn
+	}
+
+	key := bucket.String()
+	ctrl, exists := f.Controls[key]
+	if !exists {
+		return nil, ErrObjectNotFound
+	}
+
+	// Return an independent deep copy
+	cp := *ctrl
+	return &cp, nil
+}
+
+func (f *FakeStore) CreateBucketControlExclusive(ctx context.Context, bucket protocol.BucketID, ctrl BucketControl) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.ControlCreateCalls++
+	if f.ControlCreateFailuresLeft > 0 {
+		f.ControlCreateFailuresLeft--
+		return f.ControlCreateErrorToReturn
+	}
+
+	if f.ControlCreateEexistTrigger {
+		if f.EexistControlToSet != nil {
+			cp := *f.EexistControlToSet
+			f.Controls[bucket.String()] = &cp
+		}
+		return ErrAlreadyExists
+	}
+
+	key := bucket.String()
+	if _, exists := f.Controls[key]; exists {
+		return ErrAlreadyExists
+	}
+
+	cp := ctrl
+	f.Controls[key] = &cp
+	return nil
+}
+
+func (f *FakeStore) RepairBucketName(ctx context.Context, bucket protocol.BucketID, newName string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.NameRepairCalls++
+	if f.NameRepairFailuresLeft > 0 {
+		f.NameRepairFailuresLeft--
+		return f.NameRepairErrorToReturn
+	}
+
+	key := bucket.String()
+	ctrl, exists := f.Controls[key]
+	if !exists {
+		// Assert-exists fails if object does not exist (section 25.4, 29.5)
+		return fmt.Errorf("%w: %w: control object missing during name repair", ErrPermanent, ErrObjectNotFound)
+	}
+
+	// Update only bucket_name field; routing fields are preserved
+	ctrl.BucketName = newName
+	return nil
+}
+
+func (f *FakeStore) ReadCounters(ctx context.Context, oid string, keys []string) (map[string]CounterValue, error) {
+	if f.BlockReadCh != nil {
+		<-f.BlockReadCh
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.ReadCalls++
+	if f.FailRead {
+		return nil, f.ReadErrorToReturn
+	}
 	if f.ReadFailuresLeft > 0 {
 		f.ReadFailuresLeft--
 		return nil, f.ReadErrorToReturn
 	}
 
-	res := make(map[string]int64, len(keys))
-	obj, exists := f.Counters[oid]
+	res := make(map[string]CounterValue, len(keys))
+	rawObj := f.RawCounters[oid]
+	intObj := f.Counters[oid]
+
 	for _, k := range keys {
-		if !exists {
-			res[k] = 0
-		} else {
-			res[k] = obj[k] // 0 if absent
+		// Check raw counters map first (allows testing malformed string representations)
+		if rawObj != nil {
+			if rawStr, present := rawObj[k]; present {
+				val, err := ParseCanonicalInt64(rawStr)
+				if err != nil {
+					res[k] = CounterValue{Status: CounterInvalid, Value: 0, Raw: rawStr}
+				} else {
+					res[k] = CounterValue{Status: CounterValid, Value: val, Raw: rawStr}
+				}
+				continue
+			}
 		}
+
+		// Fallback to numeric counters map
+		if intObj != nil {
+			if val, present := intObj[k]; present {
+				res[k] = CounterValue{Status: CounterValid, Value: val, Raw: strconv.FormatInt(val, 10)}
+				continue
+			}
+		}
+
+		// Key absent in pool: baseline 0
+		res[k] = CounterValue{Status: CounterAbsent, Value: 0}
 	}
 
 	return res, nil
 }
 
-func (f *FakeStore) SetCounters(_ context.Context, oid string, totals map[string]int64) error {
+func (f *FakeStore) SetCounters(ctx context.Context, oid string, totals map[string]int64) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.SetCalls++
+	if f.OnSetCounters != nil {
+		f.OnSetCounters()
+	}
 
 	// Record snapshot in history
 	snap := make(map[string]int64, len(totals))
@@ -81,12 +256,16 @@ func (f *FakeStore) SetCounters(_ context.Context, oid string, totals map[string
 	if f.SetFailuresLeft > 0 {
 		f.SetFailuresLeft--
 		if f.ApplyThenErrorOnSet {
-			// Apply data, then return error (simulating network ack failure after OSD commit)
+			// Apply data, then return error (simulates client-side timeout after OSD commit)
 			if f.Counters[oid] == nil {
 				f.Counters[oid] = make(map[string]int64)
 			}
+			if f.RawCounters[oid] == nil {
+				f.RawCounters[oid] = make(map[string]string)
+			}
 			for k, v := range totals {
 				f.Counters[oid][k] = v
+				f.RawCounters[oid][k] = strconv.FormatInt(v, 10)
 			}
 		}
 		return f.SetErrorToReturn
@@ -95,18 +274,29 @@ func (f *FakeStore) SetCounters(_ context.Context, oid string, totals map[string
 	if f.Counters[oid] == nil {
 		f.Counters[oid] = make(map[string]int64)
 	}
+	if f.RawCounters[oid] == nil {
+		f.RawCounters[oid] = make(map[string]string)
+	}
 	for k, v := range totals {
 		f.Counters[oid][k] = v
+		f.RawCounters[oid][k] = strconv.FormatInt(v, 10)
 	}
 
 	return nil
 }
 
-func (f *FakeStore) UpsertSchedule(_ context.Context, oid string, keys []string) error {
+func (f *FakeStore) UpsertSchedule(ctx context.Context, oid string, keys []string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.ScheduleCalls++
+	if f.FailSched {
+		return ErrTransient
+	}
 	if f.ScheduleFailuresLeft > 0 {
 		f.ScheduleFailuresLeft--
 		return f.ScheduleErrorToReturn
@@ -123,7 +313,19 @@ func (f *FakeStore) UpsertSchedule(_ context.Context, oid string, keys []string)
 }
 
 func (f *FakeStore) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.CloseCalls++
 	return nil
+}
+
+func (f *FakeStore) SetRawCounter(oid, key, raw string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.RawCounters[oid] == nil {
+		f.RawCounters[oid] = make(map[string]string)
+	}
+	f.RawCounters[oid][key] = raw
 }
 
 func (f *FakeStore) GetCounter(oid, key string) int64 {
@@ -131,6 +333,12 @@ func (f *FakeStore) GetCounter(oid, key string) int64 {
 	defer f.mu.Unlock()
 	if obj, ok := f.Counters[oid]; ok {
 		return obj[key]
+	}
+	if rawObj, ok := f.RawCounters[oid]; ok {
+		if rawStr, present := rawObj[key]; present {
+			val, _ := ParseCanonicalInt64(rawStr)
+			return val
+		}
 	}
 	return 0
 }
