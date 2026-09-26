@@ -1,0 +1,29 @@
+{
+  "socket_path": "/tmp/transition-test/transition.sock",
+  "socket_mode": "0660",
+  "lock_path": "/tmp/transition-test/transition.lock",
+  "worker_threads": 2,
+  "accept_queue_capacity": 64,
+  "request_read_timeout_ms": 5000,
+  "response_write_timeout_ms": 5000,
+  "shutdown_grace_ms": 60000,
+  "metrics_interval_ms": 10000,
+  "allowed_placement_ids": [
+    "default-placement"
+  ],
+  "allowed_storage_classes": [
+    "STANDARD",
+    "COLD"
+  ],
+  "ceph_cluster": "ceph",
+  "ceph_conf": "/work/rgw-tier-helper/ceph-build/ceph.conf",
+  "ceph_identity": "client.rgw-tier-helper",
+  "keyring_path": "/work/rgw-tier-helper/ceph-build/helper.keyring",
+  "admin_socket_path": "/tmp/transition-test/transition.asok",
+  "debug_rgw": "1/5",
+  "rgw_realm": "",
+  "rgw_zonegroup": "",
+  "rgw_zone": "",
+  "rados_osd_op_timeout_seconds": 0,
+  "rados_mon_op_timeout_seconds": 5
+}

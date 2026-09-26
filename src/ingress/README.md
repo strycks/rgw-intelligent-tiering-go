@@ -1,7 +1,7 @@
 # RGW Tiering Access Ingress (v3)
 
 This directory contains the implementation of the RGW Tiering Access Ingress pipeline (v3)
-according to [AGENTS_PLAN v3](../../docs/week-5/AGENTS_PLAN%3Cingress-architecture-v3%3E.md).
+according to [PLAN_v3](../../docs/PLANS/ingress/PLAN_v3.md).
 
 The v3 design completely decouples client S3 request processing from `librados` I/O:
 - Eligible successful data `GET` requests emit a single non-blocking `AF_UNIX` datagram (`SOCK_DGRAM`) to a local Ingress daemon.

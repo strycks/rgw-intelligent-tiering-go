@@ -2,7 +2,7 @@
 
 This document defines the canonical wire datagram protocol v2, the `0xFF` byte storage key contract,
 two independent DJB32 hashing schemes, the Bucket Control schema, and the persisted RADOS OMAP storage layout
-according to [AGENTS_PLAN v3](../../docs/week-5/AGENTS_PLAN%3Cingress-architecture-v3%3E.md).
+according to [PLAN_v3](../../docs/PLANS/ingress/PLAN_v3.md).
 
 ---
 
