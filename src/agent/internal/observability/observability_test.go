@@ -15,6 +15,7 @@ import (
 var expectedJobLogKeys = []string{
 	"ts",
 	"event",
+	"level",
 	"tenant",
 	"bucket_instance",
 	"shard_version",
@@ -168,5 +169,166 @@ func TestMetricsSnapshot(t *testing.T) {
 	}
 	if parsed["outcome_COMPLETED"] != float64(1) {
 		t.Fatalf("expected outcome_COMPLETED=1, got %v", parsed["outcome_COMPLETED"])
+	}
+}
+
+func TestU_OBS_02(t *testing.T) {
+	// Table-driven test for §5.9(f) level calculation and serialization order
+	cases := []struct {
+		name       string
+		job        JobLog
+		deleteKey  bool
+		wantLevel  string
+	}{
+		{
+			name: "error on rados_permanent",
+			job: JobLog{
+				DropReason: "rados_permanent",
+				Result:     "dropped",
+			},
+			wantLevel: "error",
+		},
+		{
+			name: "error on UNSUPPORTED",
+			job: JobLog{
+				TransitionOutcome: "UNSUPPORTED",
+				Result:            "dropped",
+			},
+			wantLevel: "error",
+		},
+		{
+			name: "error on INVALID_REQUEST",
+			job: JobLog{
+				TransitionOutcome: "INVALID_REQUEST",
+				Result:            "dropped",
+			},
+			wantLevel: "error",
+		},
+		{
+			name: "error on INTERNAL_ERROR",
+			job: JobLog{
+				TransitionOutcome: "INTERNAL_ERROR",
+				Result:            "dropped",
+			},
+			wantLevel: "error",
+		},
+		{
+			name: "warn on other dropped",
+			job: JobLog{
+				DropReason: "score_invalid",
+				Result:     "dropped",
+			},
+			wantLevel: "warn",
+		},
+		{
+			name: "warn on unknown_storage_class",
+			job: JobLog{
+				BlockedReason: "unknown_storage_class",
+				Result:        "committed",
+			},
+			wantLevel: "warn",
+		},
+		{
+			name: "warn on deleteKeyErr",
+			job: JobLog{
+				Result: "committed",
+			},
+			deleteKey: true,
+			wantLevel: "warn",
+		},
+		{
+			name: "info on normal committed",
+			job: JobLog{
+				Result: "committed",
+			},
+			wantLevel: "info",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lvl := JobLogLevel(tc.job.DropReason, tc.job.TransitionOutcome, tc.job.BlockedReason, tc.job.Result, tc.deleteKey)
+			if lvl != tc.wantLevel {
+				t.Fatalf("JobLogLevel returned %q, want %q", lvl, tc.wantLevel)
+			}
+
+			tc.job.Level = lvl
+			var buf bytes.Buffer
+			logger := NewLogger(&buf)
+			if err := logger.Job(tc.job); err != nil {
+				t.Fatalf("logger.Job failed: %v", err)
+			}
+
+			keys := extractJSONKeysInOrder(t, buf.Bytes())
+			if !reflect.DeepEqual(keys, expectedJobLogKeys) {
+				t.Fatalf("keys ordering mismatch:\nexpected: %v\ngot:      %v", expectedJobLogKeys, keys)
+			}
+
+			var parsed map[string]interface{}
+			if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+				t.Fatalf("unmarshal failed: %v", err)
+			}
+			if parsed["level"] != tc.wantLevel {
+				t.Fatalf("expected level=%q, got %q", tc.wantLevel, parsed["level"])
+			}
+		})
+	}
+}
+
+func TestU_OBS_03(t *testing.T) {
+	expectedDiagKeys := []string{
+		"ts",
+		"event",
+		"level",
+		"component",
+		"op",
+		"oid",
+		"key_hex",
+		"error",
+	}
+
+	diag := DiagLog{
+		Ts:        "2026-09-27T00:00:00.123456789Z",
+		Event:     "diag",
+		Level:     "warn",
+		Component: "scheduler",
+		Op:        "read_page",
+		Oid:       "1.tenant.b1.0.7",
+		KeyHex:    "",
+		Error:     "test read error",
+	}
+
+	var buf bytes.Buffer
+	logger := NewLogger(&buf)
+	if err := logger.Diag(diag); err != nil {
+		t.Fatalf("logger.Diag failed: %v", err)
+	}
+
+	keys := extractJSONKeysInOrder(t, buf.Bytes())
+	if !reflect.DeepEqual(keys, expectedDiagKeys) {
+		t.Fatalf("diag keys ordering mismatch:\nexpected: %v\ngot:      %v", expectedDiagKeys, keys)
+	}
+
+	var parsed map[string]interface{}
+	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if parsed["event"] != "diag" {
+		t.Fatalf("expected event=diag, got %v", parsed["event"])
+	}
+	if parsed["level"] != "warn" {
+		t.Fatalf("expected level=warn, got %v", parsed["level"])
+	}
+	if parsed["component"] != "scheduler" {
+		t.Fatalf("expected component=scheduler, got %v", parsed["component"])
+	}
+	if parsed["op"] != "read_page" {
+		t.Fatalf("expected op=read_page, got %v", parsed["op"])
+	}
+	if parsed["oid"] != "1.tenant.b1.0.7" {
+		t.Fatalf("expected oid=1.tenant.b1.0.7, got %v", parsed["oid"])
+	}
+	if parsed["error"] != "test read error" {
+		t.Fatalf("expected error='test read error', got %v", parsed["error"])
 	}
 }

@@ -496,3 +496,30 @@ func TestBucketControlSharedBudget(t *testing.T) {
 		}
 	}
 }
+
+// TestU_ING_ERR_01 tests ErrControlCorrupt wrapping ErrPermanent per FIX_v1 §7.1.
+func TestU_ING_ERR_01(t *testing.T) {
+	// 1. ErrControlCorrupt wraps ErrPermanent
+	if !errors.Is(ErrControlCorrupt, ErrPermanent) {
+		t.Fatal("expected errors.Is(ErrControlCorrupt, ErrPermanent) to be true")
+	}
+
+	// 2. ParseBucketControl error with missing fields satisfies both
+	missingFields := map[string][]byte{
+		"bucket_name": []byte("mybucket"),
+		// missing shard_version, num_shards, reshard_status, target_num_shards
+	}
+	_, err := protocol.ParseBucketControl(missingFields)
+	if err == nil {
+		t.Fatal("expected error from ParseBucketControl with missing fields, got nil")
+	}
+	if !errors.Is(err, ErrControlCorrupt) {
+		t.Fatalf("expected errors.Is(err, ErrControlCorrupt) to be true, got: %v", err)
+	}
+	if !errors.Is(err, ErrPermanent) {
+		t.Fatalf("expected errors.Is(err, ErrPermanent) to be true, got: %v", err)
+	}
+	if !IsPermanent(err) {
+		t.Fatalf("expected IsPermanent(err) to be true, got false")
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"syscall"
 	"testing"
 	"time"
 
@@ -143,8 +144,8 @@ func TestCASBasic(t *testing.T) {
 		CmpEq:            []KV{{Key: k1, Val: v1}},
 		Set:              []KV{{Key: k1, Val: v3}},
 	})
-	if !errors.Is(err, ErrCASConflict) {
-		t.Fatalf("I-CAS-01 step 3 failed: expected ErrCASConflict on stale old value, got: %v", err)
+	if !errors.Is(err, ErrCASConflict) || !errors.Is(err, syscall.ECANCELED) {
+		t.Fatalf("I-CAS-01 step 3 failed: expected ErrCASConflict and syscall.ECANCELED on stale old value, got: %v", err)
 	}
 
 	got, present, err = getOmapVal(ioctx, oid, k1)

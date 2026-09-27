@@ -91,16 +91,22 @@ func ParseScheduleOID(oid string) (*ScheduleOIDInfo, error) {
 	}, nil
 }
 
+type Selection struct {
+	ClosedDay      int64
+	FilterDay      *int64
+	IncludeOpenDay bool
+}
+
 type Scheduler struct {
-	cfg        *config.ResolvedConfig
-	ds         int64
-	clk        clock.Clock
-	store      store.ScheduleStore
-	queue      queue.JobQueue
-	inflight   *inflight.Set
-	metrics    *observability.Metrics
-	passMu     sync.Mutex
-	lastQueued int
+	cfg      *config.ResolvedConfig
+	ds       int64
+	clk      clock.Clock
+	store    store.ScheduleStore
+	queue    queue.JobQueue
+	inflight *inflight.Set
+	metrics  *observability.Metrics
+	logger   *observability.Logger
+	passMu   sync.Mutex
 }
 
 func NewScheduler(
@@ -111,6 +117,7 @@ func NewScheduler(
 	q queue.JobQueue,
 	inf *inflight.Set,
 	m *observability.Metrics,
+	l *observability.Logger,
 ) *Scheduler {
 	return &Scheduler{
 		cfg:      cfg,
@@ -120,30 +127,18 @@ func NewScheduler(
 		queue:    q,
 		inflight: inf,
 		metrics:  m,
+		logger:   l,
 	}
 }
 
-// LastPassQueued returns the number of jobs queued in the most recent RunPass.
-func (s *Scheduler) LastPassQueued() int {
-	s.passMu.Lock()
-	defer s.passMu.Unlock()
-	return s.lastQueued
-}
-
-// RunPass executes a single scheduler scan over schedule OIDs.
-func (s *Scheduler) RunPass(
-	ctx context.Context,
-	closedDay int64,
-	filterDay *int64,
-	includeOpenDay bool,
-) error {
+// RunPass executes a single scheduler scan over schedule OIDs per FIX_v1 §5.1.
+func (s *Scheduler) RunPass(ctx context.Context, sel Selection) error {
 	s.passMu.Lock()
 	defer s.passMu.Unlock()
 
-	queued := 0
-	defer func() {
-		s.lastQueued = queued
-	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if s.metrics != nil {
 		s.metrics.IncPasses()
@@ -152,11 +147,19 @@ func (s *Scheduler) RunPass(
 	nowSec := s.clk.Now().Unix()
 	today, err := protocol.DayIndex(nowSec, s.ds)
 	if err != nil {
-		today = 0
+		if s.logger != nil {
+			_ = s.logger.Diag(observability.DiagLog{
+				Component: "scheduler",
+				Op:        "day_index",
+				Level:     "error",
+				Error:     err.Error(),
+			})
+		}
+		return err
 	}
 
-	maxDay := closedDay
-	if includeOpenDay {
+	maxDay := sel.ClosedDay
+	if sel.IncludeOpenDay {
 		maxDay = today
 	}
 
@@ -170,7 +173,7 @@ func (s *Scheduler) RunPass(
 			return nil // skip unparsed
 		}
 
-		if filterDay != nil && info.Day != *filterDay {
+		if sel.FilterDay != nil && info.Day != *sel.FilterDay {
 			return nil
 		}
 		if info.Day <= maxDay {
@@ -182,6 +185,14 @@ func (s *Scheduler) RunPass(
 	if listErr != nil {
 		if s.metrics != nil {
 			s.metrics.IncListError()
+		}
+		if s.logger != nil {
+			_ = s.logger.Diag(observability.DiagLog{
+				Component: "scheduler",
+				Op:        "list_oids",
+				Level:     "error",
+				Error:     listErr.Error(),
+			})
 		}
 		return listErr
 	}
@@ -200,14 +211,29 @@ func (s *Scheduler) RunPass(
 	}
 
 	for _, info := range oids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		startAfter := ""
 		firstPage := true
 
 		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			keys, more, err := s.store.ReadPage(ctx, info.Raw, startAfter, pageSize)
 			if err != nil {
 				if s.metrics != nil {
 					s.metrics.IncListError()
+				}
+				if s.logger != nil {
+					_ = s.logger.Diag(observability.DiagLog{
+						Component: "scheduler",
+						Op:        "read_page",
+						Level:     "warn",
+						Oid:       info.Raw,
+						Error:     err.Error(),
+					})
 				}
 				break
 			}
@@ -217,9 +243,21 @@ func (s *Scheduler) RunPass(
 				currentNowSec := s.clk.Now().Unix()
 				currentClosed, cErr := ClosedDay(currentNowSec, s.cfg.CloseGraceMs, s.ds)
 				if cErr == nil && info.Day <= currentClosed {
-					_ = s.store.RemoveOID(ctx, info.Raw)
-					if s.metrics != nil {
-						s.metrics.IncScheduleOidRemoved()
+					rErr := s.store.RemoveOID(ctx, info.Raw)
+					if rErr != nil {
+						if s.logger != nil {
+							_ = s.logger.Diag(observability.DiagLog{
+								Component: "scheduler",
+								Op:        "remove_oid",
+								Level:     "warn",
+								Oid:       info.Raw,
+								Error:     rErr.Error(),
+							})
+						}
+					} else {
+						if s.metrics != nil {
+							s.metrics.IncScheduleOidRemoved()
+						}
 					}
 				}
 				break
@@ -244,7 +282,6 @@ func (s *Scheduler) RunPass(
 					s.inflight.Remove(j.InflightKey())
 					return err
 				}
-				queued++
 				if s.metrics != nil {
 					s.metrics.IncJobsPushed()
 				}
@@ -273,8 +310,17 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	// Initial pass
 	nowSec := s.clk.Now().Unix()
 	closed, err := ClosedDay(nowSec, s.cfg.CloseGraceMs, s.ds)
-	if err == nil {
-		_ = s.RunPass(ctx, closed, nil, false)
+	if err != nil {
+		if s.logger != nil {
+			_ = s.logger.Diag(observability.DiagLog{
+				Component: "scheduler",
+				Op:        "day_index",
+				Level:     "error",
+				Error:     err.Error(),
+			})
+		}
+	} else {
+		_ = s.RunPass(ctx, Selection{ClosedDay: closed})
 	}
 
 	for {
@@ -285,9 +331,17 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			nowSec := s.clk.Now().Unix()
 			closed, err := ClosedDay(nowSec, s.cfg.CloseGraceMs, s.ds)
 			if err != nil {
+				if s.logger != nil {
+					_ = s.logger.Diag(observability.DiagLog{
+						Component: "scheduler",
+						Op:        "day_index",
+						Level:     "error",
+						Error:     err.Error(),
+					})
+				}
 				continue
 			}
-			_ = s.RunPass(ctx, closed, nil, false)
+			_ = s.RunPass(ctx, Selection{ClosedDay: closed})
 		}
 	}
 }

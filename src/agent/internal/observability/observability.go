@@ -19,6 +19,7 @@ import (
 type JobLog struct {
 	Ts                string   `json:"ts"`
 	Event             string   `json:"event"`
+	Level             string   `json:"level"`
 	Tenant            string   `json:"tenant"`
 	BucketInstance    string   `json:"bucket_instance"`
 	ShardVersion      uint64   `json:"shard_version"`
@@ -44,6 +45,17 @@ type JobLog struct {
 	K                 *int64   `json:"k"`
 	NextEvalDay       *int64   `json:"next_eval_day"`
 	DurationMs        int64    `json:"duration_ms"`
+}
+
+type DiagLog struct {
+	Ts        string `json:"ts"`
+	Event     string `json:"event"`
+	Level     string `json:"level"`
+	Component string `json:"component"`
+	Op        string `json:"op"`
+	Oid       string `json:"oid"`
+	KeyHex    string `json:"key_hex"`
+	Error     string `json:"error"`
 }
 
 type MetricsSnapshot struct {
@@ -241,20 +253,81 @@ func KeyToHex(key string) string {
 	return hex.EncodeToString([]byte(key))
 }
 
-// LogJobTo writes a job log JSON line to the specified writer.
-func LogJobTo(w io.Writer, log JobLog) error {
+// JobLogLevel determines the log level for a job according to FIX_v1 §5.9(f).
+func JobLogLevel(dropReason, transitionOutcome, blockedReason, result string, deleteKeyErr bool) string {
+	if dropReason == "rados_permanent" ||
+		transitionOutcome == "UNSUPPORTED" ||
+		transitionOutcome == "INVALID_REQUEST" ||
+		transitionOutcome == "INTERNAL_ERROR" {
+		return "error"
+	}
+	if result == "dropped" || blockedReason == "unknown_storage_class" || deleteKeyErr {
+		return "warn"
+	}
+	return "info"
+}
+
+// Logger writes structured JSON logs for jobs, metrics, and diagnostics.
+type Logger struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func NewLogger(w io.Writer) *Logger {
+	if w == nil {
+		w = os.Stdout
+	}
+	return &Logger{w: w}
+}
+
+func (l *Logger) Job(log JobLog) error {
 	if log.Ts == "" {
 		log.Ts = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	log.Event = "job"
+	if log.Level == "" {
+		log.Level = JobLogLevel(log.DropReason, log.TransitionOutcome, log.BlockedReason, log.Result, false)
+	}
 	data, err := json.Marshal(log)
 	if err != nil {
 		return err
 	}
-	stdoutMu.Lock()
-	defer stdoutMu.Unlock()
-	_, err = fmt.Fprintf(w, "%s\n", data)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, err = fmt.Fprintf(l.w, "%s\n", data)
 	return err
+}
+
+func (l *Logger) Metrics(m *Metrics, queueLen, inflight int) error {
+	snap := m.Snapshot(queueLen, inflight)
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, err = fmt.Fprintf(l.w, "%s\n", data)
+	return err
+}
+
+func (l *Logger) Diag(d DiagLog) error {
+	if d.Ts == "" {
+		d.Ts = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	d.Event = "diag"
+	data, err := json.Marshal(d)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, err = fmt.Fprintf(l.w, "%s\n", data)
+	return err
+}
+
+// LogJobTo writes a job log JSON line to the specified writer.
+func LogJobTo(w io.Writer, log JobLog) error {
+	return NewLogger(w).Job(log)
 }
 
 // LogJob logs a job to stdout.
@@ -264,15 +337,7 @@ func LogJob(log JobLog) error {
 
 // LogMetricsTo writes a metrics snapshot JSON line to the specified writer.
 func LogMetricsTo(w io.Writer, m *Metrics, queueLen, inflight int) error {
-	snap := m.Snapshot(queueLen, inflight)
-	data, err := json.Marshal(snap)
-	if err != nil {
-		return err
-	}
-	stdoutMu.Lock()
-	defer stdoutMu.Unlock()
-	_, err = fmt.Fprintf(w, "%s\n", data)
-	return err
+	return NewLogger(w).Metrics(m, queueLen, inflight)
 }
 
 // LogMetrics logs metrics snapshot to stdout.

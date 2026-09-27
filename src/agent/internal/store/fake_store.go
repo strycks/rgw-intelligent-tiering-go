@@ -15,16 +15,19 @@ import (
 	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
-// FakeStateStore implements StateStore in-memory with strict CAS semantics.
+// FakeStateStore implements StateStore in-memory with strict CAS semantics (E5-E8).
 type FakeStateStore struct {
 	mu   sync.Mutex
 	data map[string]map[string][]byte // oid -> key -> val
 
-	// Fault injection hooks for unit tests
-	NextCASError    error
-	NextReadError   error
-	ReadHook        func(oid, key string)
-	CASHook         func(oid, key string, old, new []byte)
+	readCalls int
+	casCalls  int
+
+	// Fault injection hooks for unit tests per FIX_v1 §6.2
+	NextCASError  error
+	NextReadError error
+	ReadHook      func(n int, oid, key string) error
+	CASHook       func(n int, oid, key string, old, new []byte) error
 }
 
 func NewFakeStateStore() *FakeStateStore {
@@ -33,19 +36,55 @@ func NewFakeStateStore() *FakeStateStore {
 	}
 }
 
+func (s *FakeStateStore) ReadCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readCalls
+}
+
+func (s *FakeStateStore) CASCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.casCalls
+}
+
+func (s *FakeStateStore) Set(oid, key string, val []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	omap, ok := s.data[oid]
+	if !ok {
+		omap = make(map[string][]byte)
+		s.data[oid] = omap
+	}
+	cp := make([]byte, len(val))
+	copy(cp, val)
+	omap[key] = cp
+}
+
 func (s *FakeStateStore) Read(ctx context.Context, oid, key string) ([]byte, error) {
-	if s.ReadHook != nil {
-		s.ReadHook(oid, key)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	s.readCalls++
+	n := s.readCalls
+	hook := s.ReadHook
+	nextErr := s.NextReadError
+	s.NextReadError = nil
+	s.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(n, oid, key); err != nil {
+			return nil, err
+		}
+	}
+	if nextErr != nil {
+		return nil, nextErr
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if s.NextReadError != nil {
-		err := s.NextReadError
-		s.NextReadError = nil
-		return nil, err
-	}
 
 	omap, ok := s.data[oid]
 	if !ok {
@@ -55,50 +94,65 @@ func (s *FakeStateStore) Read(ctx context.Context, oid, key string) ([]byte, err
 	if !ok {
 		return nil, nil // absent
 	}
-	// Return a copy so caller mutation does not corrupt store
 	cp := make([]byte, len(val))
 	copy(cp, val)
 	return cp, nil
 }
 
 func (s *FakeStateStore) CAS(ctx context.Context, oid, key string, old, new []byte) error {
-	if s.CASHook != nil {
-		s.CASHook(oid, key, old, new)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.casCalls++
+	n := s.casCalls
+	hook := s.CASHook
+	nextErr := s.NextCASError
+	s.NextCASError = nil
+	s.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(n, oid, key, old, new); err != nil {
+			return err
+		}
+	}
+	if nextErr != nil {
+		return nextErr
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.NextCASError != nil {
-		err := s.NextCASError
-		s.NextCASError = nil
-		return err
-	}
-
 	omap, exists := s.data[oid]
-	var current []byte
-	var keyPresent bool
-	if exists {
-		current, keyPresent = omap[key]
-	}
-
-	// CAS rules (PLAN_v1 §8.2 / E6-E8):
-	// len(old) == 0: key must be absent
-	if len(old) == 0 {
-		if keyPresent {
-			return ErrCASConflict
-		}
-	} else {
-		// old specified: key must be present and bytes must match exactly
-		if !keyPresent || !bytes.Equal(current, old) {
-			return ErrCASConflict
-		}
-	}
-
 	if !exists {
-		omap = make(map[string][]byte)
-		s.data[oid] = omap
+		// Object absent:
+		// len(old) == 0: create object (CreateIdempotent), set key -> nil (E5)
+		if len(old) == 0 {
+			omap = make(map[string][]byte)
+			s.data[oid] = omap
+			newCp := make([]byte, len(new))
+			copy(newCp, new)
+			omap[key] = newCp
+			return nil
+		}
+		// Object absent, old non-empty: ErrObjectNotFound (E6)
+		return ErrObjectNotFound
 	}
+
+	// Object present:
+	// key absent is treated as empty byte slice
+	current, keyPresent := omap[key]
+	var currentBytes []byte
+	if keyPresent {
+		currentBytes = current
+	}
+
+	// Values must match exactly (E7 vs E8)
+	if !bytes.Equal(currentBytes, old) {
+		return ErrCASConflict
+	}
+
 	newCp := make([]byte, len(new))
 	copy(newCp, new)
 	omap[key] = newCp
@@ -109,6 +163,25 @@ func (s *FakeStateStore) CAS(ctx context.Context, oid, key string, old, new []by
 type FakeScheduleStore struct {
 	mu   sync.Mutex
 	data map[string]map[string]struct{} // oid -> key -> struct{}
+
+	listCalls      int
+	readPageCalls  int
+	insertCalls    int
+	deleteKeyCalls int
+	removeOIDCalls int
+	hasKeyCalls    int
+
+	ListHook      func(n int) error
+	InsertHook    func(n int, oid, key string) error
+	DeleteKeyHook func(n int, oid, key string) error
+	RemoveOIDHook func(n int, oid string) error
+	HasKeyHook    func(n int, oid, key string) error
+
+	NextListError      error
+	NextInsertError    error
+	NextRemoveOIDError error
+	NextDeleteKeyError error
+	NextHasKeyError    error
 }
 
 func NewFakeScheduleStore() *FakeScheduleStore {
@@ -117,15 +190,61 @@ func NewFakeScheduleStore() *FakeScheduleStore {
 	}
 }
 
-func (s *FakeScheduleStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
+func (s *FakeScheduleStore) ListCalls() int {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listCalls
+}
+
+func (s *FakeScheduleStore) InsertCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.insertCalls
+}
+
+func (s *FakeScheduleStore) DeleteKeyCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deleteKeyCalls
+}
+
+func (s *FakeScheduleStore) RemoveOIDCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.removeOIDCalls
+}
+
+func (s *FakeScheduleStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.listCalls++
+	n := s.listCalls
+	hook := s.ListHook
+	nextErr := s.NextListError
+	s.NextListError = nil
+
 	var oids []string
 	for oid := range s.data {
 		oids = append(oids, oid)
 	}
 	s.mu.Unlock()
 
+	if hook != nil {
+		if err := hook(n); err != nil {
+			return err
+		}
+	}
+	if nextErr != nil {
+		return nextErr
+	}
+
 	for _, oid := range oids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := fn(oid); err != nil {
 			return err
 		}
@@ -134,8 +253,13 @@ func (s *FakeScheduleStore) ListOIDs(ctx context.Context, fn func(oid string) er
 }
 
 func (s *FakeScheduleStore) ReadPage(ctx context.Context, oid, startAfter string, max int) (keys []string, more bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.readPageCalls++
 
 	omap, ok := s.data[oid]
 	if !ok || len(omap) == 0 {
@@ -157,6 +281,27 @@ func (s *FakeScheduleStore) ReadPage(ctx context.Context, oid, startAfter string
 }
 
 func (s *FakeScheduleStore) Insert(ctx context.Context, oid, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.insertCalls++
+	n := s.insertCalls
+	hook := s.InsertHook
+	nextErr := s.NextInsertError
+	s.NextInsertError = nil
+	s.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(n, oid, key); err != nil {
+			return err
+		}
+	}
+	if nextErr != nil {
+		return nextErr
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -170,6 +315,27 @@ func (s *FakeScheduleStore) Insert(ctx context.Context, oid, key string) error {
 }
 
 func (s *FakeScheduleStore) DeleteKey(ctx context.Context, oid, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.deleteKeyCalls++
+	n := s.deleteKeyCalls
+	hook := s.DeleteKeyHook
+	nextErr := s.NextDeleteKeyError
+	s.NextDeleteKeyError = nil
+	s.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(n, oid, key); err != nil {
+			return err
+		}
+	}
+	if nextErr != nil {
+		return nextErr
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -182,6 +348,27 @@ func (s *FakeScheduleStore) DeleteKey(ctx context.Context, oid, key string) erro
 }
 
 func (s *FakeScheduleStore) RemoveOID(ctx context.Context, oid string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.removeOIDCalls++
+	n := s.removeOIDCalls
+	hook := s.RemoveOIDHook
+	nextErr := s.NextRemoveOIDError
+	s.NextRemoveOIDError = nil
+	s.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(n, oid); err != nil {
+			return err
+		}
+	}
+	if nextErr != nil {
+		return nextErr
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -190,6 +377,27 @@ func (s *FakeScheduleStore) RemoveOID(ctx context.Context, oid string) error {
 }
 
 func (s *FakeScheduleStore) HasKey(ctx context.Context, oid, key string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	s.mu.Lock()
+	s.hasKeyCalls++
+	n := s.hasKeyCalls
+	hook := s.HasKeyHook
+	nextErr := s.NextHasKeyError
+	s.NextHasKeyError = nil
+	s.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(n, oid, key); err != nil {
+			return false, err
+		}
+	}
+	if nextErr != nil {
+		return false, nextErr
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -203,14 +411,24 @@ func (s *FakeScheduleStore) HasKey(ctx context.Context, oid, key string) (bool, 
 
 // FakeCounterStore implements CounterStore in-memory.
 type FakeCounterStore struct {
-	mu   sync.Mutex
-	data map[string]map[string]string // oid -> key -> string (decimal)
+	mu        sync.Mutex
+	data      map[string]map[string]string // oid -> key -> string (decimal)
+	readCalls int
+
+	ReadHook      func(n int, oid, key string) error
+	NextReadError error
 }
 
 func NewFakeCounterStore() *FakeCounterStore {
 	return &FakeCounterStore{
 		data: make(map[string]map[string]string),
 	}
+}
+
+func (s *FakeCounterStore) ReadCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readCalls
 }
 
 func (s *FakeCounterStore) Set(oid, key string, val int64) {
@@ -236,17 +454,41 @@ func (s *FakeCounterStore) SetRaw(oid, key, val string) {
 }
 
 func (s *FakeCounterStore) Read(ctx context.Context, oid, key string) (int64, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.readCalls++
+	n := s.readCalls
+	hook := s.ReadHook
+	nextErr := s.NextReadError
+	s.NextReadError = nil
+
+	if hook != nil {
+		s.mu.Unlock()
+		if err := hook(n, oid, key); err != nil {
+			return 0, false, err
+		}
+		s.mu.Lock()
+	}
+	if nextErr != nil {
+		s.mu.Unlock()
+		return 0, false, nextErr
+	}
 
 	omap, ok := s.data[oid]
 	if !ok {
+		s.mu.Unlock()
 		return 0, false, nil
 	}
 	strVal, ok := omap[key]
 	if !ok {
+		s.mu.Unlock()
 		return 0, false, nil
 	}
+	s.mu.Unlock()
+
 	val, err := protocol.ParseCanonicalInt64(strVal)
 	if err != nil {
 		return 0, true, ErrCounterInvalid
@@ -255,6 +497,10 @@ func (s *FakeCounterStore) Read(ctx context.Context, oid, key string) (int64, bo
 }
 
 func (s *FakeCounterStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	var oids []string
 	for oid := range s.data {
@@ -263,6 +509,9 @@ func (s *FakeCounterStore) ListOIDs(ctx context.Context, fn func(oid string) err
 	s.mu.Unlock()
 
 	for _, oid := range oids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := fn(oid); err != nil {
 			return err
 		}
@@ -271,6 +520,10 @@ func (s *FakeCounterStore) ListOIDs(ctx context.Context, fn func(oid string) err
 }
 
 func (s *FakeCounterStore) ReadPage(ctx context.Context, oid, startAfter string, max int) ([]KV, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -308,8 +561,8 @@ func (s *FakeCounterStore) ReadPage(ctx context.Context, oid, startAfter string,
 
 // FakeControlStore implements ControlStore in-memory.
 type FakeControlStore struct {
-	mu       sync.Mutex
-	controls map[string]*protocol.BucketControl // tenant\x00bucketInstance -> ctl
+	mu        sync.Mutex
+	controls  map[string]*protocol.BucketControl // tenant\x00bucketInstance -> ctl
 	stateOIDs []string
 }
 
@@ -332,6 +585,10 @@ func (s *FakeControlStore) SetStateOIDs(oids []string) {
 }
 
 func (s *FakeControlStore) Read(ctx context.Context, tenant, bucketInstance string) (*protocol.BucketControl, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctl, ok := s.controls[tenant+"\x00"+bucketInstance]
@@ -342,11 +599,18 @@ func (s *FakeControlStore) Read(ctx context.Context, tenant, bucketInstance stri
 }
 
 func (s *FakeControlStore) ListStateOIDs(ctx context.Context, fn func(oid string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	oids := append([]string(nil), s.stateOIDs...)
 	s.mu.Unlock()
 
 	for _, oid := range oids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := fn(oid); err != nil {
 			return err
 		}
@@ -365,6 +629,10 @@ func NewFakeModeStore(ds int64) *FakeModeStore {
 }
 
 func (s *FakeModeStore) ReadDaySeconds(ctx context.Context) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ds == 0 {
@@ -374,6 +642,10 @@ func (s *FakeModeStore) ReadDaySeconds(ctx context.Context) (int64, error) {
 }
 
 func (s *FakeModeStore) WriteDaySeconds(ctx context.Context, ds int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if ds < 1 || ds > 86400 {

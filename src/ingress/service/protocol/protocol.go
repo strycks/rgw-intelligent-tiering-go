@@ -70,7 +70,8 @@ var (
 	ErrNegativeEpochDay   = ErrNegativeDayIndex // alias
 	ErrModeCorrupt        = errors.New("tiering.mode object or day_seconds key is corrupt")
 	ErrInvalidCounter     = errors.New("invalid or corrupt counter value")
-	ErrControlCorrupt     = errors.New("bucket control object is corrupt or missing required keys")
+	ErrPermanent          = errors.New("permanent store error (EACCES/EPERM/EINVAL/E2BIG)")
+	ErrControlCorrupt     = fmt.Errorf("%w: bucket control object is corrupt or missing required keys", ErrPermanent)
 )
 
 const (

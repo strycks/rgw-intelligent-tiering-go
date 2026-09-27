@@ -17,6 +17,7 @@ import (
 var (
 	ErrInvalidPolicy = errors.New("invalid tiering policy")
 	ErrOverflow      = errors.New("day index overflow")
+	ErrScoreInvalid  = errors.New("score is invalid (negative or non-finite)")
 )
 
 // Tier defines a storage class tier boundary.
@@ -147,49 +148,53 @@ func (p Policy) Desired(s float64) int {
 	return len(p.Tiers) - 1
 }
 
-// NextEvalDay calculates the next evaluation day index (§10.4).
+
+// AddDays adds n days to today with overflow checking per FIX_v1 §5.5.
+func AddDays(today, n int64) (int64, error) {
+	if n < 0 || today > math.MaxInt64-n {
+		return 0, ErrOverflow
+	}
+	return today + n, nil
+}
+
+// NextEvalDay calculates the next evaluation day index via binary search (§5.5).
 // Returns -1 if no further schedule is needed (last tier), or today + k.
 func (p Policy) NextEvalDay(s float64, tierIdx int, today int64) (int64, error) {
 	if tierIdx < 0 || tierIdx >= len(p.Tiers) {
 		return 0, ErrInvalidPolicy
+	}
+	if math.IsNaN(s) || math.IsInf(s, 0) || s < 0 {
+		return 0, ErrScoreInvalid
 	}
 	theta := p.Tiers[tierIdx].MinScore
 	if theta == 0 {
 		return -1, nil
 	}
 	if s < theta {
-		return today + 1, nil
+		return AddDays(today, 1)
 	}
 
-	alpha := p.EWMAAlpha
-	// k = max(1, ceil(ln(theta / s) / ln(1 - alpha)))
-	// Since s >= theta > 0 and 0 < alpha < 1, ln(1 - alpha) < 0
-	lnRatio := math.Log(theta / s)
-	lnDecay := math.Log(1.0 - alpha)
-	rawK := math.Ceil(lnRatio / lnDecay)
-	k := int64(rawK)
-	if k < 1 {
-		k = 1
+	H := p.MaxEvalHorizonDays
+	q := 1.0 - p.EWMAAlpha
+	pred := func(k int64) bool {
+		return s*math.Pow(q, float64(k)) < theta
 	}
 
-	// Invariant: k is smallest integer >= 1 such that s * (1 - alpha)^k < theta (strict)
-	for s*math.Pow(1.0-alpha, float64(k)) >= theta {
-		k++
-	}
-	for k > 1 && s*math.Pow(1.0-alpha, float64(k-1)) < theta {
-		k--
+	if !pred(H) {
+		return AddDays(today, H)
 	}
 
-	if k > p.MaxEvalHorizonDays {
-		k = p.MaxEvalHorizonDays
+	lo := int64(1)
+	hi := H
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if pred(mid) {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
 	}
-
-	// Check int64 overflow
-	if today > math.MaxInt64-k {
-		return 0, ErrOverflow
-	}
-
-	return today + k, nil
+	return AddDays(today, lo)
 }
 
 // ActionType distinguishes between policy decision paths.
@@ -210,13 +215,16 @@ type Decision struct {
 	WantTier      int
 }
 
-// Decide evaluates transition conditions per PLAN_v1 §10.5.
+// Decide evaluates transition conditions per PLAN_v1 §10.5 and FIX_v1 §5.5.
 func (p Policy) Decide(s float64, resp tp.Response, key string, today int64) (Decision, error) {
 	cur := p.TierOf(resp.StorageClass)
 	want := p.Desired(s)
 
 	if cur == -1 {
-		next := today + p.DeferDays
+		next, err := AddDays(today, p.DeferDays)
+		if err != nil {
+			return Decision{}, err
+		}
 		return Decision{
 			Action:        ActionRecalc,
 			NextEvalDay:   next,
@@ -255,7 +263,10 @@ func (p Policy) Decide(s float64, resp tp.Response, key string, today int64) (De
 	}
 
 	if blockedReason != "" {
-		next := today + p.DeferDays
+		next, err := AddDays(today, p.DeferDays)
+		if err != nil {
+			return Decision{}, err
+		}
 		return Decision{
 			Action:        ActionRecalc,
 			NextEvalDay:   next,

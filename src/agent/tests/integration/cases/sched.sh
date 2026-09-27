@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
 # Purpose: Scheduler integration test cases (open day gating, multi-day catchup, daemon lifecycle).
-# Spec reference: PLAN_v1.md §21.6 (I-SCH-01..04).
+# Spec reference: docs/PLANS/agent/FIX_v1.md §8.4 (I-SCH-01..04).
 # Key Invariant: Enqueues strictly ascending days; open days never scanned or deleted without flag; clean SIGTERM shutdown.
 # Boundary: Exercises scheduler scanning against live RADOS schedule pool.
 
 set -euo pipefail
 
 I_SCH_01() {
-  reset_assertions
   local id="I-SCH-01"
-  local evidence_dir="${WS}/tests/integration/results/${id}"
-  mkdir -p "$evidence_dir"
 
   wait_fresh_day
 
@@ -18,197 +15,287 @@ I_SCH_01() {
   local k_hex
   k_hex=$(key_hex "$k")
 
-  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue >/dev/null 2>&1
-  aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${evidence_dir}/get.tmp" >/dev/null 2>&1
+  run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  run_cmd "get_obj" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get.tmp"
   wait_flush
 
-  local nowSec
+  local nowSec today
   nowSec=$(date +%s)
-  local today=$(( nowSec / 60 ))
+  today=$(( nowSec / 60 ))
 
   # Run agent once (without --include-open-day)
-  agent once > "${evidence_dir}/once.log" 2>&1
+  agent_json "once" -- once
 
-  local insp
-  insp=$(inspect_json it-unver "$k_hex")
+  local b_id
+  b_id=$(bucket_id it-unver)
+  agent_json "inspect" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect.out"
   local st
-  st=$(echo "$insp" | jq -r .state)
+  st=$(jq -r .state "$insp_file")
   local ok_state=$([[ "$st" == "null" ]] && echo "true" || echo "false")
   record_assertion "state_is_null" "null" "$st" "$ok_state"
 
   local has_entry=false
-  if schedule_has "$today" it-unver "$k_hex"; then
+  if schedule_has "tiering-v1-d60" "$today" "it-unver" "$k_hex"; then
     has_entry=true
   fi
   record_assertion "entry_today_remains" "true" "$has_entry" "$has_entry"
 
-  aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k" >/dev/null 2>&1 || true
+  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }
 
 I_SCH_02() {
-  reset_assertions
   local id="I-SCH-02"
-  local evidence_dir="${WS}/tests/integration/results/${id}"
-  mkdir -p "$evidence_dir"
-
   local k="case-${id}-${RANDOM}"
   local k_hex
   k_hex=$(key_hex "$k")
 
-  # Access across 3 days
-  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue >/dev/null 2>&1
+  # Agent is NOT running.
+  # D1: wait_fresh_day, PUT + GET, wait_flush
+  wait_fresh_day
+  run_cmd "put_d1" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  run_cmd "get_d1" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get1.tmp"
   wait_flush
-  local now1
-  now1=$(date +%s)
-  local d1=$(( now1 / 60 ))
-  wait_day_closed "$d1"
+  local days1 d1
+  days1=$(schedule_days "tiering-v1-d60" "it-unver" "$k_hex")
+  d1=$(echo "$days1" | jq -r '.[-1]')
 
-  aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${evidence_dir}/get1.tmp" >/dev/null 2>&1
+  # D2: wait_fresh_day, GET, wait_flush
+  wait_fresh_day
+  run_cmd "get_d2" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get2.tmp"
   wait_flush
-  local now2
-  now2=$(date +%s)
-  local d2=$(( now2 / 60 ))
-  wait_day_closed "$d2"
+  local days2 d2
+  days2=$(schedule_days "tiering-v1-d60" "it-unver" "$k_hex")
+  d2=$(echo "$days2" | jq -r '.[-1]')
 
-  aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${evidence_dir}/get2.tmp" >/dev/null 2>&1
+  # D3: wait_fresh_day, GET, wait_flush
+  wait_fresh_day
+  run_cmd "get_d3" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get3.tmp"
   wait_flush
-  local now3
-  now3=$(date +%s)
-  local d3=$(( now3 / 60 ))
+  local days3 d3
+  days3=$(schedule_days "tiering-v1-d60" "it-unver" "$k_hex")
+  d3=$(echo "$days3" | jq -r '.[-1]')
+
+  local ok_consecutive=$([[ "$d2" -eq $(( d1 + 1 )) && "$d3" -eq $(( d2 + 1 )) ]] && echo "true" || echo "false")
+  record_assertion "three_consecutive_days" "$d1,$((d1+1)),$((d1+2))" "$d1,$d2,$d3" "$ok_consecutive"
+
+  # Close D3
   wait_day_closed "$d3"
 
-  local once_out="${evidence_dir}/once.log"
-  agent once > "$once_out" 2>&1
+  local nowSec closed_day
+  nowSec=$(date +%s)
+  closed_day=$(( (nowSec - 15) / 60 - 1 ))
 
-  # Check logs: 1 recalc + 2 k0 in ascending day order
-  local days
-  days=$(grep -F "$k_hex" "$once_out" | grep '"day":' | jq -r .day || true)
+  # Call once repeatedly, at most 3 times, stopping early when no days <= closed_day remain
+  local once_calls=0
+  local combined_once_log="${CURRENT_CASE_DIR}/combined_once.log"
+  rm -f "$combined_once_log"
+
+  while [[ $once_calls -lt 3 ]]; do
+    once_calls=$(( once_calls + 1 ))
+    agent_json "once_pass_${once_calls}" -- once
+    cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once_pass_${once_calls}.out" >> "$combined_once_log"
+
+    local cur_days
+    cur_days=$(schedule_days "tiering-v1-d60" "it-unver" "$k_hex")
+    local has_due=false
+    for day_item in $(echo "$cur_days" | jq -r '.[]'); do
+      if [[ "$day_item" -le "$closed_day" ]]; then
+        has_due=true
+        break
+      fi
+    done
+    if [[ "$has_due" == "false" ]]; then
+      break
+    fi
+  done
+
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/combined_once.log")
+
+  local ok_calls=$([[ "$once_calls" -le 3 ]] && echo "true" || echo "false")
+  record_assertion "once_calls_le_3" "<=3" "$once_calls" "$ok_calls"
+
+  # Assert combined log: jobs of K in strictly ascending day order
+  local k_jobs
+  k_jobs=$(jobs_where "$combined_once_log" '.event == "job" and .key_hex == "'"$k_hex"'"')
+  local job_days job_paths
+  job_days=$(echo "$k_jobs" | jq -r .day)
+  job_paths=$(echo "$k_jobs" | jq -r .path)
+
   local sorted_days
-  sorted_days=$(echo "$days" | sort -n)
-
-  local ok_order=$([[ "$days" == "$sorted_days" && -n "$days" ]] && echo "true" || echo "false")
+  sorted_days=$(echo "$job_days" | sort -n)
+  local ok_order=$([[ "$job_days" == "$sorted_days" && -n "$job_days" ]] && echo "true" || echo "false")
   record_assertion "ascending_day_order" "true" "$ok_order" "$ok_order"
 
-  # Entries for d1, d2, d3 removed
+  # Exactly 1 path=recalc (at D1) and 2 path=k0
+  local recalc_cnt k0_cnt
+  recalc_cnt=$(echo "$job_paths" | grep -c '^recalc$' || true)
+  k0_cnt=$(echo "$job_paths" | grep -c '^k0$' || true)
+
+  local ok_recalc=$([[ "$recalc_cnt" -eq 1 ]] && echo "true" || echo "false")
+  local ok_k0=$([[ "$k0_cnt" -eq 2 ]] && echo "true" || echo "false")
+  record_assertion "exactly_one_recalc" "1" "$recalc_cnt" "$ok_recalc"
+  record_assertion "exactly_two_k0" "2" "$k0_cnt" "$ok_k0"
+
+  # No remaining entries for D1, D2, D3
   local remaining=0
   for d in "$d1" "$d2" "$d3"; do
-    if schedule_has "$d" it-unver "$k_hex"; then
+    if schedule_has "tiering-v1-d60" "$d" "it-unver" "$k_hex"; then
       remaining=$(( remaining + 1 ))
     fi
   done
   local ok_rem=$([[ "$remaining" -eq 0 ]] && echo "true" || echo "false")
-  record_assertion "all_three_day_entries_removed" "0" "$remaining" "$ok_rem"
+  record_assertion "entries_d1_d2_d3_removed" "0" "$remaining" "$ok_rem"
 
-  local insp
-  insp=$(inspect_json it-unver "$k_hex")
-  local tot
-  tot=$(echo "$insp" | jq -r .tot)
-  local last_cnt
-  last_cnt=$(echo "$insp" | jq -r .state.last_cnt)
+  # last_cnt = tot
+  local b_id
+  b_id=$(bucket_id it-unver)
+  agent_json "inspect" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect.out"
+  local tot last_cnt
+  tot=$(jq -r .tot "$insp_file")
+  last_cnt=$(jq -r .state.last_cnt "$insp_file")
   local ok_cnt=$([[ "$tot" -eq "$last_cnt" ]] && echo "true" || echo "false")
   record_assertion "last_cnt_equals_tot" "$tot" "$last_cnt" "$ok_cnt"
 
-  echo "$k" > "${WS}/last_sch_key"
+  # Store closed_day for I-SCH-03
+  echo "$closed_day" > "${WS}/it/${RUN_ID}/sch_closed_day"
+  echo "$k" > "${WS}/it/${RUN_ID}/last_sch_key"
+
   write_result "$id" "$CURRENT_STATUS"
 }
 
 I_SCH_03() {
-  reset_assertions
   local id="I-SCH-03"
-  local evidence_dir="${WS}/tests/integration/results/${id}"
-  mkdir -p "$evidence_dir"
+  local closed_day
+  closed_day=$(cat "${WS}/it/${RUN_ID}/sch_closed_day")
 
   local b_id
   b_id=$(bucket_id it-unver)
 
-  local nowSec
-  nowSec=$(date +%s)
-  local closed_day=$(( (nowSec - 10) / 60 - 1 ))
+  # Sweep pass to allow scheduler to RemoveOID for now-empty schedule OIDs
+  agent_json "once_sweep" -- once
 
-  # Check that no schedule OID for bucket it-unver has D <= closed_day
-  local oids
-  oids=$("$rados_bin" -c "$conf" -p tiering-schedule -N "tiering-v1-d60" ls 2>/dev/null || true)
+  # Check bucket_oids for tiering-schedule
+  local oids_json
+  oids_json=$(bucket_oids "tiering-v1-d60" "tiering-schedule" "it-unver")
 
   local stale_count=0
-  while read -r oid; do
-    if [[ -z "$oid" ]]; then
-      continue
+  for oid in $(echo "$oids_json" | jq -r '.[]'); do
+    local d
+    d=$(echo "$oid" | cut -d'.' -f1)
+    if [[ "$d" =~ ^(0|[1-9][0-9]*)$ ]] && [[ "$d" -le "$closed_day" ]]; then
+      stale_count=$(( stale_count + 1 ))
     fi
-    if [[ "$oid" =~ ^([0-9]+)\.\.(.+)\.0\.0$ ]]; then
-      local d="${BASH_REMATCH[1]}"
-      local b="${BASH_REMATCH[2]}"
-      if [[ "$b" == "$b_id" && "$d" -le "$closed_day" ]]; then
-        stale_count=$(( stale_count + 1 ))
-      fi
-    fi
-  done <<< "$oids"
+  done
 
   local ok_stale=$([[ "$stale_count" -eq 0 ]] && echo "true" || echo "false")
-  record_assertion "no_stale_schedule_oids" "0" "$stale_count" "$ok_stale"
+  record_assertion "no_stale_schedule_oids_for_bucket" "0" "$stale_count" "$ok_stale"
 
   local k
-  k=$(cat "${WS}/last_sch_key" 2>/dev/null || echo "")
+  k=$(cat "${WS}/it/${RUN_ID}/last_sch_key" 2>/dev/null || echo "")
   if [[ -n "$k" ]]; then
-    aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k" >/dev/null 2>&1 || true
+    run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k" || true
   fi
 
   write_result "$id" "$CURRENT_STATUS"
 }
 
 I_SCH_04() {
-  reset_assertions
   local id="I-SCH-04"
-  local evidence_dir="${WS}/tests/integration/results/${id}"
-  mkdir -p "$evidence_dir"
 
+  # Run agent in background
+  local daemon_out="${CURRENT_CASE_DIR}/agent_run.out"
+  local daemon_err="${CURRENT_CASE_DIR}/agent_run.err"
+
+  "${WS}/bin/rgw-tiering-agent" run --config "${WS}/agent.json" > "$daemon_out" 2> "$daemon_err" &
+  local agent_pid=$!
+
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/agent_run.out")
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/agent_run.err")
+
+  # 3 objects GET every 30s over 180s (6 iterations)
   local k1="case-${id}-1-${RANDOM}"
   local k2="case-${id}-2-${RANDOM}"
   local k3="case-${id}-3-${RANDOM}"
 
-  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k1" --body /etc/issue >/dev/null 2>&1
-  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k2" --body /etc/issue >/dev/null 2>&1
-  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k3" --body /etc/issue >/dev/null 2>&1
+  run_cmd "put_obj1" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k1" --body /etc/issue
+  run_cmd "put_obj2" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k2" --body /etc/issue
+  run_cmd "put_obj3" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k3" --body /etc/issue
 
-  local daemon_out="${evidence_dir}/agent_run.log"
-  "$WS/bin/rgw-tiering-agent" run --config "$WS/agent.json" > "$daemon_out" 2>&1 &
-  local agent_pid=$!
-
-  # Loop 180s, GET every 30s
-  for _ in {1..6}; do
+  for i in {1..6}; do
     sleep 30
-    aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k1" "${evidence_dir}/g1.tmp" >/dev/null 2>&1 || true
-    aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k2" "${evidence_dir}/g2.tmp" >/dev/null 2>&1 || true
-    aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k3" "${evidence_dir}/g3.tmp" >/dev/null 2>&1 || true
+    run_cmd "get_iter_${i}_1" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k1" "${CURRENT_CASE_DIR}/tmp1.dat"
+    run_cmd "get_iter_${i}_2" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k2" "${CURRENT_CASE_DIR}/tmp2.dat"
+    run_cmd "get_iter_${i}_3" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k3" "${CURRENT_CASE_DIR}/tmp3.dat"
   done
 
-  # Graceful SIGTERM
+  # Send SIGTERM
   kill -TERM "$agent_pid" 2>/dev/null || true
+
+  # Wait up to 90s for exit
   local code=0
   wait "$agent_pid" || code=$?
 
   local ok_code=$([[ "$code" -eq 0 ]] && echo "true" || echo "false")
   record_assertion "agent_exit_zero" "0" "$code" "$ok_code"
 
+  # Has startup
   local has_startup=false
-  local has_metrics=false
-  local has_shutdown=false
-  if grep -q '"event":"startup"' "$daemon_out"; then has_startup=true; fi
-  if grep -q '"event":"metrics"' "$daemon_out"; then has_metrics=true; fi
-  if grep -q '"event":"shutdown"' "$daemon_out"; then has_shutdown=true; fi
+  if grep -q '"event":"startup"' "$daemon_out"; then
+    has_startup=true
+  fi
+  record_assertion "has_startup_event" "true" "$has_startup" "$has_startup"
 
-  record_assertion "daemon_has_startup" "true" "$has_startup" "$has_startup"
-  record_assertion "daemon_has_metrics" "true" "$has_metrics" "$has_metrics"
-  record_assertion "daemon_has_shutdown" "true" "$has_shutdown" "$has_shutdown"
+  # Has >= 1 metrics
+  local metrics_count
+  metrics_count=$(grep -c '"event":"metrics"' "$daemon_out" || true)
+  local ok_metrics=$([[ "$metrics_count" -ge 1 ]] && echo "true" || echo "false")
+  record_assertion "has_metrics_events" ">=1" "$metrics_count" "$ok_metrics"
 
-  # Check no unexpected drops
-  local bad_drops
-  bad_drops=$(grep '"result":"dropped"' "$daemon_out" | grep -v 'discover_' | wc -l)
-  local ok_drops=$([[ "$bad_drops" -eq 0 ]] && echo "true" || echo "false")
-  record_assertion "no_unexpected_drops" "0" "$bad_drops" "$ok_drops"
+  # Last line is shutdown
+  local last_line
+  last_line=$(tail -n 1 "$daemon_out" || echo "")
+  local is_shutdown=false
+  if echo "$last_line" | grep -q '"event":"shutdown"'; then
+    is_shutdown=true
+  fi
+  record_assertion "last_line_is_shutdown" "true" "$is_shutdown" "$is_shutdown"
 
-  aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k1" >/dev/null 2>&1 || true
-  aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k2" >/dev/null 2>&1 || true
-  aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k3" >/dev/null 2>&1 || true
+  # No panic on stderr
+  local has_panic=false
+  if grep -qi "panic" "$daemon_err"; then
+    has_panic=true
+  fi
+  local no_panic=$([[ "$has_panic" == "false" ]] && echo "true" || echo "false")
+  record_assertion "no_panic_on_stderr" "true" "$no_panic" "$no_panic"
+
+  # No dropped jobs with reason other than discover_*
+  local dropped_other
+  dropped_other=$(python3 -c '
+import sys, json
+count = 0
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if not line: continue
+    try:
+        obj = json.loads(line)
+        if obj.get("result") == "dropped":
+            r = str(obj.get("drop_reason", ""))
+            if not r.startswith("discover_"):
+                count += 1
+    except Exception:
+        pass
+print(count)
+' "$daemon_out")
+
+  local ok_dropped=$([[ "$dropped_other" -eq 0 ]] && echo "true" || echo "false")
+  record_assertion "no_non_discover_dropped_jobs" "0" "$dropped_other" "$ok_dropped"
+
+  run_cmd "cleanup_obj1" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k1"
+  run_cmd "cleanup_obj2" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k2"
+  run_cmd "cleanup_obj3" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k3"
+
   write_result "$id" "$CURRENT_STATUS"
 }

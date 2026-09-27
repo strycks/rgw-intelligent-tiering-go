@@ -8,7 +8,7 @@ import (
 )
 
 // U-ST-01: Golden vectors S1, S2, S3 round-trip and exact hex match.
-func TestGoldenVectors(t *testing.T) {
+func TestU_ST_01(t *testing.T) {
 	s1Hex := "010000000000000000000007400400000000000000000000000050f000000000000050f5000000000000002a"
 	s2Hex := "0102000000000000000000083fe800000000000000000000000050f0ffffffffffffffff000000000000002a000001a0c4506c0004434f4c441030313233343536373839616263646566"
 	s3Hex := "010100000000000000000009000000000000000000000000000050f1ffffffffffffffff0000000000000032"
@@ -69,7 +69,7 @@ func TestGoldenVectors(t *testing.T) {
 }
 
 // U-ST-02: Decode error cases
-func TestDecodeErrors(t *testing.T) {
+func TestU_ST_02(t *testing.T) {
 	s1Hex := "010000000000000000000007400400000000000000000000000050f000000000000050f5000000000000002a"
 	base, _ := hex.DecodeString(s1Hex)
 
@@ -178,7 +178,7 @@ func binaryBigEndianPutUint64(b []byte, v uint64) {
 }
 
 // U-ST-03: Encode score -0.0 -> bytes of +0.0
-func TestEncodeNegativeZero(t *testing.T) {
+func TestU_ST_03(t *testing.T) {
 	s := State{
 		Generation:  1,
 		Score:       math.Copysign(0.0, -1.0),

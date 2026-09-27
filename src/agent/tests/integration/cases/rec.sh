@@ -1,69 +1,84 @@
 #!/usr/bin/env bash
 # Purpose: Reconciler integration test cases (repairing missing schedule hints).
-# Spec reference: PLAN_v1.md §21.6 (I-REC-01).
+# Spec reference: docs/PLANS/agent/FIX_v1.md §8.4 (I-REC-01).
 # Key Invariant: Reconciler discovers un-indexed counter deltas and restores schedule hints without modifying counters.
 # Boundary: Exercises reconcile subcommand against live counter and schedule pools.
 
 set -euo pipefail
 
 I_REC_01() {
-  reset_assertions
   local id="I-REC-01"
-  local evidence_dir="${WS}/tests/integration/results/${id}"
-  mkdir -p "$evidence_dir"
-
   local k="case-${id}-${RANDOM}"
   local k_hex
   k_hex=$(key_hex "$k")
+
+  # 1. PUT + GET object
+  run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  run_cmd "get_obj" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get.tmp"
+  wait_flush
+
+  local nowSec today
+  nowSec=$(date +%s)
+  today=$(( nowSec / 60 ))
+
   local b_id
   b_id=$(bucket_id it-unver)
 
-  # 1. PUT + GET object
-  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue >/dev/null 2>&1
-  aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${evidence_dir}/get.tmp" >/dev/null 2>&1
-  wait_flush
+  local id_info
+  id_info=$(identity "tiering-v1-d60" "it-unver" "$k_hex")
+  local shard shard_ver
+  shard=$(echo "$id_info" | jq -r .shard)
+  shard_ver=$(echo "$id_info" | jq -r .shard_version)
 
-  local nowSec
-  nowSec=$(date +%s)
-  local today=$(( nowSec / 60 ))
-  local tmp_key
-  tmp_key=$(mktemp "${WS}/tmp_rec_key.XXXXXX")
+  local sched_oid="${today}..${b_id}.${shard_ver}.${shard}"
+
+  # 2. rados rmomapkey hint ingress (key via file)
+  local tmp_key="${CURRENT_CASE_DIR}/k.bin"
   python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))' "$k_hex" > "$tmp_key"
 
-  for o in $("$rados_bin" -c "$conf" -p tiering-schedule -N "tiering-v1-d60" ls 2>/dev/null | grep -E "^${today}\.\..*${b_id}\."); do
-    "$rados_bin" -c "$conf" -p tiering-schedule -N "tiering-v1-d60" rmomapkey "$o" --omap-key-file "$tmp_key" >/dev/null 2>&1 || true
-  done
+  run_cmd "rmomapkey" -- "$rados_bin" -c "$conf" -p tiering-schedule -N "tiering-v1-d60" rmomapkey "$sched_oid" --omap-key-file "$tmp_key"
   rm -f "$tmp_key"
 
   local has_before=false
-  if schedule_has "$today" it-unver "$k_hex"; then
+  if schedule_has "tiering-v1-d60" "$today" "it-unver" "$k_hex"; then
     has_before=true
   fi
-  record_assertion "hint_removed_manually" "false" "$has_before" $([[ "$has_before" == "false" ]] && echo "true" || echo "false")
+  local ok_has_before=$([[ "$has_before" == "false" ]] && echo "true" || echo "false")
+  record_assertion "hint_removed_manually" "false" "$has_before" "$ok_has_before"
 
   # 3. Run reconciler
-  agent reconcile > "${evidence_dir}/reconcile.log" 2>&1
+  agent_json "reconcile" -- reconcile
+  local rec_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-reconcile.out"
 
-  # 4. Check hint restored in today OID
+  # Assert reconcile_hint line with key_hex and inserted=true
+  local hint_line
+  hint_line=$(jobs_where "$rec_file" '.event == "reconcile_hint" and .key_hex == "'"$k_hex"'"')
+  local inserted
+  inserted=$(echo "$hint_line" | jq -r .inserted)
+  local ok_inserted=$([[ "$inserted" == "true" ]] && echo "true" || echo "false")
+  record_assertion "reconcile_hint_inserted_true" "true" "$inserted" "$ok_inserted"
+
+  # Check hint present in today OID
   local has_after=false
-  if schedule_has "$today" it-unver "$k_hex"; then
+  if schedule_has "tiering-v1-d60" "$today" "it-unver" "$k_hex"; then
     has_after=true
   fi
-  record_assertion "hint_restored_by_reconciler" "true" "$has_after" "$has_after"
+  record_assertion "hint_present_in_today_oid" "true" "$has_after" "$has_after"
 
-  # 5. Close day and run once
+  # 4. Close day and run once
   wait_day_closed "$today"
-  agent once > "${evidence_dir}/once.log" 2>&1
+  agent_json "once" -- once
 
-  local insp
-  insp=$(inspect_json it-unver "$k_hex")
-  local tot
-  tot=$(echo "$insp" | jq -r .tot)
-  local last_cnt
-  last_cnt=$(echo "$insp" | jq -r .state.last_cnt)
+  # 5. Inspect last_cnt = tot
+  agent_json "inspect" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect.out"
+  local tot last_cnt
+  tot=$(jq -r .tot "$insp_file")
+  last_cnt=$(jq -r .state.last_cnt "$insp_file")
+
   local ok_cnt=$([[ "$tot" -eq "$last_cnt" ]] && echo "true" || echo "false")
-  record_assertion "state_caught_up" "$tot" "$last_cnt" "$ok_cnt"
+  record_assertion "last_cnt_equals_tot" "$tot" "$last_cnt" "$ok_cnt"
 
-  aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k" >/dev/null 2>&1 || true
+  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }

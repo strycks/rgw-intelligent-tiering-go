@@ -1,6 +1,6 @@
 // Purpose: Tiering agent Reconciler service (discovering lost hints and repairing schedule entries).
-// Spec reference: PLAN_v1.md §16, §21.1 (U-RC-01).
-// Key Invariant: Inserts hints only for un-evaluated or un-indexed delta; never mutates state, cnt, or control.
+// Spec reference: docs/PLANS/agent/FIX_v1.md §5.11, §5.8, PLAN_v1.md §16.
+// Key Invariant: Inserts hints only for un-evaluated or un-indexed delta; rate-limited token budget on all RADOS boundaries.
 // Boundary: Subcommand reconcile logic; accesses ControlStore, CounterStore, StateStore, ScheduleStore.
 
 package reconcile
@@ -8,6 +8,7 @@ package reconcile
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/strycks/rgw-tiering-agent/internal/clock"
 	"github.com/strycks/rgw-tiering-agent/internal/config"
+	"github.com/strycks/rgw-tiering-agent/internal/countersum"
+	"github.com/strycks/rgw-tiering-agent/internal/observability"
 	"github.com/strycks/rgw-tiering-agent/internal/state"
 	"github.com/strycks/rgw-tiering-agent/internal/store"
 	"github.com/strycks/rgw-tiering-ingress/protocol"
@@ -30,17 +33,21 @@ type Summary struct {
 	Errors      int    `json:"errors"`
 }
 
-type Reconciler struct {
-	cfg          *config.ResolvedConfig
-	ds           int64
-	ingressIDs   []uint32
-	ingressSet   map[uint32]struct{}
-	clk          clock.Clock
-	stateStore   store.StateStore
-	counterStore store.CounterStore
-	schedStore   store.ScheduleStore
-	ctlStore     store.ControlStore
-	limiter      *tokenBucket
+type ReconcileHintLog struct {
+	Ts             string `json:"ts"`
+	Event          string `json:"event"`
+	DryRun         bool   `json:"dry_run"`
+	Tenant         string `json:"tenant"`
+	BucketInstance string `json:"bucket_instance"`
+	ShardVersion   uint64 `json:"shard_version"`
+	Shard          uint64 `json:"shard"`
+	KeyHex         string `json:"key_hex"`
+	Day            int64  `json:"day"`
+	Inserted       bool   `json:"inserted"`
+}
+
+type Limiter interface {
+	Wait(ctx context.Context) error
 }
 
 type tokenBucket struct {
@@ -88,6 +95,39 @@ func (tb *tokenBucket) Wait(ctx context.Context) error {
 	}
 }
 
+type rateLimitedCounterStore struct {
+	cs      store.CounterStore
+	limiter Limiter
+}
+
+func (s *rateLimitedCounterStore) Read(ctx context.Context, oid, key string) (int64, bool, error) {
+	if err := s.limiter.Wait(ctx); err != nil {
+		return 0, false, err
+	}
+	return s.cs.Read(ctx, oid, key)
+}
+
+func (s *rateLimitedCounterStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
+	return s.cs.ListOIDs(ctx, fn)
+}
+
+func (s *rateLimitedCounterStore) ReadPage(ctx context.Context, oid, startAfter string, max int) ([]store.KV, bool, error) {
+	return s.cs.ReadPage(ctx, oid, startAfter, max)
+}
+
+type Reconciler struct {
+	cfg          *config.ResolvedConfig
+	ds           int64
+	ingressIDs   []uint32
+	ingressSet   map[uint32]struct{}
+	clk          clock.Clock
+	stateStore   store.StateStore
+	counterStore store.CounterStore
+	schedStore   store.ScheduleStore
+	ctlStore     store.ControlStore
+	limiter      Limiter
+}
+
 func NewReconciler(
 	cfg *config.ResolvedConfig,
 	ds int64,
@@ -116,6 +156,10 @@ func NewReconciler(
 	}
 }
 
+func (r *Reconciler) SetLimiter(l Limiter) {
+	r.limiter = l
+}
+
 type controlEntry struct {
 	tenant         string
 	bucketInstance string
@@ -127,19 +171,35 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		out = os.Stdout
 	}
 
-	nowSec := r.clk.Now().Unix()
-	today, err := protocol.DayIndex(nowSec, r.ds)
-	if err != nil {
-		return nil, fmt.Errorf("failed to compute today day index: %w", err)
-	}
-
 	summary := &Summary{
 		Event: "reconcile_summary",
 	}
 
+	nowSec := r.clk.Now().Unix()
+	today, err := protocol.DayIndex(nowSec, r.ds)
+	if err != nil {
+		return summary, fmt.Errorf("failed to compute today day index: %w", err)
+	}
+
 	// 1. Controls discovery
 	controls := make(map[string]*controlEntry)
+
+	// Listing state OIDs: 1 token before opening iterator per FIX_v1 §5.11
+	if err := r.limiter.Wait(ctx); err != nil {
+		return summary, err
+	}
+	stateOidCount := 0
 	listStateErr := r.ctlStore.ListStateOIDs(ctx, func(oid string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		stateOidCount++
+		if stateOidCount%1000 == 0 {
+			if err := r.limiter.Wait(ctx); err != nil {
+				return err
+			}
+		}
+
 		parts := strings.SplitN(oid, ".", 2)
 		if len(parts) != 2 {
 			return nil
@@ -147,7 +207,10 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		t := parts[0]
 		b := parts[1]
 
-		_ = r.limiter.Wait(ctx)
+		// 1 token for ControlStore.Read
+		if err := r.limiter.Wait(ctx); err != nil {
+			return err
+		}
 		ctl, err := r.ctlStore.Read(ctx, t, b)
 		if err == nil && ctl != nil {
 			key := t + "\x00" + b
@@ -160,7 +223,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		return nil
 	})
 	if listStateErr != nil {
-		return nil, fmt.Errorf("error listing state oids: %w", listStateErr)
+		return summary, fmt.Errorf("error listing state oids: %w", listStateErr)
 	}
 	summary.Controls = len(controls)
 
@@ -173,7 +236,22 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		shardNumber    uint64
 	}
 
+	// Listing counter OIDs: 1 token before opening iterator
+	if err := r.limiter.Wait(ctx); err != nil {
+		return summary, err
+	}
+	cntOidCount := 0
 	listCntErr := r.counterStore.ListOIDs(ctx, func(oid string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cntOidCount++
+		if cntOidCount%1000 == 0 {
+			if err := r.limiter.Wait(ctx); err != nil {
+				return err
+			}
+		}
+
 		// Find matching control (T, B)
 		for _, entry := range controls {
 			prefix := entry.tenant + "." + entry.bucketInstance + "."
@@ -211,7 +289,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		return nil
 	})
 	if listCntErr != nil {
-		return nil, fmt.Errorf("error listing counter oids: %w", listCntErr)
+		return summary, fmt.Errorf("error listing counter oids: %w", listCntErr)
 	}
 	summary.CounterOIDs = len(matchedCounterOIDs)
 
@@ -221,10 +299,21 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		pageSize = 256
 	}
 
+	rateLimitedCS := &rateLimitedCounterStore{
+		cs:      r.counterStore,
+		limiter: r.limiter,
+	}
+
 	for _, cntInfo := range matchedCounterOIDs {
 		startAfter := ""
 		for {
-			_ = r.limiter.Wait(ctx)
+			if err := ctx.Err(); err != nil {
+				return summary, err
+			}
+			// 1 token for ReadPage
+			if err := r.limiter.Wait(ctx); err != nil {
+				return summary, err
+			}
 			kvs, more, err := r.counterStore.ReadPage(ctx, cntInfo.oid, startAfter, pageSize)
 			if err != nil {
 				summary.Errors++
@@ -232,6 +321,10 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 			}
 
 			for _, kv := range kvs {
+				if err := ctx.Err(); err != nil {
+					return summary, err
+				}
+
 				keyDedup := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%s",
 					cntInfo.tenant, cntInfo.bucketInstance, cntInfo.shardVersion, cntInfo.shardNumber, kv.Key)
 
@@ -241,30 +334,21 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 				seenKeys[keyDedup] = struct{}{}
 				summary.Keys++
 
-				// Aggregate total counter across all ingress IDs
-				var tot int64
-				var cntReadErr error
-				for _, ingID := range r.ingressIDs {
-					cOID := protocol.CounterOID(cntInfo.tenant, cntInfo.bucketInstance, cntInfo.shardVersion, ingID, cntInfo.shardNumber)
-					_ = r.limiter.Wait(ctx)
-					v, present, err := r.counterStore.Read(ctx, cOID, kv.Key)
-					if err != nil {
-						cntReadErr = err
-						break
+				// Aggregate total counter across all ingress IDs via countersum.Total (charges 1 token per Read)
+				tot, err := countersum.Total(ctx, rateLimitedCS, r.ingressIDs, cntInfo.tenant, cntInfo.bucketInstance, cntInfo.shardVersion, cntInfo.shardNumber, kv.Key)
+				if err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						return summary, err
 					}
-					if present {
-						tot += v
-					}
-				}
-
-				if cntReadErr != nil {
 					summary.Errors++
 					continue
 				}
 
-				// Read state
+				// Read state: 1 token for StateStore.Read
 				oidState := protocol.StateOID(cntInfo.tenant, cntInfo.bucketInstance, cntInfo.shardVersion, cntInfo.shardNumber)
-				_ = r.limiter.Wait(ctx)
+				if err := r.limiter.Wait(ctx); err != nil {
+					return summary, err
+				}
 				raw, err := r.stateStore.Read(ctx, oidState, kv.Key)
 				if err != nil {
 					summary.Errors++
@@ -287,14 +371,34 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 
 				if needsHint {
 					summary.Hints++
+					inserted := false
 					if !dryRun {
 						todayOID, _ := protocol.ScheduleOID(today, cntInfo.tenant, cntInfo.bucketInstance, cntInfo.shardVersion, cntInfo.shardNumber)
-						_ = r.limiter.Wait(ctx)
+						// 1 token for Insert
+						if err := r.limiter.Wait(ctx); err != nil {
+							return summary, err
+						}
 						if err := r.schedStore.Insert(ctx, todayOID, kv.Key); err != nil {
 							summary.Errors++
+						} else {
+							inserted = true
 						}
-					} else {
-						fmt.Fprintf(out, "dry-run: insert hint for key %q into day %d\n", kv.Key, today)
+					}
+					hintLog := ReconcileHintLog{
+						Ts:             r.clk.Now().UTC().Format(time.RFC3339Nano),
+						Event:          "reconcile_hint",
+						DryRun:         dryRun,
+						Tenant:         cntInfo.tenant,
+						BucketInstance: cntInfo.bucketInstance,
+						ShardVersion:   cntInfo.shardVersion,
+						Shard:          cntInfo.shardNumber,
+						KeyHex:         observability.KeyToHex(kv.Key),
+						Day:            today,
+						Inserted:       inserted,
+					}
+					data, err := json.Marshal(hintLog)
+					if err == nil {
+						fmt.Fprintf(out, "%s\n", data)
 					}
 				}
 			}

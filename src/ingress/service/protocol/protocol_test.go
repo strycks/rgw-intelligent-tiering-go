@@ -252,7 +252,7 @@ func TestWirePacketValidation(t *testing.T) {
 }
 
 // TestDayIndex verifies UTC day index calculation and sanity checks
-func TestDayIndex(t *testing.T) {
+func TestU_DAY_01(t *testing.T) {
 	// ds = 86400
 	d0, err := DayIndex(0, 86400)
 	if err != nil || d0 != 0 {

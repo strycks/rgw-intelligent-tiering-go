@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+# Purpose: Unit tests for itlib.py (FIX_v1 §8.5).
+# Spec reference: docs/PLANS/agent/FIX_v1.md §8.5.
+# Key Invariant: Verifies decimal parsing, boundary checks, exact OID parsing, and golden hash vectors.
+# Boundary: Pure Python tests without requiring a running Ceph cluster.
+
+import os
+import sys
+import unittest
+from unittest.mock import patch
+
+# Ensure itlib can be imported from current directory or relative to this script
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import itlib
+
+
+class TestItlib(unittest.TestCase):
+
+    def test_parse_canonical_int64_valid(self):
+        self.assertEqual(itlib.parse_canonical_int64("0"), 0)
+        self.assertEqual(itlib.parse_canonical_int64("1"), 1)
+        self.assertEqual(itlib.parse_canonical_int64("10000000"), 10000000)
+        self.assertEqual(itlib.parse_canonical_int64("9223372036854775807"), 9223372036854775807)
+
+    def test_parse_canonical_int64_invalid(self):
+        invalid_cases = [
+            "",
+            "-1",
+            "01",
+            "00",
+            "+5",
+            " 10",
+            "10 ",
+            "0x10",
+            "1e5",
+            "abc",
+            "1.5",
+        ]
+        for s in invalid_cases:
+            with self.subTest(s=s):
+                with self.assertRaises(ValueError):
+                    itlib.parse_canonical_int64(s)
+
+    def test_parse_canonical_int64_overflow(self):
+        overflow_cases = [
+            "9223372036854775808",
+            "9223372036854775809",
+            "18446744073709551615",
+            "99999999999999999999999999999",
+        ]
+        for s in overflow_cases:
+            with self.subTest(s=s):
+                with self.assertRaises(OverflowError):
+                    itlib.parse_canonical_int64(s)
+
+    def test_parse_canonical_uint64(self):
+        self.assertEqual(itlib.parse_canonical_uint64("0"), 0)
+        self.assertEqual(itlib.parse_canonical_uint64("18446744073709551615"), 18446744073709551615)
+        with self.assertRaises(ValueError):
+            itlib.parse_canonical_uint64("01")
+        with self.assertRaises(ValueError):
+            itlib.parse_canonical_uint64("18446744073709551616")
+        with self.assertRaises(ValueError):
+            itlib.parse_canonical_uint64("0", min_val=1)
+
+    def test_djb32_and_shard_golden_vectors(self):
+        # Golden vector 1: "report"
+        k1 = "report".encode("utf-8")
+        h1 = itlib.djb32(k1)
+        self.assertEqual(h1, 422451489)
+        s1 = itlib.object_shard_id(h1, 65536)
+        self.assertEqual(s1, 6433)
+
+        # Golden vector 2: "report\xff123"
+        k2 = b"report\xff123"
+        h2 = itlib.djb32(k2)
+        self.assertEqual(h2, 3346296150)
+        s2 = itlib.object_shard_id(h2, 65536)
+        self.assertEqual(s2, 27990)
+
+        # Golden vector 3: "tài-liệu\xffV1"
+        k3 = "tài-liệu".encode("utf-8") + b"\xffV1"
+        h3 = itlib.djb32(k3)
+        self.assertEqual(h3, 3444832101)
+        s3 = itlib.object_shard_id(h3, 65536)
+        self.assertEqual(s3, 63333)
+
+    def test_parse_schedule_oid_exact(self):
+        # Empty tenant, bucket with dots
+        oid1 = "5..a.b.c.0.7"
+        res1 = itlib.parse_schedule_oid(oid1)
+        self.assertIsNotNone(res1)
+        self.assertEqual(res1["day"], 5)
+        self.assertEqual(res1["tenant"], "")
+        self.assertEqual(res1["bucket_instance"], "a.b.c")
+        self.assertEqual(res1["shard_version"], 0)
+        self.assertEqual(res1["shard"], 7)
+
+        # Non-empty tenant
+        oid2 = "10.tenant1.mybucket.2.15"
+        res2 = itlib.parse_schedule_oid(oid2)
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2["day"], 10)
+        self.assertEqual(res2["tenant"], "tenant1")
+        self.assertEqual(res2["bucket_instance"], "mybucket")
+        self.assertEqual(res2["shard_version"], 2)
+        self.assertEqual(res2["shard"], 15)
+
+    def test_parse_schedule_oid_invalid(self):
+        invalid_oids = [
+            "1.2.3.4",              # 4 tokens (< 5)
+            "05..b.0.7",             # leading zero in day
+            "-1..b.0.7",             # negative day
+            "5..b.-1.7",             # negative shard_ver
+            "5..b.0.x",              # non-digit shard
+            "5....0.7",              # empty bucket_instance
+            "",                      # empty
+        ]
+        for oid in invalid_oids:
+            with self.subTest(oid=oid):
+                self.assertIsNone(itlib.parse_schedule_oid(oid))
+
+    def test_bucket_matching_exact(self):
+        # Check that bucket 'abc' does not match 'abc.1' or 'xabc'
+        all_schedule_oids = [
+            "5..abc.0.7",
+            "5..abc.1.0.7",
+            "5..xabc.0.7",
+            "6..abc.0.7",
+        ]
+        matched_abc = []
+        for oid in all_schedule_oids:
+            info = itlib.parse_schedule_oid(oid)
+            if info and info["tenant"] == "" and info["bucket_instance"] == "abc":
+                matched_abc.append(oid)
+        self.assertEqual(matched_abc, ["5..abc.0.7", "6..abc.0.7"])
+
+    @patch("itlib.it_omap_get")
+    def test_cnt_total_behavior(self, mock_get):
+        # Set up environment with dummy ingress-ids
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ids_file = os.path.join(tmpdir, "ingress-ids")
+            with open(ids_file, "w") as f:
+                f.write("1\n2\n")
+
+            with patch.dict(os.environ, {"WS": tmpdir}):
+                # Mock read_control
+                with patch("itlib.read_control") as mock_ctrl:
+                    mock_ctrl.return_value = {
+                        "tenant": "",
+                        "bucket_instance": "b1",
+                        "shard_version": 0,
+                        "num_shards": 64,
+                    }
+
+                    # Case 1: Both absent -> total = 0, present_any = False
+                    mock_get.return_value = ({"object_exists": False, "key_present": False}, None)
+                    with patch("sys.stdout") as mock_stdout:
+                        import io
+                        mock_stdout.write = lambda x: None
+                        ret = itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
+                        self.assertEqual(ret, 0)
+
+                    # Case 2: Ingress 1 has "10", Ingress 2 has "20"
+                    def get_side_effect(pool, ns, oid, key_hex, flags=None):
+                        if ".1." in oid:
+                            return ({"object_exists": True, "key_present": True, "value_hex": "10".encode().hex()}, None)
+                        if ".2." in oid:
+                            return ({"object_exists": True, "key_present": True, "value_hex": "20".encode().hex()}, None)
+                        return ({"object_exists": False, "key_present": False}, None)
+
+                    mock_get.side_effect = get_side_effect
+                    with patch("json.dumps") as mock_json_dumps:
+                        mock_json_dumps.side_effect = lambda obj: str(obj)
+                        itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
+                        res = mock_json_dumps.call_args[0][0]
+                        self.assertEqual(res["total"], 30)
+                        self.assertEqual(res["per_ingress"], {"1": 10, "2": 20})
+                        self.assertTrue(res["present_any"])
+
+                    # Case 3: Non-canonical value -> exit 1
+                    mock_get.side_effect = None
+                    mock_get.return_value = ({"object_exists": True, "key_present": True, "value_hex": "010".encode().hex()}, None)
+                    with self.assertRaises(SystemExit) as cm:
+                        itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
+                    self.assertEqual(cm.exception.code, 1)
+
+                    # Case 4: Overflow -> exit 1
+                    mock_get.side_effect = lambda pool, ns, oid, key_hex, flags=None: (
+                        {"object_exists": True, "key_present": True, "value_hex": str(itlib.MAX_INT64).encode().hex()},
+                        None
+                    )
+                    with self.assertRaises(SystemExit) as cm:
+                        itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
+                    self.assertEqual(cm.exception.code, 1)
+
+                    # Case 5: it-omap read error -> exit 1
+                    mock_get.side_effect = None
+                    mock_get.return_value = (None, "RADOS EIO")
+                    with self.assertRaises(SystemExit) as cm:
+                        itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
+                    self.assertEqual(cm.exception.code, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

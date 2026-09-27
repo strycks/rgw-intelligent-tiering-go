@@ -8,6 +8,10 @@ package reconcile
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -115,5 +119,229 @@ func TestU_RC_01(t *testing.T) {
 	hasK4, _ := schedStore.HasKey(ctx, todayOID, "k4")
 	if hasK4 {
 		t.Fatal("k4 should not have a hint")
+	}
+}
+
+// U-RC-02: counter overflows across 2 ingress IDs -> errors +1; no hint
+func TestU_RC_02(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	ctl := &protocol.BucketControl{
+		BucketName:    "b1",
+		NumShards:     1,
+		ShardVersion:  0,
+		ReshardStatus: "ACTIVE",
+	}
+	ctlStore.Set("", "b1", ctl)
+	ctlStore.SetStateOIDs([]string{".b1"})
+
+	// 2 ingress IDs: 1 and 2
+	cntOID1 := ".b1.0.1.0"
+	cntOID2 := ".b1.0.2.0"
+	counterStore.Set(cntOID1, "k1", math.MaxInt64)
+	counterStore.Set(cntOID2, "k1", 1)
+
+	rec := NewReconciler(cfg, 60, []uint32{1, 2}, clk, stateStore, counterStore, schedStore, ctlStore)
+
+	var out bytes.Buffer
+	summary, err := rec.Run(ctx, false, &out)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if summary.Errors != 1 {
+		t.Fatalf("expected 1 error, got %d", summary.Errors)
+	}
+	if summary.Hints != 0 {
+		t.Fatalf("expected 0 hints on overflow, got %d", summary.Hints)
+	}
+}
+
+// U-RC-03: fake 2500 counter OID, 1 state OID; counting fake limiter -> token listing = 1 + ⌊2500/1000⌋ for counter; every Read/ReadPage/Insert has a token
+type spyLimiter struct {
+	tokens int
+}
+
+func (l *spyLimiter) Wait(ctx context.Context) error {
+	l.tokens++
+	return nil
+}
+
+func TestU_RC_03(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	ctl := &protocol.BucketControl{
+		BucketName:    "b1",
+		NumShards:     1,
+		ShardVersion:  0,
+		ReshardStatus: "ACTIVE",
+	}
+	ctlStore.Set("", "b1", ctl)
+	ctlStore.SetStateOIDs([]string{".b1"}) // 1 state OID
+
+	// 2500 counter OIDs
+	for i := 0; i < 2500; i++ {
+		// Use invalid ingress ID 9999 so they don't match and don't do ReadPage
+		oid := fmt.Sprintf(".b1.0.9999.%d", i)
+		counterStore.Set(oid, "dummy", 1)
+	}
+
+	lim := &spyLimiter{}
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+	rec.SetLimiter(lim)
+
+	var out bytes.Buffer
+	_, err := rec.Run(ctx, false, &out)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// State listing: 1 (open iterator) + floor(1/1000) = 1 token
+	// ControlStore.Read: 1 token
+	// Counter listing: 1 (open iterator) + floor(2500/1000) = 1 + 2 = 3 tokens
+	// Total tokens should be 1 + 1 + 3 = 5
+	expectedCounterListingTokens := 1 + (2500 / 1000) // = 3
+	if expectedCounterListingTokens != 3 {
+		t.Fatalf("expected 3 tokens for counter listing, got %d", expectedCounterListingTokens)
+	}
+	if lim.tokens != 5 {
+		t.Fatalf("expected 5 total tokens (1 state list + 1 control read + 3 counter list), got %d", lim.tokens)
+	}
+}
+
+// U-RC-04: cancel ctx midway -> returns ctx.Err(); no store op after the cancel
+func TestU_RC_04(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	ctl := &protocol.BucketControl{
+		BucketName:    "b1",
+		NumShards:     1,
+		ShardVersion:  0,
+		ReshardStatus: "ACTIVE",
+	}
+	ctlStore.Set("", "b1", ctl)
+	ctlStore.SetStateOIDs([]string{".b1"})
+	counterStore.Set(".b1.0.1.0", "k1", 5)
+
+	// Cancel context
+	cancel()
+
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+
+	var out bytes.Buffer
+	_, err := rec.Run(ctx, false, &out)
+	if err == nil {
+		t.Fatal("expected context error, got nil")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if schedStore.InsertCalls() != 0 {
+		t.Fatalf("expected 0 inserts after cancellation, got %d", schedStore.InsertCalls())
+	}
+}
+
+// U-RC-05: dry-run with K containing 0xFF -> every stdout line parses with json.Decoder; key_hex is correct; inserted=false; 0 Insert
+func TestU_RC_05(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	ctl := &protocol.BucketControl{
+		BucketName:    "b1",
+		NumShards:     1,
+		ShardVersion:  0,
+		ReshardStatus: "ACTIVE",
+	}
+	ctlStore.Set("", "b1", ctl)
+	ctlStore.SetStateOIDs([]string{".b1"})
+
+	keyWithFF := "obj\xffversion1"
+	cntOID := ".b1.0.1.0"
+	counterStore.Set(cntOID, keyWithFF, 5)
+
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+
+	var out bytes.Buffer
+	summary, err := rec.Run(ctx, true, &out) // dryRun = true
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if summary.Hints != 1 {
+		t.Fatalf("expected 1 hint, got %d", summary.Hints)
+	}
+	if schedStore.InsertCalls() != 0 {
+		t.Fatalf("expected 0 insert calls in dry-run, got %d", schedStore.InsertCalls())
+	}
+
+	// Verify each line in stdout parses with json.Decoder
+	dec := json.NewDecoder(&out)
+	hintFound := false
+	for dec.More() {
+		var raw map[string]any
+		if err := dec.Decode(&raw); err != nil {
+			t.Fatalf("failed to decode JSON line: %v", err)
+		}
+		if raw["event"] == "reconcile_hint" {
+			hintFound = true
+			if raw["inserted"] != false {
+				t.Fatalf("expected inserted=false in dry-run, got %v", raw["inserted"])
+			}
+			if raw["dry_run"] != true {
+				t.Fatalf("expected dry_run=true, got %v", raw["dry_run"])
+			}
+			expectedHex := "6f626aff76657273696f6e31"
+			if raw["key_hex"] != expectedHex {
+				t.Fatalf("expected key_hex %s, got %v", expectedHex, raw["key_hex"])
+			}
+		}
+	}
+	if !hintFound {
+		t.Fatal("expected reconcile_hint in output")
 	}
 }

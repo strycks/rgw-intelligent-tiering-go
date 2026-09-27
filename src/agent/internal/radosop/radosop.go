@@ -67,27 +67,6 @@ type CmpSet struct {
 	Rm               []string // omap_rm_keys2
 }
 
-func mapWriteError(r int) error {
-	if r == 0 {
-		return nil
-	}
-	errNo := syscall.Errno(-r)
-	switch errNo {
-	case syscall.ECANCELED:
-		return fmt.Errorf("%w: %v", ErrCASConflict, errNo)
-	case syscall.ENOENT:
-		return fmt.Errorf("%w: %v", ErrObjectNotFound, errNo)
-	case syscall.EAGAIN, syscall.EBUSY, syscall.ENOMEM:
-		return fmt.Errorf("%w: %v", ErrTransient, errNo)
-	case syscall.ETIMEDOUT:
-		return fmt.Errorf("%w: %v", ErrUnknownOutcome, errNo)
-	case syscall.EACCES, syscall.EPERM, syscall.EINVAL, syscall.E2BIG, syscall.EOPNOTSUPP:
-		return fmt.Errorf("%w: %v", ErrPermanent, errNo)
-	default:
-		return fmt.Errorf("%w: %v", ErrUnknownOutcome, errNo)
-	}
-}
-
 // Operate executes exactly one compound rados_write_op_operate on (ioctx, oid).
 func Operate(ioctx *rados.IOContext, oid string, op CmpSet) error {
 	if !op.CreateIdempotent && len(op.CmpEq) == 0 && len(op.Set) == 0 && len(op.Rm) == 0 {
@@ -222,10 +201,10 @@ func Operate(ioctx *rados.IOContext, oid string, op CmpSet) error {
 	if ncmp > 0 {
 		for i := 0; i < ncmp; i++ {
 			if prvals[i] == -C.ECANCELED {
-				return ErrCASConflict
+				return fmt.Errorf("operate %s: %w: %w", oid, ErrCASConflict, syscall.ECANCELED)
 			}
 		}
 	}
 
-	return mapWriteError(int(r))
+	return MapOperateError("operate", oid, int(r), ncmp > 0)
 }

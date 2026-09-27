@@ -52,3 +52,65 @@ func TestQueuePushPopDrain(t *testing.T) {
 		t.Fatalf("expected ErrClosed on empty closed queue, got: %v", err)
 	}
 }
+
+func TestU_Q_01(t *testing.T) {
+	// cap 1, queue full, 3 goroutines Push blocking, then Close -> no panic; each Push returns ErrClosed or nil.
+	q := NewChannelQueue(1)
+	ctx := context.Background()
+
+	// Fill the queue
+	if err := q.Push(ctx, job.Job{Key: "initial"}); err != nil {
+		t.Fatalf("push initial: %v", err)
+	}
+
+	errs := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		go func(id int) {
+			err := q.Push(ctx, job.Job{Key: "blocked"})
+			errs <- err
+		}(i)
+	}
+
+	// Give goroutines time to block in Push
+	time.Sleep(20 * time.Millisecond)
+
+	// Close queue while 3 Push goroutines are blocking
+	q.Close()
+
+	for i := 0; i < 3; i++ {
+		err := <-errs
+		if err != nil && !errors.Is(err, ErrClosed) {
+			t.Fatalf("push returned unexpected error: %v", err)
+		}
+	}
+}
+
+func TestU_Q_02(t *testing.T) {
+	// push 3 jobs, Close, Pop x4 -> 3 jobs in order, then ErrClosed
+	q := NewChannelQueue(5)
+	ctx := context.Background()
+
+	for _, k := range []string{"j1", "j2", "j3"} {
+		if err := q.Push(ctx, job.Job{Key: k}); err != nil {
+			t.Fatalf("push %s: %v", k, err)
+		}
+	}
+
+	q.Close()
+
+	for _, expectedKey := range []string{"j1", "j2", "j3"} {
+		j, err := q.Pop(ctx)
+		if err != nil {
+			t.Fatalf("pop for %s failed: %v", expectedKey, err)
+		}
+		if j.Key != expectedKey {
+			t.Fatalf("expected key %s, got %s", expectedKey, j.Key)
+		}
+	}
+
+	// 4th pop must return ErrClosed
+	_, err := q.Pop(ctx)
+	if !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed on 4th pop, got: %v", err)
+	}
+}

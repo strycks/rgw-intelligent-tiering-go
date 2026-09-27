@@ -1,5 +1,7 @@
 # rgw-tiering-agent
 
+Prototype for vstart validation; not production-ready.
+
 `rgw-tiering-agent` is the intelligent storage tiering service for Ceph Object Gateway (RGW). It tracks object access patterns across discrete time buckets (days), computes discrete exponential moving average (EWMA) access scores, and drives native object transitions between storage tiers (e.g. `STANDARD`, `COLD`, `GLACIER`) via `rgw-tier-transitiond`.
 
 ## 1. Architecture
@@ -28,15 +30,21 @@ The system consists of the following core components:
 ```
 
 1. **Scheduler**: Periodically scans `tiering-schedule` pool for time buckets with day index $D \le \text{closed\_day}$. Parses schedule OIDs (`D.T.B.V.S`), deduplicates in-flight jobs, and pushes candidate jobs into a bounded in-memory queue.
-2. **Worker**: Consumes jobs, aggregates access counters across all active ingress daemons from `tiering-cnt`, reads the current `tiering_state` v1 record, updates the discrete EWMA score:
-   $$S_n = \alpha \cdot Y_n + (1 - \alpha) \cdot S_{n-1}$$
-   Where $Y_n = \text{tot} - \text{last\_cnt}$ for the first evaluation day, and evaluates tier placement against policy.
+2. **Worker**: The Worker sums cumulative counters over **every ingress ID listed in `ingress_ids_file`, including retired IDs** (removing a retired ID loses its counted accesses and can make totals go backwards). With `k = today − last_eval_day` whole days since the last evaluation and `delta = tot − last_cnt` accesses counted since then, the score is updated once: `S = alpha·delta + (1−alpha)^k · S_prev`. The whole delta is attributed to `today`; the `k−1` days in between are treated as zero-access days.
 3. **Fenced Transitions**: When a transition is needed, the worker atomically transitions the state to `PENDING` with an expiration lease via RADOS CAS (Compare-And-Swap). It then calls `rgw-tier-transitiond` via Unix Domain Socket RPC. Upon completion, it commits the new target tier and calculates `next_eval_day`.
 4. **Reconciler**: Discovers orphaned counter records that lost their scheduling hints due to retries or clock skew, and inserts repair hints into the schedule store.
 
-## 2. Building
+## 2. Operational Requirements
 
-### 2.1. Standalone (without Ceph / librados)
+- `worker_count` must not exceed `worker_threads` of `rgw-tier-transitiond`.
+- Every `storage_class` in `policy.tiers` must be listed in transitiond `allowed_storage_classes`, and each bucket's placement in `allowed_placement_ids`; otherwise transitiond answers `INVALID_REQUEST` and the object is re-evaluated after `defer_days`.
+- Recommended: `close_grace_ms ≥ max clock skew between ingress and agent hosts + flush_interval_ms + counter_set_max_elapsed_ms + schedule_max_elapsed_ms` (ingress settings).
+- `once` performs exactly one scheduler pass; entries it keeps (pending lease, open day, errors) are handled by a later `once` or `run`.
+- `reconcile` rate limit charges one token per RADOS read/write and one token per 1000 listed OIDs (approximation of listing cost).
+
+## 3. Building
+
+### 3.1. Standalone (without Ceph / librados)
 
 For development, linting, and running unit tests:
 
@@ -49,7 +57,7 @@ go test -race ./...
 
 When compiled without the `librados` build tag, RADOS-backed stores are stubbed with `ErrNoLibrados`.
 
-### 2.2. With Ceph Librados (on build-host or Ceph host)
+### 3.2. With Ceph Librados (librados build on build-host or Ceph host)
 
 To build binaries linked with Ceph Reef v18.2.5 libraries:
 
@@ -60,16 +68,16 @@ export CGO_CFLAGS="-I$CEPH_SOURCE/src/include"
 export CGO_LDFLAGS="-L$CEPH_BUILD/lib"
 export LD_LIBRARY_PATH="$CEPH_BUILD/lib"
 
-# Standard production build
+# Standard librados build
 go build -tags librados -o bin/rgw-tiering-agent ./cmd/rgw-tiering-agent
 
 # Build with test hooks enabled for integration testing
 go build -tags 'librados testhooks' -o bin/rgw-tiering-agent-testhooks ./cmd/rgw-tiering-agent
 ```
 
-## 3. Configuration
+## 4. Configuration
 
-Configuration is provided via a strict JSON file (unknown fields are rejected with exit code 2).
+Configuration is provided via a strict JSON file (unknown fields, nulls for required values, and trailing tokens are rejected with exit code 2).
 
 Example configuration (`config.example.json`):
 
@@ -116,7 +124,7 @@ Example configuration (`config.example.json`):
 }
 ```
 
-## 4. Operation Modes and Subcommands
+## 5. Operation Modes and Subcommands
 
 The CLI follows the format:
 ```bash
@@ -128,17 +136,17 @@ Exit codes:
 - `1`: Runtime error.
 - `2`: Usage, configuration, or mode error.
 
-### 4.1. `run` (Daemon Mode)
+### 5.1. `run` (Daemon Mode)
 
-Runs the scheduler, worker pool, and periodic metrics logger. Handles graceful shutdown on `SIGINT` or `SIGTERM`.
+Runs the scheduler, worker pool, and periodic metrics logger. Handles graceful shutdown on `SIGINT` or `SIGTERM` in strict order (scheduler stops -> workers drain -> metrics logger flushes -> stores close).
 
 ```bash
 rgw-tiering-agent run --config /path/to/agent.json
 ```
 
-### 4.2. `once` (Single Batch Pass)
+### 5.2. `once` (Single Batch Pass)
 
-Executes a single scheduler scan pass, processes all queued jobs until the queue is drained and workers complete, and outputs a summary line:
+Performs exactly one scheduler pass; entries it keeps (pending lease, open day, errors) are handled by a later `once` or `run`. Outputs a single summary line:
 
 ```bash
 rgw-tiering-agent once --config /path/to/agent.json [--day <D>] [--include-open-day]
@@ -149,7 +157,7 @@ Output:
 {"event":"once_summary","jobs":4,"committed":3,"conflict":0,"deferred":0,"dropped":1}
 ```
 
-### 4.3. `eval` (Single Object Evaluation)
+### 5.3. `eval` (Single Object Evaluation)
 
 Evaluates a single object synchronously (using $D = -1$ so schedule hints are not removed) and outputs the structured job log:
 
@@ -157,7 +165,7 @@ Evaluates a single object synchronously (using $D = -1$ so schedule hints are no
 rgw-tiering-agent eval --config /path/to/agent.json --tenant "" --bucket-instance "bucket:default.1234.1" --key-hex "6d796f626a656374"
 ```
 
-### 4.4. `inspect` (Object State Inspection)
+### 5.4. `inspect` (Object State Inspection)
 
 Prints current tiering state, aggregated counters, and scheduled evaluation days in JSON:
 
@@ -170,15 +178,17 @@ Output:
 {"event":"inspect","tenant":"","bucket_instance":"...","shard_version":0,"shard":7,"key_hex":"...","state":{"generation":3,"score":0.5,"last_eval_day":29000001,"next_eval_day":29000003,"last_cnt":4,"deleted":false,"pending":null},"tot":4,"today":29000001,"closed_day":29000000,"schedule_days":[29000003]}
 ```
 
-### 4.5. `reconcile` (State Repair)
+### 5.5. `reconcile` (State Repair)
 
-Scans counter OMAP keys across ingress IDs and repairs missing schedule hints:
+Scans counter OMAP keys across ingress IDs, charges rate limits, and repairs missing schedule hints:
 
 ```bash
 rgw-tiering-agent reconcile --config /path/to/agent.json [--dry-run]
 ```
 
-### 4.6. `mode` (Time Bucket Mode Configuration)
+Outputs lines with `{"event":"reconcile_hint", ...}` and finishes with `{"event":"reconcile_summary", ...}`.
+
+### 5.6. `mode` (Time Bucket Mode Configuration)
 
 Reads or sets the global `tiering.mode` record in the state pool:
 
@@ -190,7 +200,20 @@ rgw-tiering-agent mode get --config /path/to/agent.json
 rgw-tiering-agent mode set --config /path/to/agent.json --day-seconds 60
 ```
 
-## 5. Known Limitations
+## 6. Observability, Logging, and Drop Reasons
+
+Structured JSON logs are emitted on stdout:
+- Job logs contain `event: "job"` with explicit `level` (`info`, `warn`, or `error`).
+- Diagnostic events contain `event: "diag"` for low-level RADOS or scheduler anomalies.
+- `drop_reason` values include:
+  - `control_error`, `control_missing`, `control_resharding`
+  - `stale_shard_version`, `bad_shard`, `shard_mismatch`
+  - `state_read`, `state_corrupt`, `state_write`
+  - `counter`, `clock_regression`, `cas_unknown`, `overflow`
+  - `discover_not_found`, `discover_transient`, `discover_permanent`, `discover_unknown`
+  - `schedule_insert`, `rados_permanent`
+
+## 7. Known Limitations
 
 Per design specification PLAN_v1 §23:
 

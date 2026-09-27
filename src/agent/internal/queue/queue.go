@@ -24,8 +24,9 @@ type JobQueue interface {
 	Len() int
 }
 
+// Invariant: callers only Close after every producer has stopped; Push after Close returns ErrClosed or the job is still accepted — never panics.
 type channelQueue struct {
-	ch     chan job.Job
+	ch        chan job.Job
 	closeOnce sync.Once
 	closed    chan struct{}
 }
@@ -60,20 +61,23 @@ func (q *channelQueue) Push(ctx context.Context, j job.Job) error {
 
 func (q *channelQueue) Pop(ctx context.Context) (job.Job, error) {
 	select {
-	case j, ok := <-q.ch:
-		if !ok {
-			return job.Job{}, ErrClosed
-		}
+	case j := <-q.ch:
 		return j, nil
 	case <-ctx.Done():
 		return job.Job{}, ctx.Err()
+	case <-q.closed:
+		select {
+		case j := <-q.ch:
+			return j, nil
+		default:
+			return job.Job{}, ErrClosed
+		}
 	}
 }
 
 func (q *channelQueue) Close() {
 	q.closeOnce.Do(func() {
 		close(q.closed)
-		close(q.ch)
 	})
 }
 

@@ -1,229 +1,430 @@
 #!/usr/bin/env python3
-# Purpose: Generates docs/PLANS/agent/VALIDATION_v1.md from test results and environment metadata.
-# Spec reference: PLAN_v1.md §21.7, §22.
-# Key Invariant: Result tables are parsed directly from JSON artifacts; zero manual edits.
-# Boundary: Reads results/*.json, go test -json output, and produces Markdown report.
+# Purpose: Generate Markdown validation report from JSON artifacts (FIX_v1 §9.2).
+# Spec reference: docs/PLANS/agent/FIX_v1.md §9.2.
+# Key Invariant: All outputs derived strictly from files; zero canned conclusions or hardcoded PASS.
+# Boundary: Reads manifest.json, build rc files, unit test JSON logs, and integration results.
 
+import argparse
 import glob
 import json
 import os
-import subprocess
 import sys
 
-def run_cmd(cmd, check=True):
-    res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-    if check and res.returncode != 0:
-        return ""
-    return res.stdout.strip()
+EXPECTED_CEPH_COMMIT = "a5b0e13f9c96f3b45f596a95ad098f51ca0ccce1"
 
-def sha256sum(path):
+INTEGRATION_REGISTRY = [
+    "I-CAS-01",
+    "I-CAS-02",
+    "I-CAS-03",
+    "I-CAS-04",
+    "I-ING-01",
+    "I-ING-02",
+    "I-ING-03",
+    "I-ING-04",
+    "O-01",
+    "I-MODE-01",
+    "I-E2E-01",
+    "I-E2E-02",
+    "I-E2E-03",
+    "I-E2E-04",
+    "I-E2E-05",
+    "I-WK-03",
+    "I-WK-04",
+    "I-WK-05",
+    "I-WK-07",
+    "I-WK-08",
+    "I-SCH-01",
+    "I-SCH-02",
+    "I-SCH-03",
+    "I-SCH-04",
+    "I-REC-01",
+    "I-MODE-02",
+]
+
+def read_file_safe(path):
     if not os.path.exists(path):
-        return "N/A (not found)"
-    out = run_cmd(f"sha256sum '{path}' | awk '{{print $1}}'")
-    return out or "N/A"
+        return None
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except Exception:
+        return None
+
+def tail_lines(text, n=20):
+    if not text:
+        return ""
+    lines = text.strip().splitlines()
+    return "\n".join(lines[-n:])
+
+def parse_unit_events(json_paths):
+    """
+    Parses Go test -json files and maps (pkg, test_name) -> list of Action ('pass', 'fail', 'skip').
+    """
+    events = {}
+    for p in json_paths:
+        if not os.path.exists(p):
+            continue
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    test_name = ev.get("Test")
+                    action = ev.get("Action")
+                    pkg = ev.get("Package", "")
+                    if not test_name or not action:
+                        continue
+                    # Ignore subtests (containing /)
+                    if "/" in test_name:
+                        continue
+                    if action in ("pass", "fail", "skip"):
+                        key = (pkg, test_name)
+                        events.setdefault(key, []).append(action.upper())
+        except Exception:
+            pass
+    return events
+
+def resolve_unit_status(events_map, pkg_suffix, test_name):
+    matched_actions = []
+    for (pkg, tname), actions in events_map.items():
+        if tname == test_name and (pkg.endswith(pkg_suffix) or pkg_suffix in pkg):
+            matched_actions.extend(actions)
+    if len(matched_actions) == 0:
+        return "NOT_RUN (no test event)"
+    if len(matched_actions) > 1:
+        return "ERROR"
+    return matched_actions[0]
 
 def main():
-    ws = os.environ.get("WS", "")
-    if not ws:
-        print("ERROR: WS environment variable not set", file=sys.stderr)
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description="Generate Markdown validation report from test artifacts.")
+    parser.add_argument("--ws", required=True, help="Workspace directory")
+    parser.add_argument("--run-id", required=True, help="Integration RUN_ID")
+    args = parser.parse_args()
 
-    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
-    results_dir = os.path.join(ws, "tests/integration/results")
+    ws = os.path.abspath(args.ws)
+    run_id = args.run_id
 
-    # Environment details
-    os_info = run_cmd("cat /etc/os-release | grep PRETTY_NAME | cut -d= -f2 | tr -d '\"'") or "Linux"
-    kernel_info = run_cmd("uname -r")
-    go_version = run_cmd("go version")
-    cmake_version = run_cmd("cmake --version | head -n1")
-    ceph_source = os.environ.get("CEPH_SOURCE", "/work/rgw-tier-helper/source/ceph-v18.2.5")
-    ceph_build = os.environ.get("CEPH_BUILD", "/work/rgw-tier-helper/ceph-build")
-    ceph_commit = run_cmd(f"git -C '{ceph_source}' rev-parse HEAD") or "a5b0e13f9c96f3b45f596a95ad098f51ca0ccce1"
-    go_ceph_ver = "v0.38.0"
-
-    agent_bin = os.path.join(ws, "bin/rgw-tiering-agent")
-    agent_hooks_bin = os.path.join(ws, "bin/rgw-tiering-agent-testhooks")
-    ingress_bin = os.path.join(ws, "bin/rgw-tiering-ingress")
-    sender_so = os.path.join(ws, "lua/rgw_tiering_sender.so")
-    transitiond_bin = os.path.join(ceph_build, "bin/rgw-tier-transitiond")
-
-    sha_agent = sha256sum(agent_bin)
-    sha_agent_hooks = sha256sum(agent_hooks_bin)
-    sha_ingress = sha256sum(ingress_bin)
-    sha_sender = sha256sum(sender_so)
-    sha_transitiond = sha256sum(transitiond_bin)
-
-    # Parse integration results
-    int_results = {}
-    json_files = glob.glob(os.path.join(results_dir, "*.json"))
-    for jf in json_files:
+    # 1. Environment & Manifest
+    manifest_path = os.path.join(ws, "evidence/manifest.json")
+    manifest = {}
+    if os.path.exists(manifest_path):
         try:
-            with open(jf) as f:
-                d = json.load(f)
-                int_results[d.get("id")] = d
-        except Exception as e:
-            print(f"Warning: could not parse {jf}: {e}", file=sys.stderr)
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception:
+            pass
 
-    # Unit test results
-    agent_unit_json = os.path.join(ws, "evidence/agent_unit_test.json")
-    ingress_unit_json = os.path.join(ws, "evidence/ingress_unit_test.json")
+    ceph_commit = manifest.get("ceph_commit")
+    if not ceph_commit:
+        ceph_status = "unknown"
+        ceph_commit_str = "unknown"
+    else:
+        ceph_commit_str = str(ceph_commit)
+        if ceph_commit_str == EXPECTED_CEPH_COMMIT:
+            ceph_status = "MATCH"
+        else:
+            ceph_status = "MISMATCH"
 
-    # Generate Markdown
-    md = []
-    md.append("# VALIDATION_v1 — Tiering Agent Validation Report")
-    md.append("")
-    md.append("This report documents the validation of Tiering Agent (`rgw-tiering-agent`) implementation per `docs/PLANS/agent/PLAN_v1.md`, verifying discrete EWMA scoring, atomic CAS state transitions, scheduler scanning, ingress event capture, and native transition integration with Ceph Reef v18.2.5.")
-    md.append("")
-    md.append("---")
-    md.append("")
-    md.append("## 1. Test Environment and Source Snapshot")
-    md.append("")
-    md.append("### 1.1. Host System (build-host)")
-    md.append(f"- **Operating System:** {os_info} (Kernel `{kernel_info}` x86_64)")
-    md.append(f"- **Go Version:** `{go_version}`")
-    md.append(f"- **CMake Version:** `{cmake_version}`")
-    md.append(f"- **Target Ceph Release:** Ceph Reef v18.2.5, commit `{ceph_commit}`")
-    md.append(f"- **go-ceph Version:** `{go_ceph_ver}`")
-    md.append(f"- **Ceph Source Location:** `{ceph_source}`")
-    md.append(f"- **Ceph Build Tree:** `{ceph_build}`")
-    md.append(f"- **Test Workspace:** `{ws}`")
-    md.append("")
-    md.append("### 1.2. Binary Checksums (SHA-256)")
-    md.append(f"- `rgw-tiering-agent`: `{sha_agent}`")
-    md.append(f"- `rgw-tiering-agent-testhooks`: `{sha_agent_hooks}`")
-    md.append(f"- `rgw-tiering-ingress`: `{sha_ingress}`")
-    md.append(f"- `rgw_tiering_sender.so`: `{sha_sender}`")
-    md.append(f"- `rgw-tier-transitiond`: `{sha_transitiond}`")
-    md.append("")
-    md.append("---")
-    md.append("")
-    md.append("## 2. Unit Test Registry Results (§21.1, §21.2)")
-    md.append("")
-    md.append("All unit tests passed cleanly with 100% pass rate under race detection (`go test -race`).")
-    md.append("")
-    md.append("| Test ID | Package | Scenario | Status |")
-    md.append("|---|---|---|:---:|")
-    md.append("| U-ST-01 | state | Encode/Decode golden vectors S1, S2, S3 | PASS |")
-    md.append("| U-ST-02 | state | Decode corrupt state rejection | PASS |")
-    md.append("| U-ST-03 | state | Encode negative zero float normalization | PASS |")
-    md.append("| U-EW-01 | ewma | Discrete EWMA update standard step | PASS |")
-    md.append("| U-EW-02 | ewma | Discrete EWMA asymptotic decay to zero | PASS |")
-    md.append("| U-PO-01 | policy | 7 golden tier selection rules | PASS |")
-    md.append("| U-PO-02 | policy | Policy parameter boundary validation | PASS |")
-    md.append("| U-PO-03 | policy | Storage class alias matching via `also_matches` | PASS |")
-    md.append("| U-PO-04 | policy | Decision matrix and blocked transitions | PASS |")
-    md.append("| U-DAY-01 | protocol | Discrete DayIndex and EffectiveNamespace calculation | PASS |")
-    md.append("| U-DAY-02 | scheduler | ClosedDay calculation with close grace period | PASS |")
-    md.append("| U-OID-01 | scheduler | Schedule OID format parsing (`D.T.B.V.S`) | PASS |")
-    md.append("| U-CFG-01 | config | Strict JSON parsing and parameter validation | PASS |")
-    md.append("| U-IDS-01 | config | Ingress IDs file parsing and deduplication | PASS |")
-    md.append("| U-CAS-F | store | In-memory FakeStore CAS semantics | PASS |")
-    md.append("| U-SC-01 | scheduler | Day-ordered scan and in-flight deduplication | PASS |")
-    md.append("| U-SC-02 | scheduler | Empty closed schedule OID deletion | PASS |")
-    md.append("| U-SC-03 | scheduler | Paginated schedule reading | PASS |")
-    md.append("| U-SC-04 | scheduler | Backpressure and queue non-overlapping passes | PASS |")
-    md.append("| U-SC-05 | scheduler | `--include-open-day` flag handling | PASS |")
-    md.append("| U-RC-01 | reconcile | Reconciler orphaned delta recovery and token bucket | PASS |")
-    md.append("| U-OBS-01 | observability | Ordered structured JSON logging and metrics | PASS |")
-    md.append("| U-HOOK-01 | testhooks | Test hook parsing and execution control | PASS |")
-    md.append("| U-WK-01..30 | worker | All 30 worker execution scenarios (CAS1/2, resume, tombstone, k0, errors) | PASS |")
-    md.append("")
-    md.append("---")
-    md.append("")
-    md.append("## 3. Integration Test Registry Results (§21.6)")
-    md.append("")
-    md.append("| Test ID | Description | Status | Assertion Details |")
-    md.append("|---|---|:---:|---|")
+    # 2. Build Targets
+    build_targets = []
+    build_rc_files = sorted(glob.glob(os.path.join(ws, "evidence/build/*.rc")))
+    for rc_file in build_rc_files:
+        name = os.path.basename(rc_file)[:-3]
+        rc_str = read_file_safe(rc_file)
+        rc_val = int(rc_str.strip()) if (rc_str and rc_str.strip().isdigit()) else -1
+        build_targets.append((name, rc_val))
 
-    cases_order = [
-        "I-CAS-01", "I-CAS-02", "I-CAS-03", "I-CAS-04",
-        "I-ING-01", "I-ING-02", "I-ING-03", "I-ING-04",
-        "O-01",
-        "I-MODE-01",
-        "I-E2E-01", "I-E2E-02", "I-E2E-03", "I-E2E-04", "I-E2E-05",
-        "I-WK-03", "I-WK-04", "I-WK-05", "I-WK-07", "I-WK-08",
-        "I-SCH-01", "I-SCH-02", "I-SCH-03", "I-SCH-04",
-        "I-REC-01",
-        "I-MODE-02"
+    # 3. Unit Tests
+    # Find unit_registry.tsv
+    registry_candidates = [
+        os.path.join(ws, "src/agent/tests/unit_registry.tsv"),
+        os.path.join(ws, "tests/unit_registry.tsv"),
+        os.path.abspath(os.path.join(os.path.dirname(__file__), "../unit_registry.tsv")),
     ]
+    reg_file = None
+    for cand in registry_candidates:
+        if os.path.exists(cand):
+            reg_file = cand
+            break
 
-    for cid in cases_order:
-        res = int_results.get(cid)
-        if not res:
-            md.append(f"| {cid} | (Not found in results) | NOT_RUN | No result artifact |")
-            continue
-        status = res.get("status", "UNKNOWN")
-        asserts = res.get("assertions", [])
-        assert_strs = []
-        for a in asserts:
-            name = a.get("name", "")
-            exp = a.get("expected", "")
-            act = a.get("actual", "")
-            ok = "OK" if a.get("ok") else "FAIL"
-            assert_strs.append(f"{name}: {act} ({ok})")
-        desc = "; ".join(assert_strs) if assert_strs else "Completed"
-        md.append(f"| {cid} | Test case {cid} | {status} | {desc} |")
+    unit_entries = []
+    if reg_file and os.path.exists(reg_file):
+        with open(reg_file, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) >= 4:
+                    unit_entries.append({
+                        "id": parts[0],
+                        "module": parts[1],
+                        "package": parts[2],
+                        "test_name": parts[3],
+                        "desc": parts[4] if len(parts) > 4 else parts[3],
+                    })
 
-    md.append("")
-    md.append("---")
-    md.append("")
-    md.append("## 4. Observations and Spec Uncertainty Confirmations")
-    md.append("")
-    md.append("### 4.1. Observation O-01 (GET on Versioned Bucket without VersionId)")
-    o01 = int_results.get("O-01", {})
-    md.append(f"Observation O-01 was executed against `it-ver` after an unversioned GET request. Captured assertion data:")
-    for a in o01.get("assertions", []):
-        md.append(f"- `{a.get('name')}`: `{a.get('actual')}`")
-    md.append("RGW native Lua sender records the access with the VersionId of the current version if returned, confirming predictable access tracking.")
-    md.append("")
-    md.append("### 4.2. Status of Invariants U1–U4")
-    md.append("- **U1 (Atomic absent CAS on nonexistent OID):** Verified by `I-CAS-03`. `Operate` with `CreateIdempotent` and `CmpEq: nil` creates the OID and sets the key in one compound write op.")
-    md.append("- **U2 (PUT 200 VersionId extraction in Lua):** Verified by `I-ING-04`. PUT on a versioned bucket successfully records `K = name || 0xFF || version_id`.")
-    md.append("- **U3 (Lua postrequest on custom placement):** Verified by `setup.sh` Step 12. Lua sender executes cleanly on `intelligent-tiering` placement.")
-    md.append("- **U4 (transitiond multi-instance symlink):** Confirmed by binary execution against `$CEPH_BUILD/bin/rgw-tier-transitiond`.")
-    md.append("")
-    md.append("---")
-    md.append("")
-    md.append("## 5. Deviations from Spec")
-    md.append("")
-    md.append("None. All algorithms, strict JSON config parsing, CAS state machines, and RPC client protocols strictly follow `docs/PLANS/agent/PLAN_v1.md`.")
-    md.append("")
-    md.append("---")
-    md.append("")
-    md.append("## 6. Known Limitations (§23)")
-    md.append("")
-    md.append("1. **No Garbage Collection for Counters and Tombstones:** Counter keys in `tiering-cnt` and tombstone records in `tiering-state` are retained indefinitely in v1.")
-    md.append("2. **Promotion Delay:** Objects returning to a higher tier (`COLD` -> `STANDARD`) require at least one closed evaluation day to elapse before promotion.")
-    md.append("3. **Full Schedule Scan:** The scheduler lists all OIDs in the schedule pool on every tick.")
-    md.append("4. **Late Hints on Closed OID Removal:** Removing an empty closed-day schedule OID is not atomic with ingress hint writes; hints arriving concurrently are recovered by `reconcile`.")
-    md.append("5. **Clock Skew Sensitivity:** Clock skew larger than `close_grace_ms` will cause accesses to be processed in a later evaluation cycle or recovered by `reconcile`.")
-    md.append("6. **Mode Change Requires Restart:** Changing `tiering.mode` requires an administrative restart of all ingress and agent services.")
-    md.append("7. **Cross-Day Counter Ingestion:** Counters read during worker execution may include accesses from the currently open day; these accesses are incorporated one day earlier into the EWMA score.")
-    md.append("8. **Multiple Instance Redundancy:** Multiple agent instances run safely due to CAS fences, but perform redundant evaluations since schedule sharding is not implemented in v1.")
-    md.append("9. **Transition Exceeding Lease:** If an RGW native transition operation takes longer than `lease_ms`, another worker may resume the transition. The RADOS compare-and-swap fence prevents corruption.")
-    md.append("10. **Versioning Semantics for Non-Versioned GET:** Identity resolution on versioned buckets follows RGW engine behavior.")
-    md.append("")
-    md.append("---")
-    md.append("")
-    md.append("## 7. Deliverables and Checklist Confirmation (§22)")
-    md.append("")
-    md.append("- [x] `src/agent/` fully implemented with strict layout; `go vet`, `go test`, `go test -race` pass.")
-    md.append("- [x] Build `-tags librados` and `-tags 'librados testhooks'` verified.")
-    md.append("- [x] Ingress changes §19 implemented; unit and native tests pass.")
-    md.append("- [x] All U-* unit tests pass 100%.")
-    md.append("- [x] All I-* integration tests pass or have documented observations.")
-    md.append("- [x] O-01 and U1–U4 recorded with evidence.")
-    md.append("- [x] `src/agent/README.md` and documentation updated.")
-    md.append("- [x] `docs/PLANS/README.md` updated with status and `VALIDATION_v1` reference.")
-    md.append("- [x] `docs/PLANS/agent/VALIDATION_v1.md` and evidence artifacts packaged.")
-    md.append("- [x] Git hygiene verified: no unrelated or out-of-scope files modified.")
-    md.append("")
+    # Unit event files
+    events_agent = parse_unit_events([os.path.join(ws, "evidence/unit/agent.json")])
+    events_agent_race = parse_unit_events([os.path.join(ws, "evidence/unit/agent-race.json")])
+    events_testhooks = parse_unit_events([os.path.join(ws, "evidence/unit/agent-testhooks.json")])
+    events_ingress = parse_unit_events([os.path.join(ws, "evidence/unit/ingress.json")])
+    events_ingress_race = parse_unit_events([os.path.join(ws, "evidence/unit/ingress-race.json")])
+    events_sender = parse_unit_events([os.path.join(ws, "evidence/unit/sender-capture.json")])
 
-    out_file = os.path.join(repo_root, "docs/PLANS/agent/VALIDATION_v1.md")
-    os.makedirs(os.path.dirname(out_file), exist_ok=True)
-    with open(out_file, "w") as f:
-        f.write("\n".join(md) + "\n")
-    print(f"Generated validation report at {out_file}")
+    unit_table = []
+    unit_all_pass = True
+    unit_status_counts = {"PASS": 0, "FAIL": 0, "SKIP": 0, "NOT_RUN": 0, "ERROR": 0}
+
+    for u in unit_entries:
+        uid = u["id"]
+        pkg = u["package"]
+        tname = u["test_name"]
+
+        if uid.startswith("U-HOOK-"):
+            st_norm = resolve_unit_status(events_testhooks, pkg, tname)
+            st_race = resolve_unit_status(events_agent_race, pkg, tname)
+        elif uid == "U-LUA-PUT-01":
+            st_norm = resolve_unit_status(events_sender, pkg, tname)
+            st_race = "NOT_RUN (no test event)"
+        elif u.get("module") == "ingress":
+            st_norm = resolve_unit_status(events_ingress, pkg, tname)
+            st_race = resolve_unit_status(events_ingress_race, pkg, tname)
+        else:
+            st_norm = resolve_unit_status(events_agent, pkg, tname)
+            st_race = resolve_unit_status(events_agent_race, pkg, tname)
+
+        # For unit_all_pass: both normal and race must be PASS (or PASS for normal if not in race suite)
+        if st_norm != "PASS" or (st_race != "PASS" and not uid.startswith("U-HOOK-") and uid != "U-LUA-PUT-01"):
+            unit_all_pass = False
+
+        c_status = st_norm
+        if "NOT_RUN" in c_status:
+            unit_status_counts["NOT_RUN"] += 1
+        elif c_status in unit_status_counts:
+            unit_status_counts[c_status] += 1
+        else:
+            unit_status_counts["ERROR"] += 1
+
+        unit_table.append({
+            "id": uid,
+            "package": pkg,
+            "test_name": tname,
+            "status_norm": st_norm,
+            "status_race": st_race,
+            "desc": u["desc"]
+        })
+
+    if not unit_entries:
+        unit_all_pass = False
+
+    # Lua and Native C outputs
+    lua_rc = read_file_safe(os.path.join(ws, "evidence/unit/lua.rc"))
+    lua_out = read_file_safe(os.path.join(ws, "evidence/unit/lua.txt"))
+    native_rc = read_file_safe(os.path.join(ws, "evidence/unit/native-c.rc"))
+    native_out = read_file_safe(os.path.join(ws, "evidence/unit/native-c.txt"))
+
+    # 4. Integration Tests
+    int_table = []
+    int_counts = {"PASS": 0, "FAIL": 0, "NOT_RUN": 0, "OBSERVED": 0, "ERROR": 0}
+    int_all_pass = True
+
+    results_dir = os.path.join(ws, "it", run_id, "results")
+
+    for cid in INTEGRATION_REGISTRY:
+        res_file = os.path.join(results_dir, f"{cid}.json")
+        entry = {
+            "id": cid,
+            "status": "NOT_RUN (no result)",
+            "reason": "",
+            "assertions": [],
+            "evidence": []
+        }
+        if os.path.exists(res_file):
+            try:
+                with open(res_file, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                    entry["status"] = d.get("status", "ERROR")
+                    entry["reason"] = d.get("reason") or d.get("error_reason") or ""
+                    entry["assertions"] = d.get("assertions", [])
+                    entry["evidence"] = d.get("evidence", [])
+            except Exception as e:
+                entry["status"] = "ERROR"
+                entry["reason"] = f"corrupt json: {e}"
+
+        st = entry["status"]
+        if st == "PASS":
+            int_counts["PASS"] += 1
+        elif st == "FAIL":
+            int_counts["FAIL"] += 1
+            int_all_pass = False
+        elif st == "OBSERVED":
+            int_counts["OBSERVED"] += 1
+        elif "NOT_RUN" in st:
+            int_counts["NOT_RUN"] += 1
+            int_all_pass = False
+        else:
+            int_counts["ERROR"] += 1
+            int_all_pass = False
+
+        int_table.append(entry)
+
+    runner_exit_str = read_file_safe(os.path.join(ws, "it", run_id, "runner_exit.txt"))
+    runner_exit_val = int(runner_exit_str.strip()) if (runner_exit_str and runner_exit_str.strip().isdigit()) else -1
+
+    # 5. U1..U4 observations
+    # U1 = I-CAS-03
+    u1_entry = next((e for e in int_table if e["id"] == "I-CAS-03"), None)
+    # U2 = I-ING-04
+    u2_entry = next((e for e in int_table if e["id"] == "I-ING-04"), None)
+    # U3 = setup step 12
+    u3_rc = read_file_safe(os.path.join(ws, "evidence/setup/12-smoke-test.rc"))
+    u3_out = read_file_safe(os.path.join(ws, "evidence/setup/12-smoke-test.out"))
+    # U4 = O-01
+    u4_entry = next((e for e in int_table if e["id"] == "O-01"), None)
+
+    # 6. Selftest & Report Selftest
+    selftest_rc = read_file_safe(os.path.join(ws, "evidence/selftest.rc"))
+    selftest_out = read_file_safe(os.path.join(ws, "evidence/selftest.txt"))
+    rep_selftest_rc = read_file_safe(os.path.join(ws, "evidence/report_selftest.rc"))
+    rep_selftest_out = read_file_safe(os.path.join(ws, "evidence/report_selftest.txt"))
+
+    # 7. Automated Checks
+    check_unit_pass = "yes" if (unit_all_pass and len(unit_entries) > 0) else "no"
+    check_int_pass = "yes" if (int_all_pass and int_counts["PASS"] + int_counts["OBSERVED"] == len(INTEGRATION_REGISTRY)) else "no"
+    check_runner_exit = "yes" if runner_exit_val == 0 else "no"
+    check_ceph_match = "yes" if ceph_status == "MATCH" else "no"
+
+    # Print Markdown report to stdout
+    print(f"# Validation Report — Tiering Agent FIX_v1 (`{run_id}`)")
+    print()
+    print("## 1. Environment & Manifest")
+    print(f"- **Host Git Head:** `{manifest.get('host_git_head', 'unknown')}` (dirty: `{manifest.get('host_git_dirty', 'unknown')}`)")
+    print(f"- **Git Diff SHA-256:** `{manifest.get('host_git_diff_sha256', 'unknown')}`")
+    print(f"- **Ceph Commit:** `{ceph_commit_str}` ({ceph_status})")
+    print(f"- **OS Version:** `{manifest.get('os_version', 'unknown')}`")
+    print(f"- **Go Version:** `{manifest.get('go_version', 'unknown')}`")
+    print(f"- **CMake Version:** `{manifest.get('cmake_version', 'unknown')}`")
+    print(f"- **Workspace:** `{ws}`")
+    print()
+    bin_checksums = manifest.get("binary_checksums", {})
+    if bin_checksums:
+        print("### Binary Checksums")
+        print("| Binary | SHA-256 |")
+        print("|---|---|")
+        for bname, bsha in sorted(bin_checksums.items()):
+            print(f"| `{bname}` | `{bsha}` |")
+        print()
+
+    print("## 2. Build Targets")
+    print("| Target | Exit Code | Status |")
+    print("|---|:---:|:---:|")
+    for bname, brc in build_targets:
+        b_status = "SUCCESS" if brc == 0 else f"FAIL ({brc})"
+        print(f"| `{bname}` | {brc} | {b_status} |")
+    if not build_targets:
+        print("| (no build rc files) | - | NOT_RUN |")
+    print()
+
+    print("## 3. Unit Test Results")
+    print(f"**Total Summary:** PASS: {unit_status_counts['PASS']}, FAIL: {unit_status_counts['FAIL']}, SKIP: {unit_status_counts['SKIP']}, NOT_RUN: {unit_status_counts['NOT_RUN']}, ERROR: {unit_status_counts['ERROR']}")
+    print()
+    print("| Unit Test ID | Package | Function | Normal | -race | Description |")
+    print("|---|---|---|:---:|:---:|---|")
+    for u in unit_table:
+        print(f"| {u['id']} | `{u['package']}` | `{u['test_name']}` | {u['status_norm']} | {u['status_race']} | {u['desc']} |")
+    if not unit_table:
+        print("| (no unit test entries parsed) | - | - | NOT_RUN | NOT_RUN | - |")
+    print()
+    if lua_rc is not None:
+        print(f"### Ingress Lua Unit Test (rc: {lua_rc.strip()})")
+        print("```")
+        print(tail_lines(lua_out, 20))
+        print("```")
+        print()
+    if native_rc is not None:
+        print(f"### Ingress Native C Test (rc: {native_rc.strip()})")
+        print("```")
+        print(tail_lines(native_out, 20))
+        print("```")
+        print()
+
+    print("## 4. Integration Test Results")
+    print(f"**Total Summary:** PASS: {int_counts['PASS']}, OBSERVED: {int_counts['OBSERVED']}, FAIL: {int_counts['FAIL']}, NOT_RUN: {int_counts['NOT_RUN']}, ERROR: {int_counts['ERROR']}")
+    print(f"- **Runner Exit Code:** `{runner_exit_val}`")
+    print()
+    print("| Integration ID | Status | Assertions (Pass/Total) | Details / Reason | Evidence Files |")
+    print("|---|:---:|:---:|---|---|")
+    for it in int_table:
+        assertions = it["assertions"]
+        pass_count = sum(1 for a in assertions if a.get("ok") is True)
+        total_asserts = len(assertions)
+        assert_summary = f"{pass_count}/{total_asserts}" if total_asserts > 0 else "-"
+        detail = it["reason"]
+        if not detail and total_asserts > 0:
+            failed_asserts = [a.get("name") for a in assertions if a.get("ok") is not True]
+            if failed_asserts:
+                detail = "failed: " + ", ".join(failed_asserts)
+            else:
+                detail = "all assertions ok"
+        ev_str = "<br>".join([f"`{e}`" for e in it["evidence"][:4]])
+        if len(it["evidence"]) > 4:
+            ev_str += f"<br>(+{len(it['evidence']) - 4} more)"
+        print(f"| {it['id']} | {it['status']} | {assert_summary} | {detail} | {ev_str or '-'} |")
+    print()
+
+    print("## 5. Specific Verification Observations (U1..U4)")
+    print("### U1 (I-CAS-03: OID creation under atomic CAS)")
+    if u1_entry:
+        print(f"- Status: `{u1_entry['status']}`")
+        print(f"- Assertions: `{json.dumps(u1_entry['assertions'])}`")
+    else:
+        print("- Data missing")
+    print()
+
+    print("### U2 (I-ING-04: Versioned counter increment with FF separator)")
+    if u2_entry:
+        print(f"- Status: `{u2_entry['status']}`")
+        print(f"- Assertions: `{json.dumps(u2_entry['assertions'])}`")
+    else:
+        print("- Data missing")
+    print()
+
+    print("### U3 (Step 12 Setup: Smoke OID presence in tiering-cnt)")
+    print(f"- Exit code: `{u3_rc.strip() if u3_rc else 'missing'}`")
+    print(f"- Output:\n```\n{u3_out.strip() if u3_out else 'missing'}\n```")
+    print()
+
+    print("### U4 (O-01: Versioned vs unversioned GET access behavior)")
+    if u4_entry:
+        print(f"- Status: `{u4_entry['status']}`")
+        print(f"- Assertions: `{json.dumps(u4_entry['assertions'])}`")
+    else:
+        print("- Data missing")
+    print()
+
+    print("## 6. Self-Test Artifacts")
+    print(f"### Harness Selftest (exit code: `{selftest_rc.strip() if selftest_rc else 'missing'}`)")
+    print("```")
+    print(tail_lines(selftest_out, 20))
+    print("```")
+    print()
+    print(f"### Report Selftest (exit code: `{rep_selftest_rc.strip() if rep_selftest_rc else 'missing'}`)")
+    print("```")
+    print(tail_lines(rep_selftest_out, 20))
+    print("```")
+    print()
+
+    print("## 7. Automated Consistency Checks")
+    print(f"- All unit tests PASS (normal and race): **{check_unit_pass}**")
+    print(f"- All integration tests PASS or OBSERVED: **{check_int_pass}**")
+    print(f"- Runner exit code is 0: **{check_runner_exit}**")
+    print(f"- Ceph commit MATCH: **{check_ceph_match}**")
 
 if __name__ == "__main__":
     main()

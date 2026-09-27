@@ -6,8 +6,11 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,9 +107,9 @@ func TestU_SC_01(t *testing.T) {
 	// Key "k3" is present in D=3 (open)
 	_ = schedStore.Insert(ctx, oid3, "k3")
 
-	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics)
+	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
-	err := sch.RunPass(ctx, 2, nil, false)
+	err := sch.RunPass(ctx, Selection{ClosedDay: 2})
 	if err != nil {
 		t.Fatalf("RunPass failed: %v", err)
 	}
@@ -156,10 +159,10 @@ func TestU_SC_02(t *testing.T) {
 	_ = schedStore.Insert(ctx, oidOpenEmpty, "dummy")
 	_ = schedStore.DeleteKey(ctx, oidOpenEmpty, "dummy")
 
-	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics)
+	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
 	// Run pass including open day so both are examined
-	err := sch.RunPass(ctx, 2, nil, true)
+	err := sch.RunPass(ctx, Selection{ClosedDay: 2, IncludeOpenDay: true})
 	if err != nil {
 		t.Fatalf("RunPass failed: %v", err)
 	}
@@ -197,8 +200,8 @@ func TestU_SC_03(t *testing.T) {
 		_ = schedStore.Insert(ctx, oid, fmt.Sprintf("key-%d", i))
 	}
 
-	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics)
-	err := sch.RunPass(ctx, 2, nil, false)
+	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
+	err := sch.RunPass(ctx, Selection{ClosedDay: 2})
 	if err != nil {
 		t.Fatalf("RunPass failed: %v", err)
 	}
@@ -230,7 +233,7 @@ func TestU_SC_04(t *testing.T) {
 	_ = schedStore.Insert(ctx, oid, "k1")
 	_ = schedStore.Insert(ctx, oid, "k2")
 
-	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics)
+	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
 	// Start scheduler in background
 	go func() {
@@ -273,10 +276,10 @@ func TestU_SC_05(t *testing.T) {
 	_ = schedStore.Insert(ctx, oidOpenEmpty, "dummy")
 	_ = schedStore.DeleteKey(ctx, oidOpenEmpty, "dummy")
 
-	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics)
+	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
 	// Pass with includeOpenDay = true
-	err := sch.RunPass(ctx, 2, nil, true)
+	err := sch.RunPass(ctx, Selection{ClosedDay: 2, IncludeOpenDay: true})
 	if err != nil {
 		t.Fatalf("RunPass failed: %v", err)
 	}
@@ -290,5 +293,88 @@ func TestU_SC_05(t *testing.T) {
 
 	if len(remaining) != 1 || remaining[0] != oidOpenEmpty {
 		t.Fatalf("expected open OID %q to remain intact, got %v", oidOpenEmpty, remaining)
+	}
+}
+
+// U-SC-06: RemoveOID error -> schedule_oid_removed does NOT increment; diag remove_oid emitted
+func TestU_SC_06(t *testing.T) {
+	ctx := context.Background()
+	schedStore := store.NewFakeScheduleStore()
+	q := queue.NewChannelQueue(10)
+	inf := inflight.NewSet()
+	metrics := observability.NewMetrics()
+
+	var buf bytes.Buffer
+	logger := observability.NewLogger(&buf)
+
+	nowSec := int64(200)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		CloseGraceMs:     10000,
+		SchedulePageSize: 10,
+	}
+
+	oidClosedEmpty := "1..b.0.0"
+	_ = schedStore.Insert(ctx, oidClosedEmpty, "dummy")
+	_ = schedStore.DeleteKey(ctx, oidClosedEmpty, "dummy")
+
+	// Inject error into RemoveOID
+	schedStore.NextRemoveOIDError = errors.New("simulated remove error")
+
+	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, logger)
+	err := sch.RunPass(ctx, Selection{ClosedDay: 2})
+	if err != nil {
+		t.Fatalf("RunPass failed: %v", err)
+	}
+
+	snap := metrics.Snapshot(0, 0)
+	if snap.ScheduleOidRemoved != 0 {
+		t.Fatalf("expected ScheduleOidRemoved == 0, got %d", snap.ScheduleOidRemoved)
+	}
+
+	// Verify diag event was logged
+	out := buf.String()
+	if !strings.Contains(out, `"event":"diag"`) || !strings.Contains(out, `"op":"remove_oid"`) || !strings.Contains(out, `"level":"warn"`) {
+		t.Fatalf("expected diag remove_oid with warn level, got: %s", out)
+	}
+}
+
+// U-SC-07: ListOIDs error -> list_error +1; diag list_oids level error; RunPass returns error
+func TestU_SC_07(t *testing.T) {
+	ctx := context.Background()
+	schedStore := store.NewFakeScheduleStore()
+	q := queue.NewChannelQueue(10)
+	inf := inflight.NewSet()
+	metrics := observability.NewMetrics()
+
+	var buf bytes.Buffer
+	logger := observability.NewLogger(&buf)
+
+	nowSec := int64(200)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		CloseGraceMs:     10000,
+		SchedulePageSize: 10,
+	}
+
+	// Inject error into ListOIDs
+	schedStore.NextListError = errors.New("simulated list error")
+
+	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, logger)
+	err := sch.RunPass(ctx, Selection{ClosedDay: 2})
+	if err == nil {
+		t.Fatal("expected RunPass to return error on ListOIDs failure, got nil")
+	}
+
+	snap := metrics.Snapshot(0, 0)
+	if snap.ListError != 1 {
+		t.Fatalf("expected ListError == 1, got %d", snap.ListError)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, `"event":"diag"`) || !strings.Contains(out, `"op":"list_oids"`) || !strings.Contains(out, `"level":"error"`) {
+		t.Fatalf("expected diag list_oids with error level, got: %s", out)
 	}
 }

@@ -17,7 +17,7 @@ var (
 	ErrObjectNotFound      = errors.New("rados object not found (ENOENT)")
 	ErrAlreadyExists       = errors.New("rados object already exists (EEXIST)")
 	ErrTransient           = errors.New("transient store error (EAGAIN/EBUSY/timeout)")
-	ErrPermanent           = errors.New("permanent store error (EACCES/EPERM/EINVAL/E2BIG)")
+	ErrPermanent           = protocol.ErrPermanent
 	ErrUnknownOutcome      = errors.New("unknown outcome store error (write timeout/unproven commit)")
 	ErrInvalidCounter      = protocol.ErrInvalidCounter
 	ErrControlCorrupt      = protocol.ErrControlCorrupt

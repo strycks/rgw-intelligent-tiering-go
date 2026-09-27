@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Purpose: Shared library helper functions for rgw-tiering-agent integration tests.
-# Spec reference: PLAN_v1.md §21.4, §21.5.
-# Key Invariant: Exact key encoding; binary omap keys passed via files, never raw shell strings.
-# Boundary: Used by run.sh, setup.sh, and cases/*.sh.
+# Spec reference: docs/PLANS/agent/FIX_v1.md §8.3.
+# Key Invariant: Exact key/OID calculations, atomic evidence logging, and strict error handling.
+# Boundary: Sourced by run.sh, setup.sh, selftest.sh, and test cases.
 
 set -euo pipefail
 
 : "${WS:?WS environment variable must be set}"
 : "${CEPH_BUILD:=/work/rgw-tier-helper/ceph-build}"
+
+LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export ITLIB_PY="${LIB_DIR}/itlib.py"
+export IT_OMAP_BIN="${IT_OMAP_BIN:-${WS}/bin/it-omap}"
 
 if [[ -f "${WS}/run/vstart-test.env" ]]; then
   # shellcheck source=/dev/null
@@ -21,10 +25,28 @@ conf="${CEPH_BUILD}/ceph.conf"
 rgw_admin="${CEPH_BUILD}/bin/radosgw-admin"
 rados_bin="${CEPH_BUILD}/bin/rados"
 endpoint="${RGW_ENDPOINT:-http://127.0.0.1:8000}"
+export CEPH_CONF="$conf"
 
-# Assertion tracking for the current test case
+# Case-level tracking variables
+CURRENT_CASE_ID=""
+CURRENT_CASE_DIR=""
+CMD_STEP_SEQ=0
+CMD_STEP_SEQ_STR="00"
 declare -a CURRENT_ASSERTIONS=()
+declare -a CURRENT_EVIDENCE=()
 CURRENT_STATUS="PASS"
+
+init_case() {
+  local id="$1"
+  CURRENT_CASE_ID="$id"
+  CURRENT_CASE_DIR="${WS}/it/${RUN_ID}/results/${id}"
+  mkdir -p "$CURRENT_CASE_DIR"
+  CMD_STEP_SEQ=0
+  CMD_STEP_SEQ_STR="00"
+  CURRENT_ASSERTIONS=()
+  CURRENT_EVIDENCE=()
+  CURRENT_STATUS="PASS"
+}
 
 reset_assertions() {
   CURRENT_ASSERTIONS=()
@@ -46,8 +68,8 @@ record_assertion() {
 import sys, json
 print(json.dumps({
     "name": sys.argv[1],
-    "expected": sys.argv[2],
-    "actual": sys.argv[3],
+    "expected": str(sys.argv[2]),
+    "actual": str(sys.argv[3]),
     "ok": sys.argv[4] == "true"
 }))' "$name" "$expected" "$actual" "$ok")
 
@@ -64,38 +86,130 @@ sys.exit(0 if diff <= 1e-12 else 1)
 ' "$1" "$2"
 }
 
-write_result() {
-  local id="$1"
-  local status="${2:-$CURRENT_STATUS}"
-  local out_file="${WS}/tests/integration/results/${id}.json"
-  mkdir -p "$(dirname "$out_file")"
-
-  local asserts_json="[]"
-  if [[ ${#CURRENT_ASSERTIONS[@]} -gt 0 ]]; then
-    asserts_json=$(python3 -c '
-import sys, json
-items = [json.loads(a) for a in sys.argv[1:]]
-print(json.dumps(items))
-' "${CURRENT_ASSERTIONS[@]}")
+run_cmd() {
+  local name="$1"
+  shift
+  if [[ "${1:-}" == "--" ]]; then
+    shift
   fi
 
-  local evidence_dir="results/${id}"
+  CMD_STEP_SEQ=$((CMD_STEP_SEQ + 1))
+  local seq
+  printf -v seq "%02d" "$CMD_STEP_SEQ"
+  CMD_STEP_SEQ_STR="$seq"
+
+  local cmd_file="${CURRENT_CASE_DIR}/${seq}-${name}.cmd"
+  local out_file="${CURRENT_CASE_DIR}/${seq}-${name}.out"
+  local err_file="${CURRENT_CASE_DIR}/${seq}-${name}.err"
+  local rc_file="${CURRENT_CASE_DIR}/${seq}-${name}.rc"
+
+  printf '%q ' "$@" > "$cmd_file"
+  echo >> "$cmd_file"
+
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${seq}-${name}.cmd")
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${seq}-${name}.out")
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${seq}-${name}.err")
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${seq}-${name}.rc")
+
+  local rc=0
+  set +e
+  "$@" > "$out_file" 2> "$err_file"
+  rc=$?
+  set -e
+  echo "$rc" > "$rc_file"
+
+  if [[ $rc -ne 0 ]]; then
+    return $rc
+  fi
+  return 0
+}
+
+run_cmd_allow_fail() {
+  local name="$1"
+  shift
+  if [[ "${1:-}" == "--" ]]; then
+    shift
+  fi
+
+  CMD_STEP_SEQ=$((CMD_STEP_SEQ + 1))
+  local seq
+  printf -v seq "%02d" "$CMD_STEP_SEQ"
+  CMD_STEP_SEQ_STR="$seq"
+
+  local cmd_file="${CURRENT_CASE_DIR}/${seq}-${name}.cmd"
+  local out_file="${CURRENT_CASE_DIR}/${seq}-${name}.out"
+  local err_file="${CURRENT_CASE_DIR}/${seq}-${name}.err"
+  local rc_file="${CURRENT_CASE_DIR}/${seq}-${name}.rc"
+
+  printf '%q ' "$@" > "$cmd_file"
+  echo >> "$cmd_file"
+
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${seq}-${name}.cmd")
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${seq}-${name}.out")
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${seq}-${name}.err")
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${seq}-${name}.rc")
+
+  local rc=0
+  set +e
+  "$@" > "$out_file" 2> "$err_file"
+  rc=$?
+  set -e
+  echo "$rc" > "$rc_file"
+
+  return $rc
+}
+
+agent_json() {
+  local name="$1"
+  shift
+  if [[ "${1:-}" == "--" ]]; then
+    shift
+  fi
+
+  local cmd=()
+  if [[ "${1:-}" == /* ]]; then
+    cmd=("$@")
+  else
+    if [[ " $* " =~ " --config " ]]; then
+      cmd=("${WS}/bin/rgw-tiering-agent" "$@")
+    else
+      cmd=("${WS}/bin/rgw-tiering-agent" "$@" --config "${WS}/agent.json")
+    fi
+  fi
+
+  run_cmd "$name" -- "${cmd[@]}"
+  local out_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-${name}.out"
+
   python3 -c '
 import sys, json
-data = {
-    "id": sys.argv[1],
-    "status": sys.argv[2],
-    "assertions": json.loads(sys.argv[3]),
-    "evidence": [sys.argv[4]]
+with open(sys.argv[1], "r") as f:
+    for i, line in enumerate(f, 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            json.loads(line)
+        except Exception as e:
+            sys.stderr.write(f"Line {i} in {sys.argv[1]} is not valid JSON: {line!r} ({e})\n")
+            sys.exit(1)
+' "$out_file"
 }
-with open(sys.argv[5], "w") as f:
-    json.dump(data, f, indent=2)
-' "$id" "$status" "$asserts_json" "$evidence_dir" "$out_file"
+
+jobs_where() {
+  local file="$1"
+  local filter="$2"
+  jq -c "select($filter)" "$file"
 }
 
 bucket_id() {
   local bucket="$1"
-  "$rgw_admin" bucket stats --bucket "$bucket" -c "$conf" | jq -r .id
+  local id
+  id=$("$rgw_admin" bucket stats --bucket "$bucket" -c "$conf" 2>/dev/null | jq -r '.id // empty' || true)
+  if [[ -n "$id" ]]; then
+    echo "$id"
+  else
+    echo "$bucket"
+  fi
 }
 
 key_hex() {
@@ -111,28 +225,63 @@ print(k.hex())
 ' "$@"
 }
 
-agent() {
-  "$WS/bin/rgw-tiering-agent" "$@" --config "$WS/agent.json"
+identity() {
+  local ns="$1"
+  local bucket="$2"
+  local k_hex="$3"
+  local tenant="${4:-}"
+  local b_inst
+  b_inst=$(bucket_id "$bucket")
+  python3 "$ITLIB_PY" identity "$ns" "$b_inst" "$k_hex" "$tenant"
 }
 
-agent_hooks() {
-  local hook="$1"
-  shift
-  RGW_TIERING_AGENT_TEST_HOOK="$hook" "$WS/bin/rgw-tiering-agent-testhooks" "$@" --config "$WS/agent.json"
+cnt_total() {
+  local ns="$1"
+  local bucket="$2"
+  local k_hex="$3"
+  local tenant="${4:-}"
+  local b_inst
+  b_inst=$(bucket_id "$bucket")
+  python3 "$ITLIB_PY" cnt_total "$ns" "$b_inst" "$k_hex" "$tenant"
 }
 
-inspect_json() {
-  local bucket="$1"
-  local k_hex="$2"
-  local b_id
-  b_id=$(bucket_id "$bucket")
-  agent inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+schedule_has() {
+  local ns="$1"
+  local d="$2"
+  local bucket="$3"
+  local k_hex="$4"
+  local tenant="${5:-}"
+  local b_inst
+  b_inst=$(bucket_id "$bucket")
+  python3 "$ITLIB_PY" schedule_has "$ns" "$d" "$b_inst" "$k_hex" "$tenant"
+}
+
+schedule_days() {
+  local ns="$1"
+  local bucket="$2"
+  local k_hex="$3"
+  local tenant="${4:-}"
+  local b_inst
+  b_inst=$(bucket_id "$bucket")
+  python3 "$ITLIB_PY" schedule_days "$ns" "$b_inst" "$k_hex" "$tenant"
+}
+
+bucket_oids() {
+  local ns="$1"
+  local pool="$2"
+  local bucket="$3"
+  local tenant="${4:-}"
+  local b_inst
+  b_inst=$(bucket_id "$bucket")
+  python3 "$ITLIB_PY" bucket_oids "$pool" "$ns" "$b_inst" "$tenant"
 }
 
 wait_day_closed() {
   local d="$1"
-  local target
-  target=$(( (d + 1) * 60 + 10 + 1 ))
+  local ds="${2:-60}"
+  local close_grace_ms="${3:-15000}"
+  local grace_sec=$(( (close_grace_ms + 999) / 1000 ))
+  local target=$(( (d + 1) * ds + grace_sec + 1 ))
   while true; do
     local now
     now=$(date +%s)
@@ -144,10 +293,10 @@ wait_day_closed() {
 }
 
 wait_fresh_day() {
+  local ds="${1:-60}"
   local now
   now=$(date +%s)
-  local target
-  target=$(( ((now / 60) + 1) * 60 + 12 ))
+  local target=$(( ((now / ds) + 1) * ds + 12 ))
   local sleep_s=$(( target - now ))
   if [[ $sleep_s -gt 0 ]]; then
     sleep "$sleep_s"
@@ -158,59 +307,54 @@ wait_flush() {
   sleep 5
 }
 
-cnt_value() {
-  local bucket="$1"
-  local k_hex="$2"
-  local b_id
-  b_id=$(bucket_id "$bucket")
+write_result() {
+  local id="$1"
+  local status="${2:-$CURRENT_STATUS}"
+  local reason="${3:-}"
+  local out_file="${WS}/it/${RUN_ID}/results/${id}.json"
+  mkdir -p "$(dirname "$out_file")"
 
-  local tmp_key
-  tmp_key=$(mktemp "${WS}/tmp_key.XXXXXX")
-  python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))' "$k_hex" > "$tmp_key"
+  local ev_json="[]"
+  if [[ ${#CURRENT_EVIDENCE[@]} -gt 0 ]]; then
+    ev_json=$(python3 -c '
+import sys, json
+evs = []
+seen = set()
+for a in sys.argv[1:]:
+    if a not in seen:
+        seen.add(a)
+        evs.append(a)
+print(json.dumps(evs))
+' "${CURRENT_EVIDENCE[@]}")
+  fi
 
-  local tmp_val
-  tmp_val=$(mktemp "${WS}/tmp_val.XXXXXX")
+  local asserts_json="[]"
+  if [[ ${#CURRENT_ASSERTIONS[@]} -gt 0 ]]; then
+    asserts_json=$(python3 -c '
+import sys, json
+items = [json.loads(a) for a in sys.argv[1:]]
+print(json.dumps(items))
+' "${CURRENT_ASSERTIONS[@]}")
+  fi
 
-  local effNS="tiering-v1-d60"
-  local val=0
-
-  for oid in $("$rados_bin" -c "$conf" -p tiering-cnt -N "$effNS" ls 2>/dev/null | grep -F "${b_id}"); do
-    if "$rados_bin" -c "$conf" -p tiering-cnt -N "$effNS" getomapval "$oid" --omap-key-file "$tmp_key" "$tmp_val" >/dev/null 2>&1; then
-      val=$(python3 -c 'import sys, struct; d = open(sys.argv[1], "rb").read(); print(struct.unpack("<q", d)[0] if len(d)==8 else int(d.decode()))' "$tmp_val" 2>/dev/null || echo 0)
-      if [[ "$val" -ne 0 ]]; then
-        break
-      fi
-    fi
-  done
-
-  rm -f "$tmp_key" "$tmp_val"
-  echo "$val"
+  python3 -c '
+import sys, json
+data = {
+    "id": sys.argv[1],
+    "status": sys.argv[2],
+    "assertions": json.loads(sys.argv[3]),
+    "evidence": json.loads(sys.argv[4]),
 }
+reason = sys.argv[5]
+if reason:
+    if sys.argv[2] == "NOT_RUN":
+        data["reason"] = reason
+    elif sys.argv[2] == "ERROR":
+        data["error_reason"] = reason
+    else:
+        data["reason"] = reason
 
-schedule_has() {
-  local d="$1"
-  local bucket="$2"
-  local k_hex="$3"
-  local b_id
-  b_id=$(bucket_id "$bucket")
-
-  local tmp_key
-  tmp_key=$(mktemp "${WS}/tmp_key.XXXXXX")
-  python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))' "$k_hex" > "$tmp_key"
-
-  local tmp_val
-  tmp_val=$(mktemp "${WS}/tmp_val.XXXXXX")
-
-  local effNS="tiering-v1-d60"
-  local has=1
-
-  for oid in $("$rados_bin" -c "$conf" -p tiering-schedule -N "$effNS" ls 2>/dev/null | grep -E "^${d}\.\..*${b_id}\."); do
-    if "$rados_bin" -c "$conf" -p tiering-schedule -N "$effNS" getomapval "$oid" --omap-key-file "$tmp_key" "$tmp_val" >/dev/null 2>&1; then
-      has=0
-      break
-    fi
-  done
-
-  rm -f "$tmp_key" "$tmp_val"
-  return "$has"
+with open(sys.argv[6], "w") as f:
+    json.dump(data, f, indent=2)
+' "$id" "$status" "$asserts_json" "$ev_json" "$reason" "$out_file"
 }

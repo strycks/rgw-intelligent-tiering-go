@@ -1,51 +1,44 @@
 #!/usr/bin/env bash
 # Purpose: End-to-end integration test cases (evaluation, transitions, promotion, overwrite, tombstone).
-# Spec reference: PLAN_v1.md §21.6 (I-E2E-01..05).
+# Spec reference: docs/PLANS/agent/FIX_v1.md §8.4 (I-E2E-01..05).
 # Key Invariant: Verifies complete transition lifecycle, CAS monotonicity, and tombstone revival.
 # Boundary: Full stack integration with RGW, ingress, transitiond, and agent.
 
 set -euo pipefail
 
 I_E2E_01() {
-  reset_assertions
   local id="I-E2E-01"
-  local evidence_dir="${WS}/tests/integration/results/${id}"
-  mkdir -p "$evidence_dir"
-
   local k="case-${id}-${RANDOM}"
   local k_hex
   k_hex=$(key_hex "$k")
 
   # 1. PUT + 3 GET
-  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue >/dev/null 2>&1
-  for _ in {1..3}; do
-    aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${evidence_dir}/get.tmp" >/dev/null 2>&1
+  run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  for i in {1..3}; do
+    run_cmd "get_obj_${i}" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get_${i}.tmp"
   done
   wait_flush
 
-  local nowSec
+  local nowSec d
   nowSec=$(date +%s)
-  local d=$(( nowSec / 60 ))
+  d=$(( nowSec / 60 ))
   wait_day_closed "$d"
 
   # 2. agent once
-  agent once > "${evidence_dir}/once.log" 2>&1
+  agent_json "once" -- once
 
-  # 3. Inspect state
-  local insp
-  insp=$(inspect_json it-unver "$k_hex")
-  echo "$insp" > "${evidence_dir}/inspect.json"
+  # 3. inspect
+  local b_id
+  b_id=$(bucket_id it-unver)
+  agent_json "inspect" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect.out"
 
-  local gen
-  gen=$(echo "$insp" | jq -r .state.generation)
-  local score
-  score=$(echo "$insp" | jq -r .state.score)
-  local last_cnt
-  last_cnt=$(echo "$insp" | jq -r .state.last_cnt)
-  local last_eval
-  last_eval=$(echo "$insp" | jq -r .state.last_eval_day)
-  local next_eval
-  next_eval=$(echo "$insp" | jq -r .state.next_eval_day)
+  local gen score last_cnt last_eval next_eval
+  gen=$(jq -r .state.generation "$insp_file")
+  score=$(jq -r .state.score "$insp_file")
+  last_cnt=$(jq -r .state.last_cnt "$insp_file")
+  last_eval=$(jq -r .state.last_eval_day "$insp_file")
+  next_eval=$(jq -r .state.next_eval_day "$insp_file")
 
   local ok_gen=$([[ "$gen" -eq 1 ]] && echo "true" || echo "false")
   local ok_cnt=$([[ "$last_cnt" -eq 4 ]] && echo "true" || echo "false")
@@ -59,73 +52,75 @@ I_E2E_01() {
 
   # 4. Entry D deleted, OID next has K
   local entry_d_deleted=false
-  if ! schedule_has "$d" it-unver "$k_hex"; then
+  if ! schedule_has "tiering-v1-d60" "$d" "it-unver" "$k_hex"; then
     entry_d_deleted=true
   fi
   record_assertion "entry_d_deleted" "true" "$entry_d_deleted" "$entry_d_deleted"
 
   local next_has_k=false
-  if schedule_has "$next_eval" it-unver "$k_hex"; then
+  if schedule_has "tiering-v1-d60" "$next_eval" "it-unver" "$k_hex"; then
     next_has_k=true
   fi
   record_assertion "next_has_k" "true" "$next_has_k" "$next_has_k"
 
   # Save state for I-E2E-02
-  echo "$k" > "${WS}/e2e_key"
-  echo "$k_hex" > "${WS}/e2e_key_hex"
-  echo "$next_eval" > "${WS}/e2e_next_eval"
-  echo "$gen" > "${WS}/e2e_gen"
-  echo "$score" > "${WS}/e2e_score"
-  echo "$last_eval" > "${WS}/e2e_last_eval"
+  echo "$k" > "${WS}/it/${RUN_ID}/e2e_key"
+  echo "$k_hex" > "${WS}/it/${RUN_ID}/e2e_key_hex"
+  echo "$next_eval" > "${WS}/it/${RUN_ID}/e2e_next_eval"
+  echo "$gen" > "${WS}/it/${RUN_ID}/e2e_gen"
+  echo "$score" > "${WS}/it/${RUN_ID}/e2e_score"
+  echo "$last_eval" > "${WS}/it/${RUN_ID}/e2e_last_eval"
 
   write_result "$id" "$CURRENT_STATUS"
 }
 
 I_E2E_02() {
-  reset_assertions
   local id="I-E2E-02"
-  local evidence_dir="${WS}/tests/integration/results/${id}"
-  mkdir -p "$evidence_dir"
+  local k k_hex next_eval gen_before score_before last_eval_before
+  k=$(cat "${WS}/it/${RUN_ID}/e2e_key")
+  k_hex=$(cat "${WS}/it/${RUN_ID}/e2e_key_hex")
+  next_eval=$(cat "${WS}/it/${RUN_ID}/e2e_next_eval")
+  gen_before=$(cat "${WS}/it/${RUN_ID}/e2e_gen")
+  score_before=$(cat "${WS}/it/${RUN_ID}/e2e_score")
+  last_eval_before=$(cat "${WS}/it/${RUN_ID}/e2e_last_eval")
 
-  local k
-  k=$(cat "${WS}/e2e_key")
-  local k_hex
-  k_hex=$(cat "${WS}/e2e_key_hex")
-  local next_eval
-  next_eval=$(cat "${WS}/e2e_next_eval")
-  local gen_before
-  gen_before=$(cat "${WS}/e2e_gen")
-  local score_before
-  score_before=$(cat "${WS}/e2e_score")
-  local last_eval_before
-  last_eval_before=$(cat "${WS}/e2e_last_eval")
-
-  # Wait until next_eval <= closed_day
   wait_day_closed "$next_eval"
 
   # Run agent once
-  local once_out="${evidence_dir}/once.log"
-  agent once > "$once_out" 2>&1
+  agent_json "once" -- once
+  local once_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once.out"
 
-  local head_json="${evidence_dir}/head.json"
-  aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$k" > "$head_json" 2>&1
+  # Assert job log of K: path=transition, transition_outcome=COMPLETED
+  local job_line
+  job_line=$(jobs_where "$once_file" '.event == "job" and .key_hex == "'"$k_hex"'"')
+  local path outcome
+  path=$(echo "$job_line" | jq -r .path)
+  outcome=$(echo "$job_line" | jq -r .transition_outcome)
+
+  local ok_path=$([[ "$path" == "transition" ]] && echo "true" || echo "false")
+  local ok_outcome=$([[ "$outcome" == "COMPLETED" ]] && echo "true" || echo "false")
+  record_assertion "job_path_transition" "transition" "$path" "$ok_path"
+  record_assertion "transition_outcome_completed" "COMPLETED" "$outcome" "$ok_outcome"
+
+  # Head-object COLD
+  run_cmd "head_obj" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$k"
+  local head_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-head_obj.out"
   local class
-  class=$(jq -r '.StorageClass // "STANDARD"' "$head_json")
+  class=$(jq -r '.StorageClass // "STANDARD"' "$head_file")
   local ok_class=$([[ "$class" == "COLD" ]] && echo "true" || echo "false")
   record_assertion "storage_class_cold" "COLD" "$class" "$ok_class"
 
-  local insp
-  insp=$(inspect_json it-unver "$k_hex")
-  echo "$insp" > "${evidence_dir}/inspect.json"
+  # Inspect
+  local b_id
+  b_id=$(bucket_id it-unver)
+  agent_json "inspect" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect.out"
 
-  local gen_after
-  gen_after=$(echo "$insp" | jq -r .state.generation)
-  local score_after
-  score_after=$(echo "$insp" | jq -r .state.score)
-  local pending
-  pending=$(echo "$insp" | jq -r .state.pending)
-  local last_eval_after
-  last_eval_after=$(echo "$insp" | jq -r .state.last_eval_day)
+  local gen_after score_after pending last_eval_after
+  gen_after=$(jq -r .state.generation "$insp_file")
+  score_after=$(jq -r .state.score "$insp_file")
+  pending=$(jq -r .state.pending "$insp_file")
+  last_eval_after=$(jq -r .state.last_eval_day "$insp_file")
 
   local ok_gen=$([[ "$gen_after" -eq $(( gen_before + 2 )) ]] && echo "true" || echo "false")
   local ok_pending=$([[ "$pending" == "null" ]] && echo "true" || echo "false")
@@ -139,181 +134,204 @@ I_E2E_02() {
   record_assertion "pending_is_null" "null" "$pending" "$ok_pending"
   record_assertion "score_decayed" "$expected_score" "$score_after" "$ok_score"
 
-  echo "$gen_after" > "${WS}/e2e_gen"
+  echo "$gen_after" > "${WS}/it/${RUN_ID}/e2e_gen"
   write_result "$id" "$CURRENT_STATUS"
 }
 
 I_E2E_03() {
-  reset_assertions
   local id="I-E2E-03"
-  local evidence_dir="${WS}/tests/integration/results/${id}"
-  mkdir -p "$evidence_dir"
+  local k k_hex
+  k=$(cat "${WS}/it/${RUN_ID}/e2e_key")
+  k_hex=$(cat "${WS}/it/${RUN_ID}/e2e_key_hex")
 
-  local k
-  k=$(cat "${WS}/e2e_key")
-  local k_hex
-  k_hex=$(cat "${WS}/e2e_key_hex")
-
-  # 4 GET requests
-  for _ in {1..4}; do
-    aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${evidence_dir}/get.tmp" >/dev/null 2>&1
+  # 4 GETs
+  for i in {1..4}; do
+    run_cmd "get_obj_${i}" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get_${i}.tmp"
   done
   wait_flush
 
-  local nowSec
+  local nowSec d
   nowSec=$(date +%s)
-  local d=$(( nowSec / 60 ))
+  d=$(( nowSec / 60 ))
   wait_day_closed "$d"
 
-  agent once > "${evidence_dir}/once.log" 2>&1
+  # Run agent once
+  agent_json "once" -- once
+  local once_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once.out"
 
-  local head_json="${evidence_dir}/head.json"
-  aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$k" > "$head_json" 2>&1
+  # Assert log: path=transition, COMPLETED, target=STANDARD
+  local job_line
+  job_line=$(jobs_where "$once_file" '.event == "job" and .key_hex == "'"$k_hex"'"')
+  local path outcome target
+  path=$(echo "$job_line" | jq -r .path)
+  outcome=$(echo "$job_line" | jq -r .transition_outcome)
+  target=$(echo "$job_line" | jq -r .target)
+
+  local ok_path=$([[ "$path" == "transition" ]] && echo "true" || echo "false")
+  local ok_outcome=$([[ "$outcome" == "COMPLETED" ]] && echo "true" || echo "false")
+  local ok_target=$([[ "$target" == "STANDARD" ]] && echo "true" || echo "false")
+
+  record_assertion "job_path_transition" "transition" "$path" "$ok_path"
+  record_assertion "transition_outcome_completed" "COMPLETED" "$outcome" "$ok_outcome"
+  record_assertion "target_standard" "STANDARD" "$target" "$ok_target"
+
+  # Head-object: StorageClass empty or STANDARD
+  run_cmd "head_obj" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$k"
+  local head_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-head_obj.out"
   local class
-  class=$(jq -r '.StorageClass // "STANDARD"' "$head_json")
+  class=$(jq -r '.StorageClass // "STANDARD"' "$head_file")
   local ok_class=$([[ "$class" == "STANDARD" ]] && echo "true" || echo "false")
-  record_assertion "promoted_to_standard" "STANDARD" "$class" "$ok_class"
+  record_assertion "storage_class_standard" "STANDARD" "$class" "$ok_class"
 
-  aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k" >/dev/null 2>&1 || true
+  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }
 
 I_E2E_04() {
-  reset_assertions
   local id="I-E2E-04"
-  local evidence_dir="${WS}/tests/integration/results/${id}"
-  mkdir -p "$evidence_dir"
-
   local k="case-${id}-${RANDOM}"
   local k_hex
   k_hex=$(key_hex "$k")
 
-  # Setup object to COLD (PUT, wait close, once transition)
-  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue >/dev/null 2>&1
+  # 1. Setup to COLD like 01-02
+  run_cmd "put_initial" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  for i in {1..3}; do
+    run_cmd "get_initial_${i}" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get_${i}.tmp"
+  done
   wait_flush
-  local nowSec
-  nowSec=$(date +%s)
-  local d=$(( nowSec / 60 ))
-  wait_day_closed "$d"
-  agent once >/dev/null 2>&1
 
-  # Wait for transition day
-  local insp1
-  insp1=$(inspect_json it-unver "$k_hex")
+  local now1 d1
+  now1=$(date +%s)
+  d1=$(( now1 / 60 ))
+  wait_day_closed "$d1"
+
+  agent_json "once_pass1" -- once
+
+  local b_id
+  b_id=$(bucket_id it-unver)
+  agent_json "inspect_pass1" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
   local next1
-  next1=$(echo "$insp1" | jq -r .state.next_eval_day)
+  next1=$(jq -r .state.next_eval_day "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_pass1.out")
+
   wait_day_closed "$next1"
-  agent once >/dev/null 2>&1
+  agent_json "once_pass2" -- once
 
-  local head1
-  head1=$(aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$k")
-  local class1
-  class1=$(echo "$head1" | jq -r '.StorageClass // "STANDARD"')
+  # Assert COLD before overwrite
+  run_cmd "head_cold" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$k"
+  local class_before
+  class_before=$(jq -r '.StorageClass // "STANDARD"' "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-head_cold.out")
+  local ok_cold=$([[ "$class_before" == "COLD" ]] && echo "true" || echo "false")
+  record_assertion "storage_class_cold_before_overwrite" "COLD" "$class_before" "$ok_cold"
 
-  local insp2
-  insp2=$(inspect_json it-unver "$k_hex")
-  local gen_before
-  gen_before=$(echo "$insp2" | jq -r .state.generation)
+  agent_json "inspect_cold" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_cold_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_cold.out"
+  local gen0 cnt0
+  gen0=$(jq -r .state.generation "$insp_cold_file")
+  cnt0=$(jq -r .state.last_cnt "$insp_cold_file")
 
-  # Overwrite PUT
-  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue >/dev/null 2>&1
+  # 2. PUT overwrite
+  run_cmd "put_overwrite" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/hosts
+  run_cmd "head_after_put" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$k"
+  local class_after_put
+  class_after_put=$(jq -r '.StorageClass // "STANDARD"' "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-head_after_put.out")
+  local ok_std=$([[ "$class_after_put" == "STANDARD" ]] && echo "true" || echo "false")
+  record_assertion "storage_class_standard_after_put" "STANDARD" "$class_after_put" "$ok_std"
+
   wait_flush
+  local now2 d2
+  now2=$(date +%s)
+  d2=$(( now2 / 60 ))
+  wait_day_closed "$d2"
 
-  local head2
-  head2=$(aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$k")
-  local class2
-  class2=$(echo "$head2" | jq -r '.StorageClass // "STANDARD"')
-  local ok_class2=$([[ "$class2" == "STANDARD" ]] && echo "true" || echo "false")
-  record_assertion "head_standard_after_overwrite" "STANDARD" "$class2" "$ok_class2"
+  agent_json "once_pass3" -- once
 
-  nowSec=$(date +%s)
-  d=$(( nowSec / 60 ))
-  wait_day_closed "$d"
-  agent once >/dev/null 2>&1
+  # 3. Assertions after overwrite evaluation
+  local res tot
+  res=$(cnt_total "tiering-v1-d60" "it-unver" "$k_hex")
+  tot=$(echo "$res" | jq -r .total)
+  local ok_cnt_tot=$([[ "$tot" -eq $(( cnt0 + 1 )) ]] && echo "true" || echo "false")
+  record_assertion "cnt_total_equals_cnt0_plus_1" "$(( cnt0 + 1 ))" "$tot" "$ok_cnt_tot"
 
-  local insp3
-  insp3=$(inspect_json it-unver "$k_hex")
-  local gen_after
-  gen_after=$(echo "$insp3" | jq -r .state.generation)
-  local tot
-  tot=$(echo "$insp3" | jq -r .tot)
-  local last_cnt
-  last_cnt=$(echo "$insp3" | jq -r .state.last_cnt)
+  agent_json "inspect_after" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_after_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_after.out"
+  local gen_after last_cnt_after
+  gen_after=$(jq -r .state.generation "$insp_after_file")
+  last_cnt_after=$(jq -r .state.last_cnt "$insp_after_file")
 
-  local ok_gen=$([[ "$gen_after" -gt "$gen_before" ]] && echo "true" || echo "false")
-  local ok_cnt=$([[ "$last_cnt" -eq "$tot" ]] && echo "true" || echo "false")
+  local ok_gen_after=$([[ "$gen_after" -gt "$gen0" ]] && echo "true" || echo "false")
+  local ok_last_cnt=$([[ "$last_cnt_after" -eq "$tot" ]] && echo "true" || echo "false")
+  record_assertion "generation_greater_than_gen0" ">$gen0" "$gen_after" "$ok_gen_after"
+  record_assertion "last_cnt_equals_tot" "$tot" "$last_cnt_after" "$ok_last_cnt"
 
-  record_assertion "generation_monotonic" ">$gen_before" "$gen_after" "$ok_gen"
-  record_assertion "last_cnt_equals_tot" "$tot" "$last_cnt" "$ok_cnt"
-
-  aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k" >/dev/null 2>&1 || true
+  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }
 
 I_E2E_05() {
-  reset_assertions
   local id="I-E2E-05"
-  local evidence_dir="${WS}/tests/integration/results/${id}"
-  mkdir -p "$evidence_dir"
-
   local k="case-${id}-${RANDOM}"
   local k_hex
   k_hex=$(key_hex "$k")
 
-  # 1. Create object and give it state
-  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue >/dev/null 2>&1
+  # 1. Establish state
+  run_cmd "put_initial" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
   wait_flush
-  agent eval --tenant "" --bucket-instance "$(bucket_id it-unver)" --key-hex "$k_hex" >/dev/null 2>&1
-  local nowSec
-  nowSec=$(date +%s)
-  local d=$(( nowSec / 60 ))
-  wait_day_closed "$d"
 
-  # 2. DELETE object and run eval
-  aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k" >/dev/null 2>&1
-  agent eval --tenant "" --bucket-instance "$(bucket_id it-unver)" --key-hex "$k_hex" > "${evidence_dir}/eval_del.log" 2>&1
+  local b_id
+  b_id=$(bucket_id it-unver)
+  agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
 
-  local insp_tomb
-  insp_tomb=$(inspect_json it-unver "$k_hex")
-  local deleted
-  deleted=$(echo "$insp_tomb" | jq -r .state.deleted)
-  local tomb_cnt
-  tomb_cnt=$(echo "$insp_tomb" | jq -r .state.last_cnt)
-  local tomb_tot
-  tomb_tot=$(echo "$insp_tomb" | jq -r .tot)
+  local nowSec_init d_init
+  nowSec_init=$(date +%s)
+  d_init=$(( nowSec_init / 60 ))
+  wait_day_closed "$d_init"
 
-  local ok_del=$([[ "$deleted" == "true" ]] && echo "true" || echo "false")
-  local ok_cnt=$([[ "$tomb_cnt" -eq "$tomb_tot" ]] && echo "true" || echo "false")
-  record_assertion "tombstone_deleted_true" "true" "$deleted" "$ok_del"
-  record_assertion "tombstone_last_cnt_tot" "$tomb_tot" "$tomb_cnt" "$ok_cnt"
+  # 2. DELETE object
+  run_cmd "delete_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
+  agent_json "eval_deleted" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+
+  # Assert tombstone
+  agent_json "inspect_tombstone" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_tomb_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tombstone.out"
+  local is_del last_cnt tot_tomb
+  is_del=$(jq -r .state.deleted "$insp_tomb_file")
+  last_cnt=$(jq -r .state.last_cnt "$insp_tomb_file")
+  tot_tomb=$(jq -r .tot "$insp_tomb_file")
+
+  local ok_del=$([[ "$is_del" == "true" ]] && echo "true" || echo "false")
+  local ok_cnt=$([[ "$last_cnt" -eq "$tot_tomb" ]] && echo "true" || echo "false")
+  record_assertion "tombstone_deleted_true" "true" "$is_del" "$ok_del"
+  record_assertion "tombstone_last_cnt_equals_tot" "$tot_tomb" "$last_cnt" "$ok_cnt"
 
   # 3. PUT again + 1 GET
-  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue >/dev/null 2>&1
-  aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${evidence_dir}/get.tmp" >/dev/null 2>&1
+  run_cmd "put_revive" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  run_cmd "get_revive" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get_rev.tmp"
   wait_flush
 
-  local nowSec
+  local nowSec d
   nowSec=$(date +%s)
-  local d=$(( nowSec / 60 ))
+  d=$(( nowSec / 60 ))
   wait_day_closed "$d"
 
-  local once_out
-  once_out=$(agent once)
-  echo "$once_out" > "${evidence_dir}/once_revived.log"
+  agent_json "once_revive" -- once
+  local once_rev_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once_revive.out"
 
-  local insp_rev
-  insp_rev=$(inspect_json it-unver "$k_hex")
-  local rev_deleted
-  rev_deleted=$(echo "$insp_rev" | jq -r .state.deleted)
-  local rev_score
-  rev_score=$(echo "$insp_rev" | jq -r .state.score)
+  # Assert log: revived=true, delta=2, score_after=1
+  local job_line
+  job_line=$(jobs_where "$once_rev_file" '.event == "job" and .key_hex == "'"$k_hex"'"')
+  local revived delta score_after
+  revived=$(echo "$job_line" | jq -r .revived)
+  delta=$(echo "$job_line" | jq -r .delta)
+  score_after=$(echo "$job_line" | jq -r .score_after)
 
-  local ok_rev_del=$([[ "$rev_deleted" == "false" ]] && echo "true" || echo "false")
-  local ok_rev_score=$(float_eq "$rev_score" "1.0" && echo "true" || echo "false")
+  local ok_revived=$([[ "$revived" == "true" ]] && echo "true" || echo "false")
+  local ok_delta=$([[ "$delta" -eq 2 ]] && echo "true" || echo "false")
+  local ok_score=$(float_eq "$score_after" "1.0" && echo "true" || echo "false")
 
-  record_assertion "revived_deleted_false" "false" "$rev_deleted" "$ok_rev_del"
-  record_assertion "revived_score_one" "1.0" "$rev_score" "$ok_rev_score"
+  record_assertion "revived_true" "true" "$revived" "$ok_revived"
+  record_assertion "revived_delta_2" "2" "$delta" "$ok_delta"
+  record_assertion "score_after_is_1" "1.0" "$score_after" "$ok_score"
 
-  aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k" >/dev/null 2>&1 || true
+  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }

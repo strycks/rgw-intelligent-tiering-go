@@ -357,7 +357,7 @@ func TestWorkerPark_PermanentReadAndQueued_Accounting(t *testing.T) {
 	// no backend calls after park, parked gauge 0.
 	tmpDir := t.TempDir()
 	cfg := config.DefaultConfig()
-	cfg.SocketPath = filepath.Join(tmpDir, "park_perm.sock")
+	cfg.SocketPath = filepath.Join(tmpDir, "s.sock")
 	cfg.LockPath = filepath.Join(tmpDir, "park_perm.lock")
 	cfg.IngressID = 50
 	cfg.WorkerShardCnt = 1
@@ -452,7 +452,7 @@ func TestWorkerPark_PartialCommitted_PermanentErrorLaterChunk(t *testing.T) {
 	// does not double-count committed.
 	tmpDir := t.TempDir()
 	cfg := config.DefaultConfig()
-	cfg.SocketPath = filepath.Join(tmpDir, "part_comm.sock")
+	cfg.SocketPath = filepath.Join(tmpDir, "s.sock")
 	cfg.LockPath = filepath.Join(tmpDir, "part_comm.lock")
 	cfg.IngressID = 51
 	cfg.WorkerShardCnt = 1
@@ -640,7 +640,7 @@ func TestFlusher_CorruptControl_PermanentNoRetry(t *testing.T) {
 	// zero writes, unhealthy + park.
 	tmpDir := t.TempDir()
 	cfg := config.DefaultConfig()
-	cfg.SocketPath = filepath.Join(tmpDir, "ctrl_corrupt.sock")
+	cfg.SocketPath = filepath.Join(tmpDir, "s.sock")
 	cfg.LockPath = filepath.Join(tmpDir, "ctrl_corrupt.lock")
 	cfg.IngressID = 53
 	cfg.WorkerShardCnt = 1
@@ -778,7 +778,7 @@ func TestWorkerPark_RepairENOENT_ParksAndAccounts(t *testing.T) {
 	// Inject repair ENOENT -> parked, ready=false, zero counter writes, no dequeue of later batch.
 	tmpDir := t.TempDir()
 	cfg := config.DefaultConfig()
-	cfg.SocketPath = filepath.Join(tmpDir, "repair_enoent.sock")
+	cfg.SocketPath = filepath.Join(tmpDir, "s.sock")
 	cfg.LockPath = filepath.Join(tmpDir, "repair_enoent.lock")
 	cfg.IngressID = 60
 	cfg.WorkerShardCnt = 1
@@ -921,7 +921,7 @@ func TestNameMismatch_ValidRepair_FlushesSuccessfully(t *testing.T) {
 	// Valid name mismatch repairs name atomically and proceeds with normal flush without parking.
 	tmpDir := t.TempDir()
 	cfg := config.DefaultConfig()
-	cfg.SocketPath = filepath.Join(tmpDir, "name_repair_ok.sock")
+	cfg.SocketPath = filepath.Join(tmpDir, "s.sock")
 	cfg.LockPath = filepath.Join(tmpDir, "name_repair_ok.lock")
 	cfg.IngressID = 62
 	cfg.WorkerShardCnt = 1

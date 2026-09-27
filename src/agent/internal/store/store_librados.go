@@ -21,44 +21,12 @@ import (
 	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
-func mapReadError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
-		return ErrObjectNotFound
-	}
-	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ENOMEM) || errors.Is(err, syscall.ETIMEDOUT) {
-		return ErrTransient
-	}
-	if errors.Is(err, rados.ErrPermissionDenied) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) ||
-		errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.E2BIG) || errors.Is(err, syscall.EOPNOTSUPP) {
-		return ErrPermanent
-	}
-	return ErrPermanent
+func mapReadError(op, oid string, err error) error {
+	return MapReadError(op, oid, err)
 }
 
-func mapWriteError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
-		return ErrObjectNotFound
-	}
-	if errors.Is(err, syscall.ECANCELED) {
-		return ErrCASConflict
-	}
-	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ENOMEM) {
-		return ErrTransient
-	}
-	if errors.Is(err, syscall.ETIMEDOUT) {
-		return ErrUnknownOutcome
-	}
-	if errors.Is(err, rados.ErrPermissionDenied) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) ||
-		errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.E2BIG) || errors.Is(err, syscall.EOPNOTSUPP) {
-		return ErrPermanent
-	}
-	return ErrUnknownOutcome
+func mapWriteError(op, oid string, err error) error {
+	return MapWriteError(op, oid, err)
 }
 
 type LibradosConn struct {
@@ -195,12 +163,15 @@ func (c *LibradosConn) NewReconcilerStores(effectiveNS string) (*WorkerStores, e
 	return c.NewWorkerStores(effectiveNS)
 }
 
-// libradosStateStore
+// // libradosStateStore
 type libradosStateStore struct {
 	ioctx *rados.IOContext
 }
 
 func (s *libradosStateStore) Read(ctx context.Context, oid, key string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	op := rados.CreateReadOp()
 	defer op.Release()
 	it := op.GetOmapValuesByKeys([]string{key})
@@ -209,11 +180,11 @@ func (s *libradosStateStore) Read(ctx context.Context, oid, key string) ([]byte,
 		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
 			return nil, nil // absent
 		}
-		return nil, mapReadError(err)
+		return nil, mapReadError("read_state", oid, err)
 	}
 	entry, err := it.Next()
 	if err != nil {
-		return nil, mapReadError(err)
+		return nil, mapReadError("read_state", oid, err)
 	}
 	if entry == nil {
 		return nil, nil // absent
@@ -222,6 +193,9 @@ func (s *libradosStateStore) Read(ctx context.Context, oid, key string) ([]byte,
 }
 
 func (s *libradosStateStore) CAS(ctx context.Context, oid, key string, old, new []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return radosop.Operate(s.ioctx, oid, radosop.CmpSet{
 		CreateIdempotent: len(old) == 0,
 		CmpEq:            []radosop.KV{{Key: key, Val: old}},
@@ -235,24 +209,33 @@ type libradosScheduleStore struct {
 }
 
 func (s *libradosScheduleStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	iter, err := s.ioctx.Iter()
 	if err != nil {
-		return mapReadError(err)
+		return mapReadError("list_schedule_oids", "", err)
 	}
 	defer iter.Close()
 	for iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		oid := iter.Value()
 		if err := fn(oid); err != nil {
 			return err
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return mapReadError(err)
+		return mapReadError("list_schedule_oids", "", err)
 	}
 	return nil
 }
 
 func (s *libradosScheduleStore) ReadPage(ctx context.Context, oid, startAfter string, max int) (keys []string, more bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	op := rados.CreateReadOp()
 	defer op.Release()
 	step := op.GetOmapValues(startAfter, "", uint64(max))
@@ -261,12 +244,12 @@ func (s *libradosScheduleStore) ReadPage(ctx context.Context, oid, startAfter st
 		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
 			return nil, false, nil
 		}
-		return nil, false, mapReadError(err)
+		return nil, false, mapReadError("read_schedule_page", oid, err)
 	}
 	for {
 		entry, err := step.Next()
 		if err != nil {
-			return nil, false, mapReadError(err)
+			return nil, false, mapReadError("read_schedule_page", oid, err)
 		}
 		if entry == nil {
 			break
@@ -277,37 +260,49 @@ func (s *libradosScheduleStore) ReadPage(ctx context.Context, oid, startAfter st
 }
 
 func (s *libradosScheduleStore) Insert(ctx context.Context, oid, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	op := rados.CreateWriteOp()
 	defer op.Release()
 	op.Create(rados.CreateIdempotent)
 	op.SetOmap(map[string][]byte{key: []byte("1")})
 	err := op.Operate(s.ioctx, oid, rados.OperationNoFlag)
-	return mapWriteError(err)
+	return mapWriteError("insert_schedule", oid, err)
 }
 
 func (s *libradosScheduleStore) DeleteKey(ctx context.Context, oid, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	err := s.ioctx.RmOmapKeys(oid, []string{key})
 	if err != nil {
 		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
 			return nil
 		}
-		return mapWriteError(err)
+		return mapWriteError("delete_schedule_key", oid, err)
 	}
 	return nil
 }
 
 func (s *libradosScheduleStore) RemoveOID(ctx context.Context, oid string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	err := s.ioctx.Delete(oid)
 	if err != nil {
 		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
 			return nil
 		}
-		return mapWriteError(err)
+		return mapWriteError("remove_schedule_oid", oid, err)
 	}
 	return nil
 }
 
 func (s *libradosScheduleStore) HasKey(ctx context.Context, oid, key string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	op := rados.CreateReadOp()
 	defer op.Release()
 	it := op.GetOmapValuesByKeys([]string{key})
@@ -316,11 +311,11 @@ func (s *libradosScheduleStore) HasKey(ctx context.Context, oid, key string) (bo
 		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
 			return false, nil
 		}
-		return false, mapReadError(err)
+		return false, mapReadError("has_schedule_key", oid, err)
 	}
 	entry, err := it.Next()
 	if err != nil {
-		return false, mapReadError(err)
+		return false, mapReadError("has_schedule_key", oid, err)
 	}
 	return entry != nil, nil
 }
@@ -331,6 +326,9 @@ type libradosCounterStore struct {
 }
 
 func (s *libradosCounterStore) Read(ctx context.Context, oid, key string) (int64, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
 	op := rados.CreateReadOp()
 	defer op.Release()
 	it := op.GetOmapValuesByKeys([]string{key})
@@ -339,11 +337,11 @@ func (s *libradosCounterStore) Read(ctx context.Context, oid, key string) (int64
 		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
 			return 0, false, nil
 		}
-		return 0, false, mapReadError(err)
+		return 0, false, mapReadError("read_counter", oid, err)
 	}
 	entry, err := it.Next()
 	if err != nil {
-		return 0, false, mapReadError(err)
+		return 0, false, mapReadError("read_counter", oid, err)
 	}
 	if entry == nil {
 		return 0, false, nil
@@ -356,24 +354,33 @@ func (s *libradosCounterStore) Read(ctx context.Context, oid, key string) (int64
 }
 
 func (s *libradosCounterStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	iter, err := s.ioctx.Iter()
 	if err != nil {
-		return mapReadError(err)
+		return mapReadError("list_counter_oids", "", err)
 	}
 	defer iter.Close()
 	for iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		oid := iter.Value()
 		if err := fn(oid); err != nil {
 			return err
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return mapReadError(err)
+		return mapReadError("list_counter_oids", "", err)
 	}
 	return nil
 }
 
 func (s *libradosCounterStore) ReadPage(ctx context.Context, oid, startAfter string, max int) ([]KV, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	op := rados.CreateReadOp()
 	defer op.Release()
 	step := op.GetOmapValues(startAfter, "", uint64(max))
@@ -382,13 +389,13 @@ func (s *libradosCounterStore) ReadPage(ctx context.Context, oid, startAfter str
 		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
 			return nil, false, nil
 		}
-		return nil, false, mapReadError(err)
+		return nil, false, mapReadError("read_counter_page", oid, err)
 	}
 	var kvs []KV
 	for {
 		entry, err := step.Next()
 		if err != nil {
-			return nil, false, mapReadError(err)
+			return nil, false, mapReadError("read_counter_page", oid, err)
 		}
 		if entry == nil {
 			break
@@ -407,6 +414,9 @@ type libradosControlStore struct {
 }
 
 func (s *libradosControlStore) Read(ctx context.Context, tenant, bucketInstance string) (*protocol.BucketControl, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	controlOID := protocol.ControlOID(tenant, bucketInstance)
 	op := rados.CreateReadOp()
 	defer op.Release()
@@ -423,13 +433,13 @@ func (s *libradosControlStore) Read(ctx context.Context, tenant, bucketInstance 
 		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
 			return nil, ErrObjectNotFound
 		}
-		return nil, mapReadError(err)
+		return nil, mapReadError("read_control", controlOID, err)
 	}
 	m := make(map[string][]byte)
 	for {
 		entry, err := it.Next()
 		if err != nil {
-			return nil, mapReadError(err)
+			return nil, mapReadError("read_control", controlOID, err)
 		}
 		if entry == nil {
 			break
@@ -440,19 +450,25 @@ func (s *libradosControlStore) Read(ctx context.Context, tenant, bucketInstance 
 }
 
 func (s *libradosControlStore) ListStateOIDs(ctx context.Context, fn func(oid string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	iter, err := s.ioctx.Iter()
 	if err != nil {
-		return mapReadError(err)
+		return mapReadError("list_state_oids", "", err)
 	}
 	defer iter.Close()
 	for iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		oid := iter.Value()
 		if err := fn(oid); err != nil {
 			return err
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return mapReadError(err)
+		return mapReadError("list_state_oids", "", err)
 	}
 	return nil
 }
@@ -463,6 +479,9 @@ type libradosModeStore struct {
 }
 
 func (s *libradosModeStore) ReadDaySeconds(ctx context.Context) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	op := rados.CreateReadOp()
 	defer op.Release()
 	it := op.GetOmapValuesByKeys([]string{protocol.ModeKeyDaySeconds})
@@ -471,11 +490,11 @@ func (s *libradosModeStore) ReadDaySeconds(ctx context.Context) (int64, error) {
 		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
 			return 86400, nil
 		}
-		return 0, mapReadError(err)
+		return 0, mapReadError("read_mode", protocol.ModeOID, err)
 	}
 	entry, err := it.Next()
 	if err != nil {
-		return 0, mapReadError(err)
+		return 0, mapReadError("read_mode", protocol.ModeOID, err)
 	}
 	if entry == nil {
 		return 0, ErrModeCorrupt
@@ -488,6 +507,9 @@ func (s *libradosModeStore) ReadDaySeconds(ctx context.Context) (int64, error) {
 }
 
 func (s *libradosModeStore) WriteDaySeconds(ctx context.Context, ds int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if ds < 1 || ds > 86400 {
 		return ErrModeCorrupt
 	}
@@ -498,5 +520,5 @@ func (s *libradosModeStore) WriteDaySeconds(ctx context.Context, ds int64) error
 		protocol.ModeKeyDaySeconds: []byte(strconv.FormatInt(ds, 10)),
 	})
 	err := op.Operate(s.ioctx, protocol.ModeOID, rados.OperationNoFlag)
-	return mapWriteError(err)
+	return mapWriteError("write_mode", protocol.ModeOID, err)
 }

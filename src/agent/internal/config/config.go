@@ -26,7 +26,7 @@ var (
 )
 
 type Config struct {
-	CephCluster               string        `json:"ceph_cluster"`
+	CephCluster               *string       `json:"ceph_cluster,omitempty"`
 	CephConf                  string        `json:"ceph_conf"`
 	CephIdentity              string        `json:"ceph_identity"`
 	KeyringPath               string        `json:"keyring_path"`
@@ -96,18 +96,81 @@ func defaultInt(val *int, def int) int {
 	return *val
 }
 
-func defaultString(val *string, def string) string {
-	if val == nil || *val == "" {
-		return def
+func checkNoNulls(v any, path string) error {
+	if v == nil {
+		if path == "" {
+			return fmt.Errorf("%w: null value not allowed", ErrConfigValidation)
+		}
+		return fmt.Errorf("%w: null value not allowed at %s", ErrConfigValidation, path)
 	}
-	return *val
+	switch val := v.(type) {
+	case map[string]any:
+		for k, child := range val {
+			fieldPath := k
+			if path != "" {
+				fieldPath = path + "." + k
+			}
+			if child == nil {
+				return fmt.Errorf("%w: null value not allowed at %s", ErrConfigValidation, fieldPath)
+			}
+			if err := checkNoNulls(child, fieldPath); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, child := range val {
+			fieldPath := fmt.Sprintf("%s[%d]", path, i)
+			if child == nil {
+				return fmt.Errorf("%w: null value not allowed at %s", ErrConfigValidation, fieldPath)
+			}
+			if err := checkNoNulls(child, fieldPath); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
-func defaultStr(val string, def string) string {
-	if val == "" {
-		return def
+func decodeStrict(data []byte) (*Config, error) {
+	// 1. Decode the whole file into any with json.Decoder + UseNumber; the first value must be an object.
+	var firstVal any
+	dec1 := json.NewDecoder(bytes.NewReader(data))
+	dec1.UseNumber()
+	if err := dec1.Decode(&firstVal); err != nil {
+		return nil, fmt.Errorf("%w: invalid JSON: %v", ErrConfigValidation, err)
 	}
-	return val
+	if _, ok := firstVal.(map[string]any); !ok {
+		return nil, fmt.Errorf("%w: top-level JSON must be an object", ErrConfigValidation)
+	}
+
+	// 2. Call Decode once more: only io.EOF is accepted; any other token/value/error -> error
+	var extra any
+	if err := dec1.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("%w: trailing data after JSON", ErrConfigValidation)
+	}
+
+	// 3. Walk the tree: JSON null at any position (top-level, in policy, in tiers) -> error with the field path.
+	if err := checkNoNulls(firstVal, ""); err != nil {
+		return nil, err
+	}
+
+	// 4. Strict decode into the struct (DisallowUnknownFields) as today.
+	var raw Config
+	dec2 := json.NewDecoder(bytes.NewReader(data))
+	dec2.DisallowUnknownFields()
+	if err := dec2.Decode(&raw); err != nil {
+		return nil, fmt.Errorf("%w: strict JSON decode failed: %v", ErrConfigValidation, err)
+	}
+
+	// 5. String fields with a default (ceph_cluster, base_namespace) become *string: absent → default; present → must satisfy the constraints
+	if raw.CephCluster != nil && *raw.CephCluster == "" {
+		return nil, fmt.Errorf("%w: ceph_cluster must not be empty", ErrConfigValidation)
+	}
+	if raw.BaseNamespace != nil && *raw.BaseNamespace == "" {
+		return nil, fmt.Errorf("%w: base_namespace must not be empty", ErrConfigValidation)
+	}
+
+	return &raw, nil
 }
 
 // Load loads and parses JSON config from a reader with strict unknown-fields checking.
@@ -117,29 +180,29 @@ func Load(r io.Reader) (*ResolvedConfig, error) {
 		return nil, fmt.Errorf("%w: failed to read config: %v", ErrConfigValidation, err)
 	}
 
+	raw, err := decodeStrict(data)
+	if err != nil {
+		return nil, err
+	}
+
 	// First verify "policy" field is present in the JSON keys
 	var rawMap map[string]json.RawMessage
-	decMap := json.NewDecoder(bytes.NewReader(data))
-	if err := decMap.Decode(&rawMap); err != nil {
-		return nil, fmt.Errorf("%w: failed to decode JSON map: %v", ErrConfigValidation, err)
-	}
+	_ = json.Unmarshal(data, &rawMap)
 	if _, ok := rawMap["policy"]; !ok {
 		return nil, fmt.Errorf("%w: missing required field 'policy'", ErrConfigValidation)
 	}
 
-	var raw Config
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&raw); err != nil {
-		return nil, fmt.Errorf("%w: strict JSON decode failed: %v", ErrConfigValidation, err)
+	cephCluster := "ceph"
+	if raw.CephCluster != nil {
+		cephCluster = *raw.CephCluster
 	}
-	// Check for trailing tokens
-	if dec.More() {
-		return nil, fmt.Errorf("%w: trailing data after JSON", ErrConfigValidation)
+	baseNS := "tiering-v1"
+	if raw.BaseNamespace != nil {
+		baseNS = *raw.BaseNamespace
 	}
 
 	res := &ResolvedConfig{
-		CephCluster:              defaultStr(raw.CephCluster, "ceph"),
+		CephCluster:              cephCluster,
 		CephConf:                 raw.CephConf,
 		CephIdentity:             raw.CephIdentity,
 		KeyringPath:              raw.KeyringPath,
@@ -148,7 +211,7 @@ func Load(r io.Reader) (*ResolvedConfig, error) {
 		StatePool:                raw.StatePool,
 		CounterPool:              raw.CounterPool,
 		SchedulePool:             raw.SchedulePool,
-		BaseNamespace:            defaultString(raw.BaseNamespace, "tiering-v1"),
+		BaseNamespace:            baseNS,
 		IngressIDsFile:           raw.IngressIDsFile,
 		TransitionSocket:         raw.TransitionSocket,
 		TransitionDialTimeoutMs:  defaultInt(raw.TransitionDialTimeoutMs, 5000),
@@ -198,18 +261,22 @@ func LoadFileForMode(path string) (*ResolvedConfig, error) {
 		return nil, fmt.Errorf("%w: failed to read config: %v", ErrConfigValidation, err)
 	}
 
-	var raw Config
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&raw); err != nil {
-		return nil, fmt.Errorf("%w: strict JSON decode failed: %v", ErrConfigValidation, err)
+	raw, err := decodeStrict(data)
+	if err != nil {
+		return nil, err
 	}
-	if dec.More() {
-		return nil, fmt.Errorf("%w: trailing data after JSON", ErrConfigValidation)
+
+	cephCluster := "ceph"
+	if raw.CephCluster != nil {
+		cephCluster = *raw.CephCluster
+	}
+	baseNS := "tiering-v1"
+	if raw.BaseNamespace != nil {
+		baseNS = *raw.BaseNamespace
 	}
 
 	res := &ResolvedConfig{
-		CephCluster:              defaultStr(raw.CephCluster, "ceph"),
+		CephCluster:              cephCluster,
 		CephConf:                 raw.CephConf,
 		CephIdentity:             raw.CephIdentity,
 		KeyringPath:              raw.KeyringPath,
@@ -218,7 +285,7 @@ func LoadFileForMode(path string) (*ResolvedConfig, error) {
 		StatePool:                raw.StatePool,
 		CounterPool:              raw.CounterPool,
 		SchedulePool:             raw.SchedulePool,
-		BaseNamespace:            defaultString(raw.BaseNamespace, "tiering-v1"),
+		BaseNamespace:            baseNS,
 		IngressIDsFile:           raw.IngressIDsFile,
 		TransitionSocket:         raw.TransitionSocket,
 		Policy:                   raw.Policy,

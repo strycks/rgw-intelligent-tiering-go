@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func TestU_HOOK_01_Parsing(t *testing.T) {
+func TestU_HOOK_01(t *testing.T) {
 	// Valid cases
 	p, a, arg, err := ParseHookSpec("after_cas_commit:exit")
 	if err != nil || p != PointAfterCasCommit || a != ActionExit || arg != "" {

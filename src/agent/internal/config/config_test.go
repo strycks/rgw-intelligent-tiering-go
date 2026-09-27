@@ -161,3 +161,98 @@ func TestU_IDS_01(t *testing.T) {
 		t.Fatal("expected error for empty IDs file, got nil")
 	}
 }
+
+// U-CFG-02: Strict config decoding (nulls, empty defaults, trailing tokens)
+func TestU_CFG_02(t *testing.T) {
+	cephConf := writeTempFile(t, "# ceph conf")
+	keyring := writeTempFile(t, "# keyring")
+	ingressFile := writeTempFile(t, "1\n2\n")
+	baseJSON := validMinimalJSON(cephConf, keyring, ingressFile)
+
+	cases := []struct {
+		desc      string
+		modify    func(string) string
+		wantError bool
+	}{
+		{
+			desc: `base_namespace:""`,
+			modify: func(s string) string {
+				return strings.Replace(s, `"state_pool"`, `"base_namespace": "", "state_pool"`, 1)
+			},
+			wantError: true,
+		},
+		{
+			desc: `ceph_cluster:""`,
+			modify: func(s string) string {
+				return strings.Replace(s, `"state_pool"`, `"ceph_cluster": "", "state_pool"`, 1)
+			},
+			wantError: true,
+		},
+		{
+			desc: `worker_count:null`,
+			modify: func(s string) string {
+				return strings.Replace(s, `"state_pool"`, `"worker_count": null, "state_pool"`, 1)
+			},
+			wantError: true,
+		},
+		{
+			desc: `policy:null`,
+			modify: func(s string) string {
+				idx := strings.Index(s, `"policy":`)
+				return s[:idx] + `"policy": null}`
+			},
+			wantError: true,
+		},
+		{
+			desc: `null in tier`,
+			modify: func(s string) string {
+				return strings.Replace(s, `"min_score": 1.0`, `"min_score": null`, 1)
+			},
+			wantError: true,
+		},
+		{
+			desc: `object + ]`,
+			modify: func(s string) string {
+				return s + "]"
+			},
+			wantError: true,
+		},
+		{
+			desc: `object + {}`,
+			modify: func(s string) string {
+				return s + "{}"
+			},
+			wantError: true,
+		},
+		{
+			desc: `object + whitespace`,
+			modify: func(s string) string {
+				return s + "  \n\t \r\n  "
+			},
+			wantError: false,
+		},
+	}
+
+	for _, tc := range cases {
+		jsonStr := tc.modify(baseJSON)
+
+		// Test Load
+		_, errLoad := Load(strings.NewReader(jsonStr))
+		if tc.wantError && errLoad == nil {
+			t.Errorf("Load (%s): expected error, got nil", tc.desc)
+		}
+		if !tc.wantError && errLoad != nil {
+			t.Errorf("Load (%s): unexpected error: %v", tc.desc, errLoad)
+		}
+
+		// Test LoadFileForMode
+		cfgFile := writeTempFile(t, jsonStr)
+		_, errMode := LoadFileForMode(cfgFile)
+		if tc.wantError && errMode == nil {
+			t.Errorf("LoadFileForMode (%s): expected error, got nil", tc.desc)
+		}
+		if !tc.wantError && errMode != nil {
+			t.Errorf("LoadFileForMode (%s): unexpected error: %v", tc.desc, errMode)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"errors"
 	"math"
 	"testing"
 
@@ -22,7 +23,7 @@ func defaultTestPolicy() Policy {
 }
 
 // U-PO-01: 7 golden rows from §10.4
-func TestNextEvalDayGolden(t *testing.T) {
+func TestU_PO_01(t *testing.T) {
 	p := Policy{
 		EWMAAlpha: 0.5,
 		Tiers: []Tier{
@@ -63,7 +64,7 @@ func TestNextEvalDayGolden(t *testing.T) {
 }
 
 // U-PO-02: Policy validation
-func TestPolicyValidation(t *testing.T) {
+func TestU_PO_02(t *testing.T) {
 	valid := defaultTestPolicy()
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("defaultTestPolicy failed validation: %v", err)
@@ -141,7 +142,7 @@ func TestPolicyValidation(t *testing.T) {
 }
 
 // U-PO-03: TierOf
-func TestTierOf(t *testing.T) {
+func TestU_PO_03(t *testing.T) {
 	p := defaultTestPolicy()
 
 	if p.TierOf("STANDARD") != 0 {
@@ -168,7 +169,7 @@ func TestTierOf(t *testing.T) {
 }
 
 // U-PO-04: Decision matrix
-func TestDecideMatrix(t *testing.T) {
+func TestU_PO_04(t *testing.T) {
 	p := defaultTestPolicy() // STANDARD (1.0), COLD (0.25), GLACIER (0)
 	today := int64(100)
 
@@ -242,5 +243,160 @@ func TestDecideMatrix(t *testing.T) {
 	d, err = p.Decide(0.5, respOk, "my-key", today)
 	if err != nil || d.Action != ActionTransition || d.Target != "COLD" {
 		t.Errorf("case transition OK: %+v, err: %v", d, err)
+	}
+}
+
+// U-PO-05: NextEvalDay edge cases and binary search validation
+func TestU_PO_05(t *testing.T) {
+	// 7 golden rows from U-PO-01
+	pGolden := Policy{
+		EWMAAlpha: 0.5,
+		Tiers: []Tier{
+			{StorageClass: "T1", MinScore: 1.0},
+			{StorageClass: "T2", MinScore: 0.25},
+			{StorageClass: "T3", MinScore: 0.1},
+			{StorageClass: "T4", MinScore: 0.0},
+		},
+		DeferDays:          1,
+		MaxEvalHorizonDays: 3650,
+	}
+	today := int64(100)
+	goldenCases := []struct {
+		score   float64
+		tierIdx int
+		want    int64
+	}{
+		{2.75, 0, 102},
+		{2.75, 2, 105},
+		{1.0, 1, 103},
+		{2.0, 0, 102},
+		{0.5, 1, 102},
+		{5.0, 3, -1},
+		{0.1, 1, 101},
+	}
+	for _, tc := range goldenCases {
+		got, err := pGolden.NextEvalDay(tc.score, tc.tierIdx, today)
+		if err != nil {
+			t.Fatalf("golden unexpected error: %v", err)
+		}
+		if got != tc.want {
+			t.Fatalf("golden NextEvalDay = %d; want %d", got, tc.want)
+		}
+	}
+
+	// α=1e-20
+	p1 := Policy{
+		EWMAAlpha: 1e-20,
+		Tiers: []Tier{
+			{StorageClass: "T1", MinScore: 1.0},
+			{StorageClass: "T2", MinScore: 0.0},
+		},
+		MaxEvalHorizonDays: 3650,
+	}
+	// α=0.999999
+	p2 := Policy{
+		EWMAAlpha: 0.999999,
+		Tiers: []Tier{
+			{StorageClass: "T1", MinScore: 1.0},
+			{StorageClass: "T2", MinScore: 0.0},
+		},
+		MaxEvalHorizonDays: 3650,
+	}
+	// S=1e18, θ=1e-300, α=0.5
+	p3 := Policy{
+		EWMAAlpha: 0.5,
+		Tiers: []Tier{
+			{StorageClass: "T1", MinScore: 1e-300},
+			{StorageClass: "T2", MinScore: 0.0},
+		},
+		MaxEvalHorizonDays: 3650,
+	}
+	// S=1, θ=0.25, α=0.5, H=2 (boundary: pred(2) false → today+2)
+	p4 := Policy{
+		EWMAAlpha: 0.5,
+		Tiers: []Tier{
+			{StorageClass: "T1", MinScore: 0.25},
+			{StorageClass: "T2", MinScore: 0.0},
+		},
+		MaxEvalHorizonDays: 2,
+	}
+	// H=1
+	p5 := Policy{
+		EWMAAlpha: 0.5,
+		Tiers: []Tier{
+			{StorageClass: "T1", MinScore: 0.25},
+			{StorageClass: "T2", MinScore: 0.0},
+		},
+		MaxEvalHorizonDays: 1,
+	}
+
+	testCases := []struct {
+		p       Policy
+		s       float64
+		tierIdx int
+		desc    string
+	}{
+		{p1, 2.0, 0, "alpha=1e-20"},
+		{p2, 2.0, 0, "alpha=0.999999"},
+		{p3, 1e18, 0, "S=1e18, theta=1e-300"},
+		{p4, 1.0, 0, "S=1, theta=0.25, H=2 boundary"},
+		{p5, 1.0, 0, "H=1"},
+	}
+
+	for _, tc := range testCases {
+		res, err := tc.p.NextEvalDay(tc.s, tc.tierIdx, today)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.desc, err)
+		}
+		H := tc.p.MaxEvalHorizonDays
+		theta := tc.p.Tiers[tc.tierIdx].MinScore
+		q := 1.0 - tc.p.EWMAAlpha
+		pred := func(k int64) bool {
+			return tc.s*math.Pow(q, float64(k)) < theta
+		}
+
+		k := res - today
+		if !pred(H) {
+			if res != today+H {
+				t.Fatalf("%s: expected today+H (%d), got %d", tc.desc, today+H, res)
+			}
+		} else {
+			if !pred(k) || (k > 1 && pred(k-1)) {
+				t.Fatalf("%s: invariant failed for k=%d: pred(k)=%v pred(k-1)=%v", tc.desc, k, pred(k), pred(k-1))
+			}
+		}
+	}
+}
+
+// U-PO-06: AddDays and error cases
+func TestU_PO_06(t *testing.T) {
+	today := int64(math.MaxInt64 - 1)
+	if _, err := AddDays(today, 1); err != nil {
+		t.Fatalf("today+1 should fit: %v", err)
+	}
+	if _, err := AddDays(today, 2); !errors.Is(err, ErrOverflow) {
+		t.Fatalf("today+2 should overflow: %v", err)
+	}
+
+	p := defaultTestPolicy()
+	// NextEvalDay with today = MaxInt64 - 1
+	if _, err := p.NextEvalDay(2.0, 0, today); !errors.Is(err, ErrOverflow) {
+		t.Fatalf("NextEvalDay should overflow: %v", err)
+	}
+
+	// Decide with defer_days overflow
+	pOverflow := p
+	pOverflow.DeferDays = 2
+	resp := tp.Response{StorageClass: "UNKNOWN"}
+	if _, err := pOverflow.Decide(0.5, resp, "key", today); !errors.Is(err, ErrOverflow) {
+		t.Fatalf("Decide cur==-1 should overflow: %v", err)
+	}
+
+	// S NaN, -1, +Inf -> ErrScoreInvalid
+	invalidScores := []float64{math.NaN(), -1.0, math.Inf(1), math.Inf(-1)}
+	for _, s := range invalidScores {
+		if _, err := p.NextEvalDay(s, 0, 100); !errors.Is(err, ErrScoreInvalid) {
+			t.Fatalf("score %v should return ErrScoreInvalid, got %v", s, err)
+		}
 	}
 }

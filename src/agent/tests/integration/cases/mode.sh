@@ -1,101 +1,138 @@
 #!/usr/bin/env bash
 # Purpose: Mode subcommand and namespace isolation integration test cases.
-# Spec reference: PLAN_v1.md §21.6 (I-MODE-01, I-MODE-02).
+# Spec reference: docs/PLANS/agent/FIX_v1.md §8.4 (I-MODE-01, I-MODE-02).
 # Key Invariant: Mode change switches effective namespace; old namespace remains completely immutable.
 # Boundary: Communicates with state/cnt/schedule pools and controls ingress process.
 
 set -euo pipefail
 
 I_MODE_01() {
-  reset_assertions
   local id="I-MODE-01"
-  local evidence_dir="${WS}/tests/integration/results/${id}"
-  mkdir -p "$evidence_dir"
 
   # 1. mode get
-  local mode_json
-  mode_json=$(agent mode get)
-  echo "$mode_json" > "${evidence_dir}/mode_get.json"
+  agent_json "mode_get" -- mode get
+  local out_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-mode_get.out"
 
-  local ds
-  ds=$(echo "$mode_json" | jq -r .day_seconds)
-  local ns
-  ns=$(echo "$mode_json" | jq -r .namespace)
+  local ds ns
+  ds=$(jq -r .day_seconds "$out_file")
+  ns=$(jq -r .namespace "$out_file")
 
-  if [[ "$ds" -eq 60 && "$ns" == "tiering-v1-d60" ]]; then
-    record_assertion "mode_get_values" "60,tiering-v1-d60" "${ds},${ns}" "true"
-  else
-    record_assertion "mode_get_values" "60,tiering-v1-d60" "${ds},${ns}" "false"
-  fi
+  local ok_ds=$([[ "$ds" -eq 60 ]] && echo "true" || echo "false")
+  local ok_ns=$([[ "$ns" == "tiering-v1-d60" ]] && echo "true" || echo "false")
+  record_assertion "day_seconds_is_60" "60" "$ds" "$ok_ds"
+  record_assertion "namespace_is_tiering_v1_d60" "tiering-v1-d60" "$ns" "$ok_ns"
 
-  # 2. Check namespace tiering-v1 is empty in state_pool, counter_pool, schedule_pool
+  # 2. Check namespace tiering-v1 is empty in state, cnt, schedule pools
   local pools=("tiering-state" "tiering-cnt" "tiering-schedule")
   local all_empty=true
   for p in "${pools[@]}"; do
+    run_cmd "ls_pool_${p}" -- "$IT_OMAP_BIN" ls --pool "$p" --ns "tiering-v1" --conf "$conf"
+    local ls_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-ls_pool_${p}.out"
     local cnt_oids
-    cnt_oids=$("$rados_bin" -c "$conf" -p "$p" -N "tiering-v1" ls 2>/dev/null | wc -l)
+    cnt_oids=$(jq '.oids | length' "$ls_file")
     if [[ "$cnt_oids" -ne 0 ]]; then
       all_empty=false
     fi
   done
 
-  if [[ "$all_empty" == "true" ]]; then
-    record_assertion "base_namespace_empty" "0" "0" "true"
-  else
-    record_assertion "base_namespace_empty" "0" ">0" "false"
-  fi
-
+  record_assertion "base_namespace_empty_all_three_pools" "true" "$all_empty" "$all_empty"
   write_result "$id" "$CURRENT_STATUS"
 }
 
-I_MODE_02() {
-  reset_assertions
-  local id="I-MODE-02"
-  local evidence_dir="${WS}/tests/integration/results/${id}"
-  mkdir -p "$evidence_dir"
-
-  # 1. Snapshot d60 namespace in tiering-cnt
-  local snap_before="${evidence_dir}/d60_snap_before.txt"
-  "$rados_bin" -c "$conf" -p tiering-cnt -N "tiering-v1-d60" ls 2>/dev/null | sort > "$snap_before" || true
-
-  # 2. mode set 86400
-  agent mode set --day-seconds 86400 > "${evidence_dir}/mode_set_86400.json"
-
-  # Restart ingress to pick up 86400
-  pkill -f "rgw-tiering-ingress" || true
-  sleep 1
-  "$WS/bin/rgw-tiering-ingress" --config "$WS/ingress.json" > "${evidence_dir}/ingress_86400.log" 2>&1 &
-  sleep 2
-
-  local k="case-${id}-${RANDOM}"
-  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue >/dev/null 2>&1
-  aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${evidence_dir}/get.tmp" >/dev/null 2>&1
-  wait_flush
-
-  # Check cnt in tiering-v1-d86400
-  local oids_d86400
-  oids_d86400=$("$rados_bin" -c "$conf" -p tiering-cnt -N "tiering-v1-d86400" ls 2>/dev/null | wc -l)
-
-  # Check d60 snapshot
-  local snap_after="${evidence_dir}/d60_snap_after.txt"
-  "$rados_bin" -c "$conf" -p tiering-cnt -N "tiering-v1-d60" ls 2>/dev/null | sort > "$snap_after" || true
-
-  local snap_diff
-  snap_diff=$(diff "$snap_before" "$snap_after" | wc -l)
-
-  if [[ "$oids_d86400" -gt 0 && "$snap_diff" -eq 0 ]]; then
-    record_assertion "namespace_isolation_on_mode_switch" "isolated" "isolated" "true"
-  else
-    record_assertion "namespace_isolation_on_mode_switch" "isolated" "corrupted" "false"
+restart_ingress() {
+  local log_name="$1"
+  local old_pid=""
+  if [[ -f "${WS}/run/ingress.pid" ]]; then
+    read -r old_pid < "${WS}/run/ingress.pid"
+    if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+      kill -TERM "$old_pid" 2>/dev/null || true
+      for _ in {1..20}; do
+        if ! kill -0 "$old_pid" 2>/dev/null; then break; fi
+        sleep 0.5
+      done
+      if kill -0 "$old_pid" 2>/dev/null; then
+        kill -KILL "$old_pid" 2>/dev/null || true
+      fi
+    fi
   fi
 
-  # Restore mode to 60 and restart ingress
-  agent mode set --day-seconds 60 >/dev/null 2>&1
-  pkill -f "rgw-tiering-ingress" || true
-  sleep 1
-  "$WS/bin/rgw-tiering-ingress" --config "$WS/ingress.json" >/dev/null 2>&1 &
-  sleep 2
+  rm -f "${WS}/run/access.sock" "${WS}/run/ingress.lock"
+  nohup "${WS}/bin/rgw-tiering-ingress" --config "${WS}/ingress.json" > "${CURRENT_CASE_DIR}/${log_name}.log" 2>&1 &
+  echo $! > "${WS}/run/ingress.pid"
 
-  aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k" >/dev/null 2>&1 || true
+  for _ in {1..30}; do
+    if [[ -S "${WS}/run/access.sock" ]]; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "access.sock not ready" >&2
+  return 1
+}
+
+I_MODE_02() {
+  local id="I-MODE-02"
+
+  local k="case-${id}-${RANDOM}"
+  local k_hex
+  k_hex=$(key_hex "$k")
+
+  # Put object first under mode 60
+  run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  wait_flush
+
+  # 1. Snapshot A: dump all 3 pools on tiering-v1-d60
+  local snapA="${CURRENT_CASE_DIR}/snapA.txt"
+  rm -f "$snapA"
+  for p in "tiering-state" "tiering-cnt" "tiering-schedule"; do
+    run_cmd "dump_d60_snapA_${p}" -- "$IT_OMAP_BIN" dump --pool "$p" --ns "tiering-v1-d60" --conf "$conf"
+    cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-dump_d60_snapA_${p}.out" >> "$snapA"
+  done
+
+  # 2. Check cnt_total on d86400 before
+  local res_before cnt_before
+  res_before=$(cnt_total "tiering-v1-d86400" "it-unver" "$k_hex")
+  cnt_before=$(echo "$res_before" | jq -r .total)
+
+  # 3. mode set 86400
+  agent_json "mode_set_86400" -- mode set --day-seconds 86400
+
+  # 4. Restart ingress
+  restart_ingress "ingress_86400"
+
+  # 5. GET only under mode 86400
+  run_cmd "get_obj" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get.tmp"
+  wait_flush
+
+  # 6. Check cnt_total on d86400 after
+  local res_after cnt_after
+  res_after=$(cnt_total "tiering-v1-d86400" "it-unver" "$k_hex")
+  cnt_after=$(echo "$res_after" | jq -r .total)
+
+  local delta=$(( cnt_after - cnt_before ))
+
+  # 7. Snapshot B: dump all 3 pools on tiering-v1-d60
+  local snapB="${CURRENT_CASE_DIR}/snapB.txt"
+  rm -f "$snapB"
+  for p in "tiering-state" "tiering-cnt" "tiering-schedule"; do
+    run_cmd "dump_d60_snapB_${p}" -- "$IT_OMAP_BIN" dump --pool "$p" --ns "tiering-v1-d60" --conf "$conf"
+    cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-dump_d60_snapB_${p}.out" >> "$snapB"
+  done
+
+  # 8. Restore mode to 60 and restart ingress
+  agent_json "mode_set_60" -- mode set --day-seconds 60
+  restart_ingress "ingress_60_restored"
+
+  # Assertions
+  local ok_snap="false"
+  if cmp -s "$snapA" "$snapB"; then
+    ok_snap="true"
+  fi
+  record_assertion "snapshot_A_equals_B" "true" "$ok_snap" "$ok_snap"
+
+  local ok_delta=$([[ "$delta" -eq 1 ]] && echo "true" || echo "false")
+  record_assertion "cnt_total_d86400_incremented_by_1" "1" "$delta" "$ok_delta"
+
+  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }

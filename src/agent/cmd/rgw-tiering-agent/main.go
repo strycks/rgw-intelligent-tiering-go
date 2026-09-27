@@ -16,15 +16,16 @@ import (
 	"os/signal"
 	"sort"
 	"strconv"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/strycks/rgw-tiering-agent/internal/clock"
 	"github.com/strycks/rgw-tiering-agent/internal/config"
 	"github.com/strycks/rgw-tiering-agent/internal/controlcache"
+	"github.com/strycks/rgw-tiering-agent/internal/countersum"
 	"github.com/strycks/rgw-tiering-agent/internal/inflight"
 	"github.com/strycks/rgw-tiering-agent/internal/job"
+	"github.com/strycks/rgw-tiering-agent/internal/lifecycle"
 	"github.com/strycks/rgw-tiering-agent/internal/observability"
 	"github.com/strycks/rgw-tiering-agent/internal/policy"
 	"github.com/strycks/rgw-tiering-agent/internal/queue"
@@ -219,89 +220,40 @@ func runDaemon(args []string) {
 	fmt.Println(string(sData))
 
 	clk := clock.RealClock{}
+	logger := observability.NewLogger(os.Stdout)
 	metrics := observability.NewMetrics()
 	inf := inflight.NewSet()
 	q := queue.NewChannelQueue(cfg.QueueCapacity)
 	ctlCache := controlcache.New(wStoresList[0].Control)
 	trans := transition.NewClient(cfg.TransitionSocket, time.Duration(cfg.TransitionDialTimeoutMs)*time.Millisecond)
 
-	sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics)
+	sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics, logger)
 
 	sigCtx, stopSignal := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignal()
 
-	schedCtx, cancelSched := context.WithCancel(context.Background())
-	workerCtx, cancelWorker := context.WithCancel(context.Background())
-
-	// Start worker pool
-	var wg sync.WaitGroup
+	workers := make([]*worker.Worker, cfg.WorkerCount)
 	for i := 0; i < cfg.WorkerCount; i++ {
-		w := worker.NewWorker(
+		workers[i] = worker.NewWorker(
 			i, cfg, ds, ingressIDs, clk,
 			wStoresList[i].State, wStoresList[i].Counter, wStoresList[i].Schedule,
-			ctlCache, trans, metrics, inf,
+			ctlCache, trans, metrics, inf, logger,
 		)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				j, err := q.Pop(workerCtx)
-				if err != nil {
-					return
-				}
-				jlog := w.Process(workerCtx, j)
-				_ = observability.LogJob(jlog)
-			}
-		}()
 	}
 
-	// Start scheduler tick loop
-	go func() {
-		_ = sched.Run(schedCtx)
-	}()
-
-	// Start metrics ticker
-	metricsInterval := time.Duration(cfg.MetricsIntervalMs) * time.Millisecond
-	if metricsInterval > 0 {
-		go func() {
-			ticker := time.NewTicker(metricsInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-workerCtx.Done():
-					return
-				case <-ticker.C:
-					_ = observability.LogMetrics(metrics, q.Len(), inf.Len())
-				}
-			}
-		}()
+	deps := lifecycle.Deps{
+		Cfg:       cfg,
+		Scheduler: sched,
+		Workers:   workers,
+		Queue:     q,
+		Inflight:  inf,
+		Metrics:   metrics,
+		Log:       logger,
 	}
 
-	// Wait for shutdown signal
-	<-sigCtx.Done()
+	_ = lifecycle.Run(sigCtx, deps)
 
-	// 1. Cancel scheduler context
-	cancelSched()
-
-	// 2. Close queue and wait grace for workers
-	q.Close()
-
-	workerDone := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(workerDone)
-	}()
-
-	graceDuration := time.Duration(cfg.ShutdownGraceMs) * time.Millisecond
-	select {
-	case <-workerDone:
-	case <-time.After(graceDuration):
-		cancelWorker()
-		<-workerDone
-	}
-
-	// 3. Emit metrics one last time, close stores, log shutdown, exit 0
-	_ = observability.LogMetrics(metrics, q.Len(), inf.Len())
+	_ = logger.Metrics(metrics, q.Len(), inf.Len())
 	_ = cc.conn.Close()
 	fmt.Println(`{"event":"shutdown"}`)
 	os.Exit(0)
@@ -344,34 +296,20 @@ func runOnce(args []string) {
 	}
 
 	clk := clock.RealClock{}
+	logger := observability.NewLogger(os.Stdout)
 	metrics := observability.NewMetrics()
 	inf := inflight.NewSet()
 	q := queue.NewChannelQueue(cfg.QueueCapacity)
 	ctlCache := controlcache.New(wStoresList[0].Control)
 	trans := transition.NewClient(cfg.TransitionSocket, time.Duration(cfg.TransitionDialTimeoutMs)*time.Millisecond)
 
-	ctx := context.Background()
-
-	// Start worker pool
-	var wg sync.WaitGroup
+	workers := make([]*worker.Worker, cfg.WorkerCount)
 	for i := 0; i < cfg.WorkerCount; i++ {
-		w := worker.NewWorker(
+		workers[i] = worker.NewWorker(
 			i, cfg, ds, ingressIDs, clk,
 			wStoresList[i].State, wStoresList[i].Counter, wStoresList[i].Schedule,
-			ctlCache, trans, metrics, inf,
+			ctlCache, trans, metrics, inf, logger,
 		)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				j, err := q.Pop(ctx)
-				if err != nil {
-					return
-				}
-				jlog := w.Process(ctx, j)
-				_ = observability.LogJob(jlog)
-			}
-		}()
 	}
 
 	nowSec := clk.Now().Unix()
@@ -382,7 +320,6 @@ func runOnce(args []string) {
 	}
 
 	var filterDay *int64
-	// Check if --day flag was explicitly provided
 	hasDayFlag := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "day" {
@@ -393,29 +330,52 @@ func runOnce(args []string) {
 		filterDay = dayFlag
 	}
 
-	sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics)
-	for {
-		if err := sched.RunPass(ctx, closedDay, filterDay, *includeOpenDay); err != nil {
-			logStartupError("scheduler_pass", err)
-			os.Exit(1)
-		}
-
-		// Wait for in-flight and queued jobs of this pass to finish
-		for q.Len() > 0 || inf.Len() > 0 {
-			time.Sleep(10 * time.Millisecond)
-		}
-
-		if sched.LastPassQueued() == 0 {
-			break
-		}
+	sel := scheduler.Selection{
+		ClosedDay:      closedDay,
+		FilterDay:      filterDay,
+		IncludeOpenDay: *includeOpenDay,
 	}
 
-	q.Close()
-	wg.Wait()
+	sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics, logger)
 
-	snap := metrics.Snapshot(0, 0)
+	sigCtx, stopSignal := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignal()
+
+	deps := lifecycle.Deps{
+		Cfg:       cfg,
+		Scheduler: sched,
+		Workers:   workers,
+		Queue:     q,
+		Inflight:  inf,
+		Metrics:   metrics,
+		Log:       logger,
+	}
+
+	summary, onceErr := lifecycle.Once(sigCtx, deps, sel)
+
+	// Per FIX_v1 §5.1 table:
+	// Pass completed, all workers done: 0
+	// RunPass error (listing, DayIndex): in diag level error + once_summary; exit 1
+	// On signal: in once_summary; exit 1
+	if onceErr != nil {
+		if sigCtx.Err() != nil {
+			fmt.Printf(`{"event":"once_summary","jobs":%d,"committed":%d,"conflict":%d,"deferred":%d,"dropped":%d}`+"\n",
+				summary.Jobs, summary.Committed, summary.Conflict, summary.Deferred, summary.Dropped)
+			os.Exit(1)
+		}
+		_ = logger.Diag(observability.DiagLog{
+			Component: "once",
+			Op:        "run_pass",
+			Level:     "error",
+			Error:     onceErr.Error(),
+		})
+		fmt.Printf(`{"event":"once_summary","jobs":%d,"committed":%d,"conflict":%d,"deferred":%d,"dropped":%d}`+"\n",
+			summary.Jobs, summary.Committed, summary.Conflict, summary.Deferred, summary.Dropped)
+		os.Exit(1)
+	}
+
 	fmt.Printf(`{"event":"once_summary","jobs":%d,"committed":%d,"conflict":%d,"deferred":%d,"dropped":%d}`+"\n",
-		snap.JobsDone, snap.ResultCommitted, snap.ResultConflict, snap.ResultDeferred, snap.ResultDropped)
+		summary.Jobs, summary.Committed, summary.Conflict, summary.Deferred, summary.Dropped)
 	os.Exit(0)
 }
 
@@ -472,10 +432,11 @@ func runEval(args []string) {
 		shard = uint64(protocol.ObjectShardID(protocol.DJB32(keyBytes), ctl.NumShards))
 	}
 
+	logger := observability.NewLogger(os.Stdout)
 	w := worker.NewWorker(
 		0, cfg, ds, ingressIDs, clk,
 		ws.State, ws.Counter, ws.Schedule,
-		ctlCache, trans, nil, nil,
+		ctlCache, trans, nil, nil, logger,
 	)
 
 	j := job.Job{
@@ -528,6 +489,137 @@ type inspectOutput struct {
 	ScheduleDays   []int64       `json:"schedule_days"`
 }
 
+type InspectStores struct {
+	Control  store.ControlStore
+	State    store.StateStore
+	Counter  store.CounterStore
+	Schedule store.ScheduleStore
+}
+
+type InspectError struct {
+	Step string
+	Err  error
+}
+
+func (e *InspectError) Error() string {
+	return fmt.Sprintf("%s: %v", e.Step, e.Err)
+}
+
+func inspectObject(
+	ctx context.Context,
+	stores InspectStores,
+	cfg *config.ResolvedConfig,
+	ds int64,
+	ingressIDs []uint32,
+	tenant, bucketInstance, key string,
+	clk clock.Clock,
+) (*inspectOutput, error) {
+	keyBytes := []byte(key)
+	keyHex := hex.EncodeToString(keyBytes)
+
+	// 1. Read control
+	ctl, err := stores.Control.Read(ctx, tenant, bucketInstance)
+	if err != nil {
+		return nil, &InspectError{Step: "read_control", Err: err}
+	}
+	shardVer := ctl.ShardVersion
+	shard := uint64(protocol.ObjectShardID(protocol.DJB32(keyBytes), ctl.NumShards))
+
+	// 2. Read state
+	oidState := protocol.StateOID(tenant, bucketInstance, shardVer, shard)
+	raw, err := stores.State.Read(ctx, oidState, key)
+	if err != nil {
+		return nil, &InspectError{Step: "read_state", Err: err}
+	}
+
+	var stOut *inspectState
+	if raw != nil {
+		st, err := state.Decode(raw)
+		if err != nil {
+			return nil, &InspectError{Step: "read_state", Err: err}
+		}
+		var pOut *inspectPending
+		if st.Pending != nil {
+			pOut = &inspectPending{
+				LeaseUntilUnixMs: st.Pending.LeaseUntilUnixMs,
+				Target:           st.Pending.Target,
+				JobID:            st.Pending.JobID,
+			}
+		}
+		stOut = &inspectState{
+			Generation:  st.Generation,
+			Score:       float17(st.Score),
+			LastEvalDay: st.LastEvalDay,
+			NextEvalDay: st.NextEvalDay,
+			LastCnt:     st.LastCnt,
+			Deleted:     st.Deleted,
+			Pending:     pOut,
+		}
+	}
+
+	// 3. Tot counter via countersum.Total
+	tot, err := countersum.Total(ctx, stores.Counter, ingressIDs, tenant, bucketInstance, shardVer, shard, key)
+	if err != nil {
+		return nil, &InspectError{Step: "read_counter", Err: err}
+	}
+
+	// 4. Time
+	nowSec := clk.Now().Unix()
+	today, err := protocol.DayIndex(nowSec, ds)
+	if err != nil {
+		return nil, &InspectError{Step: "time", Err: err}
+	}
+	closedDay, err := scheduler.ClosedDay(nowSec, cfg.CloseGraceMs, ds)
+	if err != nil {
+		return nil, &InspectError{Step: "time", Err: err}
+	}
+
+	// 5. Schedule days
+	scheduleDays := make([]int64, 0)
+	listErr := stores.Schedule.ListOIDs(ctx, func(oid string) error {
+		info, err := scheduler.ParseScheduleOID(oid)
+		if err != nil {
+			return nil
+		}
+		if info.Tenant == tenant && info.BucketInstance == bucketInstance &&
+			info.ShardVersion == shardVer && info.Shard == shard {
+			has, err := stores.Schedule.HasKey(ctx, oid, key)
+			if err != nil {
+				return &InspectError{Step: "has_key", Err: err}
+			}
+			if has {
+				scheduleDays = append(scheduleDays, info.Day)
+			}
+		}
+		return nil
+	})
+	if listErr != nil {
+		var inspErr *InspectError
+		if errors.As(listErr, &inspErr) {
+			return nil, inspErr
+		}
+		return nil, &InspectError{Step: "list_schedule", Err: listErr}
+	}
+
+	sort.Slice(scheduleDays, func(i, j int) bool {
+		return scheduleDays[i] < scheduleDays[j]
+	})
+
+	return &inspectOutput{
+		Event:          "inspect",
+		Tenant:         tenant,
+		BucketInstance: bucketInstance,
+		ShardVersion:   shardVer,
+		Shard:          shard,
+		KeyHex:         keyHex,
+		State:          stOut,
+		Tot:            tot,
+		Today:          today,
+		ClosedDay:      closedDay,
+		ScheduleDays:   scheduleDays,
+	}, nil
+}
+
 func runInspect(args []string) {
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	configPath := fs.String("config", "", "path to config JSON")
@@ -567,103 +659,28 @@ func runInspect(args []string) {
 		os.Exit(1)
 	}
 
-	ctx := context.Background()
-
-	// 1. Read control
-	ctl, err := ws.Control.Read(ctx, *tenant, *bucketInstance)
+	schedStore, err := cc.conn.NewSchedulerStores(effNS)
 	if err != nil {
-		logStartupError("read_control", err)
-		os.Exit(1)
-	}
-	shardVer := ctl.ShardVersion
-	shard := uint64(protocol.ObjectShardID(protocol.DJB32(keyBytes), ctl.NumShards))
-
-	// 2. Read state
-	oidState := protocol.StateOID(*tenant, *bucketInstance, shardVer, shard)
-	raw, err := ws.State.Read(ctx, oidState, key)
-	if err != nil {
-		logStartupError("read_state", err)
+		logStartupError("open_stores", err)
 		os.Exit(1)
 	}
 
-	var stOut *inspectState
-	if raw != nil {
-		st, err := state.Decode(raw)
-		if err != nil {
-			logStartupError("decode_state", err)
-			os.Exit(1)
-		}
-		var pOut *inspectPending
-		if st.Pending != nil {
-			pOut = &inspectPending{
-				LeaseUntilUnixMs: st.Pending.LeaseUntilUnixMs,
-				Target:           st.Pending.Target,
-				JobID:            st.Pending.JobID,
-			}
-		}
-		stOut = &inspectState{
-			Generation:  st.Generation,
-			Score:       float17(st.Score),
-			LastEvalDay: st.LastEvalDay,
-			NextEvalDay: st.NextEvalDay,
-			LastCnt:     st.LastCnt,
-			Deleted:     st.Deleted,
-			Pending:     pOut,
-		}
+	stores := InspectStores{
+		Control:  ws.Control,
+		State:    ws.State,
+		Counter:  ws.Counter,
+		Schedule: schedStore,
 	}
 
-	// 3. Tot counter
-	var tot int64
-	for _, ingressID := range ingressIDs {
-		oidCnt := protocol.CounterOID(*tenant, *bucketInstance, shardVer, ingressID, shard)
-		v, present, err := ws.Counter.Read(ctx, oidCnt, key)
-		if err != nil {
-			logStartupError("read_counter", err)
-			os.Exit(1)
+	out, err := inspectObject(context.Background(), stores, cfg, ds, ingressIDs, *tenant, *bucketInstance, key, clock.RealClock{})
+	if err != nil {
+		var inspErr *InspectError
+		if errors.As(err, &inspErr) {
+			fmt.Printf(`{"event":"inspect_error","step":"%s","error":%q}`+"\n", inspErr.Step, inspErr.Err.Error())
+		} else {
+			fmt.Printf(`{"event":"inspect_error","step":"unknown","error":%q}`+"\n", err.Error())
 		}
-		if present {
-			tot += v
-		}
-	}
-
-	// 4. Time
-	clk := clock.RealClock{}
-	nowSec := clk.Now().Unix()
-	today, _ := protocol.DayIndex(nowSec, ds)
-	closedDay, _ := scheduler.ClosedDay(nowSec, cfg.CloseGraceMs, ds)
-
-	// 5. Schedule days
-	scheduleDays := make([]int64, 0)
-	_ = ws.Schedule.ListOIDs(ctx, func(oid string) error {
-		info, err := scheduler.ParseScheduleOID(oid)
-		if err != nil {
-			return nil
-		}
-		if info.Tenant == *tenant && info.BucketInstance == *bucketInstance &&
-			info.ShardVersion == shardVer && info.Shard == shard {
-			has, err := ws.Schedule.HasKey(ctx, oid, key)
-			if err == nil && has {
-				scheduleDays = append(scheduleDays, info.Day)
-			}
-		}
-		return nil
-	})
-	sort.Slice(scheduleDays, func(i, j int) bool {
-		return scheduleDays[i] < scheduleDays[j]
-	})
-
-	out := inspectOutput{
-		Event:          "inspect",
-		Tenant:         *tenant,
-		BucketInstance: *bucketInstance,
-		ShardVersion:   shardVer,
-		Shard:          shard,
-		KeyHex:         *keyHex,
-		State:          stOut,
-		Tot:            tot,
-		Today:          today,
-		ClosedDay:      closedDay,
-		ScheduleDays:   scheduleDays,
+		os.Exit(1)
 	}
 
 	data, err := json.Marshal(out)
@@ -707,8 +724,12 @@ func runReconcile(args []string) {
 	)
 
 	ctx := context.Background()
-	_, err = rec.Run(ctx, *dryRun, os.Stdout)
+	summary, err := rec.Run(ctx, *dryRun, os.Stdout)
 	if err != nil {
+		if summary != nil {
+			data, _ := json.Marshal(summary)
+			fmt.Println(string(data))
+		}
 		logStartupError("reconcile_run", err)
 		os.Exit(1)
 	}

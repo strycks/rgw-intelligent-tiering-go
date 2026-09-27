@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # Purpose: Offline harness validation for rgw-tiering-agent integration test runner (no Ceph required).
-# Spec reference: PLAN_v1.md §21.5.
-# Key Invariant: Verifies test runner dispatching, JSON result generation, and exit codes.
+# Spec reference: docs/PLANS/agent/FIX_v1.md §8.5.
+# Key Invariant: Tests runner validation, exit codes, and result enforcement across all 11 failure/success modes.
 # Boundary: Pure offline shell test; runs without Ceph, RADOS, or daemon dependencies.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+echo "=== Step 1: Running itlib_selftest.py ==="
+python3 "${SCRIPT_DIR}/itlib_selftest.py"
+echo "itlib_selftest.py passed!"
+
+echo "=== Step 2: Running runner selftests across 11 scenarios ==="
+
 TMP_WS=$(mktemp -d /tmp/agent-selftest.XXXXXX)
 trap 'rm -rf "$TMP_WS"' EXIT
 
@@ -14,46 +21,145 @@ export WS="$TMP_WS"
 export CEPH_BUILD="/mock/ceph-build"
 export RGW_ENDPOINT="http://127.0.0.1:8000"
 
-source "${SCRIPT_DIR}/lib.sh"
+mkdir -p "${WS}/bin" "${WS}/run"
+# Create mock it-omap binary in WS/bin if needed
+touch "${WS}/bin/it-omap"
+chmod +x "${WS}/bin/it-omap"
 
-echo "Running selftest..."
+MOCK_CASES_DIR="${WS}/mock_cases"
+mkdir -p "$MOCK_CASES_DIR"
 
-# Test 1: Record assertions and write result
-reset_assertions
-record_assertion "test_true" "foo" "foo" "true"
-record_assertion "test_float" "2.0" "2.0" "true"
-write_result "SELFTEST-01" "PASS"
+run_scenario() {
+  local desc="$1"
+  local cid="$2"
+  local case_fn_body="$3"
+  local expected_status="$4"
+  local expected_exit="$5"
+  local run_arg="${6:-$cid}"
 
-res_file="${WS}/tests/integration/results/SELFTEST-01.json"
-if [[ ! -f "$res_file" ]]; then
-  echo "FAIL: result file not created" >&2
+  echo "Testing scenario: $desc..."
+
+  # Setup fresh case file
+  cat <<EOF > "${MOCK_CASES_DIR}/mock.sh"
+#!/usr/bin/env bash
+${cid//-/_}() {
+${case_fn_body}
+}
+EOF
+
+  local run_id="run-$(date -u +%s%N)"
+  local out_file="${WS}/${run_id}.out"
+  local actual_exit=0
+
+  set +e
+  RUN_ID="$run_id" IT_CASES_DIR="$MOCK_CASES_DIR" bash "${SCRIPT_DIR}/run.sh" "$run_arg" > "$out_file" 2>&1
+  actual_exit=$?
+  set -e
+
+  # Verify exit code
+  if [[ "$actual_exit" -ne "$expected_exit" ]]; then
+    echo "FAIL [$desc]: expected exit code $expected_exit, got $actual_exit" >&2
+    cat "$out_file" >&2
+    exit 1
+  fi
+
+  # Verify output status string if not an argument rejection
+  if [[ -n "$expected_status" ]]; then
+    if ! grep -q -- "--- ${expected_status} ${cid}" "$out_file"; then
+      echo "FAIL [$desc]: expected status '--- ${expected_status} ${cid}' in output" >&2
+      cat "$out_file" >&2
+      exit 1
+    fi
+  fi
+
+  echo "  OK: $desc (exit=$actual_exit, status=${expected_status:-none})"
+}
+
+# 1. valid PASS -> --- PASS, exit 0
+run_scenario "valid PASS" "I-CAS-01" '
+  record_assertion "assert1" "1" "1" "true"
+  write_result "I-CAS-01" "PASS"
+' "PASS" 0
+
+# 2. FAIL (one ok=false) -> --- FAIL, exit 1
+run_scenario "FAIL one ok=false" "I-CAS-01" '
+  record_assertion "assert1" "1" "2" "false"
+  write_result "I-CAS-01" "FAIL"
+' "FAIL" 1
+
+# 3. a false command in the middle of a case -> ERROR, exit 2
+run_scenario "false command mid-case" "I-CAS-01" '
+  record_assertion "assert1" "1" "1" "true"
+  false
+  write_result "I-CAS-01" "PASS"
+' "ERROR" 2
+
+# 4. no result written -> ERROR, exit 2
+run_scenario "no result written" "I-CAS-01" '
+  :
+' "ERROR" 2
+
+# 5. broken JSON -> ERROR, exit 2
+run_scenario "JSON hong" "I-CAS-01" '
+  mkdir -p "${WS}/it/${RUN_ID}/results"
+  echo "{broken json" > "${WS}/it/${RUN_ID}/results/I-CAS-01.json"
+' "ERROR" 2
+
+# 6. wrong .id -> ERROR, exit 2
+run_scenario "wrong .id" "I-CAS-01" '
+  record_assertion "assert1" "1" "1" "true"
+  write_result "WRONG-ID" "PASS"
+' "ERROR" 2
+
+# 7. PASS but with ok=false -> ERROR, exit 2
+run_scenario "PASS but with ok=false" "I-CAS-01" '
+  record_assertion "assert1" "1" "2" "false"
+  # Force status to PASS despite false assertion
+  CURRENT_STATUS="PASS"
+  write_result "I-CAS-01" "PASS"
+' "ERROR" 2
+
+# 8. NOT_RUN without a reason -> ERROR, exit 2
+run_scenario "NOT_RUN without reason" "I-CAS-01" '
+  write_result "I-CAS-01" "NOT_RUN" ""
+' "ERROR" 2
+
+# 9. unknown ID on the command line -> exit 2, runs no case
+run_scenario "unknown ID on command line" "UNKNOWN-ID-99" '
+  :
+' "" 2 "UNKNOWN-ID-99"
+
+# 10. OBSERVED for an ID other than O-01 -> ERROR, exit 2
+run_scenario "OBSERVED for ID other than O-01" "I-CAS-01" '
+  record_assertion "obs1" "obs" "obs" "true"
+  write_result "I-CAS-01" "OBSERVED"
+' "ERROR" 2
+
+# 11. dependency not PASS -> dependent case NOT_RUN
+echo "Testing scenario: dependency not PASS..."
+run_id="run-dep-$(date -u +%s%N)"
+cat <<EOF > "${MOCK_CASES_DIR}/mock.sh"
+#!/usr/bin/env bash
+I_E2E_01() {
+  record_assertion "a" "1" "2" "false"
+  write_result "I-E2E-01" "FAIL"
+}
+I_E2E_02() {
+  record_assertion "a" "1" "1" "true"
+  write_result "I-E2E-02" "PASS"
+}
+EOF
+out_dep="${WS}/dep.out"
+set +e
+RUN_ID="$run_id" IT_CASES_DIR="$MOCK_CASES_DIR" bash "${SCRIPT_DIR}/run.sh" "I-E2E-01" "I-E2E-02" > "$out_dep" 2>&1
+dep_exit=$?
+set -e
+if ! grep -q -- "--- NOT_RUN I-E2E-02" "$out_dep"; then
+  echo "FAIL [dependency not PASS]: expected '--- NOT_RUN I-E2E-02' in output" >&2
+  cat "$out_dep" >&2
   exit 1
 fi
+echo "  OK: dependency not PASS (status=NOT_RUN)"
 
-status=$(jq -r .status "$res_file")
-if [[ "$status" != "PASS" ]]; then
-  echo "FAIL: expected PASS status, got $status" >&2
-  exit 1
-fi
-
-# Test 2: Failed assertion records FAIL
-reset_assertions
-record_assertion "test_fail" "expected" "actual" "false"
-write_result "SELFTEST-02"
-
-status2=$(jq -r .status "${WS}/tests/integration/results/SELFTEST-02.json")
-if [[ "$status2" != "FAIL" ]]; then
-  echo "FAIL: expected FAIL status, got $status2" >&2
-  exit 1
-fi
-
-# Test 3: Key hex encoding
-hex_out=$(key_hex "myobject" "v123")
-expected_hex=$(python3 -c 'print((b"myobject\xffv123").hex())')
-if [[ "$hex_out" != "$expected_hex" ]]; then
-  echo "FAIL: key_hex mismatch: got $hex_out, expected $expected_hex" >&2
-  exit 1
-fi
-
-echo "selftest passed!"
+echo "=== All selftest scenarios passed successfully! ==="
 exit 0

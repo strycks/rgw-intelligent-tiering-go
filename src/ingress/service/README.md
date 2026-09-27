@@ -66,6 +66,23 @@ Run the service with a strict JSON configuration file:
 Refer to `config.example.json` for all available parameters.
 The daemon requires an exclusive local process lock on `lock_path` and reads a persistent node ID (1..4294967295) from `ingress_id_file`.
 
+### 3.1. Namespace and Global Mode (`tiering.mode`)
+
+The configuration parameter `base_namespace` (default: `"tiering-v1"`, regex `^[A-Za-z0-9][A-Za-z0-9_.-]{0,250}$`) defines the namespace root.
+At startup, the ingress service reads the global record `tiering.mode` from the state pool (`tiering-state`) under namespace `""` (root) and key `"day_seconds"` **exactly once**:
+- The effective namespace used for all three RADOS pools (`tiering-state`, `tiering-cnt`, `tiering-schedule`) is derived as:
+  `<base_namespace>-d<day_seconds>` (e.g. `tiering-v1-d60` or `tiering-v1-d86400`).
+- Changing the mode requires an administrative update (`agent mode set`) followed by restarting all ingress and agent daemons.
+
+#### Startup Mode Error Handling Table (PLAN_v1 §5.1)
+
+| Error Condition | Behavior | Exit Code |
+|---|---|:---:|
+| `tiering.mode` object or `day_seconds` key absent (ENOENT) | Uses fallback `day_seconds = 86400` (production default) | 0 |
+| `day_seconds` parse error (not canonical integer 1..86400) | Aborts startup with corrupt mode error | 1 |
+| RADOS read error (transient, e.g. ETIMEDOUT, EAGAIN) | Retries with backoff up to startup timeout; exits on exhaustion | 1 |
+| RADOS permission/access error (EACCES, EPERM) | Aborts immediately without retry | 1 |
+
 ---
 
 ## 4. Bounded Retries and Fault Handling (v3 Sections 26 & 27)

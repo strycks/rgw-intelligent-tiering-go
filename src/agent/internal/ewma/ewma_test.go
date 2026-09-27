@@ -7,7 +7,7 @@ import (
 )
 
 // U-EW-01: Update(2, 5, 3, 0.5) == 2.75 exactly
-func TestEWMAUpdateGolden1(t *testing.T) {
+func TestU_EW_01(t *testing.T) {
 	got, err := Update(2.0, 5, 3, 0.5)
 	if err != nil {
 		t.Fatalf("Update(2, 5, 3, 0.5) error: %v", err)
@@ -18,7 +18,7 @@ func TestEWMAUpdateGolden1(t *testing.T) {
 }
 
 // U-EW-02: Update(3, 0, 1000000, 0.5) == 0
-func TestEWMAUpdateGolden2(t *testing.T) {
+func TestU_EW_02(t *testing.T) {
 	got, err := Update(3.0, 0, 1000000, 0.5)
 	if err != nil {
 		t.Fatalf("Update(3, 0, 1000000, 0.5) error: %v", err)

@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func TestU_HOOK_01_Stub(t *testing.T) {
+func TestU_HOOK_01(t *testing.T) {
 	// Under default build (no testhooks tag), InitFromEnv is always nil and Trigger is no-op
 	os.Setenv("RGW_TIERING_AGENT_TEST_HOOK", "invalid_point_syntax")
 	defer os.Unsetenv("RGW_TIERING_AGENT_TEST_HOOK")

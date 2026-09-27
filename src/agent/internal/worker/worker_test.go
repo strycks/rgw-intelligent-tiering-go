@@ -7,6 +7,8 @@ package worker
 
 import (
 	"context"
+	"fmt"
+	"syscall"
 	"testing"
 	"time"
 
@@ -76,7 +78,7 @@ func newTestEnv(nowSec int64) *testEnv {
 	trans := transition.NewFakeTransitioner()
 	metrics := observability.NewMetrics()
 
-	w := NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, nil)
+	w := NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, nil, nil)
 
 	return &testEnv{
 		cfg:          cfg,
@@ -613,8 +615,9 @@ func TestU_WK_17(t *testing.T) {
 	_ = env.schedStore.Insert(context.Background(), schedOID, j.Key)
 
 	casCalled := false
-	env.stateStore.CASHook = func(oid, key string, old, new []byte) {
+	env.stateStore.CASHook = func(n int, oid, key string, old, new []byte) error {
 		casCalled = true
+		return nil
 	}
 
 	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeNotFound
@@ -636,10 +639,31 @@ func TestU_WK_18(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
 
-	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
-	_ = env.schedStore.Insert(context.Background(), schedOID, j.Key)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	initSt := state.State{
+		Generation:  1,
+		Score:       10.0,
+		LastEvalDay: 98,
+		NextEvalDay: 99,
+		LastCnt:     2,
+	}
+	initRaw, err := state.Encode(initSt)
+	if err != nil {
+		t.Fatalf("Encode initSt failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw); err != nil {
+		t.Fatalf("CAS initRaw failed: %v", err)
+	}
 
-	// Simulate conflict: stateStore has a state with LastEvalDay = 100, NextEvalDay = 105
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 2)
+
+	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	// Concurrent state: LastEvalDay = 100 >= 99, NextEvalDay = 105, Pending = nil
 	otherSt := state.State{
 		Generation:  2,
 		Score:       1.0,
@@ -647,18 +671,24 @@ func TestU_WK_18(t *testing.T) {
 		NextEvalDay: 105,
 		LastCnt:     4,
 	}
-	otherRaw, _ := state.Encode(otherSt)
+	otherRaw, err := state.Encode(otherSt)
+	if err != nil {
+		t.Fatalf("Encode otherSt failed: %v", err)
+	}
 
 	called := false
-	env.stateStore.CASHook = func(oid, key string, old, new []byte) {
+	env.stateStore.CASHook = func(n int, oid, key string, old, new []byte) error {
 		if !called {
 			called = true
-			// Concurrent writer committed otherRaw
-			_ = env.stateStore.CAS(context.Background(), oid, key, nil, otherRaw)
+			env.stateStore.Set(oid, key, otherRaw)
 		}
+		return nil
 	}
 
 	log := env.worker.Process(context.Background(), j)
+	if log.Path != "recalc" {
+		t.Fatalf("expected path recalc, got %s", log.Path)
+	}
 	if log.Result != "conflict" {
 		t.Fatalf("expected conflict, got %s", log.Result)
 	}
@@ -670,6 +700,12 @@ func TestU_WK_18(t *testing.T) {
 	if has99 {
 		t.Fatal("expected entry 99 deleted")
 	}
+	if env.trans.DiscoverCalls != 1 {
+		t.Fatalf("expected 1 discover call, got %d", env.trans.DiscoverCalls)
+	}
+	if env.trans.TransitionCalls != 0 {
+		t.Fatalf("expected 0 transition calls, got %d", env.trans.TransitionCalls)
+	}
 }
 
 // U-WK-19: CAS1 conflict; re-read: PENDING -> entry kept; conflict
@@ -678,36 +714,79 @@ func TestU_WK_19(t *testing.T) {
 	j := defaultJob(99)
 	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
 
-	initSt := state.State{Generation: 5, Score: 2.0, LastEvalDay: 98, NextEvalDay: 100, LastCnt: 4}
-	initRaw, _ := state.Encode(initSt)
-	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw)
+	initSt := state.State{
+		Generation:  5,
+		Score:       2.0,
+		LastEvalDay: 98,
+		NextEvalDay: 99,
+		LastCnt:     4,
+	}
+	initRaw, err := state.Encode(initSt)
+	if err != nil {
+		t.Fatalf("Encode initSt failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw); err != nil {
+		t.Fatalf("CAS initRaw failed: %v", err)
+	}
 
 	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
-	_ = env.schedStore.Insert(context.Background(), schedOID, j.Key)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
 
-	// Another worker sets PENDING
+	// Decision will be transition to COLD because tot=0 and score decays
+	// At CAS1 hook, write concurrent PENDING with valid lease
 	pendingSt := state.State{
 		Generation:  6,
 		Score:       0.5,
 		LastEvalDay: 100,
 		NextEvalDay: -1,
 		LastCnt:     4,
-		Pending:     &state.Pending{LeaseUntilUnixMs: uint64(time.Now().UnixMilli() + 100000), Target: "COLD", JobID: "abcdef0123456789"},
+		Pending: &state.Pending{
+			LeaseUntilUnixMs: uint64(time.Now().UnixMilli() + 100000),
+			Target:           "COLD",
+			JobID:            "abcdef0123456789",
+		},
 	}
-	pendingRaw, _ := state.Encode(pendingSt)
+	pendingRaw, err := state.Encode(pendingSt)
+	if err != nil {
+		t.Fatalf("Encode pendingSt failed: %v", err)
+	}
 
-	env.stateStore.NextCASError = store.ErrCASConflict
-	// Put pendingRaw in store so readback finds PENDING
-	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, initRaw, pendingRaw)
-	env.stateStore.NextCASError = store.ErrCASConflict
+	called := false
+	env.stateStore.CASHook = func(n int, oid, key string, old, new []byte) error {
+		if !called {
+			called = true
+			env.stateStore.Set(oid, key, pendingRaw)
+		}
+		return nil
+	}
 
 	log := env.worker.Process(context.Background(), j)
+	if log.Path != "transition" {
+		t.Fatalf("expected path transition, got %s", log.Path)
+	}
 	if log.Result != "conflict" {
 		t.Fatalf("expected conflict, got %s", log.Result)
 	}
 	has99, _ := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
 	if !has99 {
 		t.Fatal("expected entry 99 to be kept when readback has PENDING")
+	}
+	if env.trans.TransitionCalls != 0 {
+		t.Fatalf("expected 0 transition calls, got %d", env.trans.TransitionCalls)
+	}
+
+	curRaw, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if err != nil {
+		t.Fatalf("Read state failed: %v", err)
+	}
+	curSt, err := state.Decode(curRaw)
+	if err != nil {
+		t.Fatalf("Decode state failed: %v", err)
+	}
+	if curSt.Pending == nil || curSt.Pending.JobID != "abcdef0123456789" {
+		t.Fatalf("expected final state to be concurrent pending, got %+v", curSt)
 	}
 }
 
@@ -719,13 +798,14 @@ func TestU_WK_20(t *testing.T) {
 	env.counterStore.Set(cntOID, j.Key, 4)
 
 	called := false
-	env.stateStore.CASHook = func(oid, key string, old, new []byte) {
+	env.stateStore.CASHook = func(n int, oid, key string, old, new []byte) error {
 		if !called {
 			called = true
 			// CAS internally wrote new, but returned ErrUnknownOutcome
 			_ = env.stateStore.CAS(context.Background(), oid, key, old, new)
-			env.stateStore.NextCASError = store.ErrUnknownOutcome
+			return store.ErrUnknownOutcome
 		}
+		return nil
 	}
 
 	log := env.worker.Process(context.Background(), j)
@@ -935,5 +1015,644 @@ func TestU_WK_30(t *testing.T) {
 	log := env.worker.Process(context.Background(), j)
 	if log.DropReason != "control_resharding" || log.Result != "dropped" {
 		t.Fatalf("expected dropped control_resharding, got %s / %s", log.DropReason, log.Result)
+	}
+}
+
+// U-LC-05: backoff is waiting (BUSY, large retry_base_ms); cancel ctx -> transitionWithRetry returns immediately (< 1 s), outcome BUSY -> deferred
+func TestU_LC_05(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("Insert failed: %v", err)
+	}
+
+	initSt := state.State{
+		Generation:  1,
+		Score:       2.0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     4,
+	}
+	initRaw, err := state.Encode(initSt)
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw); err != nil {
+		t.Fatalf("CAS failed: %v", err)
+	}
+
+	env.cfg.RetryBaseMs = 60000 // 60s backoff
+	env.cfg.TransitionMaxAttempts = 3
+	env.trans.DefaultTransitionResp.Outcome = tp.OutcomeBusy
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+
+	start := time.Now()
+	log := env.worker.Process(ctx, j)
+	elapsed := time.Since(start)
+
+	if elapsed >= 1*time.Second {
+		t.Fatalf("expected return in < 1s, took %v", elapsed)
+	}
+	if log.Result != "deferred" {
+		t.Fatalf("expected result=deferred, got %s", log.Result)
+	}
+	if log.TransitionOutcome != "BUSY" {
+		t.Fatalf("expected outcome BUSY, got %s", log.TransitionOutcome)
+	}
+	hasEntry, _ := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+	if !hasEntry {
+		t.Fatal("expected entry to be kept on deferred")
+	}
+}
+
+// U-WK-31: CAS conflict; re-read LastEvalDay >= D, next=X; Insert(X) transient error -> entry D kept; 0 DeleteKey; dropped, schedule_insert
+func TestU_WK_31(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+	initSt := state.State{
+		Generation:  1,
+		Score:       10.0,
+		LastEvalDay: 98,
+		NextEvalDay: 99,
+		LastCnt:     2,
+	}
+	initRaw, err := state.Encode(initSt)
+	if err != nil {
+		t.Fatalf("Encode initSt failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw); err != nil {
+		t.Fatalf("CAS initRaw failed: %v", err)
+	}
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 2)
+
+	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	otherSt := state.State{
+		Generation:  2,
+		Score:       1.0,
+		LastEvalDay: 100,
+		NextEvalDay: 105,
+		LastCnt:     4,
+	}
+	otherRaw, err := state.Encode(otherSt)
+	if err != nil {
+		t.Fatalf("Encode otherSt failed: %v", err)
+	}
+
+	called := false
+	env.stateStore.CASHook = func(n int, oid, key string, old, new []byte) error {
+		if !called {
+			called = true
+			env.stateStore.Set(oid, key, otherRaw)
+		}
+		return nil
+	}
+
+	// Insert(105) returns transient error
+	env.schedStore.InsertHook = func(n int, oid, key string) error {
+		if oid == scheduleOID(105, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard) {
+			return store.ErrTransient
+		}
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "dropped" {
+		t.Fatalf("expected result dropped, got %s", log.Result)
+	}
+	if log.DropReason != "schedule_insert" {
+		t.Fatalf("expected drop_reason schedule_insert, got %s", log.DropReason)
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+	if !has99 {
+		t.Fatal("expected entry 99 to be kept")
+	}
+	if env.schedStore.DeleteKeyCalls() != 0 {
+		t.Fatalf("expected 0 DeleteKey calls, got %d", env.schedStore.DeleteKeyCalls())
+	}
+}
+
+// U-WK-32: as 31, Insert returns ErrUnknownOutcome -> entry D kept; 0 DeleteKey; dropped, schedule_insert
+func TestU_WK_32(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+	initSt := state.State{
+		Generation:  1,
+		Score:       10.0,
+		LastEvalDay: 98,
+		NextEvalDay: 99,
+		LastCnt:     2,
+	}
+	initRaw, err := state.Encode(initSt)
+	if err != nil {
+		t.Fatalf("Encode initSt failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw); err != nil {
+		t.Fatalf("CAS initRaw failed: %v", err)
+	}
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 2)
+
+	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	otherSt := state.State{
+		Generation:  2,
+		Score:       1.0,
+		LastEvalDay: 100,
+		NextEvalDay: 105,
+		LastCnt:     4,
+	}
+	otherRaw, err := state.Encode(otherSt)
+	if err != nil {
+		t.Fatalf("Encode otherSt failed: %v", err)
+	}
+
+	called := false
+	env.stateStore.CASHook = func(n int, oid, key string, old, new []byte) error {
+		if !called {
+			called = true
+			env.stateStore.Set(oid, key, otherRaw)
+		}
+		return nil
+	}
+
+	env.schedStore.InsertHook = func(n int, oid, key string) error {
+		if oid == scheduleOID(105, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard) {
+			return store.ErrUnknownOutcome
+		}
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "dropped" {
+		t.Fatalf("expected result dropped, got %s", log.Result)
+	}
+	if log.DropReason != "schedule_insert" {
+		t.Fatalf("expected drop_reason schedule_insert, got %s", log.DropReason)
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+	if !has99 {
+		t.Fatal("expected entry 99 to be kept")
+	}
+	if env.schedStore.DeleteKeyCalls() != 0 {
+		t.Fatalf("expected 0 DeleteKey calls, got %d", env.schedStore.DeleteKeyCalls())
+	}
+}
+
+// U-WK-33: resume, p.Target is no longer in the policy, tot > last_cnt -> commits as INVALID_REQUEST; hint today; hint_moved=true; next=today+1; level error
+func TestU_WK_33(t *testing.T) {
+	env := newTestEnv(100*60 + 20) // today = 100
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+	initSt := state.State{
+		Generation:  3,
+		Score:       2.0,
+		LastEvalDay: 98,
+		NextEvalDay: -1,
+		LastCnt:     2,
+		Pending: &state.Pending{
+			LeaseUntilUnixMs: uint64(env.clk.Now().UnixMilli() - 10000), // expired
+			Target:           "NONEXISTENT_TIER",
+			JobID:            "deadbeef12345678",
+		},
+	}
+	initRaw, err := state.Encode(initSt)
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw); err != nil {
+		t.Fatalf("CAS failed: %v", err)
+	}
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 5) // tot=5 > last_cnt=2
+
+	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "resume" {
+		t.Fatalf("expected path resume, got %s", log.Path)
+	}
+	if log.Result != "committed" {
+		t.Fatalf("expected result committed, got %s", log.Result)
+	}
+	if log.TransitionOutcome != "INVALID_REQUEST" {
+		t.Fatalf("expected outcome INVALID_REQUEST, got %s", log.TransitionOutcome)
+	}
+	if !log.HintMoved {
+		t.Fatal("expected hint_moved=true")
+	}
+	if log.NextEvalDay == nil || *log.NextEvalDay != 101 {
+		t.Fatalf("expected next_eval_day 101, got %v", log.NextEvalDay)
+	}
+	if log.Level != "error" {
+		t.Fatalf("expected level error, got %s", log.Level)
+	}
+
+	hasHint, _ := env.schedStore.HasKey(context.Background(), scheduleOID(100, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard), j.Key)
+	if !hasHint {
+		t.Fatal("expected hint entry in schedule 100")
+	}
+}
+
+// U-WK-34: resume ALREADY_IN_TARGET, tot > last_cnt, Insert(today) fails -> dropped, schedule_insert; entry D kept; hint_moved=false
+func TestU_WK_34(t *testing.T) {
+	env := newTestEnv(100*60 + 20) // today = 100
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+	initSt := state.State{
+		Generation:  3,
+		Score:       2.0,
+		LastEvalDay: 98,
+		NextEvalDay: -1,
+		LastCnt:     2,
+		Pending: &state.Pending{
+			LeaseUntilUnixMs: uint64(env.clk.Now().UnixMilli() - 10000),
+			Target:           "COLD",
+			JobID:            "deadbeef12345678",
+		},
+	}
+	initRaw, err := state.Encode(initSt)
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw); err != nil {
+		t.Fatalf("CAS failed: %v", err)
+	}
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 5) // tot=5 > last_cnt=2
+
+	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	env.trans.DefaultDiscoverResp.StorageClass = "COLD"
+
+	todayOID := scheduleOID(100, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	env.schedStore.InsertHook = func(n int, oid, key string) error {
+		if oid == todayOID {
+			return store.ErrTransient
+		}
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "dropped" {
+		t.Fatalf("expected result dropped, got %s", log.Result)
+	}
+	if log.DropReason != "schedule_insert" {
+		t.Fatalf("expected drop_reason schedule_insert, got %s", log.DropReason)
+	}
+	if log.HintMoved {
+		t.Fatal("expected hint_moved=false")
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+	if !has99 {
+		t.Fatal("expected entry 99 to be kept")
+	}
+}
+
+// U-WK-35: resume TRANSITION COMPLETED, tot > last_cnt, Insert(today) fails -> as 34
+func TestU_WK_35(t *testing.T) {
+	env := newTestEnv(100*60 + 20) // today = 100
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+	initSt := state.State{
+		Generation:  3,
+		Score:       2.0,
+		LastEvalDay: 98,
+		NextEvalDay: -1,
+		LastCnt:     2,
+		Pending: &state.Pending{
+			LeaseUntilUnixMs: uint64(env.clk.Now().UnixMilli() - 10000),
+			Target:           "COLD",
+			JobID:            "deadbeef12345678",
+		},
+	}
+	initRaw, err := state.Encode(initSt)
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw); err != nil {
+		t.Fatalf("CAS failed: %v", err)
+	}
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 5) // tot=5 > last_cnt=2
+
+	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+	env.trans.DefaultTransitionResp.Outcome = tp.OutcomeCompleted
+
+	todayOID := scheduleOID(100, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	env.schedStore.InsertHook = func(n int, oid, key string) error {
+		if oid == todayOID {
+			return store.ErrTransient
+		}
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "dropped" {
+		t.Fatalf("expected result dropped, got %s", log.Result)
+	}
+	if log.DropReason != "schedule_insert" {
+		t.Fatalf("expected drop_reason schedule_insert, got %s", log.DropReason)
+	}
+	if log.HintMoved {
+		t.Fatal("expected hint_moved=false")
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+	if !has99 {
+		t.Fatal("expected entry 99 to be kept")
+	}
+}
+
+// U-WK-36: resume, TRANSITION NOT_FOUND, tot > last_cnt -> tombstone, last_cnt=tot; no hint today
+func TestU_WK_36(t *testing.T) {
+	env := newTestEnv(100*60 + 20) // today = 100
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+	initSt := state.State{
+		Generation:  3,
+		Score:       2.0,
+		LastEvalDay: 98,
+		NextEvalDay: -1,
+		LastCnt:     2,
+		Pending: &state.Pending{
+			LeaseUntilUnixMs: uint64(env.clk.Now().UnixMilli() - 10000),
+			Target:           "COLD",
+			JobID:            "deadbeef12345678",
+		},
+	}
+	initRaw, err := state.Encode(initSt)
+	if err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw); err != nil {
+		t.Fatalf("CAS failed: %v", err)
+	}
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 10) // tot=10 > last_cnt=2
+
+	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+	env.trans.DefaultTransitionResp.Outcome = tp.OutcomeNotFound
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "tombstone" {
+		t.Fatalf("expected path tombstone, got %s", log.Path)
+	}
+	if log.Result != "committed" {
+		t.Fatalf("expected result committed, got %s", log.Result)
+	}
+
+	raw, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if err != nil {
+		t.Fatalf("Read state failed: %v", err)
+	}
+	st, err := state.Decode(raw)
+	if err != nil {
+		t.Fatalf("Decode state failed: %v", err)
+	}
+	if !st.Deleted {
+		t.Fatal("expected Deleted=true")
+	}
+	if st.LastCnt != 10 {
+		t.Fatalf("expected last_cnt 10, got %d", st.LastCnt)
+	}
+
+	hasHint, _ := env.schedStore.HasKey(context.Background(), scheduleOID(100, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard), j.Key)
+	if hasHint {
+		t.Fatal("expected NO hint in today schedule")
+	}
+}
+
+// U-WK-37: ds=60; state last_eval_day = T0; fake clock jumps to day T0+1 in CounterStore.Read -> uses today = T0+1 -> evaluates with k=1 (not k0)
+func TestU_WK_37(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(100)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+	initSt := state.State{
+		Generation:  1,
+		Score:       10.0,
+		LastEvalDay: 100,
+		NextEvalDay: 102,
+		LastCnt:     2,
+	}
+	initRaw, err := state.Encode(initSt)
+	if err != nil {
+		t.Fatalf("Encode initSt failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw); err != nil {
+		t.Fatalf("CAS initRaw failed: %v", err)
+	}
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 2)
+
+	env.counterStore.ReadHook = func(n int, oid, key string) error {
+		env.clk.Advance(60 * time.Second)
+		return nil
+	}
+
+	schedOID := scheduleOID(100, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path == "k0" {
+		t.Fatal("expected path recalc (k=1), got k0")
+	}
+	if log.K == nil || *log.K != 1 {
+		t.Fatalf("expected k=1, got %v", log.K)
+	}
+	if log.Today != 101 {
+		t.Fatalf("expected today=101, got %d", log.Today)
+	}
+}
+
+// U-WK-38: clock returns a negative time -> dropped, clock_regression; 0 DISCOVER; 0 CAS
+func TestU_WK_38(t *testing.T) {
+	env := newTestEnv(-10)
+	j := defaultJob(99)
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "dropped" {
+		t.Fatalf("expected result dropped, got %s", log.Result)
+	}
+	if log.DropReason != "clock_regression" {
+		t.Fatalf("expected drop_reason clock_regression, got %s", log.DropReason)
+	}
+	if env.trans.DiscoverCalls != 0 {
+		t.Fatalf("expected 0 discover calls, got %d", env.trans.DiscoverCalls)
+	}
+	if env.stateStore.CASCalls() != 0 {
+		t.Fatalf("expected 0 CAS calls, got %d", env.stateStore.CASCalls())
+	}
+}
+
+// U-WK-39: clock advance 7 s during DISCOVER, transition -> lease_until = time after DISCOVER + lease_ms
+func TestU_WK_39(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+	initSt := state.State{
+		Generation:  1,
+		Score:       2.0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     4,
+	}
+	initRaw, err := state.Encode(initSt)
+	if err != nil {
+		t.Fatalf("Encode initSt failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw); err != nil {
+		t.Fatalf("CAS initRaw failed: %v", err)
+	}
+
+	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	var timeAfterDiscover uint64
+	env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		env.clk.Advance(7 * time.Second)
+		timeAfterDiscover = uint64(env.clk.Now().UnixMilli())
+		resp := env.trans.DefaultDiscoverResp
+		resp.JobID = req.JobID
+		return resp, nil
+	}
+
+	var capturedLeaseUntil uint64
+	env.stateStore.CASHook = func(n int, oid, key string, old, new []byte) error {
+		st, err := state.Decode(new)
+		if err == nil && st.Pending != nil {
+			capturedLeaseUntil = st.Pending.LeaseUntilUnixMs
+		}
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "transition" {
+		t.Fatalf("expected path transition, got %s", log.Path)
+	}
+	expectedLeaseUntil := timeAfterDiscover + uint64(env.cfg.LeaseMs)
+	if capturedLeaseUntil != expectedLeaseUntil {
+		t.Fatalf("expected lease_until %d, got %d", expectedLeaseUntil, capturedLeaseUntil)
+	}
+}
+
+// U-WK-40: job.Day = closed_day(t_start)+1; clock advances during processing so that the day is closed at delete time -> entry deleted (uses the clock at delete time)
+func TestU_WK_40(t *testing.T) {
+	env := newTestEnv(100*60 + 10)
+	j := defaultJob(99)
+	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		env.clk.Advance(30 * time.Second)
+		resp := env.trans.DefaultDiscoverResp
+		resp.JobID = req.JobID
+		return resp, nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "committed" {
+		t.Fatalf("expected committed, got %s", log.Result)
+	}
+	if !log.EntryDeleted {
+		t.Fatal("expected entry_deleted=true")
+	}
+	hasEntry, _ := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+	if hasEntry {
+		t.Fatal("expected entry 99 to be deleted because it closed before deletion")
+	}
+}
+
+// U-WK-41: StateStore.Read returns an error wrapping ErrPermanent + EACCES -> dropped, rados_permanent, level error, metric rados_permanent=1
+func TestU_WK_41(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+
+	env.stateStore.NextReadError = fmt.Errorf("%w: %w", store.ErrPermanent, syscall.EACCES)
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "dropped" {
+		t.Fatalf("expected result dropped, got %s", log.Result)
+	}
+	if log.DropReason != "rados_permanent" {
+		t.Fatalf("expected drop_reason rados_permanent, got %s", log.DropReason)
+	}
+	if log.Level != "error" {
+		t.Fatalf("expected level error, got %s", log.Level)
+	}
+	snap := env.metrics.Snapshot(0, 0)
+	if snap.RadosPermanent != 1 {
+		t.Fatalf("expected metric rados_permanent=1, got %d", snap.RadosPermanent)
+	}
+}
+
+// U-WK-42: transitioner blocks for 50 ms -> duration_ms >= 50 on the value returned by Process; jobs_done increases by exactly 1
+func TestU_WK_42(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+
+	env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		time.Sleep(55 * time.Millisecond)
+		resp := env.trans.DefaultDiscoverResp
+		resp.JobID = req.JobID
+		return resp, nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.DurationMs < 50 {
+		t.Fatalf("expected duration_ms >= 50, got %d", log.DurationMs)
+	}
+	snap := env.metrics.Snapshot(0, 0)
+	if snap.JobsDone != 1 {
+		t.Fatalf("expected jobs_done=1, got %d", snap.JobsDone)
 	}
 }
