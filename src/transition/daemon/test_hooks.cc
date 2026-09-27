@@ -87,6 +87,10 @@ void pause_point(const char* name) {
     return;
   }
 
+  // Ensure no stale release marker exists from a prior operation before publishing reached
+  unlink(release.c_str());
+  unlink(reached.c_str());
+
   int fd = open(reached.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
   if (fd >= 0) {
     close(fd);

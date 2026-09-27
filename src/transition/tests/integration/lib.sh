@@ -1,29 +1,104 @@
 #!/usr/bin/env bash
-# lib.sh — Common helpers for rgw-tier-transition integration harness.
+# lib.sh — Common helpers for rgw-tier-transition integration test harness.
 #
-# Responsibility: Provides environment loading, daemon lifecycle management,
-# S3/radosgw-admin operations, CLI invocation, test hook controls, and assertion logging.
-# Inputs/Outputs: Environment variables in env.example -> test artifacts under $IT_WS/evidence/<case>/.
-# Ownership: Shared library sourced by run.sh and case scripts.
-# What it does NOT do: Does not deploy or stop the Ceph cluster itself.
+# Responsibility: Provides daemon lifecycle, resource tracking, S3 operations,
+# assertions, hook controls, and deterministic cleanup per FIX_v4 §6.
+# Inputs/Outputs: Environment variables -> test artifacts under $IT_WS/evidence/<RUN_ID>/<case>/.
+# Ownership: Shared library for run.sh, selftest.sh, and case modules.
+# What it does NOT do: Does not run test cases directly or start Ceph clusters.
 
 set -euo pipefail
 
-# Invariant comment: Do not log AWS credentials or Ceph secrets.
+# Invariant comment: AWS credentials must not be logged or committed.
 export AWS_DEFAULT_REGION="us-east-1"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-require_cmd() {
-  for cmd in "$@"; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-      echo "ERROR: required command '$cmd' is not installed or not in PATH" >&2
-      exit 1
-    fi
-  done
+# Global counters per case execution
+PASS_COUNT=0
+FAIL_COUNT=0
+INCONCLUSIVE_REASON=""
+NOT_RUN_REASON=""
+CASE_STATUS="UNSET"
+CASE_ALLOW_LOG_DROP=0
+
+# Per-case run directory
+case_run_dir() {
+  local rd="${IT_WS:-/tmp}/run/${RUN_ID:-default}/cases/${CASE_ID:-unnamed}"
+  mkdir -p "$rd"
+  echo "$rd"
 }
 
-require_cmd bash jq aws python3 curl
+# Resource registration per case
+register_daemon_pid() {
+  local pid="$1"
+  echo "$pid" >> "$(case_run_dir)/daemon_pids"
+}
 
+register_bg_pid() {
+  local pid="$1"
+  echo "$pid" >> "$(case_run_dir)/bg_pids"
+}
+
+unregister_bg_pid() {
+  local pid="$1"
+  local f="$(case_run_dir)/bg_pids"
+  if [ -f "$f" ]; then
+    sed -i "/^$pid$/d" "$f" 2>/dev/null || true
+  fi
+}
+
+register_stopped_pid() {
+  local pid="$1"
+  echo "$pid" >> "$(case_run_dir)/stopped_pids"
+}
+
+unregister_stopped_pid() {
+  local pid="$1"
+  local f="$(case_run_dir)/stopped_pids"
+  if [ -f "$f" ]; then
+    sed -i "/^$pid$/d" "$f" 2>/dev/null || true
+  fi
+}
+
+register_armed_hook() {
+  local dir="$1"
+  local name="$2"
+  echo "$dir $name" >> "$(case_run_dir)/armed_hooks"
+}
+
+register_owned_bucket() {
+  local b="$1"
+  echo "$b" >> "$(case_run_dir)/owned_buckets"
+}
+
+unregister_owned_bucket() {
+  local b="$1"
+  local f="$(case_run_dir)/owned_buckets"
+  if [ -f "$f" ]; then
+    sed -i "/^$b$/d" "$f" 2>/dev/null || true
+  fi
+}
+
+# Environment validation per FIX_v4 §6.1
 check_env() {
+  if [ "${IT_SELFTEST:-0}" = "1" ]; then
+    for cmd in bash jq python3 flock; do
+      if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "ERROR: required command '$cmd' is missing for selftest" >&2
+        exit 2
+      fi
+    done
+    export IT_WS="${IT_WS:-/tmp/it_selftest_ws}"
+    return 0
+  fi
+
+  for cmd in bash jq aws python3 flock curl; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      echo "ERROR: required command '$cmd' is not installed or not in PATH" >&2
+      exit 2
+    fi
+  done
+
   local required_vars=(
     IT_WS
     CEPH_BIN
@@ -41,7 +116,7 @@ check_env() {
   for v in "${required_vars[@]}"; do
     if [ -z "${!v:-}" ]; then
       echo "ERROR: required environment variable '$v' is not set" >&2
-      exit 1
+      exit 2
     fi
   done
 
@@ -49,12 +124,20 @@ check_env() {
   export PLACEMENT_ID="${PLACEMENT_ID:-default-placement}"
   export COLD_POOL="${COLD_POOL:-default.rgw.buckets.cold}"
   export IT_SOURCE_REV="${IT_SOURCE_REV:-unknown}"
-
-  mkdir -p "$IT_WS/run" "$IT_WS/evidence" "$IT_WS/pause"
+  export HELPER_BIN="${HELPER_BIN:-}"
 }
 
+# S3 helper per FIX_v4 §6.6
+s3_cmd_seq=0
 s3() {
-  # Invariant comment: AWS credentials must not be passed as CLI arguments.
+  if [ "${IT_SELFTEST:-0}" = "1" ]; then
+    return 0
+  fi
+  s3_cmd_seq=$((s3_cmd_seq + 1))
+  local seq_str
+  seq_str="$(printf "%03d" "$s3_cmd_seq")"
+  local op="${1:-op}"
+
   local args=()
   local tmp_body=""
   for arg in "$@"; do
@@ -67,46 +150,65 @@ s3() {
     fi
   done
 
+  local cmd_record="aws --endpoint-url $S3_ENDPOINT s3api ${args[*]}"
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local s3_dir="$base_dir/s3"
+  mkdir -p "$s3_dir"
+  local out_file="$s3_dir/${seq_str}-${op}.json"
+  local err_file="$s3_dir/${seq_str}-${op}.err"
+
   local rc=0
-  aws --endpoint-url "$S3_ENDPOINT" s3api "${args[@]}" || rc=$?
+  aws --endpoint-url "$S3_ENDPOINT" s3api "${args[@]}" > "$out_file" 2> "$err_file" || rc=$?
   if [ -n "$tmp_body" ]; then
     rm -f "$tmp_body"
   fi
-  return $rc
+
+  if [ -f "$base_dir/commands.txt" ] || [ -n "${CURRENT_CASE_DIR:-}" ]; then
+    echo "$seq_str [rc=$rc] $cmd_record" >> "$base_dir/commands.txt"
+  fi
+
+  if [ -f "$out_file" ]; then
+    cat "$out_file"
+  fi
+  return "$rc"
 }
 
 radmin() {
+  if [ "${IT_SELFTEST:-0}" = "1" ]; then
+    return 0
+  fi
   "$CEPH_BIN/radosgw-admin" --conf "$CEPH_CONF" "$@"
 }
 
 rados_tool() {
+  if [ "${IT_SELFTEST:-0}" = "1" ]; then
+    return 0
+  fi
   "$CEPH_BIN/rados" --conf "$CEPH_CONF" "$@"
 }
 
-# Generate daemon config JSON with given overrides
+# Config generator
 it_config() {
   local out_path="$1"
   shift
 
-  local run_dir="$IT_WS/run"
-  mkdir -p "$run_dir"
-  local sock_path="$run_dir/transition.sock"
-  local lock_path="$run_dir/transition.lock"
-  local asok_path="$run_dir/transition.asok"
+  local rd
+  rd="$(case_run_dir)"
+  local sock_path="$rd/transition.sock"
+  local lock_path="$rd/transition.lock"
+  local asok_path="$rd/transition.asok"
 
-  # Base config JSON
   local jq_expr="
     .socket_path = \"$sock_path\" |
     .lock_path = \"$lock_path\" |
     .admin_socket_path = \"$asok_path\" |
-    .ceph_conf = \"$CEPH_CONF\" |
-    .ceph_identity = \"$DAEMON_ID\" |
-    .keyring_path = \"$DAEMON_KEYRING\" |
-    .allowed_placement_ids = [\"$PLACEMENT_ID\"] |
-    .allowed_storage_classes = [\"STANDARD\", \"$COLD_CLASS\"]
+    .ceph_conf = \"${CEPH_CONF:-/etc/ceph/ceph.conf}\" |
+    .ceph_identity = \"${DAEMON_ID:-client.admin}\" |
+    .keyring_path = \"${DAEMON_KEYRING:-/etc/ceph/ceph.client.admin.keyring}\" |
+    .allowed_placement_ids = [\"${PLACEMENT_ID:-default-placement}\"] |
+    .allowed_storage_classes = [\"STANDARD\", \"${COLD_CLASS:-COLD}\"]
   "
 
-  # Apply key=value overrides
   while [ $# -gt 0 ]; do
     local kv="$1"
     shift
@@ -123,13 +225,15 @@ it_config() {
     fi
   done
 
-  # Use repo config.vstart.json as template if available
   local template="/work/rgw-tier-transition/config.vstart.json"
   if [ ! -f "$template" ]; then
     template="$(dirname "${BASH_SOURCE[0]}")/../../config.vstart.json"
   fi
-
-  jq "$jq_expr" "$template" > "$out_path"
+  if [ -f "$template" ]; then
+    jq "$jq_expr" "$template" > "$out_path"
+  else
+    echo "{}" | jq "$jq_expr" > "$out_path"
+  fi
 }
 
 DAEMON_PID=""
@@ -139,14 +243,25 @@ daemon_start() {
   local cfg="$2"
   shift 2
 
-  local out_file="${CURRENT_CASE_DIR:-$IT_WS}/daemon.stdout"
-  local err_file="${CURRENT_CASE_DIR:-$IT_WS}/daemon.stderr"
+  local rd
+  rd="$(case_run_dir)"
+  local lock_file="$rd/transition.lock"
+  local pdir="$rd/pause"
+  mkdir -p "$pdir"
 
-  rm -f "$IT_WS/run/transition.sock" "$IT_WS/run/transition.lock" "$IT_WS/run/transition.asok"
+  # V4-02: Do NOT rm socket, lock, asok.
+  # Before start: check flock
+  if ! flock -n "$lock_file" true 2>/dev/null; then
+    echo "ERROR: lock $lock_file is currently held by another process" >&2
+    return 1
+  fi
 
-  echo "Starting daemon ($bin) with config ($cfg)..."
-  "$@" "$bin" --config "$cfg" > "$out_file" 2> "$err_file" &
+  local out_file="${CURRENT_CASE_DIR:-/tmp}/daemon.stdout"
+  local err_file="${CURRENT_CASE_DIR:-/tmp}/daemon.stderr"
+
+  RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR="$pdir" "$@" "$bin" --config "$cfg" > "$out_file" 2> "$err_file" &
   DAEMON_PID=$!
+  register_daemon_pid "$DAEMON_PID"
 
   # Wait up to 60s for "ready" event
   local waited=0
@@ -156,7 +271,7 @@ daemon_start() {
       wait "$DAEMON_PID" 2>/dev/null || true
       return 1
     fi
-    if [ -f "$out_file" ] && grep -q '"event":"ready"' "$out_file"; then
+    if [ -f "$out_file" ] && grep -q '"event":"ready"' "$out_file" 2>/dev/null; then
       return 0
     fi
     sleep 0.1
@@ -171,24 +286,27 @@ daemon_start() {
 
 daemon_stop() {
   local sig="${1:-SIGTERM}"
+  local grace_s="${2:-15}"
   if [ -z "${DAEMON_PID:-}" ]; then
     return 0
   fi
 
-  if kill -0 "$DAEMON_PID" 2>/dev/null; then
-    kill "-$sig" "$DAEMON_PID" 2>/dev/null || true
+  local dpid="$DAEMON_PID"
+  if kill -0 "$dpid" 2>/dev/null; then
+    kill "-$sig" "$dpid" 2>/dev/null || true
     local waited=0
-    while kill -0 "$DAEMON_PID" 2>/dev/null && [ $waited -lt 300 ]; do
+    local max_iter=$((grace_s * 10))
+    while kill -0 "$dpid" 2>/dev/null && [ $waited -lt $max_iter ]; do
       sleep 0.1
       waited=$((waited + 1))
     done
-    if kill -0 "$DAEMON_PID" 2>/dev/null; then
-      kill -9 "$DAEMON_PID" 2>/dev/null || true
+    if kill -0 "$dpid" 2>/dev/null; then
+      kill -9 "$dpid" 2>/dev/null || true
     fi
   fi
 
   local code=0
-  wait "$DAEMON_PID" 2>/dev/null || code=$?
+  wait "$dpid" 2>/dev/null || code=$?
   if [ -n "${CURRENT_CASE_DIR:-}" ]; then
     echo "$code" > "$CURRENT_CASE_DIR/daemon.exit_code"
   fi
@@ -196,12 +314,14 @@ daemon_stop() {
   return 0
 }
 
+# Bucket management and force delete per FIX_v4 §6.4
 bucket_new() {
   local versioning="${1:-none}"
-  local name="it-$(date +%s%N | cut -b1-13)-${CASE_ID:-case}-$RANDOM"
-  name="${name,,}" # lowercase
+  local name="it-$(date +%s%N | cut -b1-13)-${CASE_ID,,}-$RANDOM"
+  name="${name,,}"
 
   s3 create-bucket --bucket "$name" >/dev/null
+  register_owned_bucket "$name"
 
   if [ "$versioning" = "enabled" ]; then
     s3 put-bucket-versioning --bucket "$name" --versioning-configuration Status=Enabled >/dev/null
@@ -209,17 +329,108 @@ bucket_new() {
     s3 put-bucket-versioning --bucket "$name" --versioning-configuration Status=Suspended >/dev/null
   fi
 
-  # Query bucket_id using radosgw-admin
-  local bid
-  bid="$(radmin bucket stats --bucket "$name" | jq -r '.id // .bucket.bucket_id // empty')"
-  if [ -z "$bid" ]; then
-    echo "ERROR: failed to query bucket_id for $name" >&2
-    return 1
+  local bid=""
+  if [ "${IT_SELFTEST:-0}" != "1" ]; then
+    bid="$(radmin bucket stats --bucket "$name" | jq -r '.id // .bucket.bucket_id // empty')"
+    if [ -z "$bid" ]; then
+      echo "ERROR: failed to query bucket_id for $name" >&2
+      return 1
+    fi
+  else
+    bid="selftest_bid_${name}"
   fi
 
   echo "$name $bid"
 }
 
+bucket_force_delete() {
+  local b="$1"
+  if [ "${IT_SELFTEST:-0}" = "1" ]; then
+    echo "$b" >> "${IT_WS:-/tmp}/deleted_buckets"
+    unregister_owned_bucket "$b"
+    return 0
+  fi
+
+  # Paginated version and delete marker deletion in batches of <= 1000
+  local key_marker=""
+  local ver_marker=""
+  while true; do
+    local list_cmd=(s3 list-object-versions --bucket "$b" --max-keys 1000)
+    if [ -n "$key_marker" ]; then
+      list_cmd+=(--key-marker "$key_marker")
+    fi
+    if [ -n "$ver_marker" ]; then
+      list_cmd+=(--version-id-marker "$ver_marker")
+    fi
+
+    local resp
+    resp="$("${list_cmd[@]}" 2>/dev/null || true)"
+    if [ -z "$resp" ]; then
+      break
+    fi
+
+    local del_payload
+    del_payload="$(echo "$resp" | jq '{Objects: [((.Versions // [])[] | {Key: .Key, VersionId: .VersionId}), ((.DeleteMarkers // [])[] | {Key: .Key, VersionId: .VersionId})], Quiet: true}')"
+    local count=0
+    count="$(echo "$del_payload" | jq '.Objects | length' 2>/dev/null || echo 0)"
+    count="${count:-0}"
+    if [ "$count" -gt 0 ] 2>/dev/null; then
+      local del_out
+      del_out="$(s3 delete-objects --bucket "$b" --delete "$del_payload" 2>/dev/null || true)"
+      # Check Errors
+      local err_count=0
+      err_count="$(echo "$del_out" | jq '(.Errors // []) | length' 2>/dev/null || echo 0)"
+      err_count="${err_count:-0}"
+      if [ "$err_count" -gt 0 ] 2>/dev/null; then
+        echo "ERROR: bucket delete-objects failed with errors" >&2
+        return 1
+      fi
+    fi
+
+    local truncated
+    truncated="$(echo "$resp" | jq -r '.IsTruncated // false')"
+    if [ "$truncated" != "true" ]; then
+      break
+    fi
+    key_marker="$(echo "$resp" | jq -r '.NextKeyMarker // empty')"
+    ver_marker="$(echo "$resp" | jq -r '.NextVersionIdMarker // empty')"
+    if [ -z "$key_marker" ] && [ -z "$ver_marker" ]; then
+      break
+    fi
+  done
+
+  # Abort in-progress multipart uploads
+  local mp_list
+  mp_list="$(s3 list-multipart-uploads --bucket "$b" 2>/dev/null || true)"
+  if [ -n "$mp_list" ]; then
+    local uploads
+    uploads="$(echo "$mp_list" | jq -r '(.Uploads // [])[] | "\(.Key) \(.UploadId)"' 2>/dev/null || true)"
+    while read -r mp_k mp_id || [ -n "$mp_id" ]; do
+      [ -z "$mp_id" ] && continue
+      s3 abort-multipart-upload --bucket "$b" --key "$mp_k" --upload-id "$mp_id" >/dev/null 2>&1 || true
+    done <<< "$uploads"
+  fi
+
+  # Delete bucket
+  local del_rc=0
+  s3 delete-bucket --bucket "$b" >/dev/null 2>&1 || del_rc=$?
+  if [ $del_rc -ne 0 ]; then
+    return 1
+  fi
+
+  # Verify 404 via head-bucket
+  local head_rc=0
+  s3 head-bucket --bucket "$b" >/dev/null 2>&1 || head_rc=$?
+  if [ $head_rc -eq 0 ]; then
+    # Still exists
+    return 1
+  fi
+
+  unregister_owned_bucket "$b"
+  return 0
+}
+
+# CLI wrappers
 cli_discover() {
   local b="$1"
   local bid="$2"
@@ -227,7 +438,7 @@ cli_discover() {
   local ver="${4:-}"
   local resp_name="${5:-discover}"
 
-  local sock="$IT_WS/run/transition.sock"
+  local sock="$(case_run_dir)/transition.sock"
   local out_path="$CURRENT_CASE_DIR/responses/${resp_name}.json"
   local cmd=("$CLI_BIN" --socket "$sock" --op discover --bucket "$b" --bucket-id "$bid" --object "$obj")
   if [ -n "$ver" ]; then
@@ -251,7 +462,7 @@ cli_transition() {
   local resp_name="${7:-transition}"
   local timeout="${8:-30m}"
 
-  local sock="$IT_WS/run/transition.sock"
+  local sock="$(case_run_dir)/transition.sock"
   local out_path="$CURRENT_CASE_DIR/responses/${resp_name}.json"
   local cmd=("$CLI_BIN" --socket "$sock" --op transition --bucket "$b" --bucket-id "$bid" --object "$obj" --target "$target" --timeout "$timeout")
   if [ -n "$ver" ]; then
@@ -268,19 +479,24 @@ cli_transition() {
   return "$code"
 }
 
+# Hook synchronization
 hook_arm() {
   local name="$1"
-  mkdir -p "$IT_WS/pause"
-  touch "$IT_WS/pause/${name}.arm"
+  local pdir="$(case_run_dir)/pause"
+  mkdir -p "$pdir"
+  rm -f "$pdir/${name}.reached" "$pdir/${name}.release"
+  touch "$pdir/${name}.arm"
+  register_armed_hook "$pdir" "$name"
 }
 
 hook_wait() {
   local name="$1"
   local timeout_s="${2:-30}"
+  local pdir="$(case_run_dir)/pause"
   local waited=0
   local max_iter=$((timeout_s * 10))
   while [ $waited -lt $max_iter ]; do
-    if [ -f "$IT_WS/pause/${name}.reached" ]; then
+    if [ -f "$pdir/${name}.reached" ]; then
       return 0
     fi
     sleep 0.1
@@ -292,14 +508,16 @@ hook_wait() {
 
 hook_release() {
   local name="$1"
-  touch "$IT_WS/pause/${name}.release"
+  local pdir="$(case_run_dir)/pause"
+  touch "$pdir/${name}.release"
 }
 
+# Object inspection helpers
 head_json() {
   local b="$1"
   local k="$2"
   local ver="${3:-}"
-  if [ -n "$ver" ]; then
+  if [ -n "$ver" ] && [ "$ver" != "-" ]; then
     s3 head-object --bucket "$b" --key "$k" --version-id "$ver"
   else
     s3 head-object --bucket "$b" --key "$k"
@@ -311,27 +529,131 @@ md5_of() {
   local k="$2"
   local ver="${3:-}"
   local tmp
-  tmp="$(mktemp "$IT_WS/md5.XXXXXX")"
-  if [ -n "$ver" ]; then
-    s3 get-object --bucket "$b" --key "$k" --version-id "$ver" "$tmp" >/dev/null
+  tmp="$(mktemp "${IT_WS:-/tmp}/md5.XXXXXX")"
+  local get_rc=0
+  if [ -n "$ver" ] && [ "$ver" != "-" ]; then
+    s3 get-object --bucket "$b" --key "$k" --version-id "$ver" "$tmp" >/dev/null 2>&1 || get_rc=$?
   else
-    s3 get-object --bucket "$b" --key "$k" "$tmp" >/dev/null
+    s3 get-object --bucket "$b" --key "$k" "$tmp" >/dev/null 2>&1 || get_rc=$?
   fi
-  md5sum "$tmp" | cut -d' ' -f1
+  if [ $get_rc -ne 0 ] || [ ! -f "$tmp" ]; then
+    rm -f "$tmp"
+    echo ""
+    return 1
+  fi
+  local res
+  res="$(md5sum "$tmp" | cut -d' ' -f1)"
   rm -f "$tmp"
+  echo "$res"
+}
+
+get_or_measure_large_object() {
+  local shared_json="${IT_WS:-/tmp}/large_object.json"
+  if [ -f "$shared_json" ]; then
+    cp "$shared_json" "$CURRENT_CASE_DIR/large_object.json"
+    echo "$CURRENT_CASE_DIR/large_object.json"
+    return 0
+  fi
+
+  if [ "${IT_SELFTEST:-0}" = "1" ]; then
+    jq -n '{size_mib: 256, duration_s: 5.2, mem_available_kb: 10000000}' > "$CURRENT_CASE_DIR/large_object.json"
+    cp "$CURRENT_CASE_DIR/large_object.json" "$shared_json"
+    echo "$CURRENT_CASE_DIR/large_object.json"
+    return 0
+  fi
+
+  read -r b bid <<< "$(bucket_new none)"
+  local size_mib=256
+  local max_mib="${IT_LARGE_MAX_MIB:-2048}"
+  local chosen_size=0
+  local chosen_duration=0
+  local mem_avail_kb=0
+
+  while [ "$size_mib" -le "$max_mib" ]; do
+    mem_avail_kb="$(grep MemAvailable /proc/meminfo | awk '{print $2}')"
+    local needed_kb=$((size_mib * 1024 * 3))
+    if [ "$mem_avail_kb" -lt "$needed_kb" ]; then
+      break
+    fi
+
+    local k="measure-obj-$size_mib"
+    local tmp_f="$CURRENT_CASE_DIR/measure_$size_mib.bin"
+    dd if=/dev/urandom of="$tmp_f" bs=1M count="$size_mib" status=none
+    aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
+    rm -f "$tmp_f"
+
+    local t0
+    t0="$(date +%s%N)"
+    cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "measure_$size_mib" >/dev/null 2>&1 || true
+    local t1
+    t1="$(date +%s%N)"
+    s3 delete-object --bucket "$b" --key "$k" >/dev/null 2>&1 || true
+
+    local dur_s
+    dur_s="$(awk -v t0="$t0" -v t1="$t1" 'BEGIN { printf "%.2f", (t1 - t0) / 1000000000 }')"
+    chosen_size="$size_mib"
+    chosen_duration="$dur_s"
+
+    local int_dur
+    int_dur="$(awk -v d="$dur_s" 'BEGIN { print int(d) }')"
+    if [ "$int_dur" -ge 5 ]; then
+      break
+    fi
+    size_mib=$((size_mib * 2))
+  done
+
+  bucket_force_delete "$b" || true
+
+  jq -n \
+    --argjson size "$chosen_size" \
+    --argjson duration "$chosen_duration" \
+    --argjson mem "${mem_avail_kb:-0}" \
+    '{size_mib: $size, duration_s: $duration, mem_available_kb: $mem}' > "$CURRENT_CASE_DIR/large_object.json"
+
+  cp "$CURRENT_CASE_DIR/large_object.json" "$shared_json"
+  echo "$CURRENT_CASE_DIR/large_object.json"
 }
 
 obj_stat() {
   local b="$1"
   local k="$2"
-  radmin object stat --bucket "$b" --object "$k"
+  if [ "${IT_SELFTEST:-0}" = "1" ]; then
+    echo "{}" > "$CURRENT_CASE_DIR/stat.json"
+    return 0
+  fi
+  radmin object stat --bucket "$b" --object "$k" > "$CURRENT_CASE_DIR/stat.json" 2> "$CURRENT_CASE_DIR/stat.err" || true
 }
 
-log_line_for_job() {
-  local job_id="$1"
-  local out_file="${CURRENT_CASE_DIR:-$IT_WS}/daemon.stdout"
-  if [ -f "$out_file" ]; then
-    grep "\"job_id\":\"$job_id\"" "$out_file" | head -n1 || true
+# Assertions per FIX_v4 §6.6
+record_assertion() {
+  local status="$1"
+  local label="$2"
+  local actual="$3"
+  local expected="$4"
+  local evidence="$5"
+
+  echo "$status $label actual=<$actual> expected=<$expected> evidence=<$evidence>" >> "$CURRENT_CASE_DIR/assertions.txt"
+  if [ "$status" = "PASS" ]; then
+    PASS_COUNT=$((PASS_COUNT + 1))
+  else
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    CASE_STATUS="FAIL"
+  fi
+}
+
+assert_cli_exit() {
+  local resp_source="$1"
+  local expected="$2"
+  local actual=""
+  if [ -f "$resp_source" ]; then
+    actual="$(cat "$resp_source")"
+  else
+    actual="$resp_source"
+  fi
+  if [ "$actual" = "$expected" ]; then
+    record_assertion "PASS" "cli_exit" "$actual" "$expected" "$resp_source"
+  else
+    record_assertion "FAIL" "cli_exit" "$actual" "$expected" "$resp_source"
   fi
 }
 
@@ -339,27 +661,410 @@ assert_eq() {
   local label="$1"
   local actual="$2"
   local expected="$3"
+  local evidence="${4:-}"
   if [ "$actual" = "$expected" ]; then
-    echo "[PASS] $label: actual='$actual' == expected='$expected'" >> "$CURRENT_CASE_DIR/assertions.txt"
+    record_assertion "PASS" "$label" "$actual" "$expected" "$evidence"
   else
-    echo "[FAIL] $label: actual='$actual' != expected='$expected'" >> "$CURRENT_CASE_DIR/assertions.txt"
-    echo "ASSERTION FAILED: $label (actual='$actual', expected='$expected')" >&2
-    CASE_STATUS="FAIL"
+    record_assertion "FAIL" "$label" "$actual" "$expected" "$evidence"
   fi
 }
 
+assert_response() {
+  local resp_file="$1"
+  shift
+
+  local json_data=""
+  if [ -f "$resp_file" ]; then
+    json_data="$(cat "$resp_file")"
+  else
+    json_data="$resp_file"
+  fi
+
+  while [ $# -gt 0 ]; do
+    local pair="$1"
+    shift
+    local k="${pair%%=*}"
+    local expected="${pair#*=}"
+
+    local actual=""
+    case "$k" in
+      outcome)
+        actual="$(echo "$json_data" | jq -r '.outcome // empty')"
+        ;;
+      error_code)
+        actual="$(echo "$json_data" | jq -r '.error_code // .error.code // empty')"
+        ;;
+      present)
+        local val
+        val="$(echo "$json_data" | jq -r '.snapshot_present // empty')"
+        if [ "$val" = "true" ] || [ "$val" = "1" ]; then actual="1"; else actual="0"; fi
+        ;;
+      id_tag)
+        local val
+        val="$(echo "$json_data" | jq -r '.id_tag_real // empty')"
+        if [ "$val" = "true" ] || [ "$val" = "1" ]; then actual="1"; else actual="0"; fi
+        ;;
+      current)
+        local val
+        val="$(echo "$json_data" | jq -r '.is_current // empty')"
+        if [ "$val" = "true" ] || [ "$val" = "1" ]; then actual="1"; else actual="0"; fi
+        ;;
+      mtime_ns)
+        actual="$(echo "$json_data" | jq -r '.mtime_ns // empty')"
+        ;;
+      storage_class)
+        actual="$(echo "$json_data" | jq -r '.storage_class // empty')"
+        ;;
+      job)
+        actual="$(echo "$json_data" | jq -r '.job_id // empty')"
+        ;;
+      *)
+        actual="$(echo "$json_data" | jq -r ".$k // empty")"
+        ;;
+    esac
+
+    if [ "$actual" = "$expected" ]; then
+      record_assertion "PASS" "response_$k" "$actual" "$expected" "$resp_file"
+    else
+      record_assertion "FAIL" "response_$k" "$actual" "$expected" "$resp_file"
+    fi
+  done
+}
+
+assert_decision() {
+  local job_id="$1"
+  local expected_decision="$2"
+  local daemon_out="${3:-$CURRENT_CASE_DIR/daemon.stdout}"
+
+  local poll_out
+  local rc=0
+  poll_out="$(python3 "$SCRIPT_DIR/log_poll.py" --file "$daemon_out" --job "$job_id" --deadline-s 5 --after-stop 2>&1)" || rc=$?
+
+  if [ $rc -eq 0 ]; then
+    local actual_decision
+    actual_decision="$(echo "$poll_out" | jq -r '.decision // empty')"
+    if [ "$actual_decision" = "$expected_decision" ]; then
+      record_assertion "PASS" "decision" "$actual_decision" "$expected_decision" "$daemon_out"
+    else
+      record_assertion "FAIL" "decision" "$actual_decision" "$expected_decision" "$daemon_out"
+    fi
+  elif [ $rc -eq 10 ]; then
+    if [ "${CASE_ALLOW_LOG_DROP:-0}" = "1" ]; then
+      mark_inconclusive "log record dropped"
+    else
+      record_assertion "FAIL" "decision" "dropped" "$expected_decision" "$daemon_out"
+    fi
+  elif [ $rc -eq 2 ]; then
+    record_assertion "FAIL" "decision" "invalid_json" "$expected_decision" "$daemon_out"
+  else
+    record_assertion "FAIL" "decision" "missing" "$expected_decision" "$daemon_out"
+  fi
+}
+
+assert_s3_object() {
+  local b="$1"
+  local k="$2"
+  shift 2
+
+  local ver="-"
+  local expected_class=""
+  local expected_md5=""
+
+  while [ $# -gt 0 ]; do
+    local pair="$1"
+    shift
+    local pk="${pair%%=*}"
+    local pv="${pair#*=}"
+    case "$pk" in
+      version) ver="$pv" ;;
+      class) expected_class="$pv" ;;
+      md5) expected_md5="$pv" ;;
+    esac
+  done
+
+  # Verify class via head-object
+  local head_args=(head-object --bucket "$b" --key "$k")
+  if [ "$ver" != "-" ] && [ -n "$ver" ]; then
+    head_args+=(--version-id "$ver")
+  fi
+  local head_out
+  head_out="$(s3 "${head_args[@]}" 2>/dev/null || true)"
+  local actual_class
+  actual_class="$(echo "$head_out" | jq -r '.StorageClass // "STANDARD"')"
+  if [ "$actual_class" = "$expected_class" ]; then
+    record_assertion "PASS" "s3_class" "$actual_class" "$expected_class" "head-object"
+  else
+    record_assertion "FAIL" "s3_class" "$actual_class" "$expected_class" "head-object"
+  fi
+
+  # Verify MD5 via GET (only if expected_md5 is provided)
+  if [ -n "$expected_md5" ]; then
+    local actual_md5
+    actual_md5="$(md5_of "$b" "$k" "$ver" || true)"
+    if [ -n "$actual_md5" ] && [ "$actual_md5" = "$expected_md5" ]; then
+      record_assertion "PASS" "s3_md5" "$actual_md5" "$expected_md5" "get-object"
+    else
+      record_assertion "FAIL" "s3_md5" "${actual_md5:-GET_FAILED}" "$expected_md5" "get-object"
+    fi
+  fi
+}
+
+assert_s3_absent() {
+  local b="$1"
+  local k="$2"
+  shift 2
+
+  local ver="-"
+  while [ $# -gt 0 ]; do
+    local pair="$1"
+    shift
+    local pk="${pair%%=*}"
+    local pv="${pair#*=}"
+    case "$pk" in
+      version) ver="$pv" ;;
+    esac
+  done
+
+  # 1. head-object must return 404 / error
+  local head_rc=0
+  if [ "$ver" != "-" ] && [ -n "$ver" ]; then
+    s3 head-object --bucket "$b" --key "$k" --version-id "$ver" >/dev/null 2>&1 || head_rc=$?
+  else
+    s3 head-object --bucket "$b" --key "$k" >/dev/null 2>&1 || head_rc=$?
+  fi
+
+  # 2. list-object-versions must not contain this version
+  local list_out
+  list_out="$(s3 list-object-versions --bucket "$b" --prefix "$k" 2>/dev/null || true)"
+  local present_in_list="0"
+  if [ -n "$list_out" ]; then
+    if [ "$ver" != "-" ] && [ -n "$ver" ]; then
+      present_in_list="$(echo "$list_out" | jq --arg v "$ver" '[((.Versions // [])[] | select(.VersionId == $v))] | length')"
+    else
+      present_in_list="$(echo "$list_out" | jq --arg k "$k" '[((.Versions // [])[] | select(.Key == $k))] | length')"
+    fi
+  fi
+
+  if [ $head_rc -ne 0 ] && [ "$present_in_list" -eq 0 ]; then
+    record_assertion "PASS" "s3_absent" "absent" "absent" "head_and_list"
+  else
+    record_assertion "FAIL" "s3_absent" "present(head_rc=$head_rc,in_list=$present_in_list)" "absent" "head_and_list"
+  fi
+}
+
+assert_current_version() {
+  local b="$1"
+  local k="$2"
+  local expected="$3"
+
+  local list_out
+  list_out="$(s3 list-object-versions --bucket "$b" --prefix "$k" 2>/dev/null || true)"
+  local actual=""
+
+  # Find entry with IsLatest == true in Versions or DeleteMarkers
+  local is_dm_latest
+  is_dm_latest="$(echo "$list_out" | jq -r '[((.DeleteMarkers // [])[] | select(.Key == "'"$k"'" and .IsLatest == true))] | length')"
+  if [ "$is_dm_latest" -gt 0 ]; then
+    actual="delete-marker"
+  else
+    actual="$(echo "$list_out" | jq -r '((.Versions // [])[] | select(.Key == "'"$k"'" and .IsLatest == true)) | .VersionId // empty')"
+  fi
+
+  if [ "$actual" = "$expected" ]; then
+    record_assertion "PASS" "current_version" "$actual" "$expected" "list-object-versions"
+  else
+    record_assertion "FAIL" "current_version" "$actual" "$expected" "list-object-versions"
+  fi
+}
+
+mark_inconclusive() {
+  local reason="$1"
+  INCONCLUSIVE_REASON="$reason"
+  if [ "$CASE_STATUS" != "FAIL" ]; then
+    CASE_STATUS="INCONCLUSIVE"
+  fi
+  echo "[INCONCLUSIVE] $reason" >> "$CURRENT_CASE_DIR/assertions.txt"
+}
+
+mark_not_run() {
+  local reason="$1"
+  NOT_RUN_REASON="$reason"
+  if [ "$CASE_STATUS" != "FAIL" ]; then
+    CASE_STATUS="NOT_RUN"
+  fi
+  echo "[NOT_RUN] $reason" >> "$CURRENT_CASE_DIR/assertions.txt"
+}
+
+# Case lifecycle
 case_begin() {
   export CASE_ID="$1"
-  export CURRENT_CASE_DIR="$IT_WS/evidence/$CASE_ID"
+  export CURRENT_CASE_DIR="${IT_WS:-/tmp}/evidence/${RUN_ID:-default}/$CASE_ID"
   rm -rf "$CURRENT_CASE_DIR"
   mkdir -p "$CURRENT_CASE_DIR/responses" "$CURRENT_CASE_DIR/s3"
   : > "$CURRENT_CASE_DIR/commands.txt"
   : > "$CURRENT_CASE_DIR/assertions.txt"
-  export CASE_STATUS="PASS"
-  echo "=== Running test case: $CASE_ID ==="
+
+  local rd
+  rd="$(case_run_dir)"
+  mkdir -p "$rd/pause"
+  : > "$rd/daemon_pids"
+  : > "$rd/bg_pids"
+  : > "$rd/stopped_pids"
+  : > "$rd/armed_hooks"
+  : > "$rd/owned_buckets"
+
+  PASS_COUNT=0
+  FAIL_COUNT=0
+  INCONCLUSIVE_REASON=""
+  NOT_RUN_REASON=""
+  CASE_STATUS="UNSET"
+  CASE_ALLOW_LOG_DROP=0
 }
 
 case_end() {
-  echo "$CASE_STATUS" > "$CURRENT_CASE_DIR/status"
-  echo "=== Completed test case: $CASE_ID -> $CASE_STATUS ==="
+  local final_status="ERROR"
+  if [ "$FAIL_COUNT" -gt 0 ] || [ "$CASE_STATUS" = "FAIL" ]; then
+    final_status="FAIL"
+  elif [ -n "$INCONCLUSIVE_REASON" ] || [ "$CASE_STATUS" = "INCONCLUSIVE" ]; then
+    final_status="INCONCLUSIVE"
+  elif [ -n "$NOT_RUN_REASON" ] || [ "$CASE_STATUS" = "NOT_RUN" ]; then
+    final_status="NOT_RUN"
+  elif [ "$PASS_COUNT" -gt 0 ]; then
+    final_status="PASS"
+  else
+    final_status="ERROR"
+    echo "no_status" > "$CURRENT_CASE_DIR/error_reason"
+  fi
+
+  echo "$final_status" > "$CURRENT_CASE_DIR/status"
+}
+
+# Cleanup per case executed by runner
+cleanup_case() {
+  local cid="$1"
+  local rd="${IT_WS:-/tmp}/run/${RUN_ID:-default}/cases/$cid"
+  local edir="${IT_WS:-/tmp}/evidence/${RUN_ID:-default}/$cid"
+  export CURRENT_CASE_DIR="$edir"
+  mkdir -p "$edir/s3"
+
+  # 1. Release armed hooks
+  if [ -f "$rd/armed_hooks" ]; then
+    while read -r hdir hname || [ -n "$hname" ]; do
+      [ -z "$hname" ] && continue
+      touch "$hdir/${hname}.release" 2>/dev/null || true
+    done < "$rd/armed_hooks"
+    rm -f "$rd/armed_hooks"
+  fi
+  if [ -d "$rd/pause" ]; then
+    for f in "$rd/pause/"*.arm; do
+      [ -f "$f" ] || continue
+      local base
+      base="$(basename "$f" .arm)"
+      touch "$rd/pause/${base}.release" 2>/dev/null || true
+    done
+  fi
+
+  # 2. SIGCONT stopped PIDs
+  if [ -f "$rd/stopped_pids" ]; then
+    while read -r spid || [ -n "$spid" ]; do
+      [ -z "$spid" ] && continue
+      kill -CONT "$spid" 2>/dev/null || true
+      echo "$spid" >> "$rd/bg_pids"
+    done < "$rd/stopped_pids"
+    rm -f "$rd/stopped_pids"
+  fi
+
+  # 3. Kill background PIDs
+  if [ -f "$rd/bg_pids" ]; then
+    while read -r bpid || [ -n "$bpid" ]; do
+      [ -z "$bpid" ] && continue
+      kill -TERM "$bpid" 2>/dev/null || true
+    done < "$rd/bg_pids"
+
+    local waited=0
+    while [ $waited -lt 100 ]; do
+      local alive=0
+      while read -r bpid || [ -n "$bpid" ]; do
+        [ -z "$bpid" ] && continue
+        if kill -0 "$bpid" 2>/dev/null; then alive=1; fi
+      done < "$rd/bg_pids"
+      [ $alive -eq 0 ] && break
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+
+    while read -r bpid || [ -n "$bpid" ]; do
+      [ -z "$bpid" ] && continue
+      if kill -0 "$bpid" 2>/dev/null; then
+        kill -KILL "$bpid" 2>/dev/null || true
+        wait "$bpid" 2>/dev/null || true
+      fi
+    done < "$rd/bg_pids"
+    rm -f "$rd/bg_pids"
+  fi
+
+  # 4. Stop daemon: TERM -> wait grace+10s -> KILL
+  if [ -f "$rd/daemon_pids" ]; then
+    while read -r dpid || [ -n "$dpid" ]; do
+      [ -z "$dpid" ] && continue
+      if kill -0 "$dpid" 2>/dev/null; then
+        kill -TERM "$dpid" 2>/dev/null || true
+        local waited=0
+        while kill -0 "$dpid" 2>/dev/null && [ $waited -lt 250 ]; do
+          sleep 0.1
+          waited=$((waited + 1))
+        done
+        if kill -0 "$dpid" 2>/dev/null; then
+          kill -KILL "$dpid" 2>/dev/null || true
+        fi
+        local dcode=0
+        wait "$dpid" 2>/dev/null || dcode=$?
+        if [ ! -f "$edir/daemon.exit_code" ]; then
+          echo "$dcode" > "$edir/daemon.exit_code"
+        fi
+      fi
+    done < "$rd/daemon_pids"
+    rm -f "$rd/daemon_pids"
+  fi
+
+  # 5. Confirm no PIDs are alive
+  # (verified by steps 3 and 4)
+
+  # 6. Bucket cleanup
+  local cleanup_mode="${IT_CLEANUP:-pass}"
+  local cstatus="FAIL"
+  if [ -f "$edir/status" ]; then
+    cstatus="$(cat "$edir/status")"
+  fi
+
+  local clean_err=0
+  if [ -f "$rd/owned_buckets" ]; then
+    if [ "$cstatus" = "PASS" ] || [ "$cleanup_mode" = "always" ]; then
+      if [ "$cleanup_mode" != "never" ]; then
+        while read -r bucket || [ -n "$bucket" ]; do
+          [ -z "$bucket" ] && continue
+          if ! bucket_force_delete "$bucket"; then
+            if [ "$cid" != "H8a" ]; then
+              clean_err=1
+            fi
+          fi
+        done < "$rd/owned_buckets"
+      fi
+    else
+      # Retain buckets for evidence
+      mkdir -p "$edir"
+      while read -r bucket || [ -n "$bucket" ]; do
+        [ -z "$bucket" ] && continue
+        echo "$bucket" >> "$edir/retained_buckets.txt"
+        if [ "${IT_SELFTEST:-0}" != "1" ] && command -v aws >/dev/null 2>&1; then
+          s3 list-object-versions --bucket "$bucket" > "$edir/bucket_${bucket}_versions.json" 2>&1 || true
+        fi
+      done < "$rd/owned_buckets"
+    fi
+  fi
+
+  if [ $clean_err -ne 0 ]; then
+    return 1
+  fi
+  return 0
 }

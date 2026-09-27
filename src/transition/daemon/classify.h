@@ -44,7 +44,7 @@ enum class PostHeadStatus : uint8_t {
 };
 
 struct PostCheckResult {
-  bool found{false};
+  bool found{false};  // true only when the exact index entry exists and the index fields below are filled
   int read_error{0};
   PostHeadStatus head_status{PostHeadStatus::Read};
   uint64_t index_mtime_ns{0};  // renamed from mtime_ns: source is the bucket index entry

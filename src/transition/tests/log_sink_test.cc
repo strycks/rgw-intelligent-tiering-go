@@ -110,8 +110,9 @@ void test_full_pipe_and_stop_timeout() {
   sink->start();
 
   auto start = std::chrono::steady_clock::now();
+  std::string big_line(4096, 'x');
   for (int i = 0; i < 10000; ++i) {
-    sink->try_emit("{\"event\":\"test\"}");
+    sink->try_emit(big_line);
   }
   auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - start).count();

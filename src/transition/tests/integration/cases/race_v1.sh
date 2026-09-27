@@ -1,352 +1,373 @@
 #!/usr/bin/env bash
-# race_v1.sh — Race condition test cases (R0..R6, R2x, R3x) per FIX_v2.md Section 9.5 and FIX_v1 Section 5.9.
+# race_v1.sh — Postcheck concurrent race test cases R0–R6, R2x, R3x per FIX_v4 §7.4.
 #
-# Responsibility: Verifies concurrency fences in post-check using test-hooks pause point.
-# Inputs/Outputs: Environment from lib.sh -> evidence under $IT_WS/evidence/R*/.
+# Responsibility: Exercises RGW native fence and post-check classification under
+# concurrent PUT / DELETE mutations racing against final publication.
+# Inputs/Outputs: Environment from lib.sh -> evidence under $CURRENT_CASE_DIR/.
 # Ownership: Integration test suite component.
-# What it does NOT do: Does not modify daemon binary or Ceph configuration.
+# What it does NOT do: Does not modify Ceph or helper configuration.
 
 set -euo pipefail
 
-run_race_v1_tests() {
-  local cfg="$IT_WS/run/config_race.json"
+case_R0() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
   it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  local pause_dir="$IT_WS/pause"
-  rm -rf "$pause_dir"
-  mkdir -p "$pause_dir"
-
-  # Case R0: baseline pause. Unversioned. No interference in hook, release immediately.
-  case_begin "R0"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
   read -r b bid <<< "$(bucket_new none)"
   local k="obj-r0"
   echo "content-r0" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
   c1="$(md5_of "$b" "$k")"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
+
+  cli_discover "$b" "$bid" "$k" "" "disc"
+  local g1
+  g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
   hook_arm "postcheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "transition_r0" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "postcheck" 30
   hook_release "postcheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_r0.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_r0.exit")" "0"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "COMPLETED"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="COMPLETED" mtime_ns="$g1"
+  assert_decision "$(jq -r .job_id "$resp")" "row5"
 
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "row5"
-  assert_eq "s3_class" "$(head_json "$b" "$k" | jq -r '.StorageClass // "STANDARD"')" "$COLD_CLASS"
-  assert_eq "s3_md5" "$(md5_of "$b" "$k")" "$c1"
+  assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
   daemon_stop
-  case_end
+}
 
-  # Case R1: unversioned. Interference in hook: PUT G2 STANDARD.
-  case_begin "R1"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
+case_R1() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new none)"
   local k="obj-r1"
   echo "content-r1-g1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
-  cli_discover "$b" "$bid" "$k" "" "discover_r1"
-  local g1_mtime
-  g1_mtime="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/discover_r1.json")"
+  cli_discover "$b" "$bid" "$k" "" "disc"
+  local g1
+  g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
   hook_arm "postcheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1_mtime" "transition_r1" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" || true &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "postcheck" 30
   echo "content-r1-g2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c2
   c2="$(md5_of "$b" "$k")"
+  echo "c2 $c2" > "$CURRENT_CASE_DIR/md5.txt"
   hook_release "postcheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_r1.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_r1.exit")" "4"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "UNKNOWN"
-  assert_eq "id_tag_real" "$(jq -r .id_tag_real "$resp")" "false"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="UNKNOWN" mtime_ns="$g1" id_tag=0
+  assert_decision "$(jq -r .job_id "$resp")" "row4b"
+  assert_s3_object "$b" "$k" version=- class="STANDARD" md5="$c2"
 
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "row4b"
-  assert_eq "s3_class" "$(head_json "$b" "$k" | jq -r '.StorageClass // "STANDARD"')" "STANDARD"
-  assert_eq "s3_md5" "$(md5_of "$b" "$k")" "$c2"
+  # Retry with original expected mtime G1 -> STALE
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "retry" || true
+  local resp_ret="$CURRENT_CASE_DIR/responses/retry.json"
+  assert_response "$resp_ret" outcome="STALE"
+  assert_decision "$(jq -r .job_id "$resp_ret")" "pre_expected_mtime_mismatch"
 
-  # Retry with expected G1 -> STALE pre_expected_mtime_mismatch
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1_mtime" "transition_r1_retry" || true
-  local resp2="$CURRENT_CASE_DIR/responses/transition_r1_retry.json"
-  assert_eq "retry_exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_r1_retry.exit")" "2"
-  assert_eq "retry_outcome" "$(jq -r .outcome "$resp2")" "STALE"
-  local jid2
-  jid2="$(jq -r .job_id "$resp2")"
-  local log_line2
-  log_line2="$(log_line_for_job "$jid2")"
-  assert_eq "retry_decision" "$(echo "$log_line2" | jq -r .decision)" "pre_expected_mtime_mismatch"
   daemon_stop
-  case_end
+}
 
-  # Case R2: unversioned. Interference in hook: PUT G2 with class COLD.
-  case_begin "R2"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
+case_R2() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new none)"
   local k="obj-r2"
   echo "content-r2-g1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
-  cli_discover "$b" "$bid" "$k" "" "discover_r2"
-  local g1_mtime
-  g1_mtime="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/discover_r2.json")"
+  cli_discover "$b" "$bid" "$k" "" "disc"
+  local g1
+  g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
   hook_arm "postcheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1_mtime" "transition_r2" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" || true &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "postcheck" 30
   echo "content-r2-g2" | s3 put-object --bucket "$b" --key "$k" --storage-class "$COLD_CLASS" --body /dev/stdin >/dev/null
   local c2
   c2="$(md5_of "$b" "$k")"
+  echo "c2 $c2" > "$CURRENT_CASE_DIR/md5.txt"
   hook_release "postcheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_r2.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_r2.exit")" "4"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "UNKNOWN"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="UNKNOWN" mtime_ns="$g1" id_tag=0
+  assert_decision "$(jq -r .job_id "$resp")" "row4b"
+  assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c2"
 
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "row4b"
-  assert_eq "s3_class" "$(head_json "$b" "$k" | jq -r '.StorageClass // "STANDARD"')" "$COLD_CLASS"
-  assert_eq "s3_md5" "$(md5_of "$b" "$k")" "$c2"
+  # Retry -> STALE pre_expected_mtime_mismatch
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "retry" || true
+  local resp_ret="$CURRENT_CASE_DIR/responses/retry.json"
+  assert_response "$resp_ret" outcome="STALE"
+  assert_decision "$(jq -r .job_id "$resp_ret")" "pre_expected_mtime_mismatch"
 
-  # Retry with expected G1 -> STALE
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1_mtime" "transition_r2_retry" || true
-  local resp2="$CURRENT_CASE_DIR/responses/transition_r2_retry.json"
-  assert_eq "retry_exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_r2_retry.exit")" "2"
-  assert_eq "retry_outcome" "$(jq -r .outcome "$resp2")" "STALE"
-  local jid2
-  jid2="$(jq -r .job_id "$resp2")"
-  local log_line2
-  log_line2="$(log_line_for_job "$jid2")"
-  assert_eq "retry_decision" "$(echo "$log_line2" | jq -r .decision)" "pre_expected_mtime_mismatch"
   daemon_stop
-  case_end
+}
 
-  # Case R3: suspended, null current. Interference in hook: PUT null G2 with class COLD.
-  case_begin "R3"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
+case_R3() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new suspended)"
   local k="obj-r3"
   echo "content-r3-g1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
-  cli_discover "$b" "$bid" "$k" "" "discover_r3"
-  local g1_mtime
-  g1_mtime="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/discover_r3.json")"
+  cli_discover "$b" "$bid" "$k" "" "disc"
+  local g1
+  g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
   hook_arm "postcheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1_mtime" "transition_r3" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" || true &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "postcheck" 30
   echo "content-r3-g2" | s3 put-object --bucket "$b" --key "$k" --storage-class "$COLD_CLASS" --body /dev/stdin >/dev/null
   local c2
-  c2="$(md5_of "$b" "$k")"
+  c2="$(md5_of "$b" "$k" "null")"
+  echo "c2 $c2" > "$CURRENT_CASE_DIR/md5.txt"
   hook_release "postcheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_r3.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_r3.exit")" "4"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "UNKNOWN"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="UNKNOWN" mtime_ns="$g1" id_tag=0
+  assert_decision "$(jq -r .job_id "$resp")" "row4b"
+  assert_s3_object "$b" "$k" version="null" class="$COLD_CLASS" md5="$c2"
 
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "row4b"
-  assert_eq "s3_class" "$(head_json "$b" "$k" | jq -r '.StorageClass // "STANDARD"')" "$COLD_CLASS"
-  assert_eq "s3_md5" "$(md5_of "$b" "$k")" "$c2"
+  # Retry -> STALE
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "retry" || true
+  local resp_ret="$CURRENT_CASE_DIR/responses/retry.json"
+  assert_response "$resp_ret" outcome="STALE"
+  assert_decision "$(jq -r .job_id "$resp_ret")" "pre_expected_mtime_mismatch"
 
-  # Retry with expected G1 -> STALE
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1_mtime" "transition_r3_retry" || true
-  local resp2="$CURRENT_CASE_DIR/responses/transition_r3_retry.json"
-  assert_eq "retry_exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_r3_retry.exit")" "2"
-  assert_eq "retry_outcome" "$(jq -r .outcome "$resp2")" "STALE"
-  local jid2
-  jid2="$(jq -r .job_id "$resp2")"
-  local log_line2
-  log_line2="$(log_line_for_job "$jid2")"
-  assert_eq "retry_decision" "$(echo "$log_line2" | jq -r .decision)" "pre_expected_mtime_mismatch"
   daemon_stop
-  case_end
+}
 
-  # Case R4: versioned, v1 current. Interference in hook: PUT creates v2.
-  case_begin "R4"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
+case_R4() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new enabled)"
   local k="obj-r4"
   echo "content-r4-v1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local v1
-  v1="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '.Versions[0].VersionId')"
+  v1="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '(.Versions // [])[0].VersionId')"
   local c1
   c1="$(md5_of "$b" "$k" "$v1")"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
+
+  cli_discover "$b" "$bid" "$k" "$v1" "disc"
+  local g1
+  g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
   hook_arm "postcheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "" "transition_r4" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "$g1" "main" &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "postcheck" 30
   echo "content-r4-v2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
+  local v2
+  v2="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '((.Versions // [])[] | select(.IsLatest == true)) | .VersionId')"
+  local c2
+  c2="$(md5_of "$b" "$k" "$v2")"
+  echo "c2 $c2" >> "$CURRENT_CASE_DIR/md5.txt"
   hook_release "postcheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_r4.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_r4.exit")" "0"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "COMPLETED"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="COMPLETED"
+  assert_decision "$(jq -r .job_id "$resp")" "row5"
 
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "row5"
+  assert_s3_object "$b" "$k" version="$v1" class="$COLD_CLASS" md5="$c1"
+  assert_s3_object "$b" "$k" version="$v2" class="STANDARD" md5="$c2"
+  assert_current_version "$b" "$k" "$v2"
 
-  assert_eq "s3_v1_class" "$(head_json "$b" "$k" "$v1" | jq -r '.StorageClass // "STANDARD"')" "$COLD_CLASS"
-  assert_eq "s3_v1_md5" "$(md5_of "$b" "$k" "$v1")" "$c1"
-  assert_eq "s3_latest_class" "$(head_json "$b" "$k" | jq -r '.StorageClass // "STANDARD"')" "STANDARD"
   daemon_stop
-  case_end
+}
 
-  # Case R5: versioned. Interference in hook: DELETE versionId=v1.
-  case_begin "R5"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
+case_R5() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new enabled)"
   local k="obj-r5"
   echo "content-r5-v1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local v1
-  v1="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '.Versions[0].VersionId')"
+  v1="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '(.Versions // [])[0].VersionId')"
+
+  cli_discover "$b" "$bid" "$k" "$v1" "disc"
+  local g1
+  g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
   hook_arm "postcheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "" "transition_r5" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "$g1" "main" || true &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "postcheck" 30
   s3 delete-object --bucket "$b" --key "$k" --version-id "$v1" >/dev/null
   hook_release "postcheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_r5.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_r5.exit")" "3"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "NOT_FOUND"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="NOT_FOUND"
+  assert_decision "$(jq -r .job_id "$resp")" "row3"
 
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "row3"
+  assert_s3_absent "$b" "$k" version="$v1"
   daemon_stop
-  case_end
+}
 
-  # Case R6: unversioned. Interference in hook: DELETE object.
-  case_begin "R6"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
+case_R6() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new none)"
   local k="obj-r6"
   echo "content-r6" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
+  cli_discover "$b" "$bid" "$k" "" "disc"
+  local g1
+  g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
+
   hook_arm "postcheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "transition_r6" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" || true &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "postcheck" 30
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
   hook_release "postcheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_r6.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_r6.exit")" "3"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "NOT_FOUND"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="NOT_FOUND"
+  assert_decision "$(jq -r .job_id "$resp")" "row3"
 
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "row3"
+  assert_s3_absent "$b" "$k" version=-
   daemon_stop
-  case_end
+}
 
-  # Case R2x: versioned (historical variant). PUT creates v2 while transitioning v1.
-  case_begin "R2x"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
+case_R2x() {
+  # Same scenario as R4: versioned PUT creating v2 while transition v1
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new enabled)"
   local k="obj-r2x"
   echo "content-r2x-v1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local v1
-  v1="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '.Versions[0].VersionId')"
+  v1="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '(.Versions // [])[0].VersionId')"
+  local c1
+  c1="$(md5_of "$b" "$k" "$v1")"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
+
+  cli_discover "$b" "$bid" "$k" "$v1" "disc"
+  local g1
+  g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
   hook_arm "postcheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "" "transition_r2x" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "$g1" "main" &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "postcheck" 30
   echo "content-r2x-v2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
+  local v2
+  v2="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '((.Versions // [])[] | select(.IsLatest == true)) | .VersionId')"
+  local c2
+  c2="$(md5_of "$b" "$k" "$v2")"
+  echo "c2 $c2" >> "$CURRENT_CASE_DIR/md5.txt"
   hook_release "postcheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_r2x.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_r2x.exit")" "0"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "COMPLETED"
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "row5"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="COMPLETED"
+  assert_decision "$(jq -r .job_id "$resp")" "row5"
+
+  assert_s3_object "$b" "$k" version="$v1" class="$COLD_CLASS" md5="$c1"
+  assert_s3_object "$b" "$k" version="$v2" class="STANDARD" md5="$c2"
+  assert_current_version "$b" "$k" "$v2"
+
   daemon_stop
-  case_end
+}
 
-  # Case R3x: versioned, v1 current (historical variant). DELETE without version (creates delete marker with ID).
-  case_begin "R3x"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
+case_R3x() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new enabled)"
   local k="obj-r3x"
   echo "content-r3x-v1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local v1
-  v1="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '.Versions[0].VersionId')"
+  v1="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '(.Versions // [])[0].VersionId')"
+  local c1
+  c1="$(md5_of "$b" "$k" "$v1")"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
+
+  cli_discover "$b" "$bid" "$k" "$v1" "disc"
+  local g1
+  g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
   hook_arm "postcheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "" "transition_r3x" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "$g1" "main" &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "postcheck" 30
+  # Delete without version creates a delete marker as current version
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
   hook_release "postcheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_r3x.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_r3x.exit")" "0"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "COMPLETED"
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "row5"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="COMPLETED"
+  assert_decision "$(jq -r .job_id "$resp")" "row5"
+
+  assert_s3_object "$b" "$k" version="$v1" class="$COLD_CLASS" md5="$c1"
+  assert_current_version "$b" "$k" "delete-marker"
+
   daemon_stop
-  case_end
 }

@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -38,6 +39,7 @@
 #include "metrics.h"
 #include "protocol.h"
 #include "sal_backend.h"
+#include "signals.h"
 #include "socket_io.h"
 #include "stop_signal.h"
 #include "test_hooks.h"
@@ -177,10 +179,14 @@ void handle_connection(int fd,
   // Single-line JSON log for TRANSITION operation per Section 15.2 and Section 6.4:
   // Log emission occurs AFTER response transmission so logging delays never delay client responses.
   if (op == Op::Transition) {
-    std::string log_line = format_transition_log_json(
-        resp.job_id, resp.outcome, resp.error_code, resp.duration_us,
-        resp.size, req.target_storage_class, resp.storage_class, decision);
-    (void)log_sink.try_emit(log_line);
+    try {
+      std::string log_line = format_transition_log_json(
+          resp.job_id, resp.outcome, resp.error_code, resp.duration_us,
+          resp.size, req.target_storage_class, resp.storage_class, decision);
+      (void)log_sink.try_emit(log_line);
+    } catch (...) {
+      log_sink.note_external_drop();
+    }
   }
 }
 
@@ -210,7 +216,18 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  // Start best-effort asynchronous stdout logger immediately after config load
+  // Invariant comment:
+  // Mask shutdown signals before initializing Ceph or spawning any threads (including LogSink).
+  // Ceph and LogSink create background threads; by setting the sigmask beforehand, all
+  // subsequent threads inherit the mask, allowing the main thread to cleanly catch signals via sigwait().
+  sigset_t sigmask;
+  r = block_shutdown_signals(&sigmask);
+  if (r != 0) {
+    std::cerr << "rgw-tier-transitiond: failed to block shutdown signals: " << strerror(-r) << "\n";
+    return 1;
+  }
+
+  // Start best-effort asynchronous stdout logger immediately after signal mask setup
   LogSink log_sink(STDOUT_FILENO, LogSink::kDefaultCapacity);
   log_sink.start();
 
@@ -223,19 +240,6 @@ int main(int argc, char** argv) {
 
   // Initialize test hook pause points if configured (compiled out in production builds)
   test_hooks::init_from_env();
-
-  // Invariant comment:
-  // Mask shutdown signals before initializing Ceph or spawning any threads.
-  // Ceph creates background threads during rgw_global_init; by setting the sigmask
-  // beforehand, all subsequent threads inherit the mask, allowing the main thread
-  // to cleanly catch signals via sigwait().
-  signal(SIGPIPE, SIG_IGN);
-  sigset_t sigmask;
-  sigemptyset(&sigmask);
-  sigaddset(&sigmask, SIGTERM);
-  sigaddset(&sigmask, SIGINT);
-  sigaddset(&sigmask, SIGHUP);
-  pthread_sigmask(SIG_BLOCK, &sigmask, nullptr);
 
   // File lock to ensure single instance execution
   int lock_fd = open(cfg.lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
@@ -261,6 +265,17 @@ int main(int argc, char** argv) {
   r = init_sal(cfg, &sal_ctx, &err_msg);
   if (r != 0) {
     std::cerr << "rgw-tier-transitiond: SAL initialization failed: " << err_msg << "\n";
+    flock(lock_fd, LOCK_UN);
+    close(lock_fd);
+    return stop_sink_and_exit(1);
+  }
+
+  // Ceph's global_init resets the calling thread's signal mask; re-block shutdown signals
+  // so that main thread and subsequently spawned threads maintain the signal mask.
+  r = block_shutdown_signals(&sigmask);
+  if (r != 0) {
+    std::cerr << "rgw-tier-transitiond: failed to re-block shutdown signals: " << strerror(-r) << "\n";
+    shutdown_sal(&sal_ctx);
     flock(lock_fd, LOCK_UN);
     close(lock_fd);
     return stop_sink_and_exit(1);
@@ -406,31 +421,60 @@ int main(int argc, char** argv) {
       metrics.log_records_dropped.store(log_sink.dropped(), std::memory_order_relaxed);
       metrics.log_write_errors.store(log_sink.write_errors(), std::memory_order_relaxed);
 
-      std::string line = format_metrics_json(metrics, current_utc_timestamp());
-      (void)log_sink.try_emit(line);
+      try {
+        std::string line = format_metrics_json(metrics, current_utc_timestamp());
+        (void)log_sink.try_emit(line);
+      } catch (...) {
+        log_sink.note_external_drop();
+      }
     }
   });
 
   metrics.ready.store(1, std::memory_order_relaxed);
 
   // Ready event to stdout per Section 11.3
-  (void)log_sink.try_emit(format_ready_event_json("1.0.0", cfg.worker_threads, cfg.socket_path, test_hooks::enabled()));
+  try {
+    (void)log_sink.try_emit(format_ready_event_json("1.0.0", cfg.worker_threads, cfg.socket_path, test_hooks::enabled()));
+  } catch (...) {
+    log_sink.note_external_drop();
+  }
 
-  // Signal wait loop
-  while (true) {
-    int sig = 0;
-    int sig_err = sigwait(&sigmask, &sig);
-    if (sig_err != 0) {
-      if (sig_err == EINTR) continue;
-      std::cerr << "rgw-tier-transitiond: sigwait error: " << strerror(sig_err) << std::endl;
-      break;
+  // Signal wait loop: use signalfd so that shutdown signals remain masked in
+  // SigBlk on all threads (including main) during wait. Fall back to sigwait if signalfd fails.
+  int sfd = signalfd(-1, &sigmask, SFD_CLOEXEC);
+  if (sfd >= 0) {
+    while (true) {
+      struct signalfd_siginfo fdsi{};
+      ssize_t s = read(sfd, &fdsi, sizeof(fdsi));
+      if (s != sizeof(fdsi)) {
+        if (s < 0 && errno == EINTR) continue;
+        break;
+      }
+      if (fdsi.ssi_signo == SIGHUP) {
+        std::cerr << "rgw-tier-transitiond: SIGHUP ignored" << std::endl;
+        continue;
+      }
+      if (fdsi.ssi_signo == SIGTERM || fdsi.ssi_signo == SIGINT) {
+        break;
+      }
     }
-    if (sig == SIGHUP) {
-      std::cerr << "rgw-tier-transitiond: SIGHUP ignored" << std::endl;
-      continue;
-    }
-    if (sig == SIGTERM || sig == SIGINT) {
-      break;
+    close(sfd);
+  } else {
+    while (true) {
+      int sig = 0;
+      int sig_err = sigwait(&sigmask, &sig);
+      if (sig_err != 0) {
+        if (sig_err == EINTR) continue;
+        std::cerr << "rgw-tier-transitiond: sigwait error: " << strerror(sig_err) << std::endl;
+        break;
+      }
+      if (sig == SIGHUP) {
+        std::cerr << "rgw-tier-transitiond: SIGHUP ignored" << std::endl;
+        continue;
+      }
+      if (sig == SIGTERM || sig == SIGINT) {
+        break;
+      }
     }
   }
 
@@ -471,7 +515,11 @@ int main(int argc, char** argv) {
 
   if (!clean_exit) {
     const size_t inflight_count = inflight.size();
-    (void)log_sink.try_emit(format_shutdown_forced_json(inflight_count));
+    try {
+      (void)log_sink.try_emit(format_shutdown_forced_json(inflight_count));
+    } catch (...) {
+      log_sink.note_external_drop();
+    }
     (void)log_sink.stop(std::chrono::steady_clock::now() + kForcedLogFlush);
     // Invariant comment:
     // When grace expires with worker threads still executing inside Ceph SAL,
@@ -496,7 +544,11 @@ int main(int argc, char** argv) {
   metrics.busy_workers.store(0, std::memory_order_relaxed);
   metrics.log_records_dropped.store(log_sink.dropped(), std::memory_order_relaxed);
   metrics.log_write_errors.store(log_sink.write_errors(), std::memory_order_relaxed);
-  (void)log_sink.try_emit(format_metrics_json(metrics, current_utc_timestamp()));
+  try {
+    (void)log_sink.try_emit(format_metrics_json(metrics, current_utc_timestamp()));
+  } catch (...) {
+    log_sink.note_external_drop();
+  }
 
   shutdown_sal(&sal_ctx);
 

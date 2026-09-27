@@ -16,7 +16,8 @@ namespace rgw::tier::transition {
 
 LogSink::LogSink(int fd, size_t capacity)
     : fd_(fd),
-      capacity_(capacity > 0 ? capacity : kDefaultCapacity) {}
+      capacity_(capacity > 0 ? capacity : kDefaultCapacity),
+      slots_(capacity > 0 ? capacity : kDefaultCapacity) {}
 
 // Invariant comment: The destructor joins writer_thread_ if joinable. If stop() returned false,
 // the writer thread is still blocked in a write() syscall on fd, and the caller MUST terminate
@@ -41,6 +42,8 @@ void LogSink::start() {
   writer_thread_ = std::thread(&LogSink::run_writer, this);
 }
 
+// Invariant comment: No allocations are performed while holding mu_. Every rejected record
+// increments dropped_ exactly once. All written records end with a single newline character.
 bool LogSink::try_emit(std::string_view line) noexcept {
   if (line.size() > kMaxRecordBytes) {
     dropped_.fetch_add(1, std::memory_order_relaxed);
@@ -53,23 +56,29 @@ bool LogSink::try_emit(std::string_view line) noexcept {
 
   std::string record;
   try {
+    record.reserve(line.size() + 1);
     record.assign(line.data(), line.size());
+    record.push_back('\n');
   } catch (...) {
     dropped_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
 
   {
-    std::unique_lock<std::mutex> lock(mu_);
-    if (stopped_.load(std::memory_order_relaxed) || queue_.size() >= capacity_) {
-      lock.unlock();
+    std::lock_guard<std::mutex> lock(mu_);
+    if (stopped_.load(std::memory_order_relaxed) || count_ >= capacity_) {
       dropped_.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    queue_.push_back(std::move(record));
+    slots_[(head_ + count_) % capacity_] = std::move(record);
+    ++count_;
   }
   cv_writer_.notify_one();
   return true;
+}
+
+void LogSink::note_external_drop() noexcept {
+  dropped_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void LogSink::run_writer() {
@@ -77,60 +86,63 @@ void LogSink::run_writer() {
     std::string record;
     {
       std::unique_lock<std::mutex> lock(mu_);
-      while (queue_.empty() && !stopped_.load(std::memory_order_relaxed)) {
+      while (count_ == 0 && !stopped_.load(std::memory_order_relaxed)) {
         cv_writer_.wait(lock);
       }
-      if (queue_.empty() && stopped_.load(std::memory_order_relaxed)) {
+      if (count_ == 0 && stopped_.load(std::memory_order_relaxed)) {
         break;
       }
-      record = std::move(queue_.front());
-      queue_.pop_front();
+      record = std::move(slots_[head_]);
+      head_ = (head_ + 1) % capacity_;
+      --count_;
     }
 
-    record.push_back('\n');
+    try {
+      const char* ptr = record.data();
+      size_t rem = record.size();
+      bool write_ok = true;
 
-    const char* ptr = record.data();
-    size_t rem = record.size();
-    bool write_ok = true;
-
-    while (rem > 0) {
-      ssize_t n = ::write(fd_, ptr, rem);
-      if (n > 0) {
-        ptr += static_cast<size_t>(n);
-        rem -= static_cast<size_t>(n);
-        continue;
-      }
-      if (n < 0) {
-        if (errno == EINTR) {
+      while (rem > 0) {
+        ssize_t n = ::write(fd_, ptr, rem);
+        if (n > 0) {
+          ptr += static_cast<size_t>(n);
+          rem -= static_cast<size_t>(n);
           continue;
         }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          struct pollfd pfd{fd_, POLLOUT, 0};
-          int pr = poll(&pfd, 1, 100);
-          if (pr < 0 && errno != EINTR) {
-            write_ok = false;
-            break;
+        if (n < 0) {
+          if (errno == EINTR) {
+            continue;
           }
-          continue;
+          if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            struct pollfd pfd{fd_, POLLOUT, 0};
+            int pr = poll(&pfd, 1, 100);
+            if (pr < 0 && errno != EINTR) {
+              write_ok = false;
+              break;
+            }
+            continue;
+          }
+          // Fatal write error on fd (e.g. EPIPE, EBADF)
+          write_ok = false;
+          break;
         }
-        // Fatal write error on fd (e.g. EPIPE, EBADF)
-        write_ok = false;
-        break;
+        // n == 0
+        struct pollfd pfd{fd_, POLLOUT, 0};
+        poll(&pfd, 1, 100);
       }
-      // n == 0
-      struct pollfd pfd{fd_, POLLOUT, 0};
-      poll(&pfd, 1, 100);
-    }
 
-    if (write_ok) {
-      written_.fetch_add(1, std::memory_order_relaxed);
-    } else {
+      if (write_ok) {
+        written_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        write_errors_.fetch_add(1, std::memory_order_relaxed);
+      }
+    } catch (...) {
       write_errors_.fetch_add(1, std::memory_order_relaxed);
     }
 
     {
       std::lock_guard<std::mutex> lock(mu_);
-      if (queue_.empty() && stopped_.load(std::memory_order_relaxed)) {
+      if (count_ == 0 && stopped_.load(std::memory_order_relaxed)) {
         cv_drain_.notify_all();
       }
     }

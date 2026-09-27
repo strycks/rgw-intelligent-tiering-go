@@ -125,6 +125,36 @@ If bit 0 (`SNAPSHOT_PRESENT`) is 0, then `mtime_ns`, `olh_epoch`, and `size` mus
 Outcomes `0` and `> 13` are invalid.
 Only `COMPLETED` and `ALREADY_IN_TARGET` guarantee that the object of the expected generation resides in the target storage class.
 
+### 3.3. TRANSITION classification
+
+Pre-check decisions (`pre_*`) are returned before the native call; see §3.2 and the daemon
+README. After the native call returns `r`, the post-check result is classified strictly in
+this order (`daemon/classify.cc`). The decision logged is `row<N>`.
+
+| Row | Condition (first match wins) | Outcome | `error_code` |
+|:---:|---|---|---|
+| 1 | `r == -ECANCELED` | `STALE` | `-125` |
+| 2 | post-check read error (index read or confirming re-list failed) | `UNKNOWN` | the read error |
+| 3 | exact index entry not found | `NOT_FOUND` | `r` if `r < 0`, else `-2` |
+| 3b | index entry present, head missing | `UNKNOWN` | `r` if `r < 0`, else `-2` |
+| 3c | null entry became non-current | `UNKNOWN` | `r` |
+| 4 | index mtime != discovered mtime | `STALE` | `-125` |
+| 4b | head mtime != discovered mtime | `UNKNOWN` | `r` |
+| 5 | index class == target and head class == target | `COMPLETED` | `r` |
+| 6 | index class != head class | `UNKNOWN` | `r` |
+| 7 | `r == 0` (not at target) | `UNKNOWN` | `0` |
+| 8 | `r == -ENOENT` (entry and head still at the discovered generation) | `UNKNOWN` | `-2` |
+| 9 | `r` maps to a retryable errno | `RETRYABLE` | `r` |
+| 10 | otherwise | `INTERNAL_ERROR` | `r` |
+
+`COMPLETED` is only produced by row 5; `r == 0` alone never yields `COMPLETED` (Reef can report
+a late final-compare failure as success). After the native call, `NOT_FOUND` only comes from
+row 3. The daemon does not compare ETag or the RGW ID tag in this table; the ID-tag fence is
+inside RGW's native final publication.
+
+#### Semantic of `UNKNOWN`:
+When `UNKNOWN` is returned (notably Row 8 or missing head data with an index entry), the result is indeterminate. The caller (Worker service or client) **MUST revalidate** the object state (via `DISCOVER` or S3 `HEAD`) before deciding whether to retry or fail. The scheduler must NOT mark the transition as failed or completed without revalidation.
+
 ---
 
 ## 4. Storage Key K and In-Flight Identity

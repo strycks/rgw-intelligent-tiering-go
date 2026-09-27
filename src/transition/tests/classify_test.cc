@@ -110,9 +110,9 @@ void test_classify_rows() {
   ASSERT_EQ(res7.error_code, 0);
   ASSERT_EQ(std::string(res7.row), "7");
 
-  // Row 8: r == -ENOENT -> NOT_FOUND
+  // Row 8: r == -ENOENT -> UNKNOWN (-ENOENT)
   auto res8 = classify_transition(-ENOENT, disc, post_not_target, "COLD");
-  ASSERT_EQ(static_cast<int>(res8.outcome), static_cast<int>(Outcome::NotFound));
+  ASSERT_EQ(static_cast<int>(res8.outcome), static_cast<int>(Outcome::Unknown));
   ASSERT_EQ(res8.error_code, -ENOENT);
   ASSERT_EQ(std::string(res8.row), "8");
 
@@ -292,6 +292,98 @@ void test_classify_fix02_rows_3b_3c() {
   ASSERT_EQ(std::string(r_3c_mtime.row), "3c");
 }
 
+void test_classify_fix03_row8() {
+  DiscoveredSnapshot disc;
+  disc.mtime_ns = 5000;
+  disc.olh_epoch = 1;
+  disc.size = 2048;
+  disc.storage_class = "STANDARD";
+  disc.id_tag_real = true;
+  disc.is_current = true;
+
+  // 1. Row 8 entry/head still present: r=-ENOENT; found=true; Read; mtimes = discovered; index=head=STANDARD; target COLD -> UNKNOWN, -2, row 8
+  PostCheckResult post_alive;
+  post_alive.found = true;
+  post_alive.read_error = 0;
+  post_alive.head_status = PostHeadStatus::Read;
+  post_alive.index_mtime_ns = disc.mtime_ns;
+  post_alive.head_mtime_ns = disc.mtime_ns;
+  post_alive.olh_epoch = disc.olh_epoch;
+  post_alive.size = disc.size;
+  post_alive.index_class = "STANDARD";
+  post_alive.head_class = "STANDARD";
+  post_alive.id_tag_real = true;
+  post_alive.is_current = true;
+
+  auto res_row8 = classify_transition(-ENOENT, disc, post_alive, "COLD");
+  ASSERT_EQ(static_cast<int>(res_row8.outcome), static_cast<int>(Outcome::Unknown));
+  ASSERT_EQ(res_row8.error_code, -ENOENT);
+  ASSERT_EQ(std::string(res_row8.row), "8");
+
+  // 2. Row 3 entry gone: r=-ENOENT; found=false -> NOT_FOUND, -2, row 3
+  PostCheckResult post_gone = post_alive;
+  post_gone.found = false;
+  auto res_row3 = classify_transition(-ENOENT, disc, post_gone, "COLD");
+  ASSERT_EQ(static_cast<int>(res_row3.outcome), static_cast<int>(Outcome::NotFound));
+  ASSERT_EQ(res_row3.error_code, -ENOENT);
+  ASSERT_EQ(std::string(res_row3.row), "3");
+
+  // 3. Row 5 takes priority: r=-ENOENT; index=head=target; mtimes match -> COMPLETED, -2, row 5
+  PostCheckResult post_target = post_alive;
+  post_target.index_class = "COLD";
+  post_target.head_class = "COLD";
+  auto res_row5 = classify_transition(-ENOENT, disc, post_target, "COLD");
+  ASSERT_EQ(static_cast<int>(res_row5.outcome), static_cast<int>(Outcome::Completed));
+  ASSERT_EQ(res_row5.error_code, -ENOENT);
+  ASSERT_EQ(std::string(res_row5.row), "5");
+
+  // 4. Row 3b with ENOENT: r=-ENOENT; MissingEntryPresent -> UNKNOWN, -2, row 3b
+  PostCheckResult post_3b = post_alive;
+  post_3b.head_status = PostHeadStatus::MissingEntryPresent;
+  auto res_row3b = classify_transition(-ENOENT, disc, post_3b, "COLD");
+  ASSERT_EQ(static_cast<int>(res_row3b.outcome), static_cast<int>(Outcome::Unknown));
+  ASSERT_EQ(res_row3b.error_code, -ENOENT);
+  ASSERT_EQ(std::string(res_row3b.row), "3b");
+
+  // 5. No NOT_FOUND outside row 3:
+  // Loop over all small combinations (found true/false × head_status × r ∈ {0,-ENOENT,-EIO,-ECANCELED,-ETIMEDOUT} × class match/mismatch)
+  // NOT_FOUND only if found=false and read_error==0 and r != -ECANCELED
+  const bool found_opts[] = {true, false};
+  const PostHeadStatus head_statuses[] = {
+      PostHeadStatus::Read,
+      PostHeadStatus::MissingEntryPresent,
+      PostHeadStatus::NullNoncurrent};
+  const int r_opts[] = {0, -ENOENT, -EIO, -ECANCELED, -ETIMEDOUT};
+  const std::string classes[] = {"STANDARD", "COLD"};
+
+  for (bool f : found_opts) {
+    for (auto hs : head_statuses) {
+      for (int ret : r_opts) {
+        for (const auto& ic : classes) {
+          for (const auto& hc : classes) {
+            PostCheckResult p;
+            p.found = f;
+            p.read_error = 0;
+            p.head_status = hs;
+            p.index_mtime_ns = disc.mtime_ns;
+            p.head_mtime_ns = disc.mtime_ns;
+            p.index_class = ic;
+            p.head_class = hc;
+
+            auto cr = classify_transition(ret, disc, p, "COLD");
+            if (cr.outcome == Outcome::NotFound) {
+              ASSERT_FALSE(f);
+              ASSERT_EQ(p.read_error, 0);
+              ASSERT_TRUE(ret != -ECANCELED);
+              ASSERT_EQ(std::string(cr.row), "3");
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace rgw::tier::transition
 
 int main() {
@@ -300,6 +392,7 @@ int main() {
   rgw::tier::transition::test_classify_rows();
   rgw::tier::transition::test_classify_fix01_row4b();
   rgw::tier::transition::test_classify_fix02_rows_3b_3c();
+  rgw::tier::transition::test_classify_fix03_row8();
 
   if (rgw::tier::transition::test::g_failures == 0) {
     std::cout << "[  PASSED  ] All classify tests passed successfully.\n";

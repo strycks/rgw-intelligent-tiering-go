@@ -35,9 +35,9 @@ void test_partial_before_deadline() {
   std::thread writer([&]() {
     uint8_t chunk1[] = {1, 2, 3};
     uint8_t chunk2[] = {4, 5, 6, 7};
-    write(sv[1], chunk1, sizeof(chunk1));
+    [[maybe_unused]] auto w1 = write(sv[1], chunk1, sizeof(chunk1));
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    write(sv[1], chunk2, sizeof(chunk2));
+    [[maybe_unused]] auto w2 = write(sv[1], chunk2, sizeof(chunk2));
   });
 
   uint8_t buf[7];
@@ -59,7 +59,7 @@ void test_socketpair_eof() {
   ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
 
   uint8_t chunk[] = {1, 2, 3};
-  write(sv[1], chunk, sizeof(chunk));
+  [[maybe_unused]] auto w3 = write(sv[1], chunk, sizeof(chunk));
   close(sv[1]);
 
   uint8_t buf[10];
@@ -76,7 +76,7 @@ void test_deadline_already_passed() {
 
   // Write data into socket
   uint8_t data[] = "available";
-  write(sv[1], data, sizeof(data));
+  [[maybe_unused]] auto w4 = write(sv[1], data, sizeof(data));
 
   // Deadline in the past
   auto deadline = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
@@ -96,7 +96,7 @@ void test_slow_sender_timeout() {
   std::thread writer([&]() {
     uint8_t b = 0xAA;
     while (!stop_writer.load()) {
-      write(sv[1], &b, 1);
+      [[maybe_unused]] auto w5 = write(sv[1], &b, 1);
       std::this_thread::sleep_for(std::chrono::milliseconds(60));
     }
   });
@@ -128,12 +128,12 @@ void test_shared_deadline_header_and_payload() {
   std::thread writer([&]() {
     // Send 12 byte header immediately
     uint8_t hdr[12] = {0};
-    write(sv[1], hdr, 12);
+    [[maybe_unused]] auto w6 = write(sv[1], hdr, 12);
     // Then slow payload: 1 byte every 60 ms
     uint8_t b = 0xBB;
     while (!stop_writer.load()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(60));
-      write(sv[1], &b, 1);
+      [[maybe_unused]] auto w7 = write(sv[1], &b, 1);
     }
   });
 

@@ -286,7 +286,7 @@ PostCheckResult run_post_check(const DoutPrefixProvider* dpp,
     return post;
   }
   if (hl.status == HeadLookupStatus::ReadError || hl.status == HeadLookupStatus::RelistError) {
-    post.found = true;
+    post.found = false;
     post.read_error = hl.error;
     return post;
   }
@@ -345,19 +345,19 @@ int init_sal(const Config& cfg, SalContext* out_ctx, std::string* err_msg) {
   add_arg("conf", cfg.ceph_conf);
   add_arg("name", cfg.ceph_identity);
   add_arg("keyring", cfg.keyring_path);
-  add_arg("admin-socket", cfg.admin_socket_path);
-  add_arg("debug-rgw", cfg.debug_rgw);
+  add_arg("log_file", "");
+  add_arg("log_to_file", "false");
+  add_arg("log_to_stderr", "true");
+  add_arg("err_to_stderr", "true");
+  add_arg("admin_socket", cfg.admin_socket_path);
+  add_arg("debug_rgw", cfg.debug_rgw);
+  add_arg("rgw_cache_enabled", "false");
+  add_arg("rados_osd_op_timeout", std::to_string(cfg.rados_osd_op_timeout_seconds));
+  add_arg("rados_mon_op_timeout", std::to_string(cfg.rados_mon_op_timeout_seconds));
 
-  if (!cfg.rgw_realm.empty()) add_arg("rgw-realm", cfg.rgw_realm);
-  if (!cfg.rgw_zonegroup.empty()) add_arg("rgw-zonegroup", cfg.rgw_zonegroup);
-  if (!cfg.rgw_zone.empty()) add_arg("rgw-zone", cfg.rgw_zone);
-
-  if (cfg.rados_osd_op_timeout_seconds > 0) {
-    add_arg("rados-osd-op-timeout", std::to_string(cfg.rados_osd_op_timeout_seconds));
-  }
-  if (cfg.rados_mon_op_timeout_seconds > 0) {
-    add_arg("rados-mon-op-timeout", std::to_string(cfg.rados_mon_op_timeout_seconds));
-  }
+  if (!cfg.rgw_realm.empty()) add_arg("rgw_realm", cfg.rgw_realm);
+  if (!cfg.rgw_zonegroup.empty()) add_arg("rgw_zonegroup", cfg.rgw_zonegroup);
+  if (!cfg.rgw_zone.empty()) add_arg("rgw_zone", cfg.rgw_zone);
 
   out_ctx->args.clear();
   out_ctx->args.push_back("rgw-tier-transitiond");
@@ -367,20 +367,46 @@ int init_sal(const Config& cfg, SalContext* out_ctx, std::string* err_msg) {
 
   std::vector<const char*> argv_copy = out_ctx->args;
 
-  auto cct = global_init(nullptr, argv_copy,
-                         CEPH_ENTITY_TYPE_CLIENT,
-                         CODE_ENVIRONMENT_DAEMON,
-                         CINIT_FLAG_UNPRIVILEGED_DAEMON_DEFAULTS);
+  auto cct = rgw_global_init(nullptr, argv_copy,
+                             CEPH_ENTITY_TYPE_CLIENT,
+                             CODE_ENVIRONMENT_UTILITY, 0);
   if (!cct) {
-    if (err_msg) *err_msg = "global_init returned null CephContext";
+    if (err_msg) *err_msg = "rgw_global_init returned null CephContext";
     return -EINVAL;
   }
   out_ctx->cct = cct;
 
+  // Preserve Reef's radosgw-admin compatibility behavior
+  if (!g_conf()->rgw_region.empty() && g_conf()->rgw_zonegroup.empty()) {
+    g_conf().set_val_or_die("rgw_zonegroup", g_conf()->rgw_region.c_str());
+  }
+  common_init_finish(cct.get());
+
+  // Fail startup if rgw_cache_enabled override did not take effect
+  bool eff_cache = g_conf().get_val<bool>("rgw_cache_enabled");
+  if (eff_cache) {
+    if (err_msg) *err_msg = "effective ceph config rgw_cache_enabled is true; override failed";
+    return -EINVAL;
+  }
+
+  // Print single effective ceph config line to stderr (Section 5.4)
+  std::cerr << std::boolalpha
+            << "rgw-tier-transitiond: effective ceph config rgw_cache_enabled="
+            << eff_cache
+            << " log_to_stderr=" << g_conf().get_val<bool>("log_to_stderr")
+            << " err_to_stderr=" << g_conf().get_val<bool>("err_to_stderr")
+            << " log_to_file=" << g_conf().get_val<bool>("log_to_file")
+            << " log_file=" << g_conf().get_val<std::string>("log_file")
+            << " admin_socket=" << g_conf().get_val<std::string>("admin_socket")
+            << " rgw_zone=" << g_conf().get_val<std::string>("rgw_zone")
+            << " rados_osd_op_timeout=" << g_conf().get_val<std::chrono::seconds>("rados_osd_op_timeout").count()
+            << " rados_mon_op_timeout=" << g_conf().get_val<std::chrono::seconds>("rados_mon_op_timeout").count()
+            << std::endl;
+
   // Initialize prefix provider for logging
   DoutPrefix dpp(out_ctx->cct.get(), dout_subsys, "rgw-tier-transitiond: ");
 
-  // Initialize SAL driver per Section 16.1
+  // Initialize SAL driver per Section 16.1 and Section 5.4
   const auto sal_config = DriverManager::get_config(true, out_ctx->cct.get());
   out_ctx->driver = DriverManager::get_storage(
       &dpp,
@@ -391,7 +417,7 @@ int init_sal(const Config& cfg, SalContext* out_ctx, std::string* err_msg) {
       /*quota_threads=*/false,
       /*run_sync_thread=*/false,
       /*run_reshard_thread=*/false,
-      /*use_cache=*/false,
+      /*use_cache=*/g_conf()->rgw_cache_enabled,
       /*use_gc=*/true);
   if (!out_ctx->driver) {
     if (err_msg) *err_msg = "failed to initialize SAL driver 'rados'";
@@ -840,6 +866,9 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
             "pre_missing_id_tag"};
   }
 
+  // Test hook pause point immediately before native transition (FIX_v3 §5.7)
+  test_hooks::before_native_transition();
+
   // Execute native transition using hl.obj (do not allocate a new object between head read and transition)
   uint32_t flags = ctx->log_op_flags;
   r = hl.obj->transition(bucket.get(), target, entry.meta.mtime,
@@ -858,6 +887,8 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
   resp.duration_us = std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now() - t0).count();
 
+  // Invariant comment: Do not set SNAPSHOT_PRESENT from post unless index fields were filled (post.found == true).
+  // If post.found is false (e.g. read error or entry gone), fallback to discovered snapshot data.
   if (post.found) {
     resp.snapshot_flags = kSnapshotPresent;
     if (post.id_tag_real && post.head_mtime_ns == post.index_mtime_ns) {
@@ -910,7 +941,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.message = "transition returned 0 but post-check not in target";
     decision = "row7";
   } else if (cres.row == "8") {
-    resp.message = std::string(cpp_strerror(cres.error_code));
+    resp.message = "native transition returned ENOENT but post-check found the entry; revalidate";
     decision = "row8";
   } else if (cres.row == "9") {
     resp.message = std::string(cpp_strerror(cres.error_code));

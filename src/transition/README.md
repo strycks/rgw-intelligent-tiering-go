@@ -6,8 +6,10 @@
 
 The transition daemon decouples external scheduling policy from internal Ceph RGW storage abstraction layers (SAL):
 - **Wire Protocol v1**: Framing with a 12-byte header (`!4sBBHI`) followed by length-prefixed binary fields. Raw object keys ($K$) are transmitted verbatim without JSON encoding or string transformations.
-- **PURE C++ Core**: Decoupled modules (`protocol`, `config`, `inflight`, `bounded_queue`, `classify`, `socket_io`, `metrics`, `json_line`) compiled and tested standalone with AddressSanitizer and UndefinedBehaviorSanitizer without any Ceph dependencies.
-- **Ceph SAL Backend**: Integrated via CMake injection into the Ceph source tree (`InjectIntoCeph.cmake`) without modifying upstream Ceph source. Reuses RGW's internal native transition path (`RGWRados::transition_obj`).
+- **PURE C++ Core**: Decoupled modules (`protocol`, `config`, `inflight`, `bounded_queue`, `classify`, `socket_io`, `metrics`, `json_line`, `log_sink`, `signals`) compiled and tested standalone across Standard, ASan/UBSan, and TSan profiles without Ceph dependencies.
+- **Ceph SAL Backend & Cache Bypass**: Integrated via CMake injection (`InjectIntoCeph.cmake`) without modifying upstream Ceph source. Reuses RGW's internal native transition path (`RGWRados::transition_obj`) while strictly bypassing RGW in-memory cache (`rgw_cache_enabled = false`) to eliminate stale cache reads.
+- **Deterministic Signal Masking**: Blocks `SIGHUP`, `SIGINT`, and `SIGTERM` before spawning any threads (`LogSink` writer or worker pool). The main thread processes lifecycle signals sequentially via `sigwait`, ensuring clean drain without thread corruption. `SIGPIPE` is explicitly ignored (`SIG_IGN`).
+- **Ring Buffer Logging (`LogSink`)**: Pre-allocates a fixed ring buffer (`slots_`). Enqueue does not allocate under the mutex; long records allocate outside the mutex before enqueue. Non-blocking `poll()` handles downstream pipe backpressure.
 - **Go Client & CLI**: Pure Go standard-library implementation (no cgo, no `go-ceph`) including `protocol`, `client`, `rgw-tier-transition-cli`, and `rgw-tier-transition-ramp`.
 
 ### Lifecycle and State Fencing
@@ -16,7 +18,7 @@ State management and fencing in the daemon:
 1. **Discovery**:
    - Locates exact versioned bucket index entry.
    - For non-current null versions, returns `DISCOVERED` with snapshot populated solely from the index entry without reading the object head, leaving `ID_TAG_REAL` and `IS_CURRENT` unset (`false`).
-   - For all other entries, reads the head via `lookup_head()`. If head miss occurs while index entry exists, returns `UNKNOWN` (`pre_head_missing`) to request revalidation. If index confirms entry gone, returns `NOT_FOUND`.
+   - For all other entries, reads the head via `lookup_head()`. If head miss occurs while index entry exists, returns `UNKNOWN` to request revalidation (note: `pre_head_missing` is a TRANSITION pre-check decision; DISCOVER does not emit pre-check decisions). If index confirms entry gone, returns `NOT_FOUND`.
 2. **Pre-check**:
    - Validates target storage class and bucket placement; returns `INVALID_REQUEST` if invalid.
    - Non-current null versions are rejected with `UNSUPPORTED` (`pre_null_noncurrent`) for all TRANSITION requests (even if the index is already at target) because Ceph Reef's native transition cannot address a non-current null head.
@@ -24,12 +26,13 @@ State management and fencing in the daemon:
    - If head generation differs from expected, returns `STALE` (`pre_head_generation_mismatch`).
    - `ALREADY_IN_TARGET` (`pre_already_in_target`): Only returned after verifying that both index entry and head state match expected generation and reside in the target storage class.
    - If index and head storage class disagree, returns `UNKNOWN` (`pre_index_head_class_mismatch`).
-3. **Execution**: Invokes native `SAL Object::transition` with observed mtime and versioned epoch fencing.
-4. **Post-check**: Re-reads both bucket index entry and head state via `lookup_head()`:
+3. **Execution**: Invokes native `SAL Object::transition` with observed mtime and passing `olh_epoch` to the native call (the daemon itself does not compare epoch).
+4. **Post-check & Classification**: Re-reads both bucket index entry and head state via `lookup_head()`:
+   - If native transition returns `-ENOENT` but post-check confirms the index entry is still present, returns `UNKNOWN` with `-ENOENT` (Row 8) instructing the caller to revalidate.
    - If head is missing while index entry still exists, returns `UNKNOWN` (Row 3b).
    - If null version became non-current during transition, returns `UNKNOWN` (Row 3c).
    - If `head_mtime_ns != discovered.mtime_ns`, returns `UNKNOWN` (Row 4b).
-   - Requires both index and head to match the discovered generation and target storage class to return `COMPLETED` (Row 5).
+   - Requires both index and head to match the discovered generation and target storage class to return `COMPLETED` (Row 5). For full details see `protocol.md` §3.3.
 5. **In-Flight Guard**: Ensures per-object mutual exclusion within the daemon instance, returning `BUSY` on concurrent overlapping requests for the same object identity.
 
 ---
@@ -112,37 +115,101 @@ All 22 keys listed below are required. Unexpected, duplicate, or missing keys tr
 18. `rgw_realm`: Multi-site realm name (optional string, empty if not configured).
 19. `rgw_zonegroup`: Multi-site zonegroup name (optional string, empty if not configured).
 20. `rgw_zone`: Multi-site zone name (optional string, empty if not configured).
-21. `rados_osd_op_timeout_seconds`: Timeout for RADOS OSD operations in seconds (0 = infinite).
-22. `rados_mon_op_timeout_seconds`: Timeout for RADOS MON operations in seconds (0 = infinite).
+21. `rados_osd_op_timeout_seconds`: Timeout for RADOS OSD operations in seconds (`0` disables timeout and explicitly overrides any value from `ceph.conf` or monitor configuration; logs `effective ceph config` to stderr).
+22. `rados_mon_op_timeout_seconds`: Timeout for RADOS MON operations in seconds (`0` disables timeout and explicitly overrides any value from `ceph.conf` or monitor configuration; logs `effective ceph config` to stderr).
 
 ---
 
 ## Observability & Logging
 
-- **Best-Effort Asynchronous LogSink**: stdout JSON lines are queued into a bounded in-memory buffer (`LogSink`, capacity 4096 records) drained by a dedicated writer thread. Producers never block on I/O; if the queue fills under heavy load or due to a stopped downstream consumer, incoming log records are safely dropped and counted.
-- **Metrics**: Emitted periodically to stdout and via Ceph admin socket (`perf dump`). Includes operational counters:
-  - `busy_workers`, `inflight_requests`, `requests_total`, `requests_failed`
-  - `log_records_dropped`: Total JSON log records discarded due to a full sink queue or allocation limits.
-  - `log_write_errors`: Write failures encountered when writing to stdout fd.
-  - `requests_timed_out`: Incoming requests where the client exceeded `request_read_timeout_ms`.
+- **Best-Effort Asynchronous LogSink**: stdout JSON lines are queued into a bounded in-memory buffer (`LogSink`, capacity 4096 records) drained by a dedicated writer thread. Ring buffer is pre-allocated; enqueue does not allocate under the mutex; long records allocate outside the mutex before enqueue. Producers never block on downstream consumers; if the queue fills under heavy load or due to a stopped downstream consumer, incoming log records are safely dropped and counted.
+- **Metrics**: Emitted periodically to stdout as structured JSON lines (`event: "metrics"`). Fields strictly match `metrics.cc`:
+  - `ready` (boolean readiness indicator)
+  - `connections_accepted`, `requests_truncated`, `requests_invalid`, `response_write_failures`, `overloaded`, `shutting_down_replies`
+  - `discover_total`, `transition_total`
+  - `outcome_*` counters: `outcome_discovered`, `outcome_completed`, `outcome_already_in_target`, `outcome_stale`, `outcome_not_found`, `outcome_busy`, `outcome_retryable`, `outcome_unknown`, `outcome_invalid_request`, `outcome_unsupported`, `outcome_internal_error`
+  - `completed_bytes`, `transition_duration_us_sum`, `transition_duration_us_max`
+  - `inflight`, `queue_depth`, `busy_workers`
+  - `log_records_dropped` (JSON log records discarded due to a full sink queue or allocation limits)
+  - `log_write_errors` (write failures encountered when writing to stdout fd)
+  - `requests_timed_out` (incoming requests where the client exceeded `request_read_timeout_ms`)
+  *(Note: The Ceph admin socket exposes only standard Ceph/RGW internal counters, not daemon-level operational metrics).*
 - **Response Ordering**: For every TRANSITION request, the binary response frame is fully transmitted over the socket *before* emitting the transition log record to the log sink.
 - **Shutdown Watchdog**: On SIGTERM/SIGINT, an unblockable watchdog thread terminates the process via `_Exit(3)` after `shutdown_grace_ms + 10s` if worker draining or Ceph SAL teardown hangs.
 
 ---
 
-## Build Instructions
+## Build & Test Instructions
 
-### 1. Standalone Pure C++ Tests (Host / CI)
+### 1. Standalone Pure C++ Unit Tests (Host / CI)
 
-Requires CMake 3.18+, GCC/Clang with C++20 support:
+Requires CMake 3.18+, GCC/Clang with C++20 support. Three build profiles are supported:
 
-```bash
-cmake -S src/transition -B build -DCMAKE_BUILD_TYPE=Debug -DTRANSITIOND_SANITIZE=ON
-cmake --build build -j$(nproc)
-ctest --test-dir build --output-on-failure
-```
+- **Standard Debug Profile (13 unit tests)**:
+  Includes all pure unit tests and custom-allocator fault injection (`log_sink_alloc_test`):
+  ```bash
+  cmake -S src/transition -B build -DCMAKE_BUILD_TYPE=Debug
+  cmake --build build -j$(nproc)
+  ctest --test-dir build --output-on-failure
+  ```
 
-### 2. Ceph Injection Build (`build-host`)
+- **AddressSanitizer / UndefinedBehaviorSanitizer Profile (12 unit tests)**:
+  Detects memory corruption, buffer overflows, and undefined behavior:
+  ```bash
+  cmake -S src/transition -B build-asan -DCMAKE_BUILD_TYPE=Debug -DTRANSITIOND_SANITIZE=ON
+  cmake --build build-asan -j$(nproc)
+  ctest --test-dir build-asan --output-on-failure
+  ```
+
+- **ThreadSanitizer (TSan) Profile (12 unit tests)**:
+  Detects data races and thread synchronization flaws. Automatically includes `daemon/tsan_undef.h` to work around GCC 11 / Ubuntu 22.04 `pthread_cond_clockwait` interceptor incompatibility:
+  ```bash
+  cmake -S src/transition -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DTRANSITIOND_TSAN=ON
+  cmake --build build-tsan -j$(nproc)
+  ctest --test-dir build-tsan --output-on-failure
+  ```
+
+### 2. Integration Test Harness (`src/transition/tests/integration/`)
+
+Test harness supporting deterministic dispatching, per-case subshell isolation, strict resource tracking, and trap cleanup:
+
+- **Registry & Test Selection**: Test cases are listed in exact dependency order in `registry.txt` (61 cases per FIX_v4 §7: C1, C2, G1, F01–F15, F16, F18–F21, N1, N1t, N2–N7, A1–A3, R0–R6, R2x, R3x, T1, L1–L3, S1, H8a, H8b, SP1–SP4, X01–X06). Note: `F17` maps to `T1`.
+- **Exit Codes**:
+  - `0`: All executed test cases passed (`PASS`).
+  - `1`: One or more cases failed (`FAIL` or `ERROR`), or fatal execution error.
+  - `2`: Bad invocation arguments, invalid case ID, or environment validation failure.
+  - `3`: No failures, but one or more cases were `INCONCLUSIVE`.
+  - `130` / `143`: Aborted by SIGINT or SIGTERM.
+- **Environment Controls**:
+  - `RUN_ID`: Unique run identifier (defaults to `$(date -u +%Y%m%d-%H%M%SZ)-$$`).
+  - `IT_WS`: Integration workspace directory containing sockets, logs, and evidence (`$IT_WS/evidence/$RUN_ID`).
+  - `IT_CLEANUP`: Cleanup mode for S3 buckets created during test runs: `always` (delete all created buckets, default), `pass` (delete only buckets for PASS cases, preserving FAIL/ERROR buckets for post-mortem), `never` (leave all buckets).
+  - `IT_CASE_TIMEOUT_S`: Per-case execution timeout in seconds (default 300s).
+  - `IT_SELFTEST`: Run harness in standalone self-test mode without Ceph or AWS CLI (`IT_SELFTEST=1`).
+  - `HELPER_BIN`: Path to `rgw-tier-helper-smoke` binary (required for H8b).
+- **Run all registry test cases**:
+  ```bash
+  src/transition/tests/integration/run.sh
+  ```
+- **Run specific test cases**:
+  ```bash
+  src/transition/tests/integration/run.sh H8a H8b L1 T1
+  ```
+- **List available test cases from registry**:
+  ```bash
+  src/transition/tests/integration/run.sh --list
+  ```
+- **Run standalone harness self-test (12 assertions, no Ceph cluster required)**:
+  ```bash
+  src/transition/tests/integration/selftest.sh
+  ```
+- **Generate Markdown Summary Report**:
+  ```bash
+  src/transition/tests/integration/report.sh "$IT_WS/evidence/$RUN_ID" > report.md
+  ```
+- **Evidence Packaging**: Every run records per-case logs, S3 commands, response outputs, and daemon stdout/stderr under `$IT_WS/evidence/$RUN_ID/cases/<CASE_ID>/`. The entire run is packaged into a tarball and archived for validation review.
+
+### 3. Ceph Injection Build (`build-host`)
 
 The daemon integrates with the pinned Ceph Reef build tree using CMake injection:
 
@@ -165,7 +232,7 @@ ldd "$CEPH_BUILD/rgw-tier-transitiond/rgw-tier-transitiond"
 
 For deterministic race tests, an auxiliary target `rgw-tier-transitiond-testhooks` is defined with `TRANSITIOND_TEST_HOOKS=1`. It is excluded from the default build (`EXCLUDE_FROM_ALL`), must only be built explicitly for race verification, and is rejected by packaging scripts.
 
-### 3. Go Client & Tools
+### 4. Go Client & Tools
 
 Build binaries to a directory outside the repository tree:
 
@@ -353,3 +420,4 @@ Key observations:
 10. **Stderr / Ceph Log Blocking**: Stderr and internal Ceph logs are output directly to stderr. If the process reading stderr stops reading, the daemon may block (behavior of `ceph::logging::Log` under blocked stderr pipe is not verified).
 11. **Stdout Log is Best Effort**: JSON event logging to stdout is asynchronous and best-effort. Under heavy load or when the downstream consumer pauses, log records are discarded and counted in `log_records_dropped`.
 12. **Index-Head Storage Class Mismatch**: `pre_index_head_class_mismatch` returns `UNKNOWN` when index and head disagree on storage class, but cannot be deterministically reproduced on vstart without code injection or artificial delays.
+13. **Row 8 Classification (ENOENT from Missing Tail Object)**: When a native transition fails with `-ENOENT` during tail read (e.g. damaged or prematurely deleted tail chunk) while the logical index entry and head persist at the discovered generation, the daemon classifies this as `UNKNOWN` (Row 8, error code `-2`) rather than `NOT_FOUND`, signaling that the logical identity remains valid and must be revalidated. Deterministic validation results from H8a/H8b are referenced from `VALIDATION_v4.md` / `report.md`.

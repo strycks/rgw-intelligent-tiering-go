@@ -1,204 +1,191 @@
 #!/usr/bin/env bash
-# null_v2.sh — Null identity test cases (N1..N7, N1t) per FIX_v2.md Section 9.5.
+# null_v2.sh — Null identity test cases N1–N7, N1t per FIX_v4 §7.3.
 #
-# Responsibility: Verifies null version behavior under various versioning states and race conditions.
-# Inputs/Outputs: Environment from lib.sh -> evidence under $IT_WS/evidence/N*/.
+# Responsibility: Verifies null version behavior under versioned/suspended buckets,
+# delete markers, and precheck/postcheck deletion races.
+# Inputs/Outputs: Environment from lib.sh -> evidence under $CURRENT_CASE_DIR/.
 # Ownership: Integration test suite component.
-# What it does NOT do: Does not modify daemon binary or Ceph configuration.
+# What it does NOT do: Does not modify Ceph or helper configuration.
 
 set -euo pipefail
 
-run_null_v2_tests() {
-  local cfg="$IT_WS/run/config_null.json"
+case_N1() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
   it_config "$cfg"
-
-  # Case N1: Unversioned PUT -> enable versioning -> DELETE without version (DM with ID created, null is non-current)
-  # Action: DISCOVER k using regular daemon
-  case_begin "N1"
   daemon_start "$DAEMON_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new none)"
   local k="obj-n1"
   echo "content-n1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
   c1="$(md5_of "$b" "$k")"
-  local mtime1
-  mtime1="$(head_json "$b" "$k" | jq -r .LastModified)"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
 
   s3 put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled >/dev/null
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
 
-  cli_discover "$b" "$bid" "$k" "" "discover_n1" || true
+  cli_discover "$b" "$bid" "$k" "" "main"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="DISCOVERED" present=1 id_tag=0 current=0
 
-  local resp="$CURRENT_CASE_DIR/responses/discover_n1.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/discover_n1.exit")" "0"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "DISCOVERED"
-  assert_eq "snapshot_present" "$(jq -r .snapshot_present "$resp")" "true"
-  assert_eq "id_tag_real" "$(jq -r .id_tag_real "$resp")" "false"
-  assert_eq "is_current" "$(jq -r .is_current "$resp")" "false"
-
-  local msg
-  msg="$(jq -r .message "$resp")"
-  if [[ "$msg" =~ non-current\ null\ version ]]; then
-    echo "[PASS] message contains 'non-current null version'" >> "$CURRENT_CASE_DIR/assertions.txt"
-  else
-    echo "[FAIL] message does not contain 'non-current null version': '$msg'" >> "$CURRENT_CASE_DIR/assertions.txt"
-    CASE_STATUS="FAIL"
-  fi
-
-  # Exact version S3 check
-  head_json "$b" "$k" "null" > "$CURRENT_CASE_DIR/s3/head_null.json"
-  assert_eq "s3_null_md5" "$(md5_of "$b" "$k" "null")" "$c1"
+  assert_s3_object "$b" "$k" version="null" class="STANDARD" md5="$c1"
+  assert_current_version "$b" "$k" "delete-marker"
   daemon_stop
-  case_end
+}
 
-  # Case N1t: Same setup as N1, action TRANSITION k -> COLD
-  case_begin "N1t"
+case_N1t() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new none)"
   local k="obj-n1t"
   echo "content-n1t" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
   c1="$(md5_of "$b" "$k")"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
 
   s3 put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled >/dev/null
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
 
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "transition_n1t" || true
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" || true
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="UNSUPPORTED" error_code=-95
+  assert_decision "$(jq -r .job_id "$resp")" "pre_null_noncurrent"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_n1t.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_n1t.exit")" "4"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "UNSUPPORTED"
-  assert_eq "error_code" "$(jq -r .error_code "$resp")" "-95"
-
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "pre_null_noncurrent"
-  assert_eq "s3_null_class" "$(head_json "$b" "$k" "null" | jq -r '.StorageClass // "STANDARD"')" "STANDARD"
-  assert_eq "s3_null_md5" "$(md5_of "$b" "$k" "null")" "$c1"
+  assert_s3_object "$b" "$k" version="null" class="STANDARD" md5="$c1"
   daemon_stop
-  case_end
+}
 
-  # Cases N2..N4 and N7 require testhooks daemon
-  local pause_dir="$IT_WS/pause"
-  rm -rf "$pause_dir"
-  mkdir -p "$pause_dir"
+case_N2() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  # Case N2: versioned, null current. Arm discover, DISCOVER k. While paused: DELETE k (DM with ID). Release.
-  case_begin "N2"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
   read -r b bid <<< "$(bucket_new suspended)"
   local k="obj-n2"
   echo "content-n2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
+  local c1
+  c1="$(md5_of "$b" "$k" "null")"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
   s3 put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled >/dev/null
 
   hook_arm "discover"
-  cli_discover "$b" "$bid" "$k" "" "discover_n2" &
+  cli_discover "$b" "$bid" "$k" "" "main" &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "discover" 30
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
   hook_release "discover"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/discover_n2.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/discover_n2.exit")" "0"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "DISCOVERED"
-  assert_eq "snapshot_present" "$(jq -r .snapshot_present "$resp")" "true"
-  assert_eq "id_tag_real" "$(jq -r .id_tag_real "$resp")" "false"
-  assert_eq "is_current" "$(jq -r .is_current "$resp")" "false"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="DISCOVERED" current=0
+
+  local msg
+  msg="$(jq -r .message "$resp")"
+  if echo "$msg" | grep -qi "non-current"; then
+    record_assertion "PASS" "msg_non_current" "matched" "matched" "$resp"
+  else
+    record_assertion "FAIL" "msg_non_current" "$msg" "non-current" "$resp"
+  fi
+
+  assert_s3_object "$b" "$k" version="null" class="STANDARD" md5="$c1"
   daemon_stop
-  case_end
+}
 
-  # Case N3: versioned, null current. Arm precheck, TRANSITION k -> COLD. While paused: DELETE k. Release.
-  case_begin "N3"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
+case_N3() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new suspended)"
   local k="obj-n3"
   echo "content-n3" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
-  c1="$(md5_of "$b" "$k")"
+  c1="$(md5_of "$b" "$k" "null")"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
   s3 put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled >/dev/null
 
   hook_arm "precheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "transition_n3" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" || true &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "precheck" 30
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
   hook_release "precheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_n3.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_n3.exit")" "4"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "UNSUPPORTED"
-  assert_eq "error_code" "$(jq -r .error_code "$resp")" "-95"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="UNSUPPORTED"
+  assert_decision "$(jq -r .job_id "$resp")" "pre_null_noncurrent"
 
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "pre_null_noncurrent"
-  assert_eq "s3_null_class" "$(head_json "$b" "$k" "null" | jq -r '.StorageClass // "STANDARD"')" "STANDARD"
-  assert_eq "s3_null_md5" "$(md5_of "$b" "$k" "null")" "$c1"
+  assert_s3_object "$b" "$k" version="null" class="STANDARD" md5="$c1"
   daemon_stop
-  case_end
+}
 
-  # Case N4: versioned, null current. Arm postcheck, TRANSITION k -> COLD. While paused: DELETE k. Release.
-  case_begin "N4"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
+case_N4() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new suspended)"
   local k="obj-n4"
   echo "content-n4" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
+  local c1
+  c1="$(md5_of "$b" "$k" "null")"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
   s3 put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled >/dev/null
 
   hook_arm "postcheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "transition_n4" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" || true &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "postcheck" 30
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
   hook_release "postcheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_n4.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_n4.exit")" "4"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "UNKNOWN"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="UNKNOWN"
+  assert_decision "$(jq -r .job_id "$resp")" "row3c"
 
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "row3c"
-
+  # Record actual storage class of null and assert md5 per §7.3
+  local head_out
+  head_out="$(s3 head-object --bucket "$b" --key "$k" --version-id "null" 2>/dev/null || true)"
   local actual_class
-  actual_class="$(head_json "$b" "$k" "null" | jq -r '.StorageClass // "STANDARD"')"
-  echo "Observed null version storage class: $actual_class" >> "$CURRENT_CASE_DIR/assertions.txt"
+  actual_class="$(echo "$head_out" | jq -r '.StorageClass // "STANDARD"')"
+  echo "null_actual_class=$actual_class" > "$CURRENT_CASE_DIR/null_class.txt"
+  record_assertion "PASS" "s3_class_recorded" "$actual_class" "recorded" "head-object"
 
-  # Retry with expected mtime -> expect UNSUPPORTED pre_null_noncurrent
-  local mtime_ns
-  mtime_ns="$(jq -r .mtime_ns "$resp")"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$mtime_ns" "transition_n4_retry" || true
+  local actual_md5
+  actual_md5="$(md5_of "$b" "$k" "null" || true)"
+  assert_eq "s3_md5" "$actual_md5" "$c1" "get-object"
 
-  local resp2="$CURRENT_CASE_DIR/responses/transition_n4_retry.json"
-  assert_eq "retry_exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_n4_retry.exit")" "4"
-  assert_eq "retry_outcome" "$(jq -r .outcome "$resp2")" "UNSUPPORTED"
-  local jid2
-  jid2="$(jq -r .job_id "$resp2")"
-  local log_line2
-  log_line2="$(log_line_for_job "$jid2")"
-  assert_eq "retry_decision" "$(echo "$log_line2" | jq -r .decision)" "pre_null_noncurrent"
+  # Retry -> UNSUPPORTED pre_null_noncurrent
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "retry" || true
+  local resp_ret="$CURRENT_CASE_DIR/responses/retry.json"
+  assert_response "$resp_ret" outcome="UNSUPPORTED"
+  assert_decision "$(jq -r .job_id "$resp_ret")" "pre_null_noncurrent"
+
   daemon_stop
-  case_end
+}
 
-  # Case N5: versioned with null data + v1. DELETE --version-id null. DISCOVER and TRANSITION.
-  case_begin "N5"
+case_N5() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
-  read -r b bid <<< "$(bucket_new none)"
+
+  read -r b bid <<< "$(bucket_new suspended)"
   local k="obj-n5"
   echo "content-n5-null" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   s3 put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled >/dev/null
@@ -206,73 +193,66 @@ run_null_v2_tests() {
 
   s3 delete-object --bucket "$b" --key "$k" --version-id "null" >/dev/null
 
-  cli_discover "$b" "$bid" "$k" "null" "discover_n5" || true
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "null" "" "transition_n5" || true
+  cli_discover "$b" "$bid" "$k" "null" "disc" || true
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "null" "" "main" || true
 
-  assert_eq "discover_exit_code" "$(cat "$CURRENT_CASE_DIR/responses/discover_n5.exit")" "3"
-  assert_eq "discover_outcome" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/discover_n5.json")" "NOT_FOUND"
+  assert_response "$CURRENT_CASE_DIR/responses/disc.json" outcome="NOT_FOUND"
+  assert_response "$CURRENT_CASE_DIR/responses/main.json" outcome="NOT_FOUND"
+  assert_decision "$(jq -r .job_id "$CURRENT_CASE_DIR/responses/main.json")" "pre_entry_not_found"
 
-  assert_eq "transition_exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_n5.exit")" "3"
-  assert_eq "transition_outcome" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/transition_n5.json")" "NOT_FOUND"
-  local jid
-  jid="$(jq -r .job_id "$CURRENT_CASE_DIR/responses/transition_n5.json")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "pre_entry_not_found"
+  assert_s3_absent "$b" "$k" version="null"
   daemon_stop
-  case_end
+}
 
-  # Case N6: suspended bucket, null data current. DELETE without version (null DM replaces null data).
-  case_begin "N6"
+case_N6() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new suspended)"
   local k="obj-n6"
   echo "content-n6" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
+  # Unversioned DELETE replaces null data with null delete marker
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
 
-  cli_discover "$b" "$bid" "$k" "" "discover_n6" || true
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "transition_n6" || true
+  cli_discover "$b" "$bid" "$k" "null" "disc" || true
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "null" "" "main" || true
 
-  assert_eq "discover_exit_code" "$(cat "$CURRENT_CASE_DIR/responses/discover_n6.exit")" "3"
-  assert_eq "discover_outcome" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/discover_n6.json")" "NOT_FOUND"
+  assert_response "$CURRENT_CASE_DIR/responses/disc.json" outcome="NOT_FOUND"
+  assert_response "$CURRENT_CASE_DIR/responses/main.json" outcome="NOT_FOUND"
+  assert_decision "$(jq -r .job_id "$CURRENT_CASE_DIR/responses/main.json")" "pre_entry_not_found"
 
-  assert_eq "transition_exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_n6.exit")" "3"
-  assert_eq "transition_outcome" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/transition_n6.json")" "NOT_FOUND"
-  local jid
-  jid="$(jq -r .job_id "$CURRENT_CASE_DIR/responses/transition_n6.json")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "pre_entry_not_found"
+  assert_s3_absent "$b" "$k" version="null"
+  assert_current_version "$b" "$k" "delete-marker"
   daemon_stop
-  case_end
+}
 
-  # Case N7: unversioned bucket. Arm precheck. TRANSITION -> COLD. During pause: DELETE object. Release.
-  case_begin "N7"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
+case_N7() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new none)"
   local k="obj-n7"
   echo "content-n7" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
   hook_arm "precheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "transition_n7" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" || true &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "precheck" 30
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
   hook_release "precheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_n7.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_n7.exit")" "3"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "NOT_FOUND"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="NOT_FOUND"
+  assert_decision "$(jq -r .job_id "$resp")" "pre_state_not_found"
 
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "pre_state_not_found"
+  assert_s3_absent "$b" "$k" version=-
   daemon_stop
-  case_end
 }

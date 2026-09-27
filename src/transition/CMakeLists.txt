@@ -8,9 +8,17 @@ if(NOT RGW_TRANSITIOND_INSIDE_CEPH)
   add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 
   option(TRANSITIOND_SANITIZE "Enable Address and Undefined sanitizers" OFF)
+  option(TRANSITIOND_TSAN "Enable ThreadSanitizer" OFF)
+  if(TRANSITIOND_SANITIZE AND TRANSITIOND_TSAN)
+    message(FATAL_ERROR "TRANSITIOND_SANITIZE and TRANSITIOND_TSAN cannot be enabled simultaneously")
+  endif()
   if(TRANSITIOND_SANITIZE)
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
     add_link_options(-fsanitize=address,undefined)
+  endif()
+  if(TRANSITIOND_TSAN)
+    add_compile_options(-fsanitize=thread -g -O1 -include ${CMAKE_CURRENT_SOURCE_DIR}/daemon/tsan_undef.h)
+    add_link_options(-fsanitize=thread)
   endif()
 
   include_directories("${CMAKE_CURRENT_SOURCE_DIR}")
@@ -24,6 +32,7 @@ if(NOT RGW_TRANSITIOND_INSIDE_CEPH)
     daemon/metrics.cc
     daemon/json_line.cc
     daemon/log_sink.cc
+    daemon/signals.cc
   )
 
   enable_testing()
@@ -73,6 +82,19 @@ if(NOT RGW_TRANSITIOND_INSIDE_CEPH)
   target_link_libraries(test_hooks_test PRIVATE transitiond_pure)
   add_test(NAME test_hooks_test COMMAND test_hooks_test)
 
+  add_executable(signals_test tests/signals_test.cc)
+  target_link_libraries(signals_test PRIVATE transitiond_pure)
+  add_test(NAME signals_test COMMAND signals_test)
+
+  # log_sink_alloc_test overrides global operator new/delete for fault injection.
+  # This conflicts with AddressSanitizer and ThreadSanitizer memory interception.
+  # Therefore, it is only registered in standard (non-sanitizer) builds.
+  if(NOT TRANSITIOND_SANITIZE AND NOT TRANSITIOND_TSAN)
+    add_executable(log_sink_alloc_test tests/log_sink_alloc_test.cc)
+    target_link_libraries(log_sink_alloc_test PRIVATE transitiond_pure)
+    add_test(NAME log_sink_alloc_test COMMAND log_sink_alloc_test)
+  endif()
+
   return()
 endif()
 
@@ -88,6 +110,7 @@ set(RGW_TRANSITIOND_SOURCES
   daemon/metrics.cc
   daemon/json_line.cc
   daemon/log_sink.cc
+  daemon/signals.cc
   daemon/test_hooks.cc
 )
 

@@ -34,6 +34,7 @@ inline bool null_raw_head_probe_enabled() noexcept { return false; }
 // Named pause points (keep as inline wrappers so call sites stay readable).
 inline void discover_after_index_read() { pause_point("discover"); }
 inline void precheck_after_index_read() { pause_point("precheck"); }
+inline void before_native_transition() { pause_point("pretransition"); }
 inline void postcheck_after_index_read() { pause_point("postcheck"); }
 
 }  // namespace rgw::tier::transition::test_hooks

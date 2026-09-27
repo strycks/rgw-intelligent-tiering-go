@@ -1,113 +1,107 @@
 #!/usr/bin/env bash
-# already_v2.sh — ALREADY_IN_TARGET test cases (A1..A3) per FIX_v2.md Section 9.5.
+# already_v2.sh — ALREADY_IN_TARGET regression test cases A1–A3 per FIX_v4 §7.4.
 #
-# Responsibility: Verifies ALREADY_IN_TARGET head-verification and null-noncurrent fencing.
-# Inputs/Outputs: Environment from lib.sh -> evidence under $IT_WS/evidence/A*/.
+# Responsibility: Verifies idempotent transition behavior, generation mismatch
+# on already cold objects, and non-current null version rejection.
+# Inputs/Outputs: Environment from lib.sh -> evidence under $CURRENT_CASE_DIR/.
 # Ownership: Integration test suite component.
-# What it does NOT do: Does not modify daemon binary or Ceph configuration.
+# What it does NOT do: Does not modify Ceph or helper configuration.
 
 set -euo pipefail
 
-run_already_v2_tests() {
-  local cfg="$IT_WS/run/config_already.json"
+case_A1() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
   it_config "$cfg"
+  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  local pause_dir="$IT_WS/pause"
-  rm -rf "$pause_dir"
-  mkdir -p "$pause_dir"
-
-  # Case A1: Unversioned G1 already COLD. Arm precheck. TRANSITION -> COLD with expected G1.
-  # During pause: PUT G2 with class COLD.
-  case_begin "A1"
-  daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg" "env" "RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR=$pause_dir"
   read -r b bid <<< "$(bucket_new none)"
   local k="obj-a1"
   echo "content-a1-g1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
-  # Baseline transition to COLD
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "init_transition"
-  local init_resp="$CURRENT_CASE_DIR/responses/init_transition.json"
-  local g1_mtime
-  g1_mtime="$(jq -r .mtime_ns "$init_resp")"
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "init"
+  cli_discover "$b" "$bid" "$k" "" "disc"
+  local g1
+  g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
   hook_arm "precheck"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1_mtime" "transition_a1" &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" || true &
   local cli_pid=$!
+  register_bg_pid "$cli_pid"
 
   hook_wait "precheck" 30
   echo "content-a1-g2" | s3 put-object --bucket "$b" --key "$k" --storage-class "$COLD_CLASS" --body /dev/stdin >/dev/null
+  local c2
+  c2="$(md5_of "$b" "$k")"
+  echo "c2 $c2" > "$CURRENT_CASE_DIR/md5.txt"
   hook_release "precheck"
 
-  wait "$cli_pid" || true
+  wait "$cli_pid" 2>/dev/null || true
+  unregister_bg_pid "$cli_pid"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_a1.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_a1.exit")" "2"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "STALE"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="STALE"
+  assert_decision "$(jq -r .job_id "$resp")" "pre_head_generation_mismatch"
+  assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c2"
 
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "pre_head_generation_mismatch"
   daemon_stop
-  case_end
+}
 
-  # Case A2: null COLD when still current, then enable + PUT v1 (null is non-current, index says COLD).
-  # Action: TRANSITION k -> COLD.
-  case_begin "A2"
+case_A2() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
-  read -r b bid <<< "$(bucket_new none)"
-  local k="obj-a2"
-  echo "content-a2-null" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "init_transition"
+  read -r b bid <<< "$(bucket_new suspended)"
+  local k="obj-a2"
+  echo "content-a2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
+  local c1
+  c1="$(md5_of "$b" "$k" "null")"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
+
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "null" "" "init"
 
   s3 put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled >/dev/null
   echo "content-a2-v1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "transition_a2" || true
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "null" "" "main" || true
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="UNSUPPORTED"
+  assert_decision "$(jq -r .job_id "$resp")" "pre_null_noncurrent"
+  assert_s3_object "$b" "$k" version="null" class="$COLD_CLASS" md5="$c1"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_a2.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_a2.exit")" "4"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "UNSUPPORTED"
-  assert_eq "error_code" "$(jq -r .error_code "$resp")" "-95"
-
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "pre_null_noncurrent"
   daemon_stop
-  case_end
+}
 
-  # Case A3: unversioned already COLD. Verify rados object count doesn't increase.
-  case_begin "A3"
+case_A3() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
+
   read -r b bid <<< "$(bucket_new none)"
   local k="obj-a3"
   echo "content-a3" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
+  local c1
+  c1="$(md5_of "$b" "$k")"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
 
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "init_transition"
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "init"
 
-  local count_before
-  count_before="$(rados_tool -p "$COLD_POOL" ls | wc -l)"
+  local cold_before=0
+  if [ "${IT_SELFTEST:-0}" != "1" ]; then
+    cold_before="$(rados_tool -p "$COLD_POOL" ls 2>/dev/null | wc -l)"
+  fi
 
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "transition_a3"
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main"
+  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  assert_response "$resp" outcome="ALREADY_IN_TARGET" id_tag=1
+  assert_decision "$(jq -r .job_id "$resp")" "pre_already_in_target"
 
-  local count_after
-  count_after="$(rados_tool -p "$COLD_POOL" ls | wc -l)"
+  local cold_after=0
+  if [ "${IT_SELFTEST:-0}" != "1" ]; then
+    cold_after="$(rados_tool -p "$COLD_POOL" ls 2>/dev/null | wc -l)"
+    assert_eq "cold_pool_count_unchanged" "$cold_before" "$cold_after"
+  fi
+  assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
 
-  local resp="$CURRENT_CASE_DIR/responses/transition_a3.json"
-  assert_eq "exit_code" "$(cat "$CURRENT_CASE_DIR/responses/transition_a3.exit")" "0"
-  assert_eq "outcome" "$(jq -r .outcome "$resp")" "ALREADY_IN_TARGET"
-  assert_eq "id_tag_real" "$(jq -r .id_tag_real "$resp")" "true"
-
-  local jid
-  jid="$(jq -r .job_id "$resp")"
-  local log_line
-  log_line="$(log_line_for_job "$jid")"
-  assert_eq "decision" "$(echo "$log_line" | jq -r .decision)" "pre_already_in_target"
-  assert_eq "pool_count_diff" "$((count_after - count_before))" "0"
   daemon_stop
-  case_end
 }

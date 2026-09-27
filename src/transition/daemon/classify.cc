@@ -139,9 +139,13 @@ ClassificationResult classify_transition(int r,
     return {Outcome::Unknown, 0, "7"};
   }
 
-  // Row 8: r == -ENOENT -> NOT_FOUND (-2)
+  // Row 8: native transition returned -ENOENT, yet the post-check (rows 3..3c) proved the exact
+  // entry and its head still exist with the discovered generation, and the object is not at the
+  // target. ENOENT here is not evidence that the identity is gone (D2): it can come from a data
+  // RADOS object that disappeared while the logical object survived (see FIX_v3 §7). Return
+  // UNKNOWN so the caller revalidates; NOT_FOUND after a native call only comes from row 3.
   if (r == -ENOENT) {
-    return {Outcome::NotFound, -ENOENT, "8"};
+    return {Outcome::Unknown, -ENOENT, "8"};
   }
 
   // Row 9: is_retryable(r) -> RETRYABLE
