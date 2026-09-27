@@ -9,9 +9,9 @@ import (
 
 	"github.com/strycks/rgw-tiering-ingress/internal/config"
 	"github.com/strycks/rgw-tiering-ingress/internal/observability"
-	"github.com/strycks/rgw-tiering-ingress/internal/protocol"
 	"github.com/strycks/rgw-tiering-ingress/internal/retry"
 	"github.com/strycks/rgw-tiering-ingress/internal/store"
+	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 func TestFlusherFrozenSetRetries(t *testing.T) {

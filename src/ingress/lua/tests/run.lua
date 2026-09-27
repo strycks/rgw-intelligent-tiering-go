@@ -10,6 +10,7 @@ local function create_mock_request(opts)
     RGWOp = opts.rgw_op or "get_obj",
     HTTP = {
       Method = opts.method or "GET",
+      Parameters = opts.parameters or {},
     },
     Response = {
       HTTPStatusCode = opts.status_code or 200,
@@ -113,15 +114,35 @@ local function run_native_module_tests(so_path)
   -- Not skipped by placement gate; attempts socket send (or returns send_error when socket receiver is down)
   assert(code_cold ~= "skipped", "Eligible placement with COLD storage class must not be skipped")
 
-  -- Test Filter: HEAD request should be skipped
+  -- Test Filter: HEAD request on get_obj should be skipped
   local head_req = create_mock_request({ method = "HEAD", rgw_op = "get_obj", status_code = 200 })
   local ok_head, code_head = native.record_access(head_req, cfg)
-  assert(ok_head == false and code_head == "skipped", "HEAD request must be skipped")
+  assert(ok_head == false and code_head == "skipped", "get_obj method HEAD must be skipped")
 
-  -- Test Filter: Non-get_obj op should be skipped
-  local put_req = create_mock_request({ method = "GET", rgw_op = "put_obj", status_code = 200 })
-  local ok_put, code_put = native.record_access(put_req, cfg)
-  assert(ok_put == false and code_put == "skipped", "Non get_obj op must be skipped")
+  -- Test Filter: PUT 200 without uploadId should NOT be skipped
+  local put_200_req = create_mock_request({ method = "PUT", rgw_op = "put_obj", status_code = 200 })
+  local ok_put_200, code_put_200 = native.record_access(put_200_req, cfg)
+  assert(code_put_200 ~= "skipped", "PUT 200 without uploadId must not be skipped")
+
+  -- Test Filter: PUT with uploadId (multipart part) should be skipped
+  local put_mp_req = create_mock_request({ method = "PUT", rgw_op = "put_obj", status_code = 200, parameters = { uploadId = "part-123" } })
+  local ok_put_mp, code_put_mp = native.record_access(put_mp_req, cfg)
+  assert(ok_put_mp == false and code_put_mp == "skipped", "PUT with uploadId must be skipped")
+
+  -- Test Filter: PUT 403 should be skipped
+  local put_403_req = create_mock_request({ method = "PUT", rgw_op = "put_obj", status_code = 403 })
+  local ok_put_403, code_put_403 = native.record_access(put_403_req, cfg)
+  assert(ok_put_403 == false and code_put_403 == "skipped", "PUT 403 must be skipped")
+
+  -- Test Filter: copy_obj PUT should be skipped
+  local copy_req = create_mock_request({ method = "PUT", rgw_op = "copy_obj", status_code = 200 })
+  local ok_copy, code_copy = native.record_access(copy_req, cfg)
+  assert(ok_copy == false and code_copy == "skipped", "copy_obj PUT must be skipped")
+
+  -- Test Filter: PUT 200 with instance abc should NOT be skipped (kind 'v')
+  local put_abc_req = create_mock_request({ method = "PUT", rgw_op = "put_obj", status_code = 200, instance = "abc" })
+  local ok_put_abc, code_put_abc = native.record_access(put_abc_req, cfg)
+  assert(code_put_abc ~= "skipped", "PUT 200 with instance abc must not be skipped")
 
   -- Test Filter: 404 Status should be skipped
   local err_req = create_mock_request({ method = "GET", rgw_op = "get_obj", status_code = 404 })

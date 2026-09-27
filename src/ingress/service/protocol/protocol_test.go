@@ -251,25 +251,71 @@ func TestWirePacketValidation(t *testing.T) {
 	}
 }
 
-// TestEpochDay verifies UTC epoch day calculation and clock sanity checks
-func TestEpochDay(t *testing.T) {
-	// 1970-01-01 00:00:00 UTC = 0
-	d0, err := EpochDay(0)
+// TestDayIndex verifies UTC day index calculation and sanity checks
+func TestDayIndex(t *testing.T) {
+	// ds = 86400
+	d0, err := DayIndex(0, 86400)
 	if err != nil || d0 != 0 {
-		t.Errorf("d0 = %d, err = %v; want 0", d0, err)
+		t.Errorf("DayIndex(0, 86400) = %d, err = %v; want 0", d0, err)
 	}
 
-	// 2026-09-21 (unix seconds ~ 1790000000)
-	// Day 20717 = 20717 * 86400 = 1789948800
-	d20717, err := EpochDay(1789948800)
+	d20717, err := DayIndex(1789948800, 86400)
 	if err != nil || d20717 != 20717 {
-		t.Errorf("d20717 = %d, err = %v; want 20717", d20717, err)
+		t.Errorf("DayIndex(1789948800, 86400) = %d, err = %v; want 20717", d20717, err)
+	}
+
+	// ds = 60 (U-DAY-01)
+	d1, err := DayIndex(119, 60)
+	if err != nil || d1 != 1 {
+		t.Errorf("DayIndex(119, 60) = %d, err = %v; want 1", d1, err)
+	}
+
+	d2, err := DayIndex(120, 60)
+	if err != nil || d2 != 2 {
+		t.Errorf("DayIndex(120, 60) = %d, err = %v; want 2", d2, err)
 	}
 
 	// Negative clock must fail
-	_, err = EpochDay(-1)
-	if err != ErrNegativeEpochDay {
-		t.Errorf("expected ErrNegativeEpochDay, got %v", err)
+	if _, err := DayIndex(-1, 60); err == nil {
+		t.Errorf("expected error for unixSeconds < 0")
+	}
+
+	// Invalid ds
+	if _, err := DayIndex(100, 0); err == nil {
+		t.Errorf("expected error for ds = 0")
+	}
+	if _, err := DayIndex(100, 86401); err == nil {
+		t.Errorf("expected error for ds = 86401")
+	}
+
+	// EffectiveNamespace (U-DAY-01)
+	eff := EffectiveNamespace("tiering-v1", 60)
+	if eff != "tiering-v1-d60" {
+		t.Errorf("EffectiveNamespace = %q; want tiering-v1-d60", eff)
+	}
+}
+
+func TestParseDaySeconds(t *testing.T) {
+	valid := []struct {
+		in  string
+		exp int64
+	}{
+		{"1", 1},
+		{"60", 60},
+		{"86400", 86400},
+	}
+	for _, tc := range valid {
+		got, err := ParseDaySeconds(tc.in)
+		if err != nil || got != tc.exp {
+			t.Errorf("ParseDaySeconds(%q) = (%d, %v); want (%d, nil)", tc.in, got, err, tc.exp)
+		}
+	}
+
+	invalid := []string{"", "0", "86401", "-1", "+60", "060", "abc"}
+	for _, in := range invalid {
+		if _, err := ParseDaySeconds(in); err == nil {
+			t.Errorf("ParseDaySeconds(%q) expected error, got nil", in)
+		}
 	}
 }
 

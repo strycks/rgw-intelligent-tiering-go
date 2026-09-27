@@ -109,6 +109,21 @@ func TestConfigValidation(t *testing.T) {
 	}
 	cfg.StatePool = "tiering-state"
 
+	// Test base_namespace
+	cfg.BaseNamespace = ""
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for empty base_namespace")
+	}
+	cfg.BaseNamespace = "INVALID_UPPER"
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for uppercase base_namespace")
+	}
+	cfg.BaseNamespace = "-invalid-leading-dash"
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected error for leading dash in base_namespace")
+	}
+	cfg.BaseNamespace = "tiering-v1"
+
 	// Test placeholder ceph_identity
 	cfg.CephIdentity = "CHANGE-ME"
 	if err := cfg.Validate(); err == nil {

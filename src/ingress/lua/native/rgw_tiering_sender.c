@@ -51,10 +51,9 @@ static int push_result(lua_State *L, bool ok, const char *code, int err_num) {
  * Filter sequence according to AGENTS_PLAN v3 (section 4.1):
  * 1. PLACEMENT TARGET GATE FIRST: Request.Bucket.PlacementRule.Name == "intelligent-tiering"
  *    If mismatch or missing, short-circuit immediately without reading HTTP or Object fields!
- * 2. Successful data GET filters:
- *    - Request.RGWOp == "get_obj"
- *    - Request.HTTP.Method == "GET" (ASCII case-insensitive)
- *    - Request.Response.HTTPStatusCode in {200, 206}
+ * 2. Successful data operation filters:
+ *    - For get_obj: HTTP.Method == "GET", Response.HTTPStatusCode in {200, 206}
+ *    - For put_obj: HTTP.Method == "PUT", Response.HTTPStatusCode == 200, Request.HTTP.Parameters["uploadId"] is nil
  * 3. Extract and validate identity fields:
  *    - Tenant: string or nil -> ""
  *    - Bucket ID: Request.Bucket.Id (or fallback Marker)
@@ -113,8 +112,10 @@ static int l_record_access(lua_State *L) {
     lua_pop(L, 2); /* pop Name, PlacementRule. Keep Bucket at stack index 3 */
 
     /*
-     * 2. Filter successful data GET operations:
-     *    RGWOp == "get_obj"
+     * 2. Filter successful data operations:
+     *    get_obj: GET, status 200 or 206
+     *    put_obj: PUT, status 200, parameters["uploadId"] is nil
+     *    all others: skipped
      */
     lua_getfield(L, 1, "RGWOp");
     if (lua_type(L, -1) != LUA_TSTRING) {
@@ -123,13 +124,15 @@ static int l_record_access(lua_State *L) {
     }
     size_t rgw_op_len = 0;
     const char *rgw_op = lua_tolstring(L, -1, &rgw_op_len);
-    if (!rgw_op || rgw_op_len != 7 || memcmp(rgw_op, "get_obj", 7) != 0) {
-        lua_pop(L, 2);
+    bool is_get = (rgw_op && rgw_op_len == 7 && memcmp(rgw_op, "get_obj", 7) == 0);
+    bool is_put = (rgw_op && rgw_op_len == 7 && memcmp(rgw_op, "put_obj", 7) == 0);
+    if (!is_get && !is_put) {
+        lua_pop(L, 2); /* pop RGWOp, Bucket */
         return push_result(L, false, "skipped", 0);
     }
     lua_pop(L, 1); /* pop RGWOp */
 
-    /* HTTP.Method == "GET" (ASCII case-insensitive) */
+    /* HTTP.Method */
     lua_getfield(L, 1, "HTTP");
     if (!lua_istable(L, -1)) {
         lua_pop(L, 2); /* pop HTTP, Bucket */
@@ -142,13 +145,32 @@ static int l_record_access(lua_State *L) {
     }
     size_t method_len = 0;
     const char *method = lua_tolstring(L, -1, &method_len);
-    if (!method || !str_case_equals_ascii(method, method_len, "GET")) {
-        lua_pop(L, 3);
-        return push_result(L, false, "skipped", 0);
+    if (is_get) {
+        if (!method || !str_case_equals_ascii(method, method_len, "GET")) {
+            lua_pop(L, 3); /* pop Method, HTTP, Bucket */
+            return push_result(L, false, "skipped", 0);
+        }
+    } else { /* is_put */
+        if (!method || !str_case_equals_ascii(method, method_len, "PUT")) {
+            lua_pop(L, 3); /* pop Method, HTTP, Bucket */
+            return push_result(L, false, "skipped", 0);
+        }
+        /* Check Request.HTTP.Parameters["uploadId"] == nil */
+        lua_getfield(L, -2, "Parameters");
+        if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "uploadId");
+            if (!lua_isnil(L, -1)) {
+                /* Multipart upload part has uploadId parameter -> skip (E13) */
+                lua_pop(L, 5); /* pop uploadId, Parameters, Method, HTTP, Bucket */
+                return push_result(L, false, "skipped", 0);
+            }
+            lua_pop(L, 1); /* pop uploadId */
+        }
+        lua_pop(L, 1); /* pop Parameters */
     }
     lua_pop(L, 2); /* pop Method, HTTP */
 
-    /* Response.HTTPStatusCode in {200, 206} */
+    /* Response.HTTPStatusCode */
     lua_getfield(L, 1, "Response");
     if (!lua_istable(L, -1)) {
         lua_pop(L, 2); /* pop Response, Bucket */
@@ -157,9 +179,16 @@ static int l_record_access(lua_State *L) {
     lua_getfield(L, -1, "HTTPStatusCode");
     int status_is_num = 0;
     lua_Integer status_code = lua_tointegerx(L, -1, &status_is_num);
-    if (!status_is_num || (status_code != 200 && status_code != 206)) {
-        lua_pop(L, 3); /* pop HTTPStatusCode, Response, Bucket */
-        return push_result(L, false, "skipped", 0);
+    if (is_get) {
+        if (!status_is_num || (status_code != 200 && status_code != 206)) {
+            lua_pop(L, 3); /* pop HTTPStatusCode, Response, Bucket */
+            return push_result(L, false, "skipped", 0);
+        }
+    } else { /* is_put */
+        if (!status_is_num || status_code != 200) {
+            lua_pop(L, 3); /* pop HTTPStatusCode, Response, Bucket */
+            return push_result(L, false, "skipped", 0);
+        }
     }
     lua_pop(L, 2); /* pop HTTPStatusCode, Response */
 

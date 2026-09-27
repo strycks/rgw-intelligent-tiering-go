@@ -31,7 +31,7 @@
   "state_pool": "tiering-state",
   "counter_pool": "tiering-cnt",
   "schedule_pool": "tiering-schedule",
-  "namespace": "tiering-v1",
+  "base_namespace": "tiering-v1",
   "rados_osd_op_timeout_seconds": 0,
   "rados_mon_op_timeout_seconds": 5
 }

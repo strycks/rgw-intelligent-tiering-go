@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 // Config contains all operational settings for rgw-tiering-ingress per AGENTS_PLAN v3 (section 11.2)
@@ -48,12 +50,16 @@ type Config struct {
 	StatePool                string `json:"state_pool"`
 	CounterPool              string `json:"counter_pool"`
 	SchedulePool             string `json:"schedule_pool"`
-	Namespace                string `json:"namespace"`
+	BaseNamespace            string `json:"base_namespace"`
 	RadosOsdOpTimeoutSeconds int    `json:"rados_osd_op_timeout_seconds"`
 	RadosMonOpTimeoutSeconds int    `json:"rados_mon_op_timeout_seconds"`
 
 	// IngressID is dynamically read from IngressIDFile upon daemon startup
 	IngressID uint32 `json:"-"`
+
+	// DaySeconds and Namespace (effective) are discovered from tiering.mode at startup
+	DaySeconds int64  `json:"-"`
+	Namespace  string `json:"-"`
 }
 
 // DefaultConfig returns default configuration suitable for lab/prototype environments
@@ -91,7 +97,9 @@ func DefaultConfig() Config {
 		StatePool:                "tiering-state",
 		CounterPool:              "tiering-cnt",
 		SchedulePool:             "tiering-schedule",
-		Namespace:                "tiering-v1",
+		BaseNamespace:            "tiering-v1",
+		Namespace:                "tiering-v1-d86400",
+		DaySeconds:               86400,
 		RadosOsdOpTimeoutSeconds: 0,
 		RadosMonOpTimeoutSeconds: 5,
 	}
@@ -303,8 +311,8 @@ func (c *Config) Validate() error {
 	if c.SchedulePool == "" {
 		return errors.New("schedule_pool must not be empty")
 	}
-	if c.Namespace == "" {
-		return errors.New("namespace must not be empty")
+	if err := protocol.ValidateBaseNamespace(c.BaseNamespace); err != nil {
+		return err
 	}
 	if err := validateNonNegativeSeconds("rados_osd_op_timeout_seconds", c.RadosOsdOpTimeoutSeconds); err != nil {
 		return err

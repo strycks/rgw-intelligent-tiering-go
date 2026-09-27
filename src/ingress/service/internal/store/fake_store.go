@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/strycks/rgw-tiering-ingress/internal/protocol"
+	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 type FakeStore struct {

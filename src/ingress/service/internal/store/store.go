@@ -4,10 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 
-	"github.com/strycks/rgw-tiering-ingress/internal/protocol"
 	"github.com/strycks/rgw-tiering-ingress/internal/retry"
+	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 // ============================================================================
@@ -20,8 +19,8 @@ var (
 	ErrTransient           = errors.New("transient store error (EAGAIN/EBUSY/timeout)")
 	ErrPermanent           = errors.New("permanent store error (EACCES/EPERM/EINVAL/E2BIG)")
 	ErrUnknownOutcome      = errors.New("unknown outcome store error (write timeout/unproven commit)")
-	ErrInvalidCounter      = errors.New("invalid or corrupt counter value")
-	ErrControlCorrupt      = fmt.Errorf("%w: bucket control object is corrupt or missing required keys", ErrPermanent)
+	ErrInvalidCounter      = protocol.ErrInvalidCounter
+	ErrControlCorrupt      = protocol.ErrControlCorrupt
 	ErrControlResharding   = errors.New("bucket is currently resharding (writes blocked)")
 	ErrControlNameConflict = errors.New("bucket name mismatch with cached control record")
 	ErrBudgetExhausted     = retry.ErrBudgetExhausted
@@ -88,72 +87,15 @@ type CounterValue struct {
 	Raw    string
 }
 
-// ParseCanonicalInt64 parses an ASCII decimal string strictly:
-// - Non-empty
-// - Digits '0'-'9' only (no signs '+', '-', no whitespace, no trailing bytes, no NUL)
-// - No leading zeros unless the string is exactly "0"
-// - Fits within [0, math.MaxInt64]
-func ParseCanonicalInt64(s string) (int64, error) {
-	if s == "" {
-		return 0, fmt.Errorf("%w: empty counter string", ErrInvalidCounter)
-	}
-	if len(s) > 1 && s[0] == '0' {
-		return 0, fmt.Errorf("%w: leading zero in counter string %q", ErrInvalidCounter, s)
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return 0, fmt.Errorf("%w: non-digit character in counter string %q", ErrInvalidCounter, s)
-		}
-	}
-	val, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || val < 0 {
-		return 0, fmt.Errorf("%w: numeric overflow in counter string %q", ErrInvalidCounter, s)
-	}
-	return val, nil
-}
+// Re-exports from protocol package
+type BucketControl = protocol.BucketControl
 
-// ParseCanonicalUint64 parses an ASCII decimal string strictly for uint64 values:
-// - Non-empty
-// - Digits '0'-'9' only
-// - No leading zeros unless the string is exactly "0"
-// - Fits within [min, max]
-func ParseCanonicalUint64(s string, min, max uint64) (uint64, error) {
-	if s == "" {
-		return 0, fmt.Errorf("%w: empty numeric string", ErrControlCorrupt)
-	}
-	if len(s) > 1 && s[0] == '0' {
-		return 0, fmt.Errorf("%w: leading zero in numeric string %q", ErrControlCorrupt, s)
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return 0, fmt.Errorf("%w: non-digit character in numeric string %q", ErrControlCorrupt, s)
-		}
-	}
-	val, err := strconv.ParseUint(s, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("%w: numeric parse error %q: %v", ErrControlCorrupt, s, err)
-	}
-	if val < min || val > max {
-		return 0, fmt.Errorf("%w: value %d out of bounds [%d, %d]", ErrControlCorrupt, val, min, max)
-	}
-	return val, nil
-}
+const MaxShardCount = protocol.MaxShardCount
 
-// MaxShardCount is 2^32 (section 25.7)
-const MaxShardCount uint64 = 1 << 32
-
-// ============================================================================
-// Bucket Control Data Structure (Section 9.1)
-// ============================================================================
-
-// BucketControl represents the 5 textual OMAP fields stored in state pool at OID T.B
-type BucketControl struct {
-	BucketName      string `json:"bucket_name"`
-	ShardVersion    uint64 `json:"shard_version"`
-	NumShards       uint64 `json:"num_shards"`
-	ReshardStatus   string `json:"reshard_status"` // "ACTIVE" or "RESHARDING"
-	TargetNumShards uint64 `json:"target_num_shards"`
-}
+var (
+	ParseCanonicalInt64  = protocol.ParseCanonicalInt64
+	ParseCanonicalUint64 = protocol.ParseCanonicalUint64
+)
 
 // ============================================================================
 // Store Interface

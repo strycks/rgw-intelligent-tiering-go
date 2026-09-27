@@ -1,0 +1,502 @@
+// Purpose: librados backed store implementations for State, Schedule, Counter, Control, and Mode.
+// Spec reference: PLAN_v1.md §5.1, §8.1, §8.3.
+// Key Invariant: Dedicated ioctx per worker/scheduler/reconciler; strict error mapping and CAS semantics.
+// Boundary: Interacts with Ceph cluster through go-ceph and radosop; requires librados build tag.
+
+//go:build librados
+
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"sync"
+	"syscall"
+
+	"github.com/ceph/go-ceph/rados"
+	"github.com/strycks/rgw-tiering-agent/internal/config"
+	"github.com/strycks/rgw-tiering-agent/internal/radosop"
+	"github.com/strycks/rgw-tiering-ingress/protocol"
+)
+
+func mapReadError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+		return ErrObjectNotFound
+	}
+	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ENOMEM) || errors.Is(err, syscall.ETIMEDOUT) {
+		return ErrTransient
+	}
+	if errors.Is(err, rados.ErrPermissionDenied) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.E2BIG) || errors.Is(err, syscall.EOPNOTSUPP) {
+		return ErrPermanent
+	}
+	return ErrPermanent
+}
+
+func mapWriteError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+		return ErrObjectNotFound
+	}
+	if errors.Is(err, syscall.ECANCELED) {
+		return ErrCASConflict
+	}
+	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ENOMEM) {
+		return ErrTransient
+	}
+	if errors.Is(err, syscall.ETIMEDOUT) {
+		return ErrUnknownOutcome
+	}
+	if errors.Is(err, rados.ErrPermissionDenied) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.E2BIG) || errors.Is(err, syscall.EOPNOTSUPP) {
+		return ErrPermanent
+	}
+	return ErrUnknownOutcome
+}
+
+type LibradosConn struct {
+	conn       *rados.Conn
+	cfg        *config.ResolvedConfig
+	mu         sync.Mutex
+	allIoctx   []*rados.IOContext
+	modeIoctx  *rados.IOContext
+}
+
+func NewLibradosConn(cfg *config.ResolvedConfig) (*LibradosConn, error) {
+	conn, err := rados.NewConnWithClusterAndUser(cfg.CephCluster, cfg.CephIdentity)
+	if err != nil {
+		return nil, fmt.Errorf("rados.NewConnWithClusterAndUser error: %w", err)
+	}
+
+	if cfg.CephConf != "" {
+		if err := conn.ReadConfigFile(cfg.CephConf); err != nil {
+			conn.Shutdown()
+			return nil, fmt.Errorf("conn.ReadConfigFile error: %w", err)
+		}
+	}
+	if cfg.KeyringPath != "" {
+		if err := conn.SetConfigOption("keyring", cfg.KeyringPath); err != nil {
+			conn.Shutdown()
+			return nil, fmt.Errorf("conn.SetConfigOption(keyring) error: %w", err)
+		}
+	}
+	if cfg.RadosOsdOpTimeoutSeconds > 0 {
+		_ = conn.SetConfigOption("rados_osd_op_timeout", strconv.Itoa(cfg.RadosOsdOpTimeoutSeconds))
+	}
+	if cfg.RadosMonOpTimeoutSeconds > 0 {
+		_ = conn.SetConfigOption("rados_mon_op_timeout", strconv.Itoa(cfg.RadosMonOpTimeoutSeconds))
+	}
+
+	if err := conn.Connect(); err != nil {
+		conn.Shutdown()
+		return nil, fmt.Errorf("conn.Connect error: %w", err)
+	}
+
+	modeIoctx, err := conn.OpenIOContext(cfg.StatePool)
+	if err != nil {
+		conn.Shutdown()
+		return nil, fmt.Errorf("conn.OpenIOContext(mode pool) error: %w", err)
+	}
+	// Note: mode ioctx has empty namespace per PLAN_v1 §5.1
+
+	return &LibradosConn{
+		conn:      conn,
+		cfg:       cfg,
+		modeIoctx: modeIoctx,
+		allIoctx:  []*rados.IOContext{modeIoctx},
+	}, nil
+}
+
+func (c *LibradosConn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for _, ioctx := range c.allIoctx {
+		if ioctx != nil {
+			ioctx.Destroy()
+		}
+	}
+	c.allIoctx = nil
+	if c.conn != nil {
+		c.conn.Shutdown()
+		c.conn = nil
+	}
+	return nil
+}
+
+func (c *LibradosConn) ModeStore() ModeStore {
+	return &libradosModeStore{ioctx: c.modeIoctx}
+}
+
+type WorkerStores struct {
+	State    StateStore
+	Counter  CounterStore
+	Schedule ScheduleStore
+	Control  ControlStore
+}
+
+func (c *LibradosConn) NewWorkerStores(effectiveNS string) (*WorkerStores, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	ioctxState, err := c.conn.OpenIOContext(c.cfg.StatePool)
+	if err != nil {
+		return nil, fmt.Errorf("open state pool %q: %w", c.cfg.StatePool, err)
+	}
+	ioctxState.SetNamespace(effectiveNS)
+
+	ioctxCnt, err := c.conn.OpenIOContext(c.cfg.CounterPool)
+	if err != nil {
+		ioctxState.Destroy()
+		return nil, fmt.Errorf("open counter pool %q: %w", c.cfg.CounterPool, err)
+	}
+	ioctxCnt.SetNamespace(effectiveNS)
+
+	ioctxSched, err := c.conn.OpenIOContext(c.cfg.SchedulePool)
+	if err != nil {
+		ioctxState.Destroy()
+		ioctxCnt.Destroy()
+		return nil, fmt.Errorf("open schedule pool %q: %w", c.cfg.SchedulePool, err)
+	}
+	ioctxSched.SetNamespace(effectiveNS)
+
+	c.allIoctx = append(c.allIoctx, ioctxState, ioctxCnt, ioctxSched)
+
+	return &WorkerStores{
+		State:    &libradosStateStore{ioctx: ioctxState},
+		Counter:  &libradosCounterStore{ioctx: ioctxCnt},
+		Schedule: &libradosScheduleStore{ioctx: ioctxSched},
+		Control:  &libradosControlStore{ioctx: ioctxState},
+	}, nil
+}
+
+func (c *LibradosConn) NewSchedulerStores(effectiveNS string) (ScheduleStore, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	ioctxSched, err := c.conn.OpenIOContext(c.cfg.SchedulePool)
+	if err != nil {
+		return nil, fmt.Errorf("open schedule pool %q: %w", c.cfg.SchedulePool, err)
+	}
+	ioctxSched.SetNamespace(effectiveNS)
+	c.allIoctx = append(c.allIoctx, ioctxSched)
+
+	return &libradosScheduleStore{ioctx: ioctxSched}, nil
+}
+
+func (c *LibradosConn) NewReconcilerStores(effectiveNS string) (*WorkerStores, error) {
+	return c.NewWorkerStores(effectiveNS)
+}
+
+// libradosStateStore
+type libradosStateStore struct {
+	ioctx *rados.IOContext
+}
+
+func (s *libradosStateStore) Read(ctx context.Context, oid, key string) ([]byte, error) {
+	op := rados.CreateReadOp()
+	defer op.Release()
+	it := op.GetOmapValuesByKeys([]string{key})
+	err := op.Operate(s.ioctx, oid, rados.OperationNoFlag)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return nil, nil // absent
+		}
+		return nil, mapReadError(err)
+	}
+	entry, err := it.Next()
+	if err != nil {
+		return nil, mapReadError(err)
+	}
+	if entry == nil {
+		return nil, nil // absent
+	}
+	return entry.Value, nil
+}
+
+func (s *libradosStateStore) CAS(ctx context.Context, oid, key string, old, new []byte) error {
+	return radosop.Operate(s.ioctx, oid, radosop.CmpSet{
+		CreateIdempotent: len(old) == 0,
+		CmpEq:            []radosop.KV{{Key: key, Val: old}},
+		Set:              []radosop.KV{{Key: key, Val: new}},
+	})
+}
+
+// libradosScheduleStore
+type libradosScheduleStore struct {
+	ioctx *rados.IOContext
+}
+
+func (s *libradosScheduleStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
+	iter, err := s.ioctx.Iter()
+	if err != nil {
+		return mapReadError(err)
+	}
+	defer iter.Close()
+	for iter.Next() {
+		oid := iter.Value()
+		if err := fn(oid); err != nil {
+			return err
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return mapReadError(err)
+	}
+	return nil
+}
+
+func (s *libradosScheduleStore) ReadPage(ctx context.Context, oid, startAfter string, max int) (keys []string, more bool, err error) {
+	op := rados.CreateReadOp()
+	defer op.Release()
+	step := op.GetOmapValues(startAfter, "", uint64(max))
+	err = op.Operate(s.ioctx, oid, rados.OperationNoFlag)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return nil, false, nil
+		}
+		return nil, false, mapReadError(err)
+	}
+	for {
+		entry, err := step.Next()
+		if err != nil {
+			return nil, false, mapReadError(err)
+		}
+		if entry == nil {
+			break
+		}
+		keys = append(keys, entry.Key)
+	}
+	return keys, step.More(), nil
+}
+
+func (s *libradosScheduleStore) Insert(ctx context.Context, oid, key string) error {
+	op := rados.CreateWriteOp()
+	defer op.Release()
+	op.Create(rados.CreateIdempotent)
+	op.SetOmap(map[string][]byte{key: []byte("1")})
+	err := op.Operate(s.ioctx, oid, rados.OperationNoFlag)
+	return mapWriteError(err)
+}
+
+func (s *libradosScheduleStore) DeleteKey(ctx context.Context, oid, key string) error {
+	err := s.ioctx.RmOmapKeys(oid, []string{key})
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return nil
+		}
+		return mapWriteError(err)
+	}
+	return nil
+}
+
+func (s *libradosScheduleStore) RemoveOID(ctx context.Context, oid string) error {
+	err := s.ioctx.Delete(oid)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return nil
+		}
+		return mapWriteError(err)
+	}
+	return nil
+}
+
+func (s *libradosScheduleStore) HasKey(ctx context.Context, oid, key string) (bool, error) {
+	op := rados.CreateReadOp()
+	defer op.Release()
+	it := op.GetOmapValuesByKeys([]string{key})
+	err := op.Operate(s.ioctx, oid, rados.OperationNoFlag)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return false, nil
+		}
+		return false, mapReadError(err)
+	}
+	entry, err := it.Next()
+	if err != nil {
+		return false, mapReadError(err)
+	}
+	return entry != nil, nil
+}
+
+// libradosCounterStore
+type libradosCounterStore struct {
+	ioctx *rados.IOContext
+}
+
+func (s *libradosCounterStore) Read(ctx context.Context, oid, key string) (int64, bool, error) {
+	op := rados.CreateReadOp()
+	defer op.Release()
+	it := op.GetOmapValuesByKeys([]string{key})
+	err := op.Operate(s.ioctx, oid, rados.OperationNoFlag)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return 0, false, nil
+		}
+		return 0, false, mapReadError(err)
+	}
+	entry, err := it.Next()
+	if err != nil {
+		return 0, false, mapReadError(err)
+	}
+	if entry == nil {
+		return 0, false, nil
+	}
+	val, err := protocol.ParseCanonicalInt64(string(entry.Value))
+	if err != nil {
+		return 0, true, ErrCounterInvalid
+	}
+	return val, true, nil
+}
+
+func (s *libradosCounterStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
+	iter, err := s.ioctx.Iter()
+	if err != nil {
+		return mapReadError(err)
+	}
+	defer iter.Close()
+	for iter.Next() {
+		oid := iter.Value()
+		if err := fn(oid); err != nil {
+			return err
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return mapReadError(err)
+	}
+	return nil
+}
+
+func (s *libradosCounterStore) ReadPage(ctx context.Context, oid, startAfter string, max int) ([]KV, bool, error) {
+	op := rados.CreateReadOp()
+	defer op.Release()
+	step := op.GetOmapValues(startAfter, "", uint64(max))
+	err := op.Operate(s.ioctx, oid, rados.OperationNoFlag)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return nil, false, nil
+		}
+		return nil, false, mapReadError(err)
+	}
+	var kvs []KV
+	for {
+		entry, err := step.Next()
+		if err != nil {
+			return nil, false, mapReadError(err)
+		}
+		if entry == nil {
+			break
+		}
+		if _, err := protocol.ParseCanonicalInt64(string(entry.Value)); err != nil {
+			return nil, false, ErrCounterInvalid
+		}
+		kvs = append(kvs, KV{Key: entry.Key, Val: entry.Value})
+	}
+	return kvs, step.More(), nil
+}
+
+// libradosControlStore
+type libradosControlStore struct {
+	ioctx *rados.IOContext
+}
+
+func (s *libradosControlStore) Read(ctx context.Context, tenant, bucketInstance string) (*protocol.BucketControl, error) {
+	controlOID := protocol.ControlOID(tenant, bucketInstance)
+	op := rados.CreateReadOp()
+	defer op.Release()
+	fields := []string{
+		"bucket_name",
+		"shard_version",
+		"num_shards",
+		"reshard_status",
+		"target_num_shards",
+	}
+	it := op.GetOmapValuesByKeys(fields)
+	err := op.Operate(s.ioctx, controlOID, rados.OperationNoFlag)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return nil, ErrObjectNotFound
+		}
+		return nil, mapReadError(err)
+	}
+	m := make(map[string][]byte)
+	for {
+		entry, err := it.Next()
+		if err != nil {
+			return nil, mapReadError(err)
+		}
+		if entry == nil {
+			break
+		}
+		m[entry.Key] = entry.Value
+	}
+	return protocol.ParseBucketControl(m)
+}
+
+func (s *libradosControlStore) ListStateOIDs(ctx context.Context, fn func(oid string) error) error {
+	iter, err := s.ioctx.Iter()
+	if err != nil {
+		return mapReadError(err)
+	}
+	defer iter.Close()
+	for iter.Next() {
+		oid := iter.Value()
+		if err := fn(oid); err != nil {
+			return err
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return mapReadError(err)
+	}
+	return nil
+}
+
+// libradosModeStore
+type libradosModeStore struct {
+	ioctx *rados.IOContext
+}
+
+func (s *libradosModeStore) ReadDaySeconds(ctx context.Context) (int64, error) {
+	op := rados.CreateReadOp()
+	defer op.Release()
+	it := op.GetOmapValuesByKeys([]string{protocol.ModeKeyDaySeconds})
+	err := op.Operate(s.ioctx, protocol.ModeOID, rados.OperationNoFlag)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return 86400, nil
+		}
+		return 0, mapReadError(err)
+	}
+	entry, err := it.Next()
+	if err != nil {
+		return 0, mapReadError(err)
+	}
+	if entry == nil {
+		return 0, ErrModeCorrupt
+	}
+	ds, err := protocol.ParseDaySeconds(string(entry.Value))
+	if err != nil {
+		return 0, ErrModeCorrupt
+	}
+	return ds, nil
+}
+
+func (s *libradosModeStore) WriteDaySeconds(ctx context.Context, ds int64) error {
+	if ds < 1 || ds > 86400 {
+		return ErrModeCorrupt
+	}
+	op := rados.CreateWriteOp()
+	defer op.Release()
+	op.Create(rados.CreateIdempotent)
+	op.SetOmap(map[string][]byte{
+		protocol.ModeKeyDaySeconds: []byte(strconv.FormatInt(ds, 10)),
+	})
+	err := op.Operate(s.ioctx, protocol.ModeOID, rados.OperationNoFlag)
+	return mapWriteError(err)
+}

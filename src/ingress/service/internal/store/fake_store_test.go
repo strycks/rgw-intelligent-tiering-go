@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/strycks/rgw-tiering-ingress/internal/observability"
-	"github.com/strycks/rgw-tiering-ingress/internal/protocol"
 	"github.com/strycks/rgw-tiering-ingress/internal/retry"
+	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 func TestBucketControlAutoBootstrap(t *testing.T) {

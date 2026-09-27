@@ -5,6 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
+	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -63,8 +66,20 @@ var (
 	ErrInvalidKind        = errors.New("invalid version kind, must be 'u' or 'v'")
 	ErrInvalidInstance    = errors.New("invalid instance for given version kind")
 	ErrInvalidStorageKey  = errors.New("malformed storage key K")
-	ErrNegativeEpochDay   = errors.New("epoch day cannot be negative")
+	ErrNegativeDayIndex   = errors.New("day index cannot be negative")
+	ErrNegativeEpochDay   = ErrNegativeDayIndex // alias
+	ErrModeCorrupt        = errors.New("tiering.mode object or day_seconds key is corrupt")
+	ErrInvalidCounter     = errors.New("invalid or corrupt counter value")
+	ErrControlCorrupt     = errors.New("bucket control object is corrupt or missing required keys")
 )
+
+const (
+	ModeOID           = "tiering.mode"
+	ModeKeyDaySeconds = "day_seconds"
+	MaxShardCount     = uint64(1) << 32
+)
+
+var baseNamespaceRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
 // ============================================================================
 // Identity and Event Data Structures
@@ -256,20 +271,145 @@ func CounterOID(tenant, bucketInstance string, shardVersion uint64, ingressID ui
 }
 
 // ScheduleOID returns the OID of access schedule hint in schedule pool: D.T.B.V.S
-// D is UTC epoch day. Empty tenant produces double dot: D..B.V.S
-func ScheduleOID(epochDay int64, tenant, bucketInstance string, shardVersion, shardNumber uint64) (string, error) {
-	if epochDay < 0 {
-		return "", ErrNegativeEpochDay
+// D is day index. Empty tenant produces double dot: D..B.V.S
+func ScheduleOID(day int64, tenant, bucketInstance string, shardVersion, shardNumber uint64) (string, error) {
+	if day < 0 {
+		return "", ErrNegativeDayIndex
 	}
-	return fmt.Sprintf("%d.%s.%s.%d.%d", epochDay, tenant, bucketInstance, shardVersion, shardNumber), nil
+	return fmt.Sprintf("%d.%s.%s.%d.%d", day, tenant, bucketInstance, shardVersion, shardNumber), nil
 }
 
-// EpochDay calculates UTC days elapsed since 1970-01-01 (epoch day = unix_seconds / 86400)
-func EpochDay(unixSeconds int64) (int64, error) {
+// DayIndex calculates UTC day index = floor(unixSeconds / ds).
+// Returns error if unixSeconds < 0 or ds ∉ [1, 86400].
+func DayIndex(unixSeconds int64, ds int64) (int64, error) {
 	if unixSeconds < 0 {
-		return 0, ErrNegativeEpochDay
+		return 0, errors.New("unix seconds cannot be negative")
 	}
-	return unixSeconds / 86400, nil
+	if ds < 1 || ds > 86400 {
+		return 0, errors.New("day_seconds must be in [1, 86400]")
+	}
+	return unixSeconds / ds, nil
+}
+
+// ParseCanonicalInt64 parses an ASCII decimal string strictly:
+// - Non-empty
+// - Digits '0'-'9' only (no signs '+', '-', no whitespace, no trailing bytes, no NUL)
+// - No leading zeros unless the string is exactly "0"
+// - Fits within [0, math.MaxInt64]
+func ParseCanonicalInt64(s string) (int64, error) {
+	if s == "" {
+		return 0, fmt.Errorf("%w: empty counter string", ErrInvalidCounter)
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return 0, fmt.Errorf("%w: leading zero in counter string %q", ErrInvalidCounter, s)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("%w: non-digit character in counter string %q", ErrInvalidCounter, s)
+		}
+	}
+	val, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || val < 0 {
+		return 0, fmt.Errorf("%w: numeric overflow in counter string %q", ErrInvalidCounter, s)
+	}
+	return val, nil
+}
+
+// ParseCanonicalUint64 parses an ASCII decimal string strictly for uint64 values:
+// - Non-empty
+// - Digits '0'-'9' only
+// - No leading zeros unless the string is exactly "0"
+// - Fits within [min, max]
+func ParseCanonicalUint64(s string, min, max uint64) (uint64, error) {
+	if s == "" {
+		return 0, fmt.Errorf("%w: empty numeric string", ErrControlCorrupt)
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return 0, fmt.Errorf("%w: leading zero in numeric string %q", ErrControlCorrupt, s)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("%w: non-digit character in numeric string %q", ErrControlCorrupt, s)
+		}
+	}
+	val, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: numeric parse error %q: %v", ErrControlCorrupt, s, err)
+	}
+	if val < min || val > max {
+		return 0, fmt.Errorf("%w: value %d out of bounds [%d, %d]", ErrControlCorrupt, val, min, max)
+	}
+	return val, nil
+}
+
+// ParseDaySeconds strictly parses canonical uint64 in [1, 86400] and returns int64.
+func ParseDaySeconds(v string) (int64, error) {
+	val, err := ParseCanonicalUint64(v, 1, 86400)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrModeCorrupt, err)
+	}
+	return int64(val), nil
+}
+
+// ValidateBaseNamespace validates base_namespace against ^[a-z0-9][a-z0-9-]{0,62}$
+func ValidateBaseNamespace(base string) error {
+	if !baseNamespaceRegex.MatchString(base) {
+		return fmt.Errorf("invalid base namespace %q: must match ^[a-z0-9][a-z0-9-]{0,62}$", base)
+	}
+	return nil
+}
+
+// EffectiveNamespace computes effective_namespace = base_namespace + "-d" + decimal(ds)
+func EffectiveNamespace(base string, ds int64) string {
+	return fmt.Sprintf("%s-d%d", base, ds)
+}
+
+// BucketControl represents the 5 textual OMAP fields stored in state pool at OID T.B
+type BucketControl struct {
+	BucketName      string `json:"bucket_name"`
+	ShardVersion    uint64 `json:"shard_version"`
+	NumShards       uint64 `json:"num_shards"`
+	ReshardStatus   string `json:"reshard_status"` // "ACTIVE" or "RESHARDING"
+	TargetNumShards uint64 `json:"target_num_shards"`
+}
+
+// ParseBucketControl validates that all 5 required fields are present and canonical.
+func ParseBucketControl(fields map[string][]byte) (*BucketControl, error) {
+	reqKeys := []string{"bucket_name", "shard_version", "num_shards", "reshard_status", "target_num_shards"}
+	for _, k := range reqKeys {
+		if _, exists := fields[k]; !exists {
+			return nil, fmt.Errorf("%w: missing required control field %q", ErrControlCorrupt, k)
+		}
+	}
+
+	bucketName := string(fields["bucket_name"])
+	sVerStr := string(fields["shard_version"])
+	numShardsStr := string(fields["num_shards"])
+	status := string(fields["reshard_status"])
+	tgtShardsStr := string(fields["target_num_shards"])
+
+	shardVer, err := ParseCanonicalUint64(sVerStr, 0, math.MaxUint64)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid shard_version %q: %v", ErrControlCorrupt, sVerStr, err)
+	}
+
+	numShards, err := ParseCanonicalUint64(numShardsStr, 1, MaxShardCount)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid num_shards %q: %v", ErrControlCorrupt, numShardsStr, err)
+	}
+
+	tgtShards, err := ParseCanonicalUint64(tgtShardsStr, 1, MaxShardCount)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid target_num_shards %q: %v", ErrControlCorrupt, tgtShardsStr, err)
+	}
+
+	return &BucketControl{
+		BucketName:      bucketName,
+		ShardVersion:    shardVer,
+		NumShards:       numShards,
+		ReshardStatus:   status,
+		TargetNumShards: tgtShards,
+	}, nil
 }
 
 // ============================================================================

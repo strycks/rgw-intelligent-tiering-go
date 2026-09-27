@@ -9,9 +9,9 @@ import (
 
 	"github.com/strycks/rgw-tiering-ingress/internal/config"
 	"github.com/strycks/rgw-tiering-ingress/internal/observability"
-	"github.com/strycks/rgw-tiering-ingress/internal/protocol"
 	"github.com/strycks/rgw-tiering-ingress/internal/retry"
 	"github.com/strycks/rgw-tiering-ingress/internal/store"
+	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 // DeltaEntry stores accumulated access delta for a given object identity
@@ -451,14 +451,14 @@ func (f *Flusher) processChunk(
 	}
 
 	nowSec := time.Now().UTC().Unix()
-	epochDay, err := protocol.EpochDay(nowSec)
+	dayIndex, err := protocol.DayIndex(nowSec, f.cfg.DaySeconds)
 	if err != nil {
 		f.collector.IncScheduleErrors()
 		f.collector.IncScheduleMissing()
 		return nil
 	}
 
-	scheduleOID, err := protocol.ScheduleOID(epochDay, g.Tenant, g.BucketInstance, g.ShardVersion, g.ShardNumber)
+	scheduleOID, err := protocol.ScheduleOID(dayIndex, g.Tenant, g.BucketInstance, g.ShardVersion, g.ShardNumber)
 	if err != nil {
 		f.collector.IncScheduleErrors()
 		f.collector.IncScheduleMissing()

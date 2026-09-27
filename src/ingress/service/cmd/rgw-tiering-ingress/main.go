@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -13,6 +14,7 @@ import (
 	"github.com/strycks/rgw-tiering-ingress/internal/config"
 	"github.com/strycks/rgw-tiering-ingress/internal/ingest"
 	"github.com/strycks/rgw-tiering-ingress/internal/observability"
+	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 func main() {
@@ -32,9 +34,6 @@ func main() {
 		log.Fatalf("Fatal: failed to load ingress ID from %s: %v", cfg.IngressIDFile, err)
 	}
 
-	log.Printf("Starting rgw-tiering-ingress (ID: %d, Workers: %d, StatePool: %s, CounterPool: %s, SchedulePool: %s)...",
-		cfg.IngressID, cfg.WorkerShardCnt, cfg.StatePool, cfg.CounterPool, cfg.SchedulePool)
-
 	collector := observability.NewCollector()
 
 	// 1. Acquire process flock before connecting to Ceph backend (sections 11.1, 25.5)
@@ -46,8 +45,15 @@ func main() {
 	st, err := initStore(cfg)
 	if err != nil {
 		_ = lock.Release()
+		if errors.Is(err, protocol.ErrModeCorrupt) {
+			log.Printf("Fatal: tiering mode corrupt: %v", err)
+			os.Exit(2)
+		}
 		log.Fatalf("Fatal: initialize store failed: %v", err)
 	}
+
+	log.Printf("Starting rgw-tiering-ingress (ID: %d, Workers: %d, StatePool: %s, CounterPool: %s, SchedulePool: %s, DaySeconds: %d, Namespace: %s)...",
+		cfg.IngressID, cfg.WorkerShardCnt, cfg.StatePool, cfg.CounterPool, cfg.SchedulePool, cfg.DaySeconds, cfg.Namespace)
 
 	mgr := ingest.NewManager(cfg, st, collector)
 	mgr.SetProcessLock(lock)

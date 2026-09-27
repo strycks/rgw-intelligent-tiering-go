@@ -3,6 +3,9 @@
 This directory contains the implementation of the RGW Tiering Access Ingress pipeline (v3)
 according to [PLAN_v3](../../docs/PLANS/ingress/PLAN_v3.md).
 
+> [!NOTE]
+> Updated by `docs/PLANS/agent/PLAN_v1.md` (moves to discrete DayIndex/EffectiveNamespace, ParseBucketControl, and filters GET 200/206 + PUT 200).
+
 The v3 design completely decouples client S3 request processing from `librados` I/O:
 - Eligible successful data `GET` requests emit a single non-blocking `AF_UNIX` datagram (`SOCK_DGRAM`) to a local Ingress daemon.
 - The Ingress daemon aggregates access counts in memory per object identity and flushes cumulative totals in batches into dedicated replicated RADOS OMAP pools.
@@ -93,7 +96,7 @@ src/ingress/
     README.md                            Go ingress daemon documentation
     cmd/rgw-tiering-ingress/main.go      Daemon entrypoint, signal handling, and ordered shutdown
     internal/config/                     Configuration loader and ingress ID validator
-    internal/protocol/                   Wire v1 (AccessEventV1) decoder, storage key K codec, hashes, and OID builders
+    protocol/                            Wire v1 (AccessEventV1) decoder, storage key K codec, hashes, and OID builders
     internal/ingest/                     Datagram receiver, process flock, workers, and lifecycle join
     internal/flush/                      Batch state machine, chunking, and retry backoff
     internal/store/                      Store interface, FakeStore, BucketControlCache, and LibradosStore

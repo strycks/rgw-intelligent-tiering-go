@@ -1,0 +1,281 @@
+// Purpose: Structured JSON logging and cumulative atomic metrics for agent observability.
+// Spec reference: PLAN_v1.md §15.1, §15.2.
+// Key Invariant: JSON log keys follow exact specification order; metrics use thread-safe atomics.
+// Boundary: Stdout JSON formatting and metrics aggregation.
+
+package observability
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type JobLog struct {
+	Ts                string   `json:"ts"`
+	Event             string   `json:"event"`
+	Tenant            string   `json:"tenant"`
+	BucketInstance    string   `json:"bucket_instance"`
+	ShardVersion      uint64   `json:"shard_version"`
+	Shard             uint64   `json:"shard"`
+	KeyHex            string   `json:"key_hex"`
+	Day               int64    `json:"day"`
+	Today             int64    `json:"today"`
+	Path              string   `json:"path"`
+	Result            string   `json:"result"`
+	DropReason        string   `json:"drop_reason"`
+	DiscoverOutcome   string   `json:"discover_outcome"`
+	TransitionOutcome string   `json:"transition_outcome"`
+	Target            string   `json:"target"`
+	BlockedReason     string   `json:"blocked_reason"`
+	Revived           bool     `json:"revived"`
+	HintMoved         bool     `json:"hint_moved"`
+	EntryDeleted      bool     `json:"entry_deleted"`
+	GenBefore         *uint64  `json:"gen_before"`
+	GenAfter          *uint64  `json:"gen_after"`
+	ScoreBefore       *float64 `json:"score_before"`
+	ScoreAfter        *float64 `json:"score_after"`
+	Delta             *int64   `json:"delta"`
+	K                 *int64   `json:"k"`
+	NextEvalDay       *int64   `json:"next_eval_day"`
+	DurationMs        int64    `json:"duration_ms"`
+}
+
+type MetricsSnapshot struct {
+	Ts                      string `json:"ts"`
+	Event                   string `json:"event"`
+	QueueLen                int    `json:"queue_len"`
+	Inflight                int    `json:"inflight"`
+	Passes                  uint64 `json:"passes"`
+	JobsPushed              uint64 `json:"jobs_pushed"`
+	JobsDone                uint64 `json:"jobs_done"`
+	PathDeferPending        uint64 `json:"path_defer_pending"`
+	PathK0                  uint64 `json:"path_k0"`
+	PathRecalc              uint64 `json:"path_recalc"`
+	PathTransition          uint64 `json:"path_transition"`
+	PathResume              uint64 `json:"path_resume"`
+	PathTombstone           uint64 `json:"path_tombstone"`
+	PathDropped             uint64 `json:"path_dropped"`
+	ResultCommitted         uint64 `json:"result_committed"`
+	ResultConflict          uint64 `json:"result_conflict"`
+	ResultDeferred          uint64 `json:"result_deferred"`
+	ResultDropped           uint64 `json:"result_dropped"`
+	OutcomeCompleted        uint64 `json:"outcome_COMPLETED"`
+	OutcomeAlreadyInTarget  uint64 `json:"outcome_ALREADY_IN_TARGET"`
+	OutcomeStale            uint64 `json:"outcome_STALE"`
+	OutcomeNotFound         uint64 `json:"outcome_NOT_FOUND"`
+	OutcomeBusy             uint64 `json:"outcome_BUSY"`
+	OutcomeOverloaded       uint64 `json:"outcome_OVERLOADED"`
+	OutcomeRetryable        uint64 `json:"outcome_RETRYABLE"`
+	OutcomeUnknown          uint64 `json:"outcome_UNKNOWN"`
+	OutcomeInvalidRequest   uint64 `json:"outcome_INVALID_REQUEST"`
+	OutcomeUnsupported      uint64 `json:"outcome_UNSUPPORTED"`
+	OutcomeInternalError    uint64 `json:"outcome_INTERNAL_ERROR"`
+	OutcomeShuttingDown     uint64 `json:"outcome_SHUTTING_DOWN"`
+	OidUnparsed             uint64 `json:"oid_unparsed"`
+	ListError               uint64 `json:"list_error"`
+	ScheduleOidRemoved      uint64 `json:"schedule_oid_removed"`
+	EntryDeleteError        uint64 `json:"entry_delete_error"`
+	RadosPermanent          uint64 `json:"rados_permanent"`
+}
+
+type Metrics struct {
+	passes                  uint64
+	jobsPushed              uint64
+	jobsDone                uint64
+	pathDeferPending        uint64
+	pathK0                  uint64
+	pathRecalc              uint64
+	pathTransition          uint64
+	pathResume              uint64
+	pathTombstone           uint64
+	pathDropped             uint64
+	resultCommitted         uint64
+	resultConflict          uint64
+	resultDeferred          uint64
+	resultDropped           uint64
+	outcomeCompleted        uint64
+	outcomeAlreadyInTarget  uint64
+	outcomeStale            uint64
+	outcomeNotFound         uint64
+	outcomeBusy             uint64
+	outcomeOverloaded       uint64
+	outcomeRetryable        uint64
+	outcomeUnknown          uint64
+	outcomeInvalidRequest   uint64
+	outcomeUnsupported      uint64
+	outcomeInternalError    uint64
+	outcomeShuttingDown     uint64
+	oidUnparsed             uint64
+	listError               uint64
+	scheduleOidRemoved      uint64
+	entryDeleteError        uint64
+	radosPermanent          uint64
+}
+
+var (
+	stdoutMu sync.Mutex
+)
+
+func NewMetrics() *Metrics {
+	return &Metrics{}
+}
+
+func (m *Metrics) IncPasses()            { atomic.AddUint64(&m.passes, 1) }
+func (m *Metrics) IncJobsPushed()        { atomic.AddUint64(&m.jobsPushed, 1) }
+func (m *Metrics) IncJobsDone()          { atomic.AddUint64(&m.jobsDone, 1) }
+func (m *Metrics) IncOidUnparsed()        { atomic.AddUint64(&m.oidUnparsed, 1) }
+func (m *Metrics) IncListError()          { atomic.AddUint64(&m.listError, 1) }
+func (m *Metrics) IncScheduleOidRemoved() { atomic.AddUint64(&m.scheduleOidRemoved, 1) }
+func (m *Metrics) IncEntryDeleteError()   { atomic.AddUint64(&m.entryDeleteError, 1) }
+func (m *Metrics) IncRadosPermanent()     { atomic.AddUint64(&m.radosPermanent, 1) }
+
+func (m *Metrics) IncPath(path string) {
+	switch path {
+	case "defer_pending":
+		atomic.AddUint64(&m.pathDeferPending, 1)
+	case "k0":
+		atomic.AddUint64(&m.pathK0, 1)
+	case "recalc":
+		atomic.AddUint64(&m.pathRecalc, 1)
+	case "transition":
+		atomic.AddUint64(&m.pathTransition, 1)
+	case "resume":
+		atomic.AddUint64(&m.pathResume, 1)
+	case "tombstone":
+		atomic.AddUint64(&m.pathTombstone, 1)
+	case "dropped":
+		atomic.AddUint64(&m.pathDropped, 1)
+	}
+}
+
+func (m *Metrics) IncResult(res string) {
+	switch res {
+	case "committed":
+		atomic.AddUint64(&m.resultCommitted, 1)
+	case "conflict":
+		atomic.AddUint64(&m.resultConflict, 1)
+	case "deferred":
+		atomic.AddUint64(&m.resultDeferred, 1)
+	case "dropped":
+		atomic.AddUint64(&m.resultDropped, 1)
+	}
+}
+
+func (m *Metrics) IncOutcome(out string) {
+	switch out {
+	case "COMPLETED":
+		atomic.AddUint64(&m.outcomeCompleted, 1)
+	case "ALREADY_IN_TARGET":
+		atomic.AddUint64(&m.outcomeAlreadyInTarget, 1)
+	case "STALE":
+		atomic.AddUint64(&m.outcomeStale, 1)
+	case "NOT_FOUND":
+		atomic.AddUint64(&m.outcomeNotFound, 1)
+	case "BUSY":
+		atomic.AddUint64(&m.outcomeBusy, 1)
+	case "OVERLOADED":
+		atomic.AddUint64(&m.outcomeOverloaded, 1)
+	case "RETRYABLE":
+		atomic.AddUint64(&m.outcomeRetryable, 1)
+	case "UNKNOWN":
+		atomic.AddUint64(&m.outcomeUnknown, 1)
+	case "INVALID_REQUEST":
+		atomic.AddUint64(&m.outcomeInvalidRequest, 1)
+	case "UNSUPPORTED":
+		atomic.AddUint64(&m.outcomeUnsupported, 1)
+	case "INTERNAL_ERROR":
+		atomic.AddUint64(&m.outcomeInternalError, 1)
+	case "SHUTTING_DOWN":
+		atomic.AddUint64(&m.outcomeShuttingDown, 1)
+	}
+}
+
+func (m *Metrics) Snapshot(queueLen, inflight int) MetricsSnapshot {
+	return MetricsSnapshot{
+		Ts:                      time.Now().UTC().Format(time.RFC3339Nano),
+		Event:                   "metrics",
+		QueueLen:                queueLen,
+		Inflight:                inflight,
+		Passes:                  atomic.LoadUint64(&m.passes),
+		JobsPushed:              atomic.LoadUint64(&m.jobsPushed),
+		JobsDone:                atomic.LoadUint64(&m.jobsDone),
+		PathDeferPending:        atomic.LoadUint64(&m.pathDeferPending),
+		PathK0:                  atomic.LoadUint64(&m.pathK0),
+		PathRecalc:              atomic.LoadUint64(&m.pathRecalc),
+		PathTransition:          atomic.LoadUint64(&m.pathTransition),
+		PathResume:              atomic.LoadUint64(&m.pathResume),
+		PathTombstone:           atomic.LoadUint64(&m.pathTombstone),
+		PathDropped:             atomic.LoadUint64(&m.pathDropped),
+		ResultCommitted:         atomic.LoadUint64(&m.resultCommitted),
+		ResultConflict:          atomic.LoadUint64(&m.resultConflict),
+		ResultDeferred:          atomic.LoadUint64(&m.resultDeferred),
+		ResultDropped:           atomic.LoadUint64(&m.resultDropped),
+		OutcomeCompleted:        atomic.LoadUint64(&m.outcomeCompleted),
+		OutcomeAlreadyInTarget:  atomic.LoadUint64(&m.outcomeAlreadyInTarget),
+		OutcomeStale:            atomic.LoadUint64(&m.outcomeStale),
+		OutcomeNotFound:         atomic.LoadUint64(&m.outcomeNotFound),
+		OutcomeBusy:             atomic.LoadUint64(&m.outcomeBusy),
+		OutcomeOverloaded:       atomic.LoadUint64(&m.outcomeOverloaded),
+		OutcomeRetryable:        atomic.LoadUint64(&m.outcomeRetryable),
+		OutcomeUnknown:          atomic.LoadUint64(&m.outcomeUnknown),
+		OutcomeInvalidRequest:   atomic.LoadUint64(&m.outcomeInvalidRequest),
+		OutcomeUnsupported:      atomic.LoadUint64(&m.outcomeUnsupported),
+		OutcomeInternalError:    atomic.LoadUint64(&m.outcomeInternalError),
+		OutcomeShuttingDown:     atomic.LoadUint64(&m.outcomeShuttingDown),
+		OidUnparsed:             atomic.LoadUint64(&m.oidUnparsed),
+		ListError:               atomic.LoadUint64(&m.listError),
+		ScheduleOidRemoved:      atomic.LoadUint64(&m.scheduleOidRemoved),
+		EntryDeleteError:        atomic.LoadUint64(&m.entryDeleteError),
+		RadosPermanent:          atomic.LoadUint64(&m.radosPermanent),
+	}
+}
+
+// KeyToHex encodes a raw byte key K into lowercase hex string.
+func KeyToHex(key string) string {
+	return hex.EncodeToString([]byte(key))
+}
+
+// LogJobTo writes a job log JSON line to the specified writer.
+func LogJobTo(w io.Writer, log JobLog) error {
+	if log.Ts == "" {
+		log.Ts = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	log.Event = "job"
+	data, err := json.Marshal(log)
+	if err != nil {
+		return err
+	}
+	stdoutMu.Lock()
+	defer stdoutMu.Unlock()
+	_, err = fmt.Fprintf(w, "%s\n", data)
+	return err
+}
+
+// LogJob logs a job to stdout.
+func LogJob(log JobLog) error {
+	return LogJobTo(os.Stdout, log)
+}
+
+// LogMetricsTo writes a metrics snapshot JSON line to the specified writer.
+func LogMetricsTo(w io.Writer, m *Metrics, queueLen, inflight int) error {
+	snap := m.Snapshot(queueLen, inflight)
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	stdoutMu.Lock()
+	defer stdoutMu.Unlock()
+	_, err = fmt.Fprintf(w, "%s\n", data)
+	return err
+}
+
+// LogMetrics logs metrics snapshot to stdout.
+func LogMetrics(m *Metrics, queueLen, inflight int) error {
+	return LogMetricsTo(os.Stdout, m, queueLen, inflight)
+}

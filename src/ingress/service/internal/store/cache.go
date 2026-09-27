@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/strycks/rgw-tiering-ingress/internal/observability"
-	"github.com/strycks/rgw-tiering-ingress/internal/protocol"
 	"github.com/strycks/rgw-tiering-ingress/internal/retry"
+	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 // CachedBucketEntry stores an immutable snapshot of Bucket Control throughout the process lifetime (section 10)

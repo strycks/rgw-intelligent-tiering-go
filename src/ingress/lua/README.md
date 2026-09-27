@@ -5,6 +5,7 @@ executing inside Ceph RGW (Ceph Reef v18.2.5).
 
 Key architectural decisions implemented in v3:
 - **Placement Gate First**: `Request.Bucket.PlacementRule.Name == "intelligent-tiering"` is evaluated first in C to short-circuit all subsequent parsing.
+- **Operation Filtering**: Filters successful data GET (`get_obj`, GET 200/206) and PUT (`put_obj`, PUT 200 without `uploadId` query parameter). Multipart upload parts (`uploadId`), `copy_obj`, `complete_multipart`, HEAD, and failed requests are skipped.
 - **Universal Null/Version Normalization**: Empty instance string `""` or literal `"null"` is mapped to kind `'u'` across all bucket modes; no manual `bucket_modes` table required.
 - **AccessEventV1 Wire Datagram**: Carries user-facing `bucket_name` to support automatic Bucket Control bootstrap without Admin API overhead.
 - **Strict Input Validation**: Validates UTF-8 encoding on object names and forbids NUL bytes and raw `0xFF` delimiter bytes in raw text fields.

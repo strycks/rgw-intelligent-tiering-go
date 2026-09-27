@@ -12,8 +12,8 @@ import (
 
 	"github.com/strycks/rgw-tiering-ingress/internal/config"
 	"github.com/strycks/rgw-tiering-ingress/internal/observability"
-	"github.com/strycks/rgw-tiering-ingress/internal/protocol"
 	"github.com/strycks/rgw-tiering-ingress/internal/store"
+	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 func TestProcessLockExclusive(t *testing.T) {

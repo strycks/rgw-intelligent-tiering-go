@@ -16,10 +16,16 @@ func initStore(cfg *config.Config) (store.Store, error) {
 		StatePool:       cfg.StatePool,
 		CounterPool:     cfg.CounterPool,
 		SchedulePool:    cfg.SchedulePool,
-		Namespace:       cfg.Namespace,
+		BaseNamespace:   cfg.BaseNamespace,
 		RadosOsdTimeout: cfg.RadosOsdOpTimeoutSeconds,
 		RadosMonTimeout: cfg.RadosMonOpTimeoutSeconds,
 		WorkerShardCnt:  cfg.WorkerShardCnt,
 	}
-	return store.NewLibradosStore(radosCfg)
+	st, err := store.NewLibradosStore(radosCfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg.DaySeconds = st.DaySeconds()
+	cfg.Namespace = st.Namespace()
+	return st, nil
 }

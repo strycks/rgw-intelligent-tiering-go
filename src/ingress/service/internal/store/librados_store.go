@@ -6,13 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"sync"
 	"syscall"
 
 	"github.com/ceph/go-ceph/rados"
-	"github.com/strycks/rgw-tiering-ingress/internal/protocol"
+	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 // RadosConfig holds all cluster connection and pool configuration settings
@@ -24,7 +23,7 @@ type RadosConfig struct {
 	StatePool       string
 	CounterPool     string
 	SchedulePool    string
-	Namespace       string
+	BaseNamespace   string
 	RadosOsdTimeout int
 	RadosMonTimeout int
 	WorkerShardCnt  int
@@ -43,6 +42,7 @@ type LibradosStore struct {
 	statePool   string
 	counterPool string
 	schedPool   string
+	daySeconds  int64
 	namespace   string
 
 	// Control pool handle (only utilized on cache miss / bootstrap / repair)
@@ -87,6 +87,32 @@ func (s *LibradosStore) mapError(err error, op string, isWrite bool) error {
 		return fmt.Errorf("%w: %s: %w", ErrUnknownOutcome, op, err)
 	}
 	return fmt.Errorf("%w: %s: %w", ErrPermanent, op, err)
+}
+
+// ReadModeDaySeconds reads day_seconds from tiering.mode in state pool without namespace per PLAN_v1 §5.1
+func ReadModeDaySeconds(ioctx *rados.IOContext) (int64, error) {
+	op := rados.CreateReadOp()
+	defer op.Release()
+	it := op.GetOmapValuesByKeys([]string{protocol.ModeKeyDaySeconds})
+	err := op.Operate(ioctx, protocol.ModeOID, rados.OperationNoFlag)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return 86400, nil
+		}
+		return 0, err
+	}
+	entry, err := it.Next()
+	if err != nil {
+		return 0, err
+	}
+	if entry == nil {
+		return 0, protocol.ErrModeCorrupt
+	}
+	ds, err := protocol.ParseDaySeconds(string(entry.Value))
+	if err != nil {
+		return 0, protocol.ErrModeCorrupt
+	}
+	return ds, nil
 }
 
 // NewLibradosStore initializes connection and creates dedicated ioctx handles for all pools (section 25.5, 29.1)
@@ -149,18 +175,33 @@ func NewLibradosStore(cfg RadosConfig) (*LibradosStore, error) {
 		conn.Shutdown()
 	}
 
-	// 1. Initialize control ioctx in state pool (section 25.5)
+	// 1. Read mode from state pool (no namespace) per PLAN_v1 §5.1, §19.3
+	modeIoctx, err := conn.OpenIOContext(cfg.StatePool)
+	if err != nil {
+		cleanupHandles()
+		return nil, fmt.Errorf("conn.OpenIOContext(%s) for mode: %w", cfg.StatePool, err)
+	}
+	ds, err := ReadModeDaySeconds(modeIoctx)
+	modeIoctx.Destroy()
+	if err != nil {
+		cleanupHandles()
+		return nil, err
+	}
+
+	effectiveNamespace := protocol.EffectiveNamespace(cfg.BaseNamespace, ds)
+
+	// 2. Initialize control ioctx in state pool with effective namespace
 	controlIoctx, err := conn.OpenIOContext(cfg.StatePool)
 	if err != nil {
 		cleanupHandles()
 		return nil, fmt.Errorf("conn.OpenIOContext(%s) error: %w", cfg.StatePool, err)
 	}
 	allCreated = append(allCreated, controlIoctx)
-	if cfg.Namespace != "" {
-		controlIoctx.SetNamespace(cfg.Namespace)
+	if effectiveNamespace != "" {
+		controlIoctx.SetNamespace(effectiveNamespace)
 	}
 
-	// 2. Open all dedicated worker handles for counter and schedule pools (section 25.5)
+	// 3. Open all dedicated worker handles for counter and schedule pools with effective namespace
 	workers := make([]workerIoCtxPair, cfg.WorkerShardCnt)
 	for i := 0; i < cfg.WorkerShardCnt; i++ {
 		cIo, err := conn.OpenIOContext(cfg.CounterPool)
@@ -177,9 +218,9 @@ func NewLibradosStore(cfg RadosConfig) (*LibradosStore, error) {
 		}
 		allCreated = append(allCreated, sIo)
 
-		if cfg.Namespace != "" {
-			cIo.SetNamespace(cfg.Namespace)
-			sIo.SetNamespace(cfg.Namespace)
+		if effectiveNamespace != "" {
+			cIo.SetNamespace(effectiveNamespace)
+			sIo.SetNamespace(effectiveNamespace)
 		}
 
 		workers[i] = workerIoCtxPair{
@@ -193,11 +234,20 @@ func NewLibradosStore(cfg RadosConfig) (*LibradosStore, error) {
 		statePool:    cfg.StatePool,
 		counterPool:  cfg.CounterPool,
 		schedPool:    cfg.SchedulePool,
-		namespace:    cfg.Namespace,
+		daySeconds:   ds,
+		namespace:    effectiveNamespace,
 		controlIoctx: controlIoctx,
 		workers:      workers,
 		allIoctx:     allCreated,
 	}, nil
+}
+
+func (s *LibradosStore) DaySeconds() int64 {
+	return s.daySeconds
+}
+
+func (s *LibradosStore) Namespace() string {
+	return s.namespace
 }
 
 func (s *LibradosStore) getWorker(ctx context.Context) *workerIoCtxPair {
@@ -245,41 +295,7 @@ func (s *LibradosStore) ReadBucketControl(ctx context.Context, bucket protocol.B
 		results[entry.Key] = entry.Value
 	}
 
-	// Validate all 5 required fields are present
-	for _, k := range reqKeys {
-		if _, exists := results[k]; !exists {
-			return nil, fmt.Errorf("%w: missing required control field %q", ErrControlCorrupt, k)
-		}
-	}
-
-	bucketName := string(results["bucket_name"])
-	sVerStr := string(results["shard_version"])
-	numShardsStr := string(results["num_shards"])
-	status := string(results["reshard_status"])
-	tgtShardsStr := string(results["target_num_shards"])
-
-	shardVer, err := ParseCanonicalUint64(sVerStr, 0, math.MaxUint64)
-	if err != nil {
-		return nil, fmt.Errorf("%w: invalid shard_version %q: %v", ErrControlCorrupt, sVerStr, err)
-	}
-
-	numShards, err := ParseCanonicalUint64(numShardsStr, 1, MaxShardCount)
-	if err != nil {
-		return nil, fmt.Errorf("%w: invalid num_shards %q: %v", ErrControlCorrupt, numShardsStr, err)
-	}
-
-	tgtShards, err := ParseCanonicalUint64(tgtShardsStr, 1, MaxShardCount)
-	if err != nil {
-		return nil, fmt.Errorf("%w: invalid target_num_shards %q: %v", ErrControlCorrupt, tgtShardsStr, err)
-	}
-
-	return &BucketControl{
-		BucketName:      bucketName,
-		ShardVersion:    shardVer,
-		NumShards:       numShards,
-		ReshardStatus:   status,
-		TargetNumShards: tgtShards,
-	}, nil
+	return protocol.ParseBucketControl(results)
 }
 
 // CreateBucketControlExclusive executes CREATE_EXCLUSIVE + SetOmap atomically in a single WriteOp (sections 9.2, 29.2)
