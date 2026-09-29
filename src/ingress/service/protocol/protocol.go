@@ -49,6 +49,7 @@ const (
 	ControlStatusResharding = "RESHARDING"
 	ControlStatusDeleted    = "DELETED"
 	ControlStatusPurged     = "PURGED"
+	ControlKeyReshardStatus = "reshard_status"
 	ControlKeyDeletedDay    = "deleted_day"
 )
 
