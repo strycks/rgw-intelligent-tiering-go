@@ -79,6 +79,14 @@ func (s *FakeStateStore) Set(oid, key string, val []byte) {
 	omap[key] = cp
 }
 
+func (s *FakeStateStore) Delete(oid, key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if omap, ok := s.data[oid]; ok {
+		delete(omap, key)
+	}
+}
+
 func (s *FakeStateStore) Read(ctx context.Context, oid, key string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -581,6 +589,14 @@ func (s *FakeCounterStore) SetRaw(oid, key, val string) {
 		s.data[oid] = omap
 	}
 	omap[key] = val
+}
+
+func (s *FakeCounterStore) Delete(oid, key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if omap, ok := s.data[oid]; ok {
+		delete(omap, key)
+	}
 }
 
 func (s *FakeCounterStore) Read(ctx context.Context, oid, key string) (int64, bool, error) {

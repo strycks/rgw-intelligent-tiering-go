@@ -37,6 +37,8 @@ type JobLog struct {
 	Revived           bool     `json:"revived"`
 	HintMoved         bool     `json:"hint_moved"`
 	EntryDeleted      bool     `json:"entry_deleted"`
+	StateDeleted      bool     `json:"state_deleted"`
+	CountersDeleted   int      `json:"counters_deleted"`
 	GenBefore         *uint64  `json:"gen_before"`
 	GenAfter          *uint64  `json:"gen_after"`
 	ScoreBefore       *float64 `json:"score_before"`
@@ -94,6 +96,14 @@ type MetricsSnapshot struct {
 	ScheduleOidRemoved      uint64 `json:"schedule_oid_removed"`
 	EntryDeleteError        uint64 `json:"entry_delete_error"`
 	RadosPermanent          uint64 `json:"rados_permanent"`
+	PathNoData              uint64 `json:"path_no_data"`
+	PathGCWait              uint64 `json:"path_gc_wait"`
+	PathGC                  uint64 `json:"path_gc"`
+	PathBucketDeleted       uint64 `json:"path_bucket_deleted"`
+	GCStateDeleted          uint64 `json:"gc_state_deleted"`
+	GCCounterDeleted        uint64 `json:"gc_counter_deleted"`
+	GCCounterConflict       uint64 `json:"gc_counter_conflict"`
+	BucketMarkedDeleted     uint64 `json:"bucket_marked_deleted"`
 }
 
 type Metrics struct {
@@ -128,6 +138,14 @@ type Metrics struct {
 	scheduleOidRemoved      uint64
 	entryDeleteError        uint64
 	radosPermanent          uint64
+	pathNoData              uint64
+	pathGCWait              uint64
+	pathGC                  uint64
+	pathBucketDeleted       uint64
+	gcStateDeleted          uint64
+	gcCounterDeleted        uint64
+	gcCounterConflict       uint64
+	bucketMarkedDeleted     uint64
 }
 
 var (
@@ -161,10 +179,23 @@ func (m *Metrics) IncPath(path string) {
 		atomic.AddUint64(&m.pathResume, 1)
 	case "tombstone":
 		atomic.AddUint64(&m.pathTombstone, 1)
+	case "no_data":
+		atomic.AddUint64(&m.pathNoData, 1)
+	case "gc_wait":
+		atomic.AddUint64(&m.pathGCWait, 1)
+	case "gc":
+		atomic.AddUint64(&m.pathGC, 1)
+	case "bucket_deleted":
+		atomic.AddUint64(&m.pathBucketDeleted, 1)
 	case "dropped":
 		atomic.AddUint64(&m.pathDropped, 1)
 	}
 }
+
+func (m *Metrics) IncGCStateDeleted()          { atomic.AddUint64(&m.gcStateDeleted, 1) }
+func (m *Metrics) AddGCCounterDeleted(n uint64) { atomic.AddUint64(&m.gcCounterDeleted, n) }
+func (m *Metrics) IncGCCounterConflict()       { atomic.AddUint64(&m.gcCounterConflict, 1) }
+func (m *Metrics) IncBucketMarkedDeleted()     { atomic.AddUint64(&m.bucketMarkedDeleted, 1) }
 
 func (m *Metrics) IncResult(res string) {
 	switch res {
@@ -245,6 +276,14 @@ func (m *Metrics) Snapshot(queueLen, inflight int) MetricsSnapshot {
 		ScheduleOidRemoved:      atomic.LoadUint64(&m.scheduleOidRemoved),
 		EntryDeleteError:        atomic.LoadUint64(&m.entryDeleteError),
 		RadosPermanent:          atomic.LoadUint64(&m.radosPermanent),
+		PathNoData:              atomic.LoadUint64(&m.pathNoData),
+		PathGCWait:              atomic.LoadUint64(&m.pathGCWait),
+		PathGC:                  atomic.LoadUint64(&m.pathGC),
+		PathBucketDeleted:       atomic.LoadUint64(&m.pathBucketDeleted),
+		GCStateDeleted:          atomic.LoadUint64(&m.gcStateDeleted),
+		GCCounterDeleted:        atomic.LoadUint64(&m.gcCounterDeleted),
+		GCCounterConflict:       atomic.LoadUint64(&m.gcCounterConflict),
+		BucketMarkedDeleted:     atomic.LoadUint64(&m.bucketMarkedDeleted),
 	}
 }
 

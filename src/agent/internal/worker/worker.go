@@ -17,6 +17,7 @@ import (
 	"github.com/strycks/rgw-tiering-agent/internal/controlcache"
 	"github.com/strycks/rgw-tiering-agent/internal/countersum"
 	"github.com/strycks/rgw-tiering-agent/internal/ewma"
+	"github.com/strycks/rgw-tiering-agent/internal/gc"
 	"github.com/strycks/rgw-tiering-agent/internal/inflight"
 	"github.com/strycks/rgw-tiering-agent/internal/job"
 	"github.com/strycks/rgw-tiering-agent/internal/observability"
@@ -152,7 +153,11 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 		return jlog
 	}
 
-	if ctl.ReshardStatus != "ACTIVE" {
+	if ctl.ReshardStatus == protocol.ControlStatusDeleted || ctl.ReshardStatus == protocol.ControlStatusPurged {
+		return w.bucketDeletedEntry(ctx, j, &jlog, &deleteKeyErr)
+	}
+
+	if ctl.ReshardStatus != protocol.ControlStatusActive {
 		jlog.DropReason = "control_resharding"
 		return jlog
 	}
@@ -191,8 +196,9 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 		jlog.ScoreBefore = &st.Score
 	}
 
-	// 3. Counter aggregation via countersum.Total (no clock read)
-	tot, err := countersum.Total(ctx, w.counterStore, w.ingressIDs, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard, j.Key)
+	// 3. Counter aggregation via countersum.TakeSnapshot (no clock read)
+	// Invariant: I3: snapshot counter is taken before any Discover RPC of this job.
+	snap, err := countersum.TakeSnapshot(ctx, w.counterStore, w.ingressIDs, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard, j.Key)
 	if err != nil {
 		if errors.Is(err, store.ErrCounterOverflow) {
 			jlog.DropReason = "overflow"
@@ -201,6 +207,7 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 		}
 		return jlog
 	}
+	tot := snap.Total
 
 	// 4. Time checks (FIX_v1 §5.6 step 2)
 	now := w.clk.Now()
@@ -213,7 +220,12 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 	}
 	jlog.Today = today
 
-	// 5. Branch selection
+	// 5. if !stPresent && tot == 0 -> noData() (§10.2)
+	if !stPresent && tot == 0 {
+		return w.noData(ctx, j, &jlog, &deleteKeyErr)
+	}
+
+	// 6. Branch selection for pending
 	if stPresent && st.Pending != nil && nowMs < st.Pending.LeaseUntilUnixMs {
 		jlog.Path = "defer_pending"
 		jlog.Result = "deferred"
@@ -224,6 +236,12 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 		return w.resume(ctx, j, ctl, oidState, raw, st, tot, today, &jlog, &deleteKeyErr)
 	}
 
+	// 7. if stPresent && st.Deleted -> deleted() (§10.3)
+	if stPresent && st.Deleted {
+		return w.deleted(ctx, j, ctl, oidState, raw, st, snap, today, &jlog, &deleteKeyErr)
+	}
+
+	// 8. k0 / evaluate
 	if stPresent && !st.Deleted && today == st.LastEvalDay {
 		return w.k0(ctx, j, oidState, raw, st, tot, today, &jlog, &deleteKeyErr)
 	}
@@ -339,20 +357,260 @@ func (w *Worker) k0(
 	return *jlog
 }
 
-func (w *Worker) evaluate(
+func (w *Worker) noData(
+	ctx context.Context,
+	j job.Job,
+	jlog *observability.JobLog,
+	deleteKeyErr *bool,
+) observability.JobLog {
+	jlog.Path = "no_data"
+	w.deleteEntryIfClosed(ctx, j, jlog, deleteKeyErr)
+	jlog.Result = "committed"
+	return *jlog
+}
+
+func (w *Worker) bucketDeletedEntry(
+	ctx context.Context,
+	j job.Job,
+	jlog *observability.JobLog,
+	deleteKeyErr *bool,
+) observability.JobLog {
+	jlog.Path = "bucket_deleted"
+	w.deleteEntryIfClosed(ctx, j, jlog, deleteKeyErr)
+	jlog.Result = "committed"
+	return *jlog
+}
+
+func (w *Worker) gcWait(
+	ctx context.Context,
+	j job.Job,
+	day int64,
+	jlog *observability.JobLog,
+	deleteKeyErr *bool,
+) observability.JobLog {
+	jlog.Path = "gc_wait"
+	schedOID := scheduleOID(day, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := w.schedStore.Insert(ctx, schedOID, j.Key); err != nil {
+		jlog.DropReason = w.dropReason("schedule_insert", err)
+		jlog.Result = "dropped"
+		return *jlog
+	}
+	jlog.NextEvalDay = &day
+	w.deleteEntryIfClosed(ctx, j, jlog, deleteKeyErr)
+	jlog.Result = "committed"
+	return *jlog
+}
+
+func (w *Worker) gcCollect(
+	ctx context.Context,
+	j job.Job,
+	oidState string,
+	rawState []byte,
+	snap countersum.Snapshot,
+	jlog *observability.JobLog,
+	deleteKeyErr *bool,
+) observability.JobLog {
+	jlog.Path = "gc"
+	countersDeleted := 0
+
+	for _, item := range snap.Items {
+		if !item.Present {
+			continue
+		}
+		err := w.counterStore.CmpDelete(ctx, item.OID, j.Key, item.Raw)
+		if err == nil {
+			countersDeleted++
+			continue
+		}
+		if errors.Is(err, store.ErrObjectNotFound) {
+			continue
+		}
+		if errors.Is(err, store.ErrCASConflict) {
+			_, present, rerr := w.counterStore.ReadRaw(ctx, item.OID, j.Key)
+			if rerr != nil {
+				jlog.DropReason = w.dropReason("gc_counter_delete", rerr)
+				jlog.Result = "dropped"
+				return *jlog
+			}
+			if !present {
+				continue // D7: another GC already deleted it
+			}
+			jlog.Result = "conflict"
+			if w.metrics != nil {
+				w.metrics.IncGCCounterConflict()
+			}
+			return *jlog
+		}
+		if errors.Is(err, store.ErrUnknownOutcome) {
+			raw2, present, rerr := w.counterStore.ReadRaw(ctx, item.OID, j.Key)
+			if rerr != nil {
+				jlog.DropReason = w.dropReason("gc_counter_unknown", rerr)
+				jlog.Result = "dropped"
+				return *jlog
+			}
+			if !present {
+				countersDeleted++
+				continue
+			}
+			if bytes.Equal(raw2, item.Raw) {
+				jlog.DropReason = "gc_counter_unknown"
+				jlog.Result = "dropped"
+				return *jlog
+			}
+			jlog.Result = "conflict"
+			if w.metrics != nil {
+				w.metrics.IncGCCounterConflict()
+			}
+			return *jlog
+		}
+		jlog.DropReason = w.dropReason("gc_counter_delete", err)
+		jlog.Result = "dropped"
+		return *jlog
+	}
+
+	testhooks.Trigger(testhooks.PointGCAfterCounters)
+
+	err := w.stateStore.CASDelete(ctx, oidState, j.Key, rawState)
+	if err != nil {
+		if errors.Is(err, store.ErrCASConflict) || errors.Is(err, store.ErrObjectNotFound) {
+			w.onConflict(ctx, j, oidState, jlog, deleteKeyErr)
+			return *jlog
+		}
+		if errors.Is(err, store.ErrUnknownOutcome) {
+			raw2, rerr := w.stateStore.Read(ctx, oidState, j.Key)
+			if rerr != nil {
+				jlog.DropReason = w.dropReason("cas_unknown", rerr)
+				jlog.Result = "dropped"
+				return *jlog
+			}
+			if raw2 == nil {
+				// ok (already applied)
+			} else if bytes.Equal(raw2, rawState) {
+				jlog.DropReason = "cas_unknown_not_applied"
+				jlog.Result = "dropped"
+				return *jlog
+			} else {
+				w.onConflict(ctx, j, oidState, jlog, deleteKeyErr)
+				return *jlog
+			}
+		} else {
+			jlog.DropReason = w.dropReason("state_write", err)
+			jlog.Result = "dropped"
+			return *jlog
+		}
+	}
+
+	jlog.StateDeleted = true
+	jlog.CountersDeleted = countersDeleted
+	if w.metrics != nil {
+		w.metrics.IncGCStateDeleted()
+		w.metrics.AddGCCounterDeleted(uint64(countersDeleted))
+	}
+	w.deleteEntryIfClosed(ctx, j, jlog, deleteKeyErr)
+	jlog.Result = "committed"
+	return *jlog
+}
+
+func (w *Worker) deleted(
 	ctx context.Context,
 	j job.Job,
 	ctl *protocol.BucketControl,
 	oidState string,
 	raw []byte,
-	stPresent bool,
 	st state.State,
-	tot int64,
+	snap countersum.Snapshot,
 	today int64,
 	jlog *observability.JobLog,
 	deleteKeyErr *bool,
 ) observability.JobLog {
-	// DISCOVER call
+	tot := snap.Total
+	if tot > st.LastCnt {
+		return w.evaluate(ctx, j, ctl, oidState, raw, true, st, tot, today, jlog, deleteKeyErr)
+	}
+	if j.Day < 0 || today < st.NextEvalDay {
+		return w.gcWait(ctx, j, st.NextEvalDay, jlog, deleteKeyErr)
+	}
+	if tot == st.LastCnt {
+		return w.gcCollect(ctx, j, oidState, raw, snap, jlog, deleteKeyErr)
+	}
+	// tot < st.LastCnt (GC before a crash, counter reset, ingress ID removed from the file)
+	resp, ok := w.discover(ctx, j, ctl, jlog)
+	if !ok {
+		return *jlog
+	}
+	if resp.IsBucketNotFound() {
+		return w.markBucketDeleted(ctx, j, today, jlog, deleteKeyErr)
+	}
+	if resp.Outcome == tp.OutcomeNotFound {
+		return w.gcCollect(ctx, j, oidState, raw, snap, jlog, deleteKeyErr)
+	}
+	if resp.Outcome == tp.OutcomeDiscovered {
+		if (resp.SnapshotFlags & tp.SnapshotPresent) == 0 {
+			jlog.DropReason = "discover_no_snapshot"
+			jlog.Result = "dropped"
+			return *jlog
+		}
+		return w.evaluateDiscovered(ctx, j, ctl, oidState, raw, true, st, tot, today, resp, jlog, deleteKeyErr)
+	}
+	jlog.DropReason = "discover_" + resp.Outcome.String()
+	jlog.Result = "dropped"
+	return *jlog
+}
+
+func (w *Worker) markBucketDeleted(
+	ctx context.Context,
+	j job.Job,
+	today int64,
+	jlog *observability.JobLog,
+	deleteKeyErr *bool,
+) observability.JobLog {
+	jlog.Path = "bucket_deleted"
+
+	err := w.ctlCache.MarkDeleted(ctx, j.Tenant, j.BucketInstance, today)
+	if err == nil {
+		if w.metrics != nil {
+			w.metrics.IncBucketMarkedDeleted()
+		}
+	} else if errors.Is(err, store.ErrObjectNotFound) {
+		jlog.DropReason = "control_missing"
+		jlog.Result = "dropped"
+		return *jlog
+	} else if errors.Is(err, store.ErrCASConflict) || errors.Is(err, store.ErrUnknownOutcome) {
+		ctl2, gerr := w.ctlCache.Get(ctx, j.Tenant, j.BucketInstance)
+		if gerr != nil {
+			jlog.DropReason = w.dropReason("control_error", gerr)
+			jlog.Result = "dropped"
+			return *jlog
+		}
+		if ctl2.ReshardStatus == protocol.ControlStatusDeleted || ctl2.ReshardStatus == protocol.ControlStatusPurged {
+			// ok
+		} else if errors.Is(err, store.ErrCASConflict) {
+			jlog.DropReason = "bucket_mark_conflict"
+			jlog.Result = "dropped"
+			return *jlog
+		} else {
+			jlog.DropReason = "bucket_mark_unknown"
+			jlog.Result = "dropped"
+			return *jlog
+		}
+	} else {
+		jlog.DropReason = w.dropReason("control_write", err)
+		jlog.Result = "dropped"
+		return *jlog
+	}
+
+	w.deleteEntryIfClosed(ctx, j, jlog, deleteKeyErr)
+	jlog.Result = "committed"
+	return *jlog
+}
+
+
+func (w *Worker) discover(
+	ctx context.Context,
+	j job.Job,
+	ctl *protocol.BucketControl,
+	jlog *observability.JobLog,
+) (tp.Response, bool) {
 	req := tp.Request{
 		JobID:            job.NewJobID(),
 		Tenant:           j.Tenant,
@@ -368,10 +626,34 @@ func (w *Worker) evaluate(
 	if err != nil || resp.JobID != req.JobID {
 		jlog.DropReason = "discover_rpc"
 		jlog.Result = "dropped"
-		return *jlog
+		return resp, false
 	}
 
 	jlog.DiscoverOutcome = resp.Outcome.String()
+	return resp, true
+}
+
+func (w *Worker) evaluate(
+	ctx context.Context,
+	j job.Job,
+	ctl *protocol.BucketControl,
+	oidState string,
+	raw []byte,
+	stPresent bool,
+	st state.State,
+	tot int64,
+	today int64,
+	jlog *observability.JobLog,
+	deleteKeyErr *bool,
+) observability.JobLog {
+	resp, ok := w.discover(ctx, j, ctl, jlog)
+	if !ok {
+		return *jlog
+	}
+
+	if resp.IsBucketNotFound() {
+		return w.markBucketDeleted(ctx, j, today, jlog, deleteKeyErr)
+	}
 
 	if resp.Outcome == tp.OutcomeNotFound {
 		return w.tombstone(ctx, j, oidState, raw, stPresent, st, tot, today, jlog, deleteKeyErr)
@@ -389,6 +671,23 @@ func (w *Worker) evaluate(
 		return *jlog
 	}
 
+	return w.evaluateDiscovered(ctx, j, ctl, oidState, raw, stPresent, st, tot, today, resp, jlog, deleteKeyErr)
+}
+
+func (w *Worker) evaluateDiscovered(
+	ctx context.Context,
+	j job.Job,
+	ctl *protocol.BucketControl,
+	oidState string,
+	raw []byte,
+	stPresent bool,
+	st state.State,
+	tot int64,
+	today int64,
+	resp tp.Response,
+	jlog *observability.JobLog,
+	deleteKeyErr *bool,
+) observability.JobLog {
 	revived := stPresent && st.Deleted
 	jlog.Revived = revived
 
@@ -771,25 +1070,14 @@ func (w *Worker) resume(
 	p := st.Pending
 	jlog.Target = p.Target
 
-	req := tp.Request{
-		JobID:            job.NewJobID(),
-		Tenant:           j.Tenant,
-		BucketInstanceID: j.BucketInstance,
-		BucketName:       ctl.BucketName,
-		Key:              []byte(j.Key),
-	}
-
-	discCtx, cancel := context.WithTimeout(ctx, time.Duration(w.cfg.DiscoverRpcTimeoutMs)*time.Millisecond)
-	resp, err := w.transitioner.Discover(discCtx, req)
-	cancel()
-
-	if err != nil || resp.JobID != req.JobID {
-		jlog.DropReason = "discover_rpc"
-		jlog.Result = "dropped"
+	resp, ok := w.discover(ctx, j, ctl, jlog)
+	if !ok {
 		return *jlog
 	}
 
-	jlog.DiscoverOutcome = resp.Outcome.String()
+	if resp.IsBucketNotFound() {
+		return w.markBucketDeleted(ctx, j, today, jlog, deleteKeyErr)
+	}
 
 	if resp.Outcome == tp.OutcomeNotFound {
 		return w.tombstone(ctx, j, oidState, raw, true, st, tot, today, jlog, deleteKeyErr)
@@ -880,10 +1168,15 @@ func (w *Worker) tombstone(
 ) observability.JobLog {
 	jlog.Path = "tombstone"
 
-	if stPresent && st.Deleted && st.LastCnt == tot {
-		w.deleteEntryIfClosed(ctx, j, jlog, deleteKeyErr)
-		jlog.Result = "committed"
+	gcDay, err := gc.Day(today, j.InflightKey(), int64(w.cfg.GCAfterDays), int64(w.cfg.GCSpreadDays))
+	if err != nil {
+		jlog.DropReason = "overflow"
+		jlog.Result = "dropped"
 		return *jlog
+	}
+
+	if stPresent && st.Deleted && st.LastCnt == tot {
+		return w.gcWait(ctx, j, st.NextEvalDay, jlog, deleteKeyErr)
 	}
 
 	gen0 := uint64(0)
@@ -899,7 +1192,7 @@ func (w *Worker) tombstone(
 		Deleted:     true,
 		Score:       0,
 		LastEvalDay: today,
-		NextEvalDay: -1,
+		NextEvalDay: gcDay,
 		LastCnt:     tot,
 		Pending:     nil,
 	}
@@ -935,6 +1228,14 @@ func (w *Worker) tombstone(
 	}
 
 	jlog.GenAfter = &newSt.Generation
+	jlog.NextEvalDay = &gcDay
+	schedOID := scheduleOID(gcDay, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := w.schedStore.Insert(ctx, schedOID, j.Key); err != nil {
+		jlog.DropReason = w.dropReason("schedule_insert", err)
+		jlog.Result = "dropped"
+		return *jlog
+	}
+
 	w.deleteEntryIfClosed(ctx, j, jlog, deleteKeyErr)
 	jlog.Result = "committed"
 	return *jlog

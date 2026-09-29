@@ -109,3 +109,28 @@ U-CFG-03	agent	internal/config	TestU_CFG_03	gc_after_days/gc_spread_days: absent
 U-CS-02	agent	internal/countersum	TestU_CS_02	IDs [1,2]: I1 raw "5", I2 absent; then I2 raw "00"; then I1=MaxInt64, I2=1
 U-CAS-F2	agent	internal/store	TestU_CAS_F2	Fake CASDelete, CmpDelete, MarkDeleted, MarkPurged, RemoveOID
 U-CC-01	agent	internal/controlcache	TestU_CC_01	Get (cache ACTIVE) → MarkDeleted ok → Get; second time: MarkDeleted returns an error → Get
+U-GC-01	agent	internal/worker	TestU_GC_01	State absent, no counter, entry 99
+U-GC-02	agent	internal/worker	TestU_GC_02	As U-GC-01 with j.Day = -1
+U-GC-03	agent	internal/worker	TestU_GC_03	State live (gen 1, score 1.0, last_eval 98, next 99, last_cnt 4), counter 4, Discover NOT_FOUND ErrorCode=-2
+U-GC-04	agent	internal/worker	TestU_GC_04	As U-GC-03 but the first Insert has a transient error; run a 2nd time (Insert ok)
+U-GC-05	agent	internal/worker	TestU_GC_05	Tombstone (gen 3, last_eval 97, next 99, last_cnt 10), counter I1 = 10, entry 99
+U-GC-06	agent	internal/worker	TestU_GC_06	IDs [1,2], tombstone last_cnt 6, I1 = 6, I2 absent
+U-GC-07	agent	internal/worker	TestU_GC_07	As U-GC-05; CmpDelete hook sets I1 = 11 before comparing
+U-GC-08	agent	internal/worker	TestU_GC_08	As U-GC-05; CmpDelete hook deletes key I1 before comparing (another GC)
+U-GC-09	agent	internal/worker	TestU_GC_09	As U-GC-05; the 1st CASDelete returns transient. Run again (Discover NOT_FOUND -2)
+U-GC-10	agent	internal/worker	TestU_GC_10	Tombstone last_cnt 10, next 99; I1 = 3; Discover DISCOVERED with a snapshot
+U-GC-11	agent	internal/worker	TestU_GC_11	Tombstone gen 3 last_cnt 10 next 105 (not due yet); I1 = 12; Discover NOT_FOUND -2
+U-GC-12	agent	internal/worker	TestU_GC_12	As U-GC-11 but Discover DISCOVERED
+U-GC-13	agent	internal/worker	TestU_GC_13	Tombstone due (next 99), tot == last_cnt, j.Day=-1
+U-GC-14	agent	internal/worker	TestU_GC_14	As U-GC-05; CASDelete hook replaces state with a revived copy (gen 4, Deleted=false, last_eval 100, next 103) before comparing
+U-GC-15	agent	internal/worker	TestU_GC_15	As U-GC-05; CASDelete returns unknown: (a) hook has deleted the key; (b) key unchanged
+U-GC-16	agent	internal/worker	TestU_GC_16	As U-GC-05; CmpDelete returns unknown: (a) hook has deleted the key; (b) key unchanged
+U-GC-17	agent	internal/worker	TestU_GC_17	As U-GC-05; CmpDelete returns an error wrapping ErrPermanent+EACCES
+U-GC-18	agent	internal/worker	TestU_GC_18	State live; Discover NOT_FOUND ErrorCode=-2002
+U-GC-19	agent	internal/worker	TestU_GC_19	Control already DELETED; then PURGED; each case runs with Day=99 and Day=-1
+U-GC-20	agent	internal/worker	TestU_GC_20	MarkDeleted conflict: (a) store already DELETED; (b) store RESHARDING
+U-GC-21	agent	internal/worker	TestU_GC_21	(a) control deleted from the store before MarkDeleted; (b) MarkDeleted unknown + store DELETED; (c) unknown + store ACTIVE
+U-GC-22	agent	internal/worker	TestU_GC_22	PENDING state with expired lease (resume), Discover -2002
+U-GC-23	agent	internal/worker	TestU_GC_23	Tombstone next 99, last_cnt 10, I1 = 3, Discover -2002
+U-OBS-04	agent	internal/observability	TestU_OBS_04	Marshal JobLog and MetricsSnapshot
+U-HOOK-02	agent	internal/testhooks	TestU_HOOK_02	ParseHookSpec("gc_after_counters:exit"), ("gc_after_counters:pause:/x"), ("gc_after_counter:exit")

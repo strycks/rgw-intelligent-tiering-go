@@ -8,30 +8,24 @@ package gc
 import (
 	"errors"
 	"hash/fnv"
-	"math"
-)
 
-var ErrDayOverflow = errors.New("gc due day calculation integer overflow")
+	"github.com/strycks/rgw-tiering-agent/internal/policy"
+)
 
 // Day calculates the GC due day for an object key using FNV-1a 64-bit on inflightKey.
 // Invariant: spreadDays >= 1 and afterDays >= 1 (checked by config validation).
-func Day(today int64, inflightKey []byte, afterDays, spreadDays int) (int64, error) {
+func Day(today int64, inflightKey string, afterDays, spreadDays int64) (int64, error) {
 	if spreadDays < 1 || afterDays < 1 {
 		return 0, errors.New("invalid afterDays or spreadDays")
 	}
 
 	h := fnv.New64a()
-	h.Write(inflightKey)
+	h.Write([]byte(inflightKey))
 	offset := int64(h.Sum64() % uint64(spreadDays))
 
-	delta := int64(afterDays) + offset
-	if delta < 0 {
-		return 0, ErrDayOverflow
+	d1, err := policy.AddDays(today, afterDays)
+	if err != nil {
+		return 0, err
 	}
-
-	if today > math.MaxInt64-delta {
-		return 0, ErrDayOverflow
-	}
-
-	return today + delta, nil
+	return policy.AddDays(d1, offset)
 }

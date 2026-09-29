@@ -6,7 +6,9 @@
 package worker
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"syscall"
 	"testing"
@@ -51,6 +53,8 @@ func newTestEnv(nowSec int64) *testEnv {
 		TransitionMaxAttempts:  3,
 		RetryBaseMs:            1,
 		RetryMaxMs:             5,
+		GCAfterDays:            1,
+		GCSpreadDays:           1,
 		Policy: policy.Policy{
 			EWMAAlpha: 0.5,
 			Tiers: []policy.Tier{
@@ -571,7 +575,7 @@ func TestU_WK_16(t *testing.T) {
 		Deleted:     true,
 		Score:       0,
 		LastEvalDay: 95,
-		NextEvalDay: -1,
+		NextEvalDay: 96,
 		LastCnt:     10,
 	}
 	initRaw, _ := state.Encode(initSt)
@@ -592,7 +596,7 @@ func TestU_WK_16(t *testing.T) {
 	}
 }
 
-// U-WK-17: tombstone last_cnt=10, tot=10, DISCOVER NOT_FOUND -> 0 CAS; entry deleted
+// U-WK-17: state tombstone last_cnt == tot, next_eval_day = 102, job for day 99, today 100 -> path gc_wait, result committed, 0 CAS, 0 CmpDelete, 0 Discover, schedule 102 has K, entry 99 deleted
 func TestU_WK_17(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -602,7 +606,7 @@ func TestU_WK_17(t *testing.T) {
 		Deleted:     true,
 		Score:       0,
 		LastEvalDay: 95,
-		NextEvalDay: -1,
+		NextEvalDay: 102,
 		LastCnt:     10,
 	}
 	initRaw, _ := state.Encode(initSt)
@@ -611,26 +615,46 @@ func TestU_WK_17(t *testing.T) {
 	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
 	env.counterStore.Set(cntOID, j.Key, 10)
 
-	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
-	_ = env.schedStore.Insert(context.Background(), schedOID, j.Key)
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
 
 	casCalled := false
 	env.stateStore.CASHook = func(n int, oid, key string, old, new []byte) error {
 		casCalled = true
 		return nil
 	}
+	cmpDeleteCalled := false
+	env.counterStore.CmpDeleteHook = func(n int, oid, key string, expected []byte) error {
+		cmpDeleteCalled = true
+		return nil
+	}
+	discoverCalled := false
+	env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		discoverCalled = true
+		return env.trans.DefaultDiscoverResp, nil
+	}
 
-	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeNotFound
 	log := env.worker.Process(context.Background(), j)
-	if log.Path != "tombstone" || log.Result != "committed" {
-		t.Fatalf("expected tombstone/committed, got path=%s result=%s", log.Path, log.Result)
+	if log.Path != "gc_wait" || log.Result != "committed" {
+		t.Fatalf("expected gc_wait/committed, got path=%s result=%s", log.Path, log.Result)
 	}
 	if casCalled {
-		t.Fatal("expected 0 CAS when tombstone last_cnt == tot")
+		t.Fatal("expected 0 CAS when tombstone last_cnt == tot and today < next_eval_day")
 	}
-	hasEntry, _ := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
-	if hasEntry {
-		t.Fatal("expected entry to be deleted")
+	if cmpDeleteCalled {
+		t.Fatal("expected 0 CmpDelete")
+	}
+	if discoverCalled {
+		t.Fatal("expected 0 Discover")
+	}
+	schedOID102 := scheduleOID(102, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	has102, _ := env.schedStore.HasKey(context.Background(), schedOID102, j.Key)
+	if !has102 {
+		t.Fatal("expected schedule 102 to have key")
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if has99 {
+		t.Fatal("expected entry 99 to be deleted")
 	}
 }
 
@@ -987,6 +1011,8 @@ func TestU_WK_28(t *testing.T) {
 func TestU_WK_29(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 1)
 	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
 	_ = env.schedStore.Insert(context.Background(), schedOID, j.Key)
 
@@ -1587,6 +1613,8 @@ func TestU_WK_39(t *testing.T) {
 func TestU_WK_40(t *testing.T) {
 	env := newTestEnv(100*60 + 10)
 	j := defaultJob(99)
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 1)
 	schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
 	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
 		t.Fatalf("schedStore.Insert failed: %v", err)
@@ -1639,6 +1667,8 @@ func TestU_WK_41(t *testing.T) {
 func TestU_WK_42(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 1)
 
 	env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
 		time.Sleep(55 * time.Millisecond)
@@ -1654,5 +1684,1263 @@ func TestU_WK_42(t *testing.T) {
 	snap := env.metrics.Snapshot(0, 0)
 	if snap.JobsDone != 1 {
 		t.Fatalf("expected jobs_done=1, got %d", snap.JobsDone)
+	}
+}
+
+// U-GC-01: State absent, no counter, entry 99 -> path no_data, result committed, entry 99 deleted, 0 Discover, 0 CAS
+func TestU_GC_01(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	discoverCalled := false
+	env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		discoverCalled = true
+		return env.trans.DefaultDiscoverResp, nil
+	}
+	casCalled := false
+	env.stateStore.CASHook = func(n int, oid, key string, old, new []byte) error {
+		casCalled = true
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "no_data" || log.Result != "committed" {
+		t.Fatalf("expected no_data/committed, got path=%s result=%s", log.Path, log.Result)
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if has99 {
+		t.Fatal("expected entry 99 to be deleted")
+	}
+	if discoverCalled {
+		t.Fatal("expected 0 Discover")
+	}
+	if casCalled {
+		t.Fatal("expected 0 CAS")
+	}
+}
+
+// U-GC-02: As U-GC-01 with j.Day = -1 -> path no_data; 0 DeleteKey; 0 Discover
+func TestU_GC_02(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(-1)
+
+	discoverCalled := false
+	env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		discoverCalled = true
+		return env.trans.DefaultDiscoverResp, nil
+	}
+	deleteKeyCalled := false
+	env.schedStore.DeleteKeyHook = func(n int, oid, key string) error {
+		deleteKeyCalled = true
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "no_data" {
+		t.Fatalf("expected path no_data, got %s", log.Path)
+	}
+	if deleteKeyCalled {
+		t.Fatal("expected 0 DeleteKey")
+	}
+	if discoverCalled {
+		t.Fatal("expected 0 Discover")
+	}
+}
+
+// U-GC-03: State live (gen 1, score 1.0, last_eval 98, next 99, last_cnt 4), counter 4, Discover NOT_FOUND ErrorCode=-2
+// Assert: path tombstone, committed; state: Deleted, gen 2, score 0, last_eval 100, next_eval 101, last_cnt 4; schedule 101 has K; entry 99 deleted; log next_eval_day=101
+func TestU_GC_03(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	initSt := state.State{
+		Generation:  1,
+		Score:       1.0,
+		LastEvalDay: 98,
+		NextEvalDay: 99,
+		LastCnt:     4,
+	}
+	initRaw, _ := state.Encode(initSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 4)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeNotFound
+	env.trans.DefaultDiscoverResp.ErrorCode = -2
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "tombstone" || log.Result != "committed" {
+		t.Fatalf("expected tombstone/committed, got path=%s result=%s", log.Path, log.Result)
+	}
+	if log.NextEvalDay == nil || *log.NextEvalDay != 101 {
+		t.Fatalf("expected log next_eval_day=101, got %v", log.NextEvalDay)
+	}
+
+	raw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	st, _ := state.Decode(raw)
+	if !st.Deleted || st.Generation != 2 || st.Score != 0 || st.LastEvalDay != 100 || st.NextEvalDay != 101 || st.LastCnt != 4 {
+		t.Fatalf("unexpected tombstone state: %+v", st)
+	}
+
+	schedOID101 := scheduleOID(101, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	has101, _ := env.schedStore.HasKey(context.Background(), schedOID101, j.Key)
+	if !has101 {
+		t.Fatal("expected schedule 101 to have key K")
+	}
+
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if has99 {
+		t.Fatal("expected entry 99 to be deleted")
+	}
+}
+
+// U-GC-04: As U-GC-03 but the first Insert has a transient error; run a 2nd time (Insert ok)
+// Assert: 1st run: dropped, schedule_insert, state is already a tombstone, entry 99 kept. 2nd run: path gc_wait, 0 CAS, schedule 101 has K, entry 99 deleted
+func TestU_GC_04(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	initSt := state.State{
+		Generation:  1,
+		Score:       1.0,
+		LastEvalDay: 98,
+		NextEvalDay: 99,
+		LastCnt:     4,
+	}
+	initRaw, _ := state.Encode(initSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 4)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeNotFound
+	env.trans.DefaultDiscoverResp.ErrorCode = -2
+
+	// Run 1: transient insert error
+	env.schedStore.NextInsertError = errors.New("transient insert failure")
+	log1 := env.worker.Process(context.Background(), j)
+	if log1.Result != "dropped" || log1.DropReason != "schedule_insert" {
+		t.Fatalf("run 1: expected dropped schedule_insert, got %s / %s", log1.Result, log1.DropReason)
+	}
+
+	raw1, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	st1, _ := state.Decode(raw1)
+	if !st1.Deleted || st1.NextEvalDay != 101 {
+		t.Fatalf("run 1: expected tombstone with next_eval_day 101, got %+v", st1)
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if !has99 {
+		t.Fatal("run 1: entry 99 must be kept")
+	}
+
+	// Run 2: Insert succeeds, tombstone already exists with last_cnt == tot -> gc_wait
+	casCalled := false
+	env.stateStore.CASHook = func(n int, oid, key string, old, new []byte) error {
+		casCalled = true
+		return nil
+	}
+
+	log2 := env.worker.Process(context.Background(), j)
+	if log2.Path != "gc_wait" || log2.Result != "committed" {
+		t.Fatalf("run 2: expected gc_wait/committed, got path=%s result=%s", log2.Path, log2.Result)
+	}
+	if casCalled {
+		t.Fatal("run 2: expected 0 CAS")
+	}
+	schedOID101 := scheduleOID(101, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	has101, _ := env.schedStore.HasKey(context.Background(), schedOID101, j.Key)
+	if !has101 {
+		t.Fatal("run 2: expected schedule 101 to have key K")
+	}
+	has99After, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if has99After {
+		t.Fatal("run 2: expected entry 99 to be deleted")
+	}
+}
+
+// U-GC-05: Tombstone (gen 3, last_eval 97, next 99, last_cnt 10), counter I1 = 10, entry 99
+// Assert: path gc, committed; key K absent from the I1 counter OID and the state OID; entry 99 deleted; 0 Discover; state_deleted=true, counters_deleted=1; metric gc_state_deleted=1, gc_counter_deleted=1
+func TestU_GC_05(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     10,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 10)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	discoverCalled := false
+	env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		discoverCalled = true
+		return env.trans.DefaultDiscoverResp, nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "gc" || log.Result != "committed" {
+		t.Fatalf("expected gc/committed, got path=%s result=%s", log.Path, log.Result)
+	}
+	if !log.StateDeleted || log.CountersDeleted != 1 {
+		t.Fatalf("expected state_deleted=true, counters_deleted=1, got state_deleted=%v, counters_deleted=%d", log.StateDeleted, log.CountersDeleted)
+	}
+	if discoverCalled {
+		t.Fatal("expected 0 Discover calls")
+	}
+
+	_, present, _ := env.counterStore.ReadRaw(context.Background(), cntOID, j.Key)
+	if present {
+		t.Fatal("expected counter key to be absent")
+	}
+	stRaw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if stRaw != nil {
+		t.Fatal("expected state key to be absent")
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if has99 {
+		t.Fatal("expected entry 99 to be deleted")
+	}
+
+	snap := env.metrics.Snapshot(0, 0)
+	if snap.GCStateDeleted != 1 {
+		t.Fatalf("expected gc_state_deleted=1, got %d", snap.GCStateDeleted)
+	}
+	if snap.GCCounterDeleted != 1 {
+		t.Fatalf("expected gc_counter_deleted=1, got %d", snap.GCCounterDeleted)
+	}
+}
+
+// U-GC-06: IDs [1,2], tombstone last_cnt 6, I1 = 6, I2 absent
+// Assert: Exactly 1 CmpDelete call (I1); counters_deleted=1; state absent; committed
+func TestU_GC_06(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	// re-init worker with ingress IDs [1, 2]
+	env.worker = NewWorker(0, env.cfg, env.ds, []uint32{1, 2}, env.clk, env.stateStore, env.counterStore, env.schedStore, env.ctlCache, env.trans, env.metrics, nil, nil)
+
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     6,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID1 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID1, j.Key, 6)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	cmpDeleteCount := 0
+	var cmpDeleteOID string
+	env.counterStore.CmpDeleteHook = func(n int, oid, key string, expected []byte) error {
+		cmpDeleteCount++
+		cmpDeleteOID = oid
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "committed" {
+		t.Fatalf("expected committed, got %s", log.Result)
+	}
+	if cmpDeleteCount != 1 {
+		t.Fatalf("expected exactly 1 CmpDelete call, got %d", cmpDeleteCount)
+	}
+	if cmpDeleteOID != cntOID1 {
+		t.Fatalf("expected CmpDelete on I1 %s, got %s", cntOID1, cmpDeleteOID)
+	}
+	if log.CountersDeleted != 1 {
+		t.Fatalf("expected counters_deleted=1, got %d", log.CountersDeleted)
+	}
+	stRaw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if stRaw != nil {
+		t.Fatal("expected state to be absent")
+	}
+}
+
+// U-GC-07: As U-GC-05; CmpDelete hook sets I1 = 11 before comparing
+// Assert: result conflict; counter I1 = 11; state keeps its bytes; 0 CASDelete; entry 99 kept; gc_counter_conflict=1
+func TestU_GC_07(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     10,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 10)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.counterStore.CmpDeleteHook = func(n int, oid, key string, expected []byte) error {
+		env.counterStore.Set(oid, key, 11)
+		return nil
+	}
+
+	casDeleteCalled := false
+	env.stateStore.CASDeleteHook = func(n int, oid, key string, old []byte) error {
+		casDeleteCalled = true
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "conflict" {
+		t.Fatalf("expected conflict, got %s", log.Result)
+	}
+	v, present, _ := env.counterStore.Read(context.Background(), cntOID, j.Key)
+	if !present || v != 11 {
+		t.Fatalf("expected counter I1=11, got present=%v val=%d", present, v)
+	}
+	stRaw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if !bytes.Equal(stRaw, tombRaw) {
+		t.Fatal("expected state bytes unchanged")
+	}
+	if casDeleteCalled {
+		t.Fatal("expected 0 CASDelete calls")
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if !has99 {
+		t.Fatal("expected entry 99 to be kept")
+	}
+	snap := env.metrics.Snapshot(0, 0)
+	if snap.GCCounterConflict != 1 {
+		t.Fatalf("expected gc_counter_conflict=1, got %d", snap.GCCounterConflict)
+	}
+}
+
+// U-GC-08: As U-GC-05; CmpDelete hook deletes key I1 before comparing (another GC)
+// Assert: committed, state absent, counters_deleted=0, entry 99 deleted
+func TestU_GC_08(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     10,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 10)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.counterStore.CmpDeleteHook = func(n int, oid, key string, expected []byte) error {
+		env.counterStore.Delete(oid, key)
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "committed" {
+		t.Fatalf("expected committed, got %s", log.Result)
+	}
+	stRaw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if stRaw != nil {
+		t.Fatal("expected state to be absent")
+	}
+	if log.CountersDeleted != 0 {
+		t.Fatalf("expected counters_deleted=0, got %d", log.CountersDeleted)
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if has99 {
+		t.Fatal("expected entry 99 to be deleted")
+	}
+}
+
+// U-GC-09: As U-GC-05; the 1st CASDelete returns transient. Run again (Discover NOT_FOUND -2)
+// Assert: 1st run: dropped, state_write, counter absent, state remains, entry kept. 2nd run: path gc, discover_outcome=NOT_FOUND, 1 Discover, 0 CmpDelete, state absent, entry deleted
+func TestU_GC_09(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     10,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 10)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	// Run 1: CASDelete transient error
+	env.stateStore.NextCASDeleteError = errors.New("transient rados error")
+	log1 := env.worker.Process(context.Background(), j)
+	if log1.Result != "dropped" || log1.DropReason != "state_write" {
+		t.Fatalf("run 1: expected dropped state_write, got %s / %s", log1.Result, log1.DropReason)
+	}
+	_, present, _ := env.counterStore.ReadRaw(context.Background(), cntOID, j.Key)
+	if present {
+		t.Fatal("run 1: expected counter to be deleted")
+	}
+	stRaw1, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if stRaw1 == nil {
+		t.Fatal("run 1: expected state to be still present")
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if !has99 {
+		t.Fatal("run 1: entry 99 must be kept")
+	}
+
+	// Run 2: counter is 0, st.LastCnt = 10 -> tot < st.LastCnt -> triggers discover
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeNotFound
+	env.trans.DefaultDiscoverResp.ErrorCode = -2
+
+	cmpDeleteCalled := false
+	env.counterStore.CmpDeleteHook = func(n int, oid, key string, expected []byte) error {
+		cmpDeleteCalled = true
+		return nil
+	}
+	discoverCalls := 0
+	env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		discoverCalls++
+		resp := env.trans.DefaultDiscoverResp
+		resp.JobID = req.JobID
+		return resp, nil
+	}
+
+	log2 := env.worker.Process(context.Background(), j)
+	if log2.Path != "gc" || log2.DiscoverOutcome != "NOT_FOUND" {
+		t.Fatalf("run 2: expected gc / NOT_FOUND, got path=%s outcome=%s", log2.Path, log2.DiscoverOutcome)
+	}
+	if discoverCalls != 1 {
+		t.Fatalf("run 2: expected 1 Discover call, got %d", discoverCalls)
+	}
+	if cmpDeleteCalled {
+		t.Fatal("run 2: expected 0 CmpDelete calls")
+	}
+	stRaw2, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if stRaw2 != nil {
+		t.Fatal("run 2: expected state to be absent")
+	}
+	has99After, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if has99After {
+		t.Fatal("run 2: expected entry 99 to be deleted")
+	}
+}
+
+// U-GC-10: Tombstone last_cnt 10, next 99; I1 = 3; Discover DISCOVERED with a snapshot
+// Assert: Revive: revived=true, state Deleted=false, last_cnt 3, delta=0; 0 CmpDelete; 0 CASDelete
+func TestU_GC_10(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     10,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 3)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent
+	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+	cmpDeleteCalled := false
+	env.counterStore.CmpDeleteHook = func(n int, oid, key string, expected []byte) error {
+		cmpDeleteCalled = true
+		return nil
+	}
+	casDeleteCalled := false
+	env.stateStore.CASDeleteHook = func(n int, oid, key string, old []byte) error {
+		casDeleteCalled = true
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if !log.Revived {
+		t.Fatal("expected revived=true")
+	}
+	if log.Delta == nil || *log.Delta != 0 {
+		t.Fatalf("expected delta=0, got %v", log.Delta)
+	}
+	if cmpDeleteCalled {
+		t.Fatal("expected 0 CmpDelete")
+	}
+	if casDeleteCalled {
+		t.Fatal("expected 0 CASDelete")
+	}
+
+	raw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	st, _ := state.Decode(raw)
+	if st.Deleted || st.LastCnt != 3 {
+		t.Fatalf("expected Deleted=false and LastCnt=3, got %+v", st)
+	}
+}
+
+// U-GC-11: Tombstone gen 3 last_cnt 10 next 105 (not due yet); I1 = 12; Discover NOT_FOUND -2
+// Assert: path tombstone; gen 4; last_cnt 12; next_eval 101; schedule 101 has K
+func TestU_GC_11(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 105,
+		LastCnt:     10,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 12)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeNotFound
+	env.trans.DefaultDiscoverResp.ErrorCode = -2
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "tombstone" {
+		t.Fatalf("expected path tombstone, got %s", log.Path)
+	}
+
+	raw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	st, _ := state.Decode(raw)
+	if st.Generation != 4 || st.LastCnt != 12 || st.NextEvalDay != 101 {
+		t.Fatalf("expected gen 4, last_cnt 12, next_eval 101, got %+v", st)
+	}
+
+	schedOID101 := scheduleOID(101, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	has101, _ := env.schedStore.HasKey(context.Background(), schedOID101, j.Key)
+	if !has101 {
+		t.Fatal("expected schedule 101 to have key K")
+	}
+}
+
+// U-GC-12: As U-GC-11 but Discover DISCOVERED
+// Assert: revived=true; delta=2; state Deleted=false
+func TestU_GC_12(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 105,
+		LastCnt:     10,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 12)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent
+	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+	log := env.worker.Process(context.Background(), j)
+	if !log.Revived {
+		t.Fatal("expected revived=true")
+	}
+	if log.Delta == nil || *log.Delta != 2 {
+		t.Fatalf("expected delta=2, got %v", log.Delta)
+	}
+
+	raw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	st, _ := state.Decode(raw)
+	if st.Deleted {
+		t.Fatal("expected Deleted=false")
+	}
+}
+
+// U-GC-13: Tombstone due (next 99), tot == last_cnt, j.Day=-1
+// Assert: path gc_wait; 0 CmpDelete; 0 CASDelete; 0 DeleteKey; Insert(99) is called
+func TestU_GC_13(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(-1)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     10,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 10)
+
+	cmpDeleteCalled := false
+	env.counterStore.CmpDeleteHook = func(n int, oid, key string, expected []byte) error {
+		cmpDeleteCalled = true
+		return nil
+	}
+	casDeleteCalled := false
+	env.stateStore.CASDeleteHook = func(n int, oid, key string, old []byte) error {
+		casDeleteCalled = true
+		return nil
+	}
+	deleteKeyCalled := false
+	env.schedStore.DeleteKeyHook = func(n int, oid, key string) error {
+		deleteKeyCalled = true
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "gc_wait" {
+		t.Fatalf("expected path gc_wait, got %s", log.Path)
+	}
+	if cmpDeleteCalled {
+		t.Fatal("expected 0 CmpDelete")
+	}
+	if casDeleteCalled {
+		t.Fatal("expected 0 CASDelete")
+	}
+	if deleteKeyCalled {
+		t.Fatal("expected 0 DeleteKey")
+	}
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if !has99 {
+		t.Fatal("expected schedule 99 to have key K")
+	}
+}
+
+// U-GC-14: As U-GC-05; CASDelete hook replaces state with a revived copy (gen 4, Deleted=false, last_eval 100, next 103) before comparing
+// Assert: result conflict; state = the revived copy; schedule 103 has K; entry 99 deleted (onConflict)
+func TestU_GC_14(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     10,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 10)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	reviveSt := state.State{
+		Generation:  4,
+		Deleted:     false,
+		Score:       1.0,
+		LastEvalDay: 100,
+		NextEvalDay: 103,
+		LastCnt:     10,
+	}
+	reviveRaw, _ := state.Encode(reviveSt)
+
+	env.stateStore.CASDeleteHook = func(n int, oid, key string, old []byte) error {
+		_ = env.stateStore.CAS(context.Background(), oid, key, old, reviveRaw)
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "conflict" {
+		t.Fatalf("expected conflict, got %s", log.Result)
+	}
+
+	raw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	st, _ := state.Decode(raw)
+	if st.Generation != 4 || st.Deleted || st.NextEvalDay != 103 {
+		t.Fatalf("expected state to be reviveSt, got %+v", st)
+	}
+
+	schedOID103 := scheduleOID(103, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	has103, _ := env.schedStore.HasKey(context.Background(), schedOID103, j.Key)
+	if !has103 {
+		t.Fatal("expected schedule 103 to have key K")
+	}
+
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if has99 {
+		t.Fatal("expected entry 99 to be deleted by onConflict")
+	}
+}
+
+// U-GC-15: As U-GC-05; CASDelete returns unknown: (a) hook has deleted the key; (b) key unchanged
+// Assert: (a) committed, entry deleted; (b) dropped, cas_unknown_not_applied, entry kept
+func TestU_GC_15(t *testing.T) {
+	// Subtest (a): key was deleted
+	t.Run("applied", func(t *testing.T) {
+		env := newTestEnv(100*60 + 20)
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		tombSt := state.State{Generation: 3, Deleted: true, Score: 0, LastEvalDay: 97, NextEvalDay: 99, LastCnt: 10}
+		tombRaw, _ := state.Encode(tombSt)
+		_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+		cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+		env.counterStore.Set(cntOID, j.Key, 10)
+
+		schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+		env.stateStore.NextCASDeleteError = store.ErrUnknownOutcome
+		env.stateStore.CASDeleteHook = func(n int, oid, key string, old []byte) error {
+			env.stateStore.Delete(oid, key)
+			return nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+		if log.Result != "committed" {
+			t.Fatalf("expected committed, got %s", log.Result)
+		}
+		has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+		if has99 {
+			t.Fatal("expected entry 99 to be deleted")
+		}
+	})
+
+	// Subtest (b): key kept unchanged
+	t.Run("not_applied", func(t *testing.T) {
+		env := newTestEnv(100*60 + 20)
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		tombSt := state.State{Generation: 3, Deleted: true, Score: 0, LastEvalDay: 97, NextEvalDay: 99, LastCnt: 10}
+		tombRaw, _ := state.Encode(tombSt)
+		_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+		cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+		env.counterStore.Set(cntOID, j.Key, 10)
+
+		schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+		env.stateStore.NextCASDeleteError = store.ErrUnknownOutcome
+		// hook does nothing, key remains
+
+		log := env.worker.Process(context.Background(), j)
+		if log.Result != "dropped" || log.DropReason != "cas_unknown_not_applied" {
+			t.Fatalf("expected dropped cas_unknown_not_applied, got %s / %s", log.Result, log.DropReason)
+		}
+		has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+		if !has99 {
+			t.Fatal("expected entry 99 to be kept")
+		}
+	})
+}
+
+// U-GC-16: As U-GC-05; CmpDelete returns unknown: (a) hook has deleted the key; (b) key unchanged
+// Assert: (a) committed, counters_deleted=1; (b) dropped, gc_counter_unknown, state remains, entry kept
+func TestU_GC_16(t *testing.T) {
+	// Subtest (a): key deleted
+	t.Run("applied", func(t *testing.T) {
+		env := newTestEnv(100*60 + 20)
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		tombSt := state.State{Generation: 3, Deleted: true, Score: 0, LastEvalDay: 97, NextEvalDay: 99, LastCnt: 10}
+		tombRaw, _ := state.Encode(tombSt)
+		_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+		cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+		env.counterStore.Set(cntOID, j.Key, 10)
+
+		schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+		env.counterStore.NextCmpDeleteError = store.ErrUnknownOutcome
+		env.counterStore.CmpDeleteHook = func(n int, oid, key string, expected []byte) error {
+			env.counterStore.Delete(oid, key)
+			return nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+		if log.Result != "committed" {
+			t.Fatalf("expected committed, got %s", log.Result)
+		}
+		if log.CountersDeleted != 1 {
+			t.Fatalf("expected counters_deleted=1, got %d", log.CountersDeleted)
+		}
+	})
+
+	// Subtest (b): key remains
+	t.Run("not_applied", func(t *testing.T) {
+		env := newTestEnv(100*60 + 20)
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		tombSt := state.State{Generation: 3, Deleted: true, Score: 0, LastEvalDay: 97, NextEvalDay: 99, LastCnt: 10}
+		tombRaw, _ := state.Encode(tombSt)
+		_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+		cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+		env.counterStore.Set(cntOID, j.Key, 10)
+
+		schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+		env.counterStore.NextCmpDeleteError = store.ErrUnknownOutcome
+
+		log := env.worker.Process(context.Background(), j)
+		if log.Result != "dropped" || log.DropReason != "gc_counter_unknown" {
+			t.Fatalf("expected dropped gc_counter_unknown, got %s / %s", log.Result, log.DropReason)
+		}
+		stRaw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+		if stRaw == nil {
+			t.Fatal("expected state to be kept")
+		}
+		has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+		if !has99 {
+			t.Fatal("expected entry 99 to be kept")
+		}
+	})
+}
+
+// U-GC-17: As U-GC-05; CmpDelete returns an error wrapping ErrPermanent+EACCES
+// Assert: dropped, rados_permanent, level=error, entry kept
+func TestU_GC_17(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{Generation: 3, Deleted: true, Score: 0, LastEvalDay: 97, NextEvalDay: 99, LastCnt: 10}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 10)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.counterStore.NextCmpDeleteError = fmt.Errorf("%w: %w", store.ErrPermanent, syscall.EACCES)
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "dropped" || log.DropReason != "rados_permanent" {
+		t.Fatalf("expected dropped rados_permanent, got %s / %s", log.Result, log.DropReason)
+	}
+	if log.Level != "error" {
+		t.Fatalf("expected level=error, got %s", log.Level)
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if !has99 {
+		t.Fatal("expected entry 99 to be kept")
+	}
+}
+
+// U-GC-18: State live; Discover NOT_FOUND ErrorCode=-2002
+// Assert: path bucket_deleted, committed; control DELETED, deleted_day=100; state bytes unchanged; counter unchanged; entry 99 deleted; bucket_marked_deleted=1
+func TestU_GC_18(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	initSt := state.State{Generation: 1, Score: 1.0, LastEvalDay: 98, NextEvalDay: 99, LastCnt: 4}
+	initRaw, _ := state.Encode(initSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 4)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeNotFound
+	env.trans.DefaultDiscoverResp.ErrorCode = tp.ErrorCodeNoSuchBucket
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "bucket_deleted" || log.Result != "committed" {
+		t.Fatalf("expected bucket_deleted/committed, got path=%s result=%s", log.Path, log.Result)
+	}
+
+	ctl, err := env.ctlStore.Read(context.Background(), j.Tenant, j.BucketInstance)
+	if err != nil {
+		t.Fatalf("Read control failed: %v", err)
+	}
+	if ctl.ReshardStatus != protocol.ControlStatusDeleted || ctl.DeletedDay != 100 {
+		t.Fatalf("expected control DELETED, deleted_day=100, got status=%s day=%d", ctl.ReshardStatus, ctl.DeletedDay)
+	}
+
+	stRaw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if !bytes.Equal(stRaw, initRaw) {
+		t.Fatal("expected state bytes unchanged")
+	}
+	cntVal, _, _ := env.counterStore.Read(context.Background(), cntOID, j.Key)
+	if cntVal != 4 {
+		t.Fatalf("expected counter unchanged (4), got %d", cntVal)
+	}
+	has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if has99 {
+		t.Fatal("expected entry 99 to be deleted")
+	}
+
+	snap := env.metrics.Snapshot(0, 0)
+	if snap.BucketMarkedDeleted != 1 {
+		t.Fatalf("expected bucket_marked_deleted=1, got %d", snap.BucketMarkedDeleted)
+	}
+}
+
+// U-GC-19: Control already DELETED; then PURGED; each case runs with Day=99 and Day=-1
+// Assert: path bucket_deleted; 0 state Read; 0 counter Read; 0 Discover; entry 99 deleted when Day=99; 0 DeleteKey when Day=-1
+func TestU_GC_19(t *testing.T) {
+	statuses := []string{protocol.ControlStatusDeleted, protocol.ControlStatusPurged}
+	days := []int64{99, -1}
+
+	for _, status := range statuses {
+		for _, day := range days {
+			t.Run(fmt.Sprintf("%s_day_%d", status, day), func(t *testing.T) {
+				env := newTestEnv(100*60 + 20)
+				j := defaultJob(day)
+
+				env.ctlStore.Set(j.Tenant, j.BucketInstance, &protocol.BucketControl{
+					BucketName:    "mybucket",
+					ReshardStatus: status,
+					DeletedDay:    95,
+					NumShards:     1,
+				})
+				env.ctlCache.Invalidate(j.Tenant, j.BucketInstance)
+
+				schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+				if day == 99 {
+					_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+				}
+
+				stateReadCalls := 0
+				env.stateStore.ReadHook = func(n int, oid, key string) error {
+					stateReadCalls++
+					return nil
+				}
+				counterReadCalls := 0
+				env.counterStore.ReadHook = func(n int, oid, key string) error {
+					counterReadCalls++
+					return nil
+				}
+				env.counterStore.ReadRawHook = func(n int, oid, key string) error {
+					counterReadCalls++
+					return nil
+				}
+				discoverCalled := false
+				env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+					discoverCalled = true
+					return env.trans.DefaultDiscoverResp, nil
+				}
+				deleteKeyCalls := 0
+				env.schedStore.DeleteKeyHook = func(n int, oid, key string) error {
+					deleteKeyCalls++
+					return nil
+				}
+
+				log := env.worker.Process(context.Background(), j)
+				if log.Path != "bucket_deleted" {
+					t.Fatalf("expected path bucket_deleted, got %s", log.Path)
+				}
+				if stateReadCalls != 0 {
+					t.Fatalf("expected 0 state Read, got %d", stateReadCalls)
+				}
+				if counterReadCalls != 0 {
+					t.Fatalf("expected 0 counter Read, got %d", counterReadCalls)
+				}
+				if discoverCalled {
+					t.Fatal("expected 0 Discover")
+				}
+				if day == 99 {
+					has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+					if has99 {
+						t.Fatal("expected entry 99 to be deleted when Day=99")
+					}
+				}
+				if day == -1 {
+					if deleteKeyCalls != 0 {
+						t.Fatalf("expected 0 DeleteKey when Day=-1, got %d", deleteKeyCalls)
+					}
+				}
+			})
+		}
+	}
+}
+
+// U-GC-20: MarkDeleted conflict: (a) store already DELETED; (b) store RESHARDING
+// Assert: (a) committed bucket_deleted; (b) dropped, bucket_mark_conflict, entry kept
+func TestU_GC_20(t *testing.T) {
+	// (a) store already DELETED
+	t.Run("already_deleted", func(t *testing.T) {
+		env := newTestEnv(100*60 + 20)
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		initSt := state.State{Generation: 1, Score: 1.0, LastEvalDay: 98, NextEvalDay: 99, LastCnt: 4}
+		initRaw, _ := state.Encode(initSt)
+		_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw)
+
+		cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+		env.counterStore.Set(cntOID, j.Key, 4)
+
+		schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+		env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeNotFound
+		env.trans.DefaultDiscoverResp.ErrorCode = tp.ErrorCodeNoSuchBucket
+
+		env.ctlStore.NextMarkDeletedError = store.ErrCASConflict
+		env.ctlStore.MarkDeletedHook = func(n int, tenant, bucketInstance string, day int64) error {
+			env.ctlStore.Set(tenant, bucketInstance, &protocol.BucketControl{
+				BucketName:    "mybucket",
+				ReshardStatus: protocol.ControlStatusDeleted,
+				DeletedDay:    100,
+				NumShards:     1,
+			})
+			return nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+		if log.Path != "bucket_deleted" || log.Result != "committed" {
+			t.Fatalf("expected bucket_deleted/committed, got path=%s result=%s", log.Path, log.Result)
+		}
+	})
+
+	// (b) store RESHARDING
+	t.Run("resharding", func(t *testing.T) {
+		env := newTestEnv(100*60 + 20)
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		initSt := state.State{Generation: 1, Score: 1.0, LastEvalDay: 98, NextEvalDay: 99, LastCnt: 4}
+		initRaw, _ := state.Encode(initSt)
+		_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw)
+
+		cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+		env.counterStore.Set(cntOID, j.Key, 4)
+
+		schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+		env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeNotFound
+		env.trans.DefaultDiscoverResp.ErrorCode = tp.ErrorCodeNoSuchBucket
+
+		env.ctlStore.NextMarkDeletedError = store.ErrCASConflict
+		env.ctlStore.MarkDeletedHook = func(n int, tenant, bucketInstance string, day int64) error {
+			env.ctlStore.Set(tenant, bucketInstance, &protocol.BucketControl{
+				BucketName:    "mybucket",
+				ReshardStatus: protocol.ControlStatusResharding,
+				NumShards:     1,
+			})
+			return nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+		if log.Result != "dropped" || log.DropReason != "bucket_mark_conflict" {
+			t.Fatalf("expected dropped bucket_mark_conflict, got %s / %s", log.Result, log.DropReason)
+		}
+		has99, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+		if !has99 {
+			t.Fatal("expected entry 99 to be kept")
+		}
+	})
+}
+
+// U-GC-21: (a) control deleted from the store before MarkDeleted; (b) MarkDeleted unknown + store DELETED; (c) unknown + store ACTIVE
+// Assert: (a) dropped control_missing; (b) committed; (c) dropped bucket_mark_unknown
+func TestU_GC_21(t *testing.T) {
+	setup := func() (*testEnv, job.Job) {
+		env := newTestEnv(100*60 + 20)
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		initSt := state.State{Generation: 1, Score: 1.0, LastEvalDay: 98, NextEvalDay: 99, LastCnt: 4}
+		initRaw, _ := state.Encode(initSt)
+		_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw)
+
+		cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+		env.counterStore.Set(cntOID, j.Key, 4)
+
+		schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+		env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeNotFound
+		env.trans.DefaultDiscoverResp.ErrorCode = tp.ErrorCodeNoSuchBucket
+		return env, j
+	}
+
+	// (a) control missing from store
+	t.Run("control_missing", func(t *testing.T) {
+		env, j := setup()
+		env.ctlStore.NextMarkDeletedError = store.ErrObjectNotFound
+
+		log := env.worker.Process(context.Background(), j)
+		if log.Result != "dropped" || log.DropReason != "control_missing" {
+			t.Fatalf("expected dropped control_missing, got %s / %s", log.Result, log.DropReason)
+		}
+	})
+
+	// (b) unknown + store DELETED
+	t.Run("unknown_deleted", func(t *testing.T) {
+		env, j := setup()
+		env.ctlStore.NextMarkDeletedError = store.ErrUnknownOutcome
+		env.ctlStore.MarkDeletedHook = func(n int, tenant, bucketInstance string, day int64) error {
+			env.ctlStore.Set(tenant, bucketInstance, &protocol.BucketControl{
+				BucketName:    "mybucket",
+				ReshardStatus: protocol.ControlStatusDeleted,
+				DeletedDay:    100,
+				NumShards:     1,
+			})
+			return nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+		if log.Path != "bucket_deleted" || log.Result != "committed" {
+			t.Fatalf("expected bucket_deleted/committed, got path=%s result=%s", log.Path, log.Result)
+		}
+	})
+
+	// (c) unknown + store ACTIVE
+	t.Run("unknown_active", func(t *testing.T) {
+		env, j := setup()
+		env.ctlStore.NextMarkDeletedError = store.ErrUnknownOutcome
+
+		log := env.worker.Process(context.Background(), j)
+		if log.Result != "dropped" || log.DropReason != "bucket_mark_unknown" {
+			t.Fatalf("expected dropped bucket_mark_unknown, got %s / %s", log.Result, log.DropReason)
+		}
+	})
+}
+
+// U-GC-22: PENDING state with expired lease (resume), Discover -2002
+// Assert: path bucket_deleted; PENDING state keeps its bytes
+func TestU_GC_22(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	initSt := state.State{
+		Generation:  5,
+		Score:       2.0,
+		LastEvalDay: 98,
+		NextEvalDay: -1,
+		LastCnt:     4,
+		Pending: &state.Pending{
+			LeaseUntilUnixMs: 1, // expired
+			Target:           "COLD",
+			JobID:            job.NewJobID(),
+		},
+	}
+	initRaw, _ := state.Encode(initSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 4)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeNotFound
+	env.trans.DefaultDiscoverResp.ErrorCode = tp.ErrorCodeNoSuchBucket
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "bucket_deleted" || log.Result != "committed" {
+		t.Fatalf("expected bucket_deleted/committed, got path=%s result=%s", log.Path, log.Result)
+	}
+
+	stRaw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if !bytes.Equal(stRaw, initRaw) {
+		t.Fatal("expected state PENDING to retain exact original bytes")
+	}
+}
+
+// U-GC-23: Tombstone next 99, last_cnt 10, I1 = 3, Discover -2002
+// Assert: path bucket_deleted; 0 CmpDelete; state kept
+func TestU_GC_23(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     10,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	env.counterStore.Set(cntOID, j.Key, 3)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeNotFound
+	env.trans.DefaultDiscoverResp.ErrorCode = tp.ErrorCodeNoSuchBucket
+
+	cmpDeleteCalled := false
+	env.counterStore.CmpDeleteHook = func(n int, oid, key string, expected []byte) error {
+		cmpDeleteCalled = true
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "bucket_deleted" || log.Result != "committed" {
+		t.Fatalf("expected bucket_deleted/committed, got path=%s result=%s", log.Path, log.Result)
+	}
+	if cmpDeleteCalled {
+		t.Fatal("expected 0 CmpDelete calls")
+	}
+	stRaw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if !bytes.Equal(stRaw, tombRaw) {
+		t.Fatal("expected tombstone state to be kept")
 	}
 }

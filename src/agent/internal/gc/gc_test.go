@@ -62,7 +62,7 @@ func TestU_GCD_01(t *testing.T) {
 				t.Fatalf("fnv64a mismatch: got 0x%x want 0x%x", gotFnv, tc.wantFnv)
 			}
 
-			d7, err := Day(100, ik, 1, 7)
+			d7, err := Day(100, tc.j.InflightKey(), 1, 7)
 			if err != nil {
 				t.Fatalf("Day(100, ik, 1, 7) error: %v", err)
 			}
@@ -70,7 +70,7 @@ func TestU_GCD_01(t *testing.T) {
 				t.Fatalf("Day(100, ik, 1, 7) = %d want %d", d7, tc.wantDayAfter1Spread7)
 			}
 
-			d1, err := Day(100, ik, 1, 1)
+			d1, err := Day(100, tc.j.InflightKey(), 1, 1)
 			if err != nil {
 				t.Fatalf("Day(100, ik, 1, 1) error: %v", err)
 			}
@@ -94,7 +94,7 @@ func TestU_GCD_02(t *testing.T) {
 			Shard:          0,
 			Key:            fmt.Sprintf("k%d", i),
 		}
-		ik := []byte(j.InflightKey())
+		ik := j.InflightKey()
 		d, err := Day(1000, ik, 3, 7)
 		if err != nil {
 			t.Fatalf("Day failed on k%d: %v", i, err)
@@ -129,7 +129,7 @@ func TestU_GCD_03(t *testing.T) {
 		Shard:          0,
 		Key:            "k0",
 	}
-	ik := []byte(j.InflightKey())
+	ik := j.InflightKey()
 
 	res, err := Day(math.MaxInt64-1, ik, 1, 7)
 	if err == nil {

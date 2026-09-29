@@ -123,6 +123,8 @@ func TestU_LC_02(t *testing.T) {
 		TransitionRpcTimeoutMs: 1000,
 		TransitionMaxAttempts:  1,
 		RetryBaseMs:            1,
+		GCAfterDays:            1,
+		GCSpreadDays:           1,
 		Policy: policy.Policy{
 			EWMAAlpha: 0.5,
 			Tiers: []policy.Tier{
@@ -165,6 +167,17 @@ func TestU_LC_02(t *testing.T) {
 		Metrics:   metrics,
 	}
 
+	oidState := protocol.StateOID("", "b1", 0, 0)
+	initSt := state.State{
+		Generation:  1,
+		Score:       0.0,
+		LastEvalDay: 1,
+		NextEvalDay: 2,
+		LastCnt:     0,
+	}
+	initRaw, _ := state.Encode(initSt)
+	stateStore.Set(oidState, "k1", initRaw)
+
 	// Insert job into queue
 	j := job.Job{
 		Day:            1,
@@ -197,7 +210,6 @@ func TestU_LC_02(t *testing.T) {
 	}
 
 	// Verify state has PENDING preserved
-	oidState := protocol.StateOID("", "b1", 0, 0)
 	raw, err := stateStore.Read(context.Background(), oidState, "k1")
 	if err != nil || raw == nil {
 		t.Fatalf("expected state with PENDING, got err=%v, raw=%v", err, raw)

@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	PointAfterCasCommit = "after_cas_commit"
-	PointAfterCas1      = "after_cas1"
+	PointAfterCasCommit  = "after_cas_commit"
+	PointAfterCas1       = "after_cas1"
+	PointGCAfterCounters = "gc_after_counters"
 
 	ActionExit  = "exit"
 	ActionPause = "pause"
@@ -49,7 +50,7 @@ func ParseHookSpec(spec string) (point, action, arg string, err error) {
 	}
 
 	point = parts[0]
-	if point != PointAfterCasCommit && point != PointAfterCas1 {
+	if point != PointAfterCasCommit && point != PointAfterCas1 && point != PointGCAfterCounters {
 		return "", "", "", fmt.Errorf("%w: unknown hook point %q", ErrInvalidHook, point)
 	}
 

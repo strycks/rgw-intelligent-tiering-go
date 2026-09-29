@@ -33,6 +33,8 @@ var expectedJobLogKeys = []string{
 	"revived",
 	"hint_moved",
 	"entry_deleted",
+	"state_deleted",
+	"counters_deleted",
 	"gen_before",
 	"gen_after",
 	"score_before",
@@ -330,5 +332,113 @@ func TestU_OBS_03(t *testing.T) {
 	}
 	if parsed["error"] != "test read error" {
 		t.Fatalf("expected error='test read error', got %v", parsed["error"])
+	}
+}
+
+// U-OBS-04: Marshal JobLog and MetricsSnapshot
+// Assert: JobLog key order has state_deleted, counters_deleted right after entry_deleted;
+// snapshot has the 8 new keys of §10.8 with the right names, in the right order at the end
+func TestU_OBS_04(t *testing.T) {
+	// 1. JobLog keys ordering
+	job := JobLog{
+		Ts:              "2026-09-29T00:00:00Z",
+		Event:           "job",
+		EntryDeleted:    true,
+		StateDeleted:    true,
+		CountersDeleted: 1,
+	}
+	var buf bytes.Buffer
+	if err := LogJobTo(&buf, job); err != nil {
+		t.Fatalf("LogJobTo failed: %v", err)
+	}
+	keys := extractJSONKeysInOrder(t, buf.Bytes())
+	if !reflect.DeepEqual(keys, expectedJobLogKeys) {
+		t.Fatalf("job keys mismatch:\nexpected: %v\ngot:      %v", expectedJobLogKeys, keys)
+	}
+
+	// Verify position of state_deleted and counters_deleted right after entry_deleted
+	entryIdx := -1
+	stateIdx := -1
+	countersIdx := -1
+	for i, k := range keys {
+		switch k {
+		case "entry_deleted":
+			entryIdx = i
+		case "state_deleted":
+			stateIdx = i
+		case "counters_deleted":
+			countersIdx = i
+		}
+	}
+	if entryIdx < 0 || stateIdx != entryIdx+1 || countersIdx != entryIdx+2 {
+		t.Fatalf("expected state_deleted at %d and counters_deleted at %d after entry_deleted at %d", entryIdx+1, entryIdx+2, entryIdx)
+	}
+
+	// 2. MetricsSnapshot keys ordering
+	m := NewMetrics()
+	m.IncPath("no_data")
+	m.IncPath("gc_wait")
+	m.IncPath("gc")
+	m.IncPath("bucket_deleted")
+	m.IncGCStateDeleted()
+	m.AddGCCounterDeleted(5)
+	m.IncGCCounterConflict()
+	m.IncBucketMarkedDeleted()
+
+	snap := m.Snapshot(1, 2)
+	snapData, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("failed to marshal MetricsSnapshot: %v", err)
+	}
+	snapKeys := extractJSONKeysInOrder(t, snapData)
+
+	expectedMetricsSnapshotKeys := []string{
+		"ts",
+		"event",
+		"queue_len",
+		"inflight",
+		"passes",
+		"jobs_pushed",
+		"jobs_done",
+		"path_defer_pending",
+		"path_k0",
+		"path_recalc",
+		"path_transition",
+		"path_resume",
+		"path_tombstone",
+		"path_dropped",
+		"result_committed",
+		"result_conflict",
+		"result_deferred",
+		"result_dropped",
+		"outcome_COMPLETED",
+		"outcome_ALREADY_IN_TARGET",
+		"outcome_STALE",
+		"outcome_NOT_FOUND",
+		"outcome_BUSY",
+		"outcome_OVERLOADED",
+		"outcome_RETRYABLE",
+		"outcome_UNKNOWN",
+		"outcome_INVALID_REQUEST",
+		"outcome_UNSUPPORTED",
+		"outcome_INTERNAL_ERROR",
+		"outcome_SHUTTING_DOWN",
+		"oid_unparsed",
+		"list_error",
+		"schedule_oid_removed",
+		"entry_delete_error",
+		"rados_permanent",
+		"path_no_data",
+		"path_gc_wait",
+		"path_gc",
+		"path_bucket_deleted",
+		"gc_state_deleted",
+		"gc_counter_deleted",
+		"gc_counter_conflict",
+		"bucket_marked_deleted",
+	}
+
+	if !reflect.DeepEqual(snapKeys, expectedMetricsSnapshotKeys) {
+		t.Fatalf("metrics snapshot keys mismatch:\nexpected: %v\ngot:      %v", expectedMetricsSnapshotKeys, snapKeys)
 	}
 }
