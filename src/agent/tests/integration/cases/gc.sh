@@ -24,16 +24,23 @@ I_GC_01() {
   # 2. eval -> live state
   agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
 
+  local nowSec_init d_init
+  nowSec_init=$(date +%s)
+  d_init=$(( nowSec_init / 60 ))
+  wait_day_closed "$d_init"
+
   # 3. delete-object K, eval -> tombstone
   run_cmd "delete_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   agent_json "eval2" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local eval2_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-eval2.out"
+
+  agent_json "inspect_tomb" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_tomb_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tomb.out"
 
   # Check eval2: deleted=true, next_eval_day=t+1, schedule_has_inst(t+1)
   local t next_eval_day is_deleted
-  is_deleted=$(jq -r '.state.deleted // false' "$eval2_file")
-  t=$(jq -r '.state.last_eval_day' "$eval2_file")
-  next_eval_day=$(jq -r '.state.next_eval_day' "$eval2_file")
+  is_deleted=$(jq -r '.state.deleted // false' "$insp_tomb_file")
+  t=$(jq -r '.state.last_eval_day' "$insp_tomb_file")
+  next_eval_day=$(jq -r '.state.next_eval_day' "$insp_tomb_file")
   local expected_next=$(( t + 1 ))
 
   local ok_del=$([[ "$is_deleted" == "true" ]] && echo "true" || echo "false")
@@ -114,12 +121,18 @@ I_GC_02() {
   wait_flush
   agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
 
+  local nowSec_init d_init
+  nowSec_init=$(date +%s)
+  d_init=$(( nowSec_init / 60 ))
+  wait_day_closed "$d_init"
+
   # 2. delete; eval -> tombstone (t)
   run_cmd "delete_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   agent_json "eval2" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local eval2_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-eval2.out"
+  agent_json "inspect_tomb" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_tomb_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tomb.out"
   local t
-  t=$(jq -r '.state.last_eval_day' "$eval2_file")
+  t=$(jq -r '.state.last_eval_day' "$insp_tomb_file")
 
   # 3. PUT again + GET (same day t), flush
   run_cmd "put_obj2" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
@@ -205,12 +218,18 @@ I_GC_03() {
   wait_flush
   agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
 
+  local nowSec_init d_init
+  nowSec_init=$(date +%s)
+  d_init=$(( nowSec_init / 60 ))
+  wait_day_closed "$d_init"
+
   # 2. delete-object, eval -> tombstone
   run_cmd "delete_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   agent_json "eval2" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local eval2_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-eval2.out"
+  agent_json "inspect_tomb" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_tomb_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tomb.out"
   local t
-  t=$(jq -r '.state.last_eval_day' "$eval2_file")
+  t=$(jq -r '.state.last_eval_day' "$insp_tomb_file")
   local expected_next=$(( t + 1 ))
 
   # 3. wait_day_closed t+1
@@ -303,11 +322,17 @@ I_GC_04() {
   wait_flush
   agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
 
+  local nowSec_init d_init
+  nowSec_init=$(date +%s)
+  d_init=$(( nowSec_init / 60 ))
+  wait_day_closed "$d_init"
+
   run_cmd "delete_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   agent_json "eval2" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local eval2_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-eval2.out"
+  agent_json "inspect_tomb" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_tomb_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tomb.out"
   local t
-  t=$(jq -r '.state.last_eval_day' "$eval2_file")
+  t=$(jq -r '.state.last_eval_day' "$insp_tomb_file")
   local t_plus_1=$(( t + 1 ))
 
   wait_day_closed "$t_plus_1"
@@ -381,16 +406,22 @@ I_GC_05() {
   # eval K\xFFv -> live state
   agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
 
+  local nowSec_init d_init
+  nowSec_init=$(date +%s)
+  d_init=$(( nowSec_init / 60 ))
+  wait_day_closed "$d_init"
+
   # delete-object --version-id v
   run_cmd "del_ver" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$k" --version-id "$v"
 
   # eval -> tombstone
   agent_json "eval2" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local eval2_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-eval2.out"
+  agent_json "inspect_tomb" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local insp_tomb_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tomb.out"
   local t next_eval_day is_deleted
-  is_deleted=$(jq -r '.state.deleted // false' "$eval2_file")
-  t=$(jq -r '.state.last_eval_day' "$eval2_file")
-  next_eval_day=$(jq -r '.state.next_eval_day' "$eval2_file")
+  is_deleted=$(jq -r '.state.deleted // false' "$insp_tomb_file")
+  t=$(jq -r '.state.last_eval_day' "$insp_tomb_file")
+  next_eval_day=$(jq -r '.state.next_eval_day' "$insp_tomb_file")
   local expected_next=$(( t + 1 ))
 
   local ok_del=$([[ "$is_deleted" == "true" ]] && echo "true" || echo "false")
@@ -467,6 +498,11 @@ I_GC_06() {
   # eval both -> state
   agent_json "eval_k1" -- eval --tenant "" --bucket-instance "$b_inst" --key-hex "$k1_hex"
   agent_json "eval_k2" -- eval --tenant "" --bucket-instance "$b_inst" --key-hex "$k2_hex"
+
+  local nowSec_init d_init
+  nowSec_init=$(date +%s)
+  d_init=$(( nowSec_init / 60 ))
+  wait_day_closed "$d_init"
 
   # Delete 2 objects then delete the bucket
   run_cmd "del_k1" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket "$b" --key "$k1"
