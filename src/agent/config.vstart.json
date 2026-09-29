@@ -24,6 +24,8 @@
   "schedule_page_size": 256,
   "close_grace_ms": 10000,
   "reconcile_ops_per_sec": 1000,
+  "gc_after_days": 1,
+  "gc_spread_days": 1,
   "metrics_interval_ms": 5000,
   "shutdown_grace_ms": 10000,
   "policy": {

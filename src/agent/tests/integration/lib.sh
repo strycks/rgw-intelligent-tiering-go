@@ -276,6 +276,47 @@ bucket_oids() {
   python3 "$ITLIB_PY" bucket_oids "$pool" "$ns" "$b_inst" "$tenant"
 }
 
+state_raw_inst() {
+  local ns="$1"
+  local b_inst="$2"
+  local k_hex="$3"
+  local tenant="${4:-}"
+  python3 "$ITLIB_PY" state_raw "$ns" "$b_inst" "$k_hex" "$tenant"
+}
+
+cnt_raw_inst() {
+  local ns="$1"
+  local b_inst="$2"
+  local k_hex="$3"
+  local ingress_id="$4"
+  local tenant="${5:-}"
+  python3 "$ITLIB_PY" cnt_raw "$ns" "$b_inst" "$k_hex" "$ingress_id" "$tenant"
+}
+
+schedule_has_inst() {
+  local ns="$1"
+  local d="$2"
+  local b_inst="$3"
+  local k_hex="$4"
+  local tenant="${5:-}"
+  python3 "$ITLIB_PY" schedule_has "$ns" "$d" "$b_inst" "$k_hex" "$tenant"
+}
+
+control_fields_inst() {
+  local ns="$1"
+  local b_inst="$2"
+  local tenant="${3:-}"
+  python3 "$ITLIB_PY" control_fields "$ns" "$b_inst" "$tenant"
+}
+
+bucket_oids_inst() {
+  local pool="$1"
+  local ns="$2"
+  local b_inst="$3"
+  local tenant="${4:-}"
+  python3 "$ITLIB_PY" bucket_oids "$pool" "$ns" "$b_inst" "$tenant"
+}
+
 wait_day_closed() {
   local d="$1"
   local ds="${2:-60}"

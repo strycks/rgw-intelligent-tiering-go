@@ -202,6 +202,99 @@ class TestItlib(unittest.TestCase):
                         itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
                     self.assertEqual(cm.exception.code, 1)
 
+    def test_cmd_state_raw(self):
+        with patch("itlib.read_control") as mock_ctrl:
+            mock_ctrl.return_value = {
+                "tenant": "",
+                "bucket_instance": "b1",
+                "shard_version": 0,
+                "num_shards": 64,
+            }
+            with patch("itlib.it_omap_get") as mock_get:
+                # Present
+                mock_get.return_value = ({"object_exists": True, "key_present": True, "value_hex": "aabb"}, None)
+                with patch("json.dumps") as mock_json_dumps:
+                    mock_json_dumps.side_effect = lambda obj: str(obj)
+                    itlib.cmd_state_raw("tiering-v1-d60", "b1", "7265706f7274")
+                    res = mock_json_dumps.call_args[0][0]
+                    self.assertTrue(res["object_exists"])
+                    self.assertTrue(res["key_present"])
+                    self.assertEqual(res["value_hex"], "aabb")
+
+                # Absent
+                mock_get.return_value = ({"object_exists": False, "key_present": False, "value_hex": ""}, None)
+                with patch("json.dumps") as mock_json_dumps:
+                    mock_json_dumps.side_effect = lambda obj: str(obj)
+                    itlib.cmd_state_raw("tiering-v1-d60", "b1", "7265706f7274")
+                    res = mock_json_dumps.call_args[0][0]
+                    self.assertFalse(res["object_exists"])
+                    self.assertFalse(res["key_present"])
+
+                # Error -> exit 1
+                mock_get.return_value = (None, "RADOS error")
+                with self.assertRaises(SystemExit) as cm:
+                    itlib.cmd_state_raw("tiering-v1-d60", "b1", "7265706f7274")
+                self.assertEqual(cm.exception.code, 1)
+
+    def test_cmd_cnt_raw(self):
+        with patch("itlib.read_control") as mock_ctrl:
+            mock_ctrl.return_value = {
+                "tenant": "",
+                "bucket_instance": "b1",
+                "shard_version": 0,
+                "num_shards": 64,
+            }
+            with patch("itlib.it_omap_get") as mock_get:
+                # Present
+                mock_get.return_value = ({"object_exists": True, "key_present": True, "value_hex": "35"}, None)
+                with patch("json.dumps") as mock_json_dumps:
+                    mock_json_dumps.side_effect = lambda obj: str(obj)
+                    itlib.cmd_cnt_raw("tiering-v1-d60", "b1", "7265706f7274", "1")
+                    res = mock_json_dumps.call_args[0][0]
+                    self.assertTrue(res["object_exists"])
+                    self.assertTrue(res["key_present"])
+                    self.assertEqual(res["value_hex"], "35")
+
+                # Error -> exit 1
+                mock_get.return_value = (None, "RADOS error")
+                with self.assertRaises(SystemExit) as cm:
+                    itlib.cmd_cnt_raw("tiering-v1-d60", "b1", "7265706f7274", "1")
+                self.assertEqual(cm.exception.code, 1)
+
+    def test_cmd_control_fields(self):
+        with patch("itlib.it_omap_get") as mock_get:
+            # Control object present with fields
+            def get_side_effect(pool, ns, oid, key_hex, flags=None):
+                field = bytes.fromhex(key_hex).decode("utf-8")
+                if field == "reshard_status":
+                    return ({"object_exists": True, "key_present": True, "value_hex": "DELETED".encode().hex()}, None)
+                if field == "deleted_day":
+                    return ({"object_exists": True, "key_present": True, "value_hex": "123".encode().hex()}, None)
+                return ({"object_exists": True, "key_present": False, "value_hex": ""}, None)
+
+            mock_get.side_effect = get_side_effect
+            with patch("json.dumps") as mock_json_dumps:
+                mock_json_dumps.side_effect = lambda obj: str(obj)
+                itlib.cmd_control_fields("tiering-v1-d60", "b1")
+                res = mock_json_dumps.call_args[0][0]
+                self.assertEqual(res["reshard_status"], "DELETED")
+                self.assertEqual(res["deleted_day"], 123)
+
+            # Control object absent -> {}
+            mock_get.side_effect = None
+            mock_get.return_value = ({"object_exists": False, "key_present": False, "value_hex": ""}, None)
+            with patch("json.dumps") as mock_json_dumps:
+                mock_json_dumps.side_effect = lambda obj: str(obj)
+                itlib.cmd_control_fields("tiering-v1-d60", "b1")
+                res = mock_json_dumps.call_args[0][0]
+                self.assertEqual(res, {})
+
+            # Backend error -> exit 1
+            mock_get.return_value = (None, "RADOS error")
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_control_fields("tiering-v1-d60", "b1")
+            self.assertEqual(cm.exception.code, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

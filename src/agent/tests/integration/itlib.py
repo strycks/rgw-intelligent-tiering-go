@@ -339,6 +339,114 @@ def cmd_bucket_oids(pool, ns, bucket_instance, tenant=""):
     print(json.dumps(matched))
     return 0
 
+def cmd_state_raw(ns, bucket_instance, key_hex, tenant=""):
+    ctrl = read_control(ns, bucket_instance, tenant, allow_missing=True)
+    if not ctrl:
+        sys.stderr.write(f"Error: control object not found for {bucket_instance}\n")
+        sys.exit(1)
+
+    try:
+        k_bytes = bytes.fromhex(key_hex)
+    except Exception as e:
+        sys.stderr.write(f"Invalid key_hex {key_hex}: {e}\n")
+        sys.exit(1)
+
+    h = djb32(k_bytes)
+    shard = object_shard_id(h, ctrl["num_shards"])
+    shard_version = ctrl["shard_version"]
+
+    oid = f"{tenant}.{bucket_instance}.{shard_version}.{shard}"
+    flags = get_ceph_flags()
+    data, err = it_omap_get("tiering-state", ns, oid, key_hex, flags)
+    if err:
+        sys.stderr.write(f"Error reading state {oid}: {err}\n")
+        sys.exit(1)
+
+    res = {
+        "object_exists": bool(data.get("object_exists")),
+        "key_present": bool(data.get("key_present")),
+        "value_hex": data.get("value_hex", ""),
+    }
+    print(json.dumps(res))
+    return 0
+
+def cmd_cnt_raw(ns, bucket_instance, key_hex, ingress_id_str, tenant=""):
+    try:
+        ingress_id = parse_canonical_uint64(ingress_id_str, 0, MAX_UINT64)
+    except Exception as e:
+        sys.stderr.write(f"Invalid ingress_id {ingress_id_str}: {e}\n")
+        sys.exit(1)
+
+    ctrl = read_control(ns, bucket_instance, tenant, allow_missing=True)
+    if not ctrl:
+        sys.stderr.write(f"Error: control object not found for {bucket_instance}\n")
+        sys.exit(1)
+
+    try:
+        k_bytes = bytes.fromhex(key_hex)
+    except Exception as e:
+        sys.stderr.write(f"Invalid key_hex {key_hex}: {e}\n")
+        sys.exit(1)
+
+    h = djb32(k_bytes)
+    shard = object_shard_id(h, ctrl["num_shards"])
+    shard_version = ctrl["shard_version"]
+
+    oid = f"{tenant}.{bucket_instance}.{shard_version}.{ingress_id}.{shard}"
+    flags = get_ceph_flags()
+    data, err = it_omap_get("tiering-cnt", ns, oid, key_hex, flags)
+    if err:
+        sys.stderr.write(f"Error reading counter {oid}: {err}\n")
+        sys.exit(1)
+
+    res = {
+        "object_exists": bool(data.get("object_exists")),
+        "key_present": bool(data.get("key_present")),
+        "value_hex": data.get("value_hex", ""),
+    }
+    print(json.dumps(res))
+    return 0
+
+def cmd_control_fields(ns, bucket_instance, tenant=""):
+    control_oid = f"{tenant}.{bucket_instance}" if tenant else f".{bucket_instance}"
+    flags = get_ceph_flags()
+    possible_fields = [
+        "bucket_name",
+        "shard_version",
+        "num_shards",
+        "reshard_status",
+        "target_num_shards",
+        "deleted_day",
+    ]
+    res = {}
+    obj_exists = False
+
+    for field in possible_fields:
+        field_hex = field.encode("utf-8").hex()
+        data, err = it_omap_get("tiering-state", ns, control_oid, field_hex, flags)
+        if err:
+            sys.stderr.write(f"Error reading control field {field} on {control_oid}: {err}\n")
+            sys.exit(1)
+        if data.get("object_exists"):
+            obj_exists = True
+            if data.get("key_present"):
+                raw_bytes = bytes.fromhex(data["value_hex"])
+                val_str = raw_bytes.decode("utf-8", errors="replace")
+                if field in ("shard_version", "num_shards", "target_num_shards", "deleted_day"):
+                    try:
+                        res[field] = int(val_str)
+                    except Exception:
+                        res[field] = val_str
+                else:
+                    res[field] = val_str
+
+    if not obj_exists:
+        print(json.dumps({}))
+        return 0
+
+    print(json.dumps(res))
+    return 0
+
 def cmd_agent_json(template_path, output_path, *overrides):
     with open(template_path, "r") as f:
         cfg = json.load(f)
@@ -364,7 +472,7 @@ def cmd_agent_json(template_path, output_path, *overrides):
 
 def main():
     if len(sys.argv) < 2:
-        sys.stderr.write("Usage: itlib.py <identity|cnt_total|schedule_has|schedule_days|bucket_oids|agent_json> ...\n")
+        sys.stderr.write("Usage: itlib.py <identity|cnt_total|schedule_has|schedule_days|bucket_oids|state_raw|cnt_raw|control_fields|agent_json> ...\n")
         sys.exit(1)
 
     cmd = sys.argv[1]
@@ -404,6 +512,27 @@ def main():
             sys.exit(1)
         tenant = args[3] if len(args) > 3 else ""
         sys.exit(cmd_bucket_oids(args[0], args[1], args[2], tenant))
+
+    elif cmd == "state_raw":
+        if len(args) < 3:
+            sys.stderr.write("Usage: itlib.py state_raw <ns> <bucket_instance> <key_hex> [tenant]\n")
+            sys.exit(1)
+        tenant = args[3] if len(args) > 3 else ""
+        sys.exit(cmd_state_raw(args[0], args[1], args[2], tenant))
+
+    elif cmd == "cnt_raw":
+        if len(args) < 4:
+            sys.stderr.write("Usage: itlib.py cnt_raw <ns> <bucket_instance> <key_hex> <ingress_id> [tenant]\n")
+            sys.exit(1)
+        tenant = args[4] if len(args) > 4 else ""
+        sys.exit(cmd_cnt_raw(args[0], args[1], args[2], args[3], tenant))
+
+    elif cmd == "control_fields":
+        if len(args) < 2:
+            sys.stderr.write("Usage: itlib.py control_fields <ns> <bucket_instance> [tenant]\n")
+            sys.exit(1)
+        tenant = args[2] if len(args) > 2 else ""
+        sys.exit(cmd_control_fields(args[0], args[1], tenant))
 
     elif cmd == "agent_json":
         if len(args) < 2:

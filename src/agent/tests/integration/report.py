@@ -39,6 +39,12 @@ INTEGRATION_REGISTRY = [
     "I-SCH-04",
     "I-REC-01",
     "I-MODE-02",
+    "I-GC-01",
+    "I-GC-02",
+    "I-GC-03",
+    "I-GC-04",
+    "I-GC-05",
+    "I-GC-06",
 ]
 
 def read_file_safe(path):
@@ -104,6 +110,8 @@ def main():
     parser = argparse.ArgumentParser(description="Generate Markdown validation report from test artifacts.")
     parser.add_argument("--ws", required=True, help="Workspace directory")
     parser.add_argument("--run-id", required=True, help="Integration RUN_ID")
+    parser.add_argument("--title", default="Validation Report — Tiering Agent FIX_v1", help="Report title")
+    parser.add_argument("--spec", default=None, help="Spec path to print in report")
     args = parser.parse_args()
 
     ws = os.path.abspath(args.ws)
@@ -176,6 +184,8 @@ def main():
     events_ingress = parse_unit_events([os.path.join(ws, "evidence/unit/ingress.json")])
     events_ingress_race = parse_unit_events([os.path.join(ws, "evidence/unit/ingress-race.json")])
     events_sender = parse_unit_events([os.path.join(ws, "evidence/unit/sender-capture.json")])
+    events_transition = parse_unit_events([os.path.join(ws, "evidence/unit/transition-client.json")])
+    events_transition_race = parse_unit_events([os.path.join(ws, "evidence/unit/transition-client-race.json")])
 
     unit_table = []
     unit_all_pass = True
@@ -195,6 +205,9 @@ def main():
         elif u.get("module") == "ingress":
             st_norm = resolve_unit_status(events_ingress, pkg, tname)
             st_race = resolve_unit_status(events_ingress_race, pkg, tname)
+        elif u.get("module") == "transition":
+            st_norm = resolve_unit_status(events_transition, pkg, tname)
+            st_race = resolve_unit_status(events_transition_race, pkg, tname)
         else:
             st_norm = resolve_unit_status(events_agent, pkg, tname)
             st_race = resolve_unit_status(events_agent_race, pkg, tname)
@@ -301,9 +314,11 @@ def main():
     check_ceph_match = "yes" if ceph_status == "MATCH" else "no"
 
     # Print Markdown report to stdout
-    print(f"# Validation Report — Tiering Agent FIX_v1 (`{run_id}`)")
+    print(f"# {args.title} (`{run_id}`)")
     print()
     print("## 1. Environment & Manifest")
+    if args.spec:
+        print(f"- **Spec:** `{args.spec}`")
     print(f"- **Host Git Head:** `{manifest.get('host_git_head', 'unknown')}` (dirty: `{manifest.get('host_git_dirty', 'unknown')}`)")
     print(f"- **Git Diff SHA-256:** `{manifest.get('host_git_diff_sha256', 'unknown')}`")
     print(f"- **Ceph Commit:** `{ceph_commit_str}` ({ceph_status})")

@@ -12,6 +12,33 @@ echo "=== Step 1: Running itlib_selftest.py ==="
 python3 "${SCRIPT_DIR}/itlib_selftest.py"
 echo "itlib_selftest.py passed!"
 
+echo "=== Step 1b: Verify run.sh and report.py registries match ==="
+python3 -c '
+import re, sys
+
+with open("'"${SCRIPT_DIR}"'/run.sh") as f:
+    run_content = f.read()
+m_run = re.search(r"DEFAULT_REGISTRY=\(\s*([^)]+)\)", run_content)
+if not m_run:
+    sys.exit("Could not find DEFAULT_REGISTRY in run.sh")
+run_reg = [x.strip("\x22\x27\t ") for x in m_run.group(1).split() if x.strip("\x22\x27\t ")]
+
+with open("'"${SCRIPT_DIR}"'/report.py") as f:
+    report_content = f.read()
+m_rep = re.search(r"INTEGRATION_REGISTRY\s*=\s*\[([^\]]+)\]", report_content)
+if not m_rep:
+    sys.exit("Could not find INTEGRATION_REGISTRY in report.py")
+rep_reg = [x.strip("\x22\x27\t ,") for x in m_rep.group(1).split() if x.strip("\x22\x27\t ,")]
+
+if run_reg != rep_reg:
+    sys.exit(f"Registry mismatch:\nrun.sh: {run_reg}\nreport.py: {rep_reg}")
+print(f"Registry match: {len(run_reg)} cases verified.")
+'
+
+echo "=== Step 1c: Syntax check cases/gc.sh ==="
+bash -n "${SCRIPT_DIR}/cases/gc.sh"
+echo "cases/gc.sh syntax OK"
+
 echo "=== Step 2: Running runner selftests across 11 scenarios ==="
 
 TMP_WS=$(mktemp -d /tmp/agent-selftest.XXXXXX)
@@ -25,6 +52,38 @@ mkdir -p "${WS}/bin" "${WS}/run"
 # Create mock it-omap binary in WS/bin if needed
 touch "${WS}/bin/it-omap"
 chmod +x "${WS}/bin/it-omap"
+
+echo "=== Step 2a: Verify *_inst helpers exit != 0 when it-omap fails ==="
+cat <<'EOF' > "${WS}/bin/failing-it-omap"
+#!/bin/sh
+echo "mock rados error" >&2
+exit 1
+EOF
+chmod +x "${WS}/bin/failing-it-omap"
+
+(
+  export IT_OMAP_BIN="${WS}/bin/failing-it-omap"
+  export ITLIB_PY="${SCRIPT_DIR}/itlib.py"
+  source "${SCRIPT_DIR}/lib.sh"
+
+  for helper_call in \
+    "state_raw_inst ns b_inst 00" \
+    "cnt_raw_inst ns b_inst 00 ing1" \
+    "schedule_has_inst ns 1 b_inst 00" \
+    "control_fields_inst ns b_inst" \
+    "bucket_oids_inst pool ns b_inst"
+  do
+    set +e
+    $helper_call > /dev/null 2>&1
+    rc=$?
+    set -e
+    if [[ "$rc" -eq 0 ]]; then
+      echo "FAIL: $helper_call unexpectedly succeeded with failing it-omap" >&2
+      exit 1
+    fi
+    echo "  OK: $helper_call exited $rc on it-omap failure"
+  done
+)
 
 MOCK_CASES_DIR="${WS}/mock_cases"
 mkdir -p "$MOCK_CASES_DIR"

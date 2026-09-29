@@ -105,6 +105,16 @@ cat <<EOF > "${TMP_WS}/it/int-fail-run/results/I-CAS-01.json"
   "evidence": []
 }
 EOF
+cat <<EOF > "${TMP_WS}/it/int-fail-run/results/I-GC-01.json"
+{
+  "id": "I-GC-01",
+  "status": "FAIL",
+  "assertions": [
+    {"name": "gc_step1", "expected": "true", "actual": "false", "ok": false}
+  ],
+  "evidence": []
+}
+EOF
 echo "1" > "${TMP_WS}/it/int-fail-run/runner_exit.txt"
 
 out_int_fail="${TMP_WS}/out_int_fail.md"
@@ -113,7 +123,41 @@ if ! grep -q "| I-CAS-01 | FAIL |" "$out_int_fail"; then
   echo "FAIL: expected '| I-CAS-01 | FAIL |' in report" >&2
   exit 1
 fi
+if ! grep -q "| I-GC-01 | FAIL |" "$out_int_fail"; then
+  echo "FAIL: expected '| I-GC-01 | FAIL |' in report" >&2
+  exit 1
+fi
 echo "  OK: integration FAIL reflected in report"
+
+# 5. Transition module unit test
+echo "Testing transition module unit test events..."
+cat <<EOF > "${TMP_WS}/evidence/unit/transition-client.json"
+{"Time":"2026-09-27T00:00:00Z","Action":"fail","Package":"github.com/strycks/rgw-tiering-transition/protocol","Test":"TestU_TPB_01"}
+EOF
+cp "${TMP_WS}/evidence/unit/transition-client.json" "${TMP_WS}/evidence/unit/transition-client-race.json"
+
+out_trans="${TMP_WS}/out_trans.md"
+python3 "$REPORT_PY" --ws "$TMP_WS" --run-id "trans-run" > "$out_trans"
+if ! grep -q "| U-TPB-01 | \`protocol\` | \`TestU_TPB_01\` | FAIL | FAIL |" "$out_trans"; then
+  echo "FAIL: expected transition unit test U-TPB-01 FAIL status in report" >&2
+  cat "$out_trans" >&2
+  exit 1
+fi
+echo "  OK: transition module unit events covered"
+
+# 6. Title and spec options
+echo "Testing title and spec options..."
+out_custom="${TMP_WS}/out_custom.md"
+python3 "$REPORT_PY" --ws "$TMP_WS" --run-id "custom-run" --title "Custom Validation Title" --spec "/path/to/spec.md" > "$out_custom"
+if ! grep -q "# Custom Validation Title (\`custom-run\`)" "$out_custom"; then
+  echo "FAIL: expected custom title in report header" >&2
+  exit 1
+fi
+if ! grep -q -- "- \*\*Spec:\*\* \`/path/to/spec.md\`" "$out_custom"; then
+  echo "FAIL: expected spec path in report environment" >&2
+  exit 1
+fi
+echo "  OK: title and spec options rendered correctly"
 
 echo "=== All report_selftest tests passed successfully! ==="
 exit 0
