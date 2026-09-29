@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,18 +20,24 @@ import (
 	"github.com/strycks/rgw-tiering-agent/internal/config"
 	"github.com/strycks/rgw-tiering-agent/internal/countersum"
 	"github.com/strycks/rgw-tiering-agent/internal/observability"
+	"github.com/strycks/rgw-tiering-agent/internal/policy"
+	"github.com/strycks/rgw-tiering-agent/internal/scheduler"
 	"github.com/strycks/rgw-tiering-agent/internal/state"
 	"github.com/strycks/rgw-tiering-agent/internal/store"
 	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 type Summary struct {
-	Event       string `json:"event"`
-	Controls    int    `json:"controls"`
-	CounterOIDs int    `json:"counter_oids"`
-	Keys        int    `json:"keys"`
-	Hints       int    `json:"hints"`
-	Errors      int    `json:"errors"`
+	Event           string `json:"event"`
+	Controls        int    `json:"controls"`
+	CounterOIDs     int    `json:"counter_oids"`
+	Keys            int    `json:"keys"`
+	Hints           int    `json:"hints"`
+	Errors          int    `json:"errors"`
+	DeletedBuckets  int    `json:"deleted_buckets"`
+	PurgeDueBuckets int    `json:"purge_due_buckets"`
+	PurgedBuckets   int    `json:"purged_buckets"`
+	RemovedOIDs     int    `json:"removed_oids"`
 }
 
 type ReconcileHintLog struct {
@@ -44,6 +51,21 @@ type ReconcileHintLog struct {
 	KeyHex         string `json:"key_hex"`
 	Day            int64  `json:"day"`
 	Inserted       bool   `json:"inserted"`
+}
+
+type ReconcilePurgeLog struct {
+	Ts             string `json:"ts"`
+	Event          string `json:"event"`
+	DryRun         bool   `json:"dry_run"`
+	Tenant         string `json:"tenant"`
+	BucketInstance string `json:"bucket_instance"`
+	DeletedDay     int64  `json:"deleted_day"`
+	StateOIDs      int    `json:"state_oids"`
+	CounterOIDs    int    `json:"counter_oids"`
+	ScheduleOIDs   int    `json:"schedule_oids"`
+	Removed        int    `json:"removed"`
+	Errors         int    `json:"errors"`
+	Purged         bool   `json:"purged"`
 }
 
 type Limiter interface {
@@ -242,6 +264,48 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 	}
 	summary.Controls = len(controls)
 
+	// Identify deleted and purge-due buckets per PLAN_v1 §11.2
+	type dueBucket struct {
+		tenant         string
+		bucketInstance string
+		deletedDay     int64
+	}
+	dueMap := make(map[string]*dueBucket)
+	var dueList []*dueBucket
+
+	for _, entry := range controls {
+		status := entry.ctl.ReshardStatus
+		if status == protocol.ControlStatusDeleted || status == protocol.ControlStatusPurged {
+			summary.DeletedBuckets++
+		}
+		if status == protocol.ControlStatusDeleted {
+			dueDay, err := policy.AddDays(entry.ctl.DeletedDay, int64(r.cfg.GCAfterDays))
+			if err != nil {
+				summary.Errors++
+				continue
+			}
+			if today >= dueDay {
+				bKey := entry.tenant + "\x00" + entry.bucketInstance
+				db := &dueBucket{
+					tenant:         entry.tenant,
+					bucketInstance: entry.bucketInstance,
+					deletedDay:     entry.ctl.DeletedDay,
+				}
+				dueMap[bKey] = db
+				dueList = append(dueList, db)
+			}
+		}
+	}
+	summary.PurgeDueBuckets = len(dueList)
+
+	// Sort due buckets stably by tenant then bucketInstance per PLAN_v1 §11.2
+	sort.Slice(dueList, func(i, j int) bool {
+		if dueList[i].tenant != dueList[j].tenant {
+			return dueList[i].tenant < dueList[j].tenant
+		}
+		return dueList[i].bucketInstance < dueList[j].bucketInstance
+	})
+
 	// 2. Scan counter OIDs
 	var matchedCounterOIDs []struct {
 		oid            string
@@ -250,6 +314,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		shardVersion   uint64
 		shardNumber    uint64
 	}
+	counterOIDsByDue := make(map[string][]string)
 
 	// Listing counter OIDs: 1 token before opening iterator
 	if err := r.limiter.Wait(ctx); err != nil {
@@ -268,36 +333,51 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		}
 
 		// Find matching control (T, B)
-		for _, entry := range controls {
+		for bKey, entry := range controls {
 			prefix := entry.tenant + "." + entry.bucketInstance + "."
-			if strings.HasPrefix(oid, prefix) {
-				rem := oid[len(prefix):]
-				subParts := strings.Split(rem, ".")
-				if len(subParts) == 3 {
-					v, err1 := protocol.ParseCanonicalUint64(subParts[0], 0, 18446744073709551615)
-					i, err2 := protocol.ParseCanonicalUint64(subParts[1], 1, 4294967295)
-					s, err3 := protocol.ParseCanonicalUint64(subParts[2], 0, 18446744073709551615)
+			if !strings.HasPrefix(oid, prefix) {
+				continue
+			}
+			rem := oid[len(prefix):]
+			subParts := strings.Split(rem, ".")
+			if len(subParts) != 3 {
+				continue
+			}
 
-					if err1 == nil && err2 == nil && err3 == nil {
-						if v == entry.ctl.ShardVersion && s < entry.ctl.NumShards {
-							if _, ok := r.ingressSet[uint32(i)]; ok {
-								matchedCounterOIDs = append(matchedCounterOIDs, struct {
-									oid            string
-									tenant         string
-									bucketInstance string
-									shardVersion   uint64
-									shardNumber    uint64
-								}{
-									oid:            oid,
-									tenant:         entry.tenant,
-									bucketInstance: entry.bucketInstance,
-									shardVersion:   v,
-									shardNumber:    s,
-								})
-								break
-							}
-						}
-					}
+			v, err1 := protocol.ParseCanonicalUint64(subParts[0], 0, 18446744073709551615)
+			i, err2 := protocol.ParseCanonicalUint64(subParts[1], 1, 4294967295)
+			s, err3 := protocol.ParseCanonicalUint64(subParts[2], 0, 18446744073709551615)
+			if err1 != nil || err2 != nil || err3 != nil {
+				continue
+			}
+
+			// If bucket is due for purge, record for counter purge per PLAN_v1 §11.2
+			if _, isDue := dueMap[bKey]; isDue {
+				counterOIDsByDue[bKey] = append(counterOIDsByDue[bKey], oid)
+				break
+			}
+
+			// Skip counter OIDs for buckets with status DELETED / PURGED during hint processing
+			if entry.ctl.ReshardStatus == protocol.ControlStatusDeleted || entry.ctl.ReshardStatus == protocol.ControlStatusPurged {
+				break
+			}
+
+			if v == entry.ctl.ShardVersion && s < entry.ctl.NumShards {
+				if _, ok := r.ingressSet[uint32(i)]; ok {
+					matchedCounterOIDs = append(matchedCounterOIDs, struct {
+						oid            string
+						tenant         string
+						bucketInstance string
+						shardVersion   uint64
+						shardNumber    uint64
+					}{
+						oid:            oid,
+						tenant:         entry.tenant,
+						bucketInstance: entry.bucketInstance,
+						shardVersion:   v,
+						shardNumber:    s,
+					})
+					break
 				}
 			}
 		}
@@ -356,6 +436,11 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 						return summary, err
 					}
 					summary.Errors++
+					continue
+				}
+
+				// If tot == 0: skip hint per PLAN_v1 §11.1 (D8), not an error
+				if tot == 0 {
 					continue
 				}
 
@@ -422,6 +507,170 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 				break
 			}
 			startAfter = kvs[len(kvs)-1].Key
+		}
+	}
+
+	// 3. Purge deleted buckets (PLAN_v1 §11.2)
+	if len(dueList) > 0 {
+		stateOIDsByDue := make(map[string][]string)
+
+		// Listing state OIDs second time: 1 token before opening iterator
+		if err := r.limiter.Wait(ctx); err != nil {
+			return summary, err
+		}
+		stateOidCount2 := 0
+		listStateErr2 := r.ctlStore.ListStateOIDs(ctx, func(oid string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			stateOidCount2++
+			if stateOidCount2%1000 == 0 {
+				if err := r.limiter.Wait(ctx); err != nil {
+					return err
+				}
+			}
+
+			for bKey, db := range dueMap {
+				prefix := db.tenant + "." + db.bucketInstance + "."
+				if !strings.HasPrefix(oid, prefix) {
+					continue
+				}
+				rem := oid[len(prefix):]
+				subParts := strings.Split(rem, ".")
+				if len(subParts) != 2 {
+					continue
+				}
+				_, err1 := protocol.ParseCanonicalUint64(subParts[0], 0, 18446744073709551615)
+				_, err2 := protocol.ParseCanonicalUint64(subParts[1], 0, 18446744073709551615)
+				if err1 == nil && err2 == nil {
+					stateOIDsByDue[bKey] = append(stateOIDsByDue[bKey], oid)
+					break
+				}
+			}
+			return nil
+		})
+		if listStateErr2 != nil {
+			return summary, fmt.Errorf("error listing state oids for purge: %w", listStateErr2)
+		}
+
+		schedOIDsByDue := make(map[string][]string)
+
+		// Listing schedule OIDs: 1 token before opening iterator
+		if err := r.limiter.Wait(ctx); err != nil {
+			return summary, err
+		}
+		schedOidCount := 0
+		listSchedErr := r.schedStore.ListOIDs(ctx, func(oid string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			schedOidCount++
+			if schedOidCount%1000 == 0 {
+				if err := r.limiter.Wait(ctx); err != nil {
+					return err
+				}
+			}
+
+			info, err := scheduler.ParseScheduleOID(oid)
+			if err == nil {
+				bKey := info.Tenant + "\x00" + info.BucketInstance
+				if _, isDue := dueMap[bKey]; isDue {
+					schedOIDsByDue[bKey] = append(schedOIDsByDue[bKey], oid)
+				}
+			}
+			return nil
+		})
+		if listSchedErr != nil {
+			return summary, fmt.Errorf("error listing schedule oids for purge: %w", listSchedErr)
+		}
+
+		for _, db := range dueList {
+			if err := ctx.Err(); err != nil {
+				return summary, err
+			}
+			bKey := db.tenant + "\x00" + db.bucketInstance
+			schedOIDs := schedOIDsByDue[bKey]
+			cntOIDs := counterOIDsByDue[bKey]
+			stateOIDs := stateOIDsByDue[bKey]
+
+			bucketStateCount := len(stateOIDs)
+			bucketCntCount := len(cntOIDs)
+			bucketSchedCount := len(schedOIDs)
+
+			bucketErrors := 0
+			bucketRemoved := 0
+			purged := false
+
+			if !dryRun {
+				// Remove order: schedule, counter, state
+				for _, oid := range schedOIDs {
+					if err := r.limiter.Wait(ctx); err != nil {
+						return summary, err
+					}
+					if err := r.schedStore.RemoveOID(ctx, oid); err != nil {
+						summary.Errors++
+						bucketErrors++
+					} else {
+						bucketRemoved++
+						summary.RemovedOIDs++
+					}
+				}
+				for _, oid := range cntOIDs {
+					if err := r.limiter.Wait(ctx); err != nil {
+						return summary, err
+					}
+					if err := r.counterStore.RemoveOID(ctx, oid); err != nil {
+						summary.Errors++
+						bucketErrors++
+					} else {
+						bucketRemoved++
+						summary.RemovedOIDs++
+					}
+				}
+				for _, oid := range stateOIDs {
+					if err := r.limiter.Wait(ctx); err != nil {
+						return summary, err
+					}
+					if err := r.stateStore.RemoveOID(ctx, oid); err != nil {
+						summary.Errors++
+						bucketErrors++
+					} else {
+						bucketRemoved++
+						summary.RemovedOIDs++
+					}
+				}
+
+				if bucketErrors == 0 {
+					if err := r.limiter.Wait(ctx); err != nil {
+						return summary, err
+					}
+					if err := r.ctlStore.MarkPurged(ctx, db.tenant, db.bucketInstance); err != nil {
+						summary.Errors++
+					} else {
+						summary.PurgedBuckets++
+						purged = true
+					}
+				}
+			}
+
+			purgeLog := ReconcilePurgeLog{
+				Ts:             r.clk.Now().UTC().Format(time.RFC3339Nano),
+				Event:          "reconcile_purge",
+				DryRun:         dryRun,
+				Tenant:         db.tenant,
+				BucketInstance: db.bucketInstance,
+				DeletedDay:     db.deletedDay,
+				StateOIDs:      bucketStateCount,
+				CounterOIDs:    bucketCntCount,
+				ScheduleOIDs:   bucketSchedCount,
+				Removed:        bucketRemoved,
+				Errors:         bucketErrors,
+				Purged:         purged,
+			}
+			data, err := json.Marshal(purgeLog)
+			if err == nil {
+				fmt.Fprintf(out, "%s\n", data)
+			}
 		}
 	}
 

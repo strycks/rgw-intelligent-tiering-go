@@ -134,3 +134,10 @@ U-GC-22	agent	internal/worker	TestU_GC_22	PENDING state with expired lease (resu
 U-GC-23	agent	internal/worker	TestU_GC_23	Tombstone next 99, last_cnt 10, I1 = 3, Discover -2002
 U-OBS-04	agent	internal/observability	TestU_OBS_04	Marshal JobLog and MetricsSnapshot
 U-HOOK-02	agent	internal/testhooks	TestU_HOOK_02	ParseHookSpec("gc_after_counters:exit"), ("gc_after_counters:pause:/x"), ("gc_after_counter:exit")
+U-RC-06	agent	internal/reconcile	TestU_RC_06	Key is in the counter page but ReadHook makes Read/ReadRaw see it absent (GC just deleted it); state absent
+U-RC-07	agent	internal/reconcile	TestU_RC_07	Bucket DELETED deleted_day=100, today 100 (not due yet, after 1), has counter/state/schedule
+U-RC-08	agent	internal/reconcile	TestU_RC_08	Bucket B="bk" DELETED deleted_day=98, today 100; OID: state .bk.0.3, .bk.1.7; cnt .bk.0.1.3, .bk.0.9.3 (ID 9 is not in the file); schedule 99..bk.0.3; control .bk; another bucket B2="bk.0" has state .bk.0.0.3, control .bk.0 (ACTIVE)
+U-RC-09	agent	internal/reconcile	TestU_RC_09	As U-RC-08 but RemoveOID of 1 counter OID has a transient error; the 2nd run has no error
+U-RC-10	agent	internal/reconcile	TestU_RC_10	As U-RC-08 with dry-run
+U-RC-11	agent	internal/reconcile	TestU_RC_11	Bucket PURGED deleted_day=1
+U-RC-12	agent	internal/reconcile	TestU_RC_12	Spy limiter; U-RC-08 with 2500 schedule OIDs (of another bucket, not matching)

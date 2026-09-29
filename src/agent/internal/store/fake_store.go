@@ -844,9 +844,10 @@ type FakeControlStore struct {
 	controls  map[string]*protocol.BucketControl // tenant\x00bucketInstance -> ctl
 	stateOIDs []string
 
-	readCalls        int
-	markDeletedCalls int
-	markPurgedCalls  int
+	readCalls          int
+	markDeletedCalls   int
+	markPurgedCalls    int
+	listStateOIDsCalls int
 
 	ReadHook        func(n int, tenant, bucketInstance string) error
 	MarkDeletedHook func(n int, tenant, bucketInstance string, day int64) error
@@ -879,6 +880,12 @@ func (s *FakeControlStore) MarkPurgedCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.markPurgedCalls
+}
+
+func (s *FakeControlStore) ListStateOIDsCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listStateOIDsCalls
 }
 
 func (s *FakeControlStore) Set(tenant, bucketInstance string, ctl *protocol.BucketControl) {
@@ -1013,6 +1020,7 @@ func (s *FakeControlStore) ListStateOIDs(ctx context.Context, fn func(oid string
 	}
 
 	s.mu.Lock()
+	s.listStateOIDsCalls++
 	oids := append([]string(nil), s.stateOIDs...)
 	s.mu.Unlock()
 

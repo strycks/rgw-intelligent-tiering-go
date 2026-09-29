@@ -345,3 +345,661 @@ func TestU_RC_05(t *testing.T) {
 		t.Fatal("expected reconcile_hint in output")
 	}
 }
+
+// U-RC-06: Key is in the counter page but ReadHook makes Read/ReadRaw see it absent (GC just deleted it); state absent -> 0 Insert; hints=0; errors=0; keys=1
+func TestU_RC_06(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+		GCAfterDays:        1,
+		GCSpreadDays:       7,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	ctl := &protocol.BucketControl{
+		BucketName:    "b1",
+		NumShards:     1,
+		ShardVersion:  0,
+		ReshardStatus: "ACTIVE",
+	}
+	ctlStore.Set("", "b1", ctl)
+	ctlStore.SetStateOIDs([]string{".b1"})
+
+	cntOID := ".b1.0.1.0"
+	counterStore.Set(cntOID, "k1", 5)
+
+	// ReadHook deletes the key so Read sees it absent (GC just deleted it)
+	counterStore.ReadHook = func(n int, oid, key string) error {
+		counterStore.Delete(oid, key)
+		return nil
+	}
+
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+
+	var out bytes.Buffer
+	summary, err := rec.Run(ctx, false, &out)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if summary.Keys != 1 {
+		t.Fatalf("expected keys=1, got %d", summary.Keys)
+	}
+	if summary.Hints != 0 {
+		t.Fatalf("expected hints=0, got %d", summary.Hints)
+	}
+	if summary.Errors != 0 {
+		t.Fatalf("expected errors=0, got %d", summary.Errors)
+	}
+	if schedStore.InsertCalls() != 0 {
+		t.Fatalf("expected 0 inserts, got %d", schedStore.InsertCalls())
+	}
+}
+
+// U-RC-07: Bucket DELETED deleted_day=100, today 100 (not due yet, after 1), has counter/state/schedule -> 0 hint for bucket; 0 RemoveOID; no reconcile_purge line; summary deleted_buckets=1, purge_due_buckets=0; ListStateOIDs called exactly once
+func TestU_RC_07(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+		GCAfterDays:        1,
+		GCSpreadDays:       7,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	ctl := &protocol.BucketControl{
+		BucketName:    "b1",
+		NumShards:     1,
+		ShardVersion:  0,
+		ReshardStatus: protocol.ControlStatusDeleted,
+		DeletedDay:    100,
+	}
+	ctlStore.Set("", "b1", ctl)
+	ctlStore.SetStateOIDs([]string{".b1", ".b1.0.0"})
+
+	counterStore.Set(".b1.0.1.0", "k1", 5)
+	_ = stateStore.CAS(ctx, ".b1.0.0", "k1", nil, []byte("raw1"))
+	_ = schedStore.Insert(ctx, "100..b1.0.0", "k1")
+
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+
+	var out bytes.Buffer
+	summary, err := rec.Run(ctx, false, &out)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if summary.DeletedBuckets != 1 {
+		t.Fatalf("expected deleted_buckets=1, got %d", summary.DeletedBuckets)
+	}
+	if summary.PurgeDueBuckets != 0 {
+		t.Fatalf("expected purge_due_buckets=0, got %d", summary.PurgeDueBuckets)
+	}
+	if summary.Hints != 0 {
+		t.Fatalf("expected hints=0, got %d", summary.Hints)
+	}
+	if summary.PurgedBuckets != 0 {
+		t.Fatalf("expected purged_buckets=0, got %d", summary.PurgedBuckets)
+	}
+	if summary.RemovedOIDs != 0 {
+		t.Fatalf("expected removed_oids=0, got %d", summary.RemovedOIDs)
+	}
+	if stateStore.RemoveOIDCalls() != 0 {
+		t.Fatalf("expected 0 state RemoveOID calls, got %d", stateStore.RemoveOIDCalls())
+	}
+	if counterStore.RemoveOIDCalls() != 0 {
+		t.Fatalf("expected 0 counter RemoveOID calls, got %d", counterStore.RemoveOIDCalls())
+	}
+	if schedStore.RemoveOIDCalls() != 0 {
+		t.Fatalf("expected 0 sched RemoveOID calls, got %d", schedStore.RemoveOIDCalls())
+	}
+	if ctlStore.ListStateOIDsCalls() != 1 {
+		t.Fatalf("expected ListStateOIDs called exactly 1 time, got %d", ctlStore.ListStateOIDsCalls())
+	}
+
+	// Verify no reconcile_purge log line in output
+	if bytes.Contains(out.Bytes(), []byte("reconcile_purge")) {
+		t.Fatalf("output should not contain reconcile_purge, got:\n%s", out.String())
+	}
+}
+
+// U-RC-08: Bucket B="bk" DELETED deleted_day=98, today 100; OID: state .bk.0.3, .bk.1.7; cnt .bk.0.1.3, .bk.0.9.3 (ID 9 is not in the file); schedule 99..bk.0.3; control .bk; another bucket B2="bk.0" has state .bk.0.0.3, control .bk.0 (ACTIVE) -> Removes exactly the 5 OIDs of bk; does not remove .bk, .bk.0, .bk.0.0.3; MarkPurged(bk) called once; reconcile_purge log has the right counts 2/2/1, removed=5, purged=true; summary purged_buckets=1, removed_oids=5
+func TestU_RC_08(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+		GCAfterDays:        1,
+		GCSpreadDays:       7,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	// Bucket "bk" (DELETED)
+	ctlBk := &protocol.BucketControl{
+		BucketName:    "bk",
+		NumShards:     4,
+		ShardVersion:  0,
+		ReshardStatus: protocol.ControlStatusDeleted,
+		DeletedDay:    98,
+	}
+	ctlStore.Set("", "bk", ctlBk)
+
+	// Bucket "bk.0" (ACTIVE)
+	ctlBk0 := &protocol.BucketControl{
+		BucketName:    "bk.0",
+		NumShards:     4,
+		ShardVersion:  0,
+		ReshardStatus: protocol.ControlStatusActive,
+	}
+	ctlStore.Set("", "bk.0", ctlBk0)
+
+	// State OIDs in control store
+	ctlStore.SetStateOIDs([]string{".bk", ".bk.0", ".bk.0.3", ".bk.1.7", ".bk.0.0.3"})
+
+	// Counter OIDs
+	counterStore.Set(".bk.0.1.3", "k1", 1)
+	counterStore.Set(".bk.0.9.3", "k1", 1) // ID 9 is not in ingressIDs
+
+	// Schedule OID
+	_ = schedStore.Insert(ctx, "99..bk.0.3", "k1")
+
+	// State OIDs
+	_ = stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1"))
+	_ = stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2"))
+	_ = stateStore.CAS(ctx, ".bk.0.0.3", "k1", nil, []byte("raw3")) // bucket bk.0
+
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+
+	var out bytes.Buffer
+	summary, err := rec.Run(ctx, false, &out)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if summary.DeletedBuckets != 1 {
+		t.Fatalf("expected deleted_buckets=1, got %d", summary.DeletedBuckets)
+	}
+	if summary.PurgeDueBuckets != 1 {
+		t.Fatalf("expected purge_due_buckets=1, got %d", summary.PurgeDueBuckets)
+	}
+	if summary.PurgedBuckets != 1 {
+		t.Fatalf("expected purged_buckets=1, got %d", summary.PurgedBuckets)
+	}
+	if summary.RemovedOIDs != 5 {
+		t.Fatalf("expected removed_oids=5, got %d", summary.RemovedOIDs)
+	}
+
+	// Verify exactly 5 OIDs of bk removed
+	if schedStore.RemoveOIDCalls() != 1 {
+		t.Fatalf("expected 1 sched RemoveOID, got %d", schedStore.RemoveOIDCalls())
+	}
+	if counterStore.RemoveOIDCalls() != 2 {
+		t.Fatalf("expected 2 counter RemoveOID, got %d", counterStore.RemoveOIDCalls())
+	}
+	if stateStore.RemoveOIDCalls() != 2 {
+		t.Fatalf("expected 2 state RemoveOID, got %d", stateStore.RemoveOIDCalls())
+	}
+
+	// Verify bk.0 state is NOT removed
+	rawBk0, _ := stateStore.Read(ctx, ".bk.0.0.3", "k1")
+	if rawBk0 == nil {
+		t.Fatalf("state .bk.0.0.3 should not have been removed")
+	}
+
+	// Verify MarkPurged called exactly once for bk
+	if ctlStore.MarkPurgedCalls() != 1 {
+		t.Fatalf("expected MarkPurged called 1 time, got %d", ctlStore.MarkPurgedCalls())
+	}
+	ctlBkAfter, _ := ctlStore.Read(ctx, "", "bk")
+	if ctlBkAfter.ReshardStatus != protocol.ControlStatusPurged {
+		t.Fatalf("expected bk status PURGED, got %s", ctlBkAfter.ReshardStatus)
+	}
+	ctlBk0After, _ := ctlStore.Read(ctx, "", "bk.0")
+	if ctlBk0After.ReshardStatus != protocol.ControlStatusActive {
+		t.Fatalf("expected bk.0 status ACTIVE, got %s", ctlBk0After.ReshardStatus)
+	}
+
+	// Verify reconcile_purge log line
+	dec := json.NewDecoder(&out)
+	var purgeLogFound bool
+	for dec.More() {
+		var raw map[string]any
+		if err := dec.Decode(&raw); err != nil {
+			t.Fatalf("failed to decode JSON line: %v", err)
+		}
+		if raw["event"] == "reconcile_purge" {
+			purgeLogFound = true
+			if raw["dry_run"] != false {
+				t.Fatalf("expected dry_run=false, got %v", raw["dry_run"])
+			}
+			if raw["tenant"] != "" {
+				t.Fatalf("expected tenant empty, got %v", raw["tenant"])
+			}
+			if raw["bucket_instance"] != "bk" {
+				t.Fatalf("expected bucket_instance=bk, got %v", raw["bucket_instance"])
+			}
+			if int64(raw["deleted_day"].(float64)) != 98 {
+				t.Fatalf("expected deleted_day=98, got %v", raw["deleted_day"])
+			}
+			if int(raw["state_oids"].(float64)) != 2 {
+				t.Fatalf("expected state_oids=2, got %v", raw["state_oids"])
+			}
+			if int(raw["counter_oids"].(float64)) != 2 {
+				t.Fatalf("expected counter_oids=2, got %v", raw["counter_oids"])
+			}
+			if int(raw["schedule_oids"].(float64)) != 1 {
+				t.Fatalf("expected schedule_oids=1, got %v", raw["schedule_oids"])
+			}
+			if int(raw["removed"].(float64)) != 5 {
+				t.Fatalf("expected removed=5, got %v", raw["removed"])
+			}
+			if int(raw["errors"].(float64)) != 0 {
+				t.Fatalf("expected errors=0, got %v", raw["errors"])
+			}
+			if raw["purged"] != true {
+				t.Fatalf("expected purged=true, got %v", raw["purged"])
+			}
+		}
+	}
+	if !purgeLogFound {
+		t.Fatal("expected reconcile_purge in output")
+	}
+}
+
+// U-RC-09: As U-RC-08 but RemoveOID of 1 counter OID has a transient error; the 2nd run has no error -> 1st run: errors=1, purged=false, 0 MarkPurged, status still DELETED. 2nd run: purged=true
+func TestU_RC_09(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+		GCAfterDays:        1,
+		GCSpreadDays:       7,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	ctlBk := &protocol.BucketControl{
+		BucketName:    "bk",
+		NumShards:     4,
+		ShardVersion:  0,
+		ReshardStatus: protocol.ControlStatusDeleted,
+		DeletedDay:    98,
+	}
+	ctlStore.Set("", "bk", ctlBk)
+	ctlStore.SetStateOIDs([]string{".bk", ".bk.0.3", ".bk.1.7"})
+
+	counterStore.Set(".bk.0.1.3", "k1", 1)
+	counterStore.Set(".bk.0.9.3", "k1", 1)
+
+	_ = schedStore.Insert(ctx, "99..bk.0.3", "k1")
+	_ = stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1"))
+	_ = stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2"))
+
+	// Inject transient error on 1 counter RemoveOID
+	counterStore.NextRemoveOIDError = errors.New("transient counter remove error")
+
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+
+	// Run 1
+	var out1 bytes.Buffer
+	summary1, err1 := rec.Run(ctx, false, &out1)
+	if err1 != nil {
+		t.Fatalf("unexpected error in run 1: %v", err1)
+	}
+	if summary1.Errors != 1 {
+		t.Fatalf("run 1: expected errors=1, got %d", summary1.Errors)
+	}
+	if summary1.PurgedBuckets != 0 {
+		t.Fatalf("run 1: expected purged_buckets=0, got %d", summary1.PurgedBuckets)
+	}
+	if ctlStore.MarkPurgedCalls() != 0 {
+		t.Fatalf("run 1: expected 0 MarkPurged calls, got %d", ctlStore.MarkPurgedCalls())
+	}
+	ctlBk1, _ := ctlStore.Read(ctx, "", "bk")
+	if ctlBk1.ReshardStatus != protocol.ControlStatusDeleted {
+		t.Fatalf("run 1: expected status DELETED, got %s", ctlBk1.ReshardStatus)
+	}
+
+	// Verify run 1 log line has purged=false, errors=1
+	dec1 := json.NewDecoder(&out1)
+	var log1Found bool
+	for dec1.More() {
+		var raw map[string]any
+		if err := dec1.Decode(&raw); err != nil {
+			t.Fatalf("failed to decode JSON line: %v", err)
+		}
+		if raw["event"] == "reconcile_purge" {
+			log1Found = true
+			if raw["purged"] != false {
+				t.Fatalf("run 1: expected purged=false, got %v", raw["purged"])
+			}
+			if int(raw["errors"].(float64)) != 1 {
+				t.Fatalf("run 1: expected errors=1, got %v", raw["errors"])
+			}
+		}
+	}
+	if !log1Found {
+		t.Fatal("expected reconcile_purge log in run 1")
+	}
+
+	// Run 2: no injected errors
+	var out2 bytes.Buffer
+	summary2, err2 := rec.Run(ctx, false, &out2)
+	if err2 != nil {
+		t.Fatalf("unexpected error in run 2: %v", err2)
+	}
+	if summary2.Errors != 0 {
+		t.Fatalf("run 2: expected errors=0, got %d", summary2.Errors)
+	}
+	if summary2.PurgedBuckets != 1 {
+		t.Fatalf("run 2: expected purged_buckets=1, got %d", summary2.PurgedBuckets)
+	}
+	if ctlStore.MarkPurgedCalls() != 1 {
+		t.Fatalf("run 2: expected 1 MarkPurged call, got %d", ctlStore.MarkPurgedCalls())
+	}
+	ctlBk2, _ := ctlStore.Read(ctx, "", "bk")
+	if ctlBk2.ReshardStatus != protocol.ControlStatusPurged {
+		t.Fatalf("run 2: expected status PURGED, got %s", ctlBk2.ReshardStatus)
+	}
+
+	dec2 := json.NewDecoder(&out2)
+	var log2Found bool
+	for dec2.More() {
+		var raw map[string]any
+		if err := dec2.Decode(&raw); err != nil {
+			t.Fatalf("failed to decode JSON line: %v", err)
+		}
+		if raw["event"] == "reconcile_purge" {
+			log2Found = true
+			if raw["purged"] != true {
+				t.Fatalf("run 2: expected purged=true, got %v", raw["purged"])
+			}
+			if int(raw["errors"].(float64)) != 0 {
+				t.Fatalf("run 2: expected errors=0, got %v", raw["errors"])
+			}
+		}
+	}
+	if !log2Found {
+		t.Fatal("expected reconcile_purge log in run 2")
+	}
+}
+
+// U-RC-10: As U-RC-08 with dry-run -> 0 RemoveOID; 0 MarkPurged; log dry_run=true, removed=0, purged=false, number of OIDs found as in U-RC-08
+func TestU_RC_10(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+		GCAfterDays:        1,
+		GCSpreadDays:       7,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	ctlBk := &protocol.BucketControl{
+		BucketName:    "bk",
+		NumShards:     4,
+		ShardVersion:  0,
+		ReshardStatus: protocol.ControlStatusDeleted,
+		DeletedDay:    98,
+	}
+	ctlStore.Set("", "bk", ctlBk)
+	ctlStore.SetStateOIDs([]string{".bk", ".bk.0.3", ".bk.1.7"})
+
+	counterStore.Set(".bk.0.1.3", "k1", 1)
+	counterStore.Set(".bk.0.9.3", "k1", 1)
+
+	_ = schedStore.Insert(ctx, "99..bk.0.3", "k1")
+	_ = stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1"))
+	_ = stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2"))
+
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+
+	var out bytes.Buffer
+	summary, err := rec.Run(ctx, true, &out) // dryRun = true
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if summary.PurgedBuckets != 0 {
+		t.Fatalf("expected purged_buckets=0 in dry-run, got %d", summary.PurgedBuckets)
+	}
+	if summary.RemovedOIDs != 0 {
+		t.Fatalf("expected removed_oids=0 in dry-run, got %d", summary.RemovedOIDs)
+	}
+	if schedStore.RemoveOIDCalls() != 0 {
+		t.Fatalf("expected 0 sched RemoveOID in dry-run, got %d", schedStore.RemoveOIDCalls())
+	}
+	if counterStore.RemoveOIDCalls() != 0 {
+		t.Fatalf("expected 0 counter RemoveOID in dry-run, got %d", counterStore.RemoveOIDCalls())
+	}
+	if stateStore.RemoveOIDCalls() != 0 {
+		t.Fatalf("expected 0 state RemoveOID in dry-run, got %d", stateStore.RemoveOIDCalls())
+	}
+	if ctlStore.MarkPurgedCalls() != 0 {
+		t.Fatalf("expected 0 MarkPurged in dry-run, got %d", ctlStore.MarkPurgedCalls())
+	}
+
+	dec := json.NewDecoder(&out)
+	var purgeLogFound bool
+	for dec.More() {
+		var raw map[string]any
+		if err := dec.Decode(&raw); err != nil {
+			t.Fatalf("failed to decode JSON line: %v", err)
+		}
+		if raw["event"] == "reconcile_purge" {
+			purgeLogFound = true
+			if raw["dry_run"] != true {
+				t.Fatalf("expected dry_run=true, got %v", raw["dry_run"])
+			}
+			if int(raw["removed"].(float64)) != 0 {
+				t.Fatalf("expected removed=0, got %v", raw["removed"])
+			}
+			if raw["purged"] != false {
+				t.Fatalf("expected purged=false, got %v", raw["purged"])
+			}
+			if int(raw["state_oids"].(float64)) != 2 {
+				t.Fatalf("expected state_oids=2, got %v", raw["state_oids"])
+			}
+			if int(raw["counter_oids"].(float64)) != 2 {
+				t.Fatalf("expected counter_oids=2, got %v", raw["counter_oids"])
+			}
+			if int(raw["schedule_oids"].(float64)) != 1 {
+				t.Fatalf("expected schedule_oids=1, got %v", raw["schedule_oids"])
+			}
+		}
+	}
+	if !purgeLogFound {
+		t.Fatal("expected reconcile_purge in dry-run output")
+	}
+}
+
+// U-RC-11: Bucket PURGED deleted_day=1 -> 0 hint; 0 RemoveOID; no 2nd state listing; 0 calls to ScheduleStore.ListOIDs
+func TestU_RC_11(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+		GCAfterDays:        1,
+		GCSpreadDays:       7,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	ctl := &protocol.BucketControl{
+		BucketName:    "b1",
+		NumShards:     1,
+		ShardVersion:  0,
+		ReshardStatus: protocol.ControlStatusPurged,
+		DeletedDay:    1,
+	}
+	ctlStore.Set("", "b1", ctl)
+	ctlStore.SetStateOIDs([]string{".b1"})
+
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+
+	var out bytes.Buffer
+	summary, err := rec.Run(ctx, false, &out)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if summary.DeletedBuckets != 1 {
+		t.Fatalf("expected deleted_buckets=1, got %d", summary.DeletedBuckets)
+	}
+	if summary.PurgeDueBuckets != 0 {
+		t.Fatalf("expected purge_due_buckets=0, got %d", summary.PurgeDueBuckets)
+	}
+	if summary.Hints != 0 {
+		t.Fatalf("expected hints=0, got %d", summary.Hints)
+	}
+	if ctlStore.ListStateOIDsCalls() != 1 {
+		t.Fatalf("expected ListStateOIDs called exactly 1 time (no 2nd listing), got %d", ctlStore.ListStateOIDsCalls())
+	}
+	if schedStore.ListCalls() != 0 {
+		t.Fatalf("expected 0 ScheduleStore.ListOIDs calls, got %d", schedStore.ListCalls())
+	}
+	if stateStore.RemoveOIDCalls() != 0 {
+		t.Fatalf("expected 0 state RemoveOID calls, got %d", stateStore.RemoveOIDCalls())
+	}
+	if counterStore.RemoveOIDCalls() != 0 {
+		t.Fatalf("expected 0 counter RemoveOID calls, got %d", counterStore.RemoveOIDCalls())
+	}
+	if schedStore.RemoveOIDCalls() != 0 {
+		t.Fatalf("expected 0 sched RemoveOID calls, got %d", schedStore.RemoveOIDCalls())
+	}
+}
+
+// U-RC-12: Spy limiter; U-RC-08 with 2500 schedule OIDs (of another bucket, not matching) -> Tokens for the extra listings: state 1 + ⌊n_state/1000⌋, schedule 1 + ⌊2500/1000⌋; each RemoveOID and MarkPurged takes exactly 1 token
+func TestU_RC_12(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+		GCAfterDays:        1,
+		GCSpreadDays:       7,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	// Bucket "bk" (DELETED)
+	ctlBk := &protocol.BucketControl{
+		BucketName:    "bk",
+		NumShards:     4,
+		ShardVersion:  0,
+		ReshardStatus: protocol.ControlStatusDeleted,
+		DeletedDay:    98,
+	}
+	ctlStore.Set("", "bk", ctlBk)
+
+	// Bucket "bk.0" (ACTIVE)
+	ctlBk0 := &protocol.BucketControl{
+		BucketName:    "bk.0",
+		NumShards:     4,
+		ShardVersion:  0,
+		ReshardStatus: protocol.ControlStatusActive,
+	}
+	ctlStore.Set("", "bk.0", ctlBk0)
+
+	// State OIDs: 5 OIDs (< 1000)
+	ctlStore.SetStateOIDs([]string{".bk", ".bk.0", ".bk.0.3", ".bk.1.7", ".bk.0.0.3"})
+
+	// Counter OIDs for bk: 2 OIDs
+	counterStore.Set(".bk.0.1.3", "k1", 1)
+	counterStore.Set(".bk.0.9.3", "k1", 1)
+
+	// Schedule OID for bk: 1 OID
+	_ = schedStore.Insert(ctx, "99..bk.0.3", "k1")
+
+	// 2500 schedule OIDs for other buckets (do not match)
+	for i := 0; i < 2500; i++ {
+		_ = schedStore.Insert(ctx, fmt.Sprintf("99.other.bucket%d.0.0", i), "k")
+	}
+
+	// State OIDs data
+	_ = stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1"))
+	_ = stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2"))
+	_ = stateStore.CAS(ctx, ".bk.0.0.3", "k1", nil, []byte("raw3"))
+
+	lim := &spyLimiter{}
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+	rec.SetLimiter(lim)
+
+	var out bytes.Buffer
+	summary, err := rec.Run(ctx, false, &out)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if summary.PurgedBuckets != 1 {
+		t.Fatalf("expected purged_buckets=1, got %d", summary.PurgedBuckets)
+	}
+
+	// Tokens breakdown:
+	// Discovery phase:
+	//   1 (open first ListStateOIDs)
+	//   + 5 (ControlStore.Read for 5 OIDs in stateOIDs)
+	//   + 1 (open CounterStore.ListOIDs)
+	//   = 7 tokens
+	// Extra listings:
+	//   State listing 2: 1 (open) + floor(5/1000) = 1 token
+	//   Schedule listing: 1 (open) + floor(2501/1000) = 1 + 2 = 3 tokens
+	// Removals and Mark:
+	//   5 RemoveOID calls (1 sched + 2 cnt + 2 state) = 5 tokens
+	//   1 MarkPurged call = 1 token
+	// Total tokens = 7 + (1 + 3) + (5 + 1) = 17 tokens
+	expectedStateList2Tokens := 1 + (5 / 1000)   // = 1
+	expectedSchedListTokens := 1 + (2501 / 1000) // = 3
+	expectedRemoveTokens := 5
+	expectedMarkTokens := 1
+	expectedTotalTokens := 7 + expectedStateList2Tokens + expectedSchedListTokens + expectedRemoveTokens + expectedMarkTokens
+
+	if lim.tokens != expectedTotalTokens {
+		t.Fatalf("expected total tokens %d, got %d", expectedTotalTokens, lim.tokens)
+	}
+}
