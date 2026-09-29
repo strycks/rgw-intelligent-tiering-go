@@ -156,7 +156,7 @@ I_GC_02() {
   agent_json "inspect1" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
   local insp1_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect1.out"
   local st_del1
-  st_del1=$(jq -r '.state.deleted // true' "$insp1_file")
+  st_del1=$(jq -r '.state.deleted | if . == null then "null" else tostring end' "$insp1_file")
   local ok_not_del=$([[ "$st_del1" == "false" ]] && echo "true" || echo "false")
   record_assertion "once1_state_deleted_false" "false" "$st_del1" "$ok_not_del"
 
@@ -185,7 +185,7 @@ I_GC_02() {
   agent_json "inspect2" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
   local insp2_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect2.out"
   local st_del2
-  st_del2=$(jq -r '.state.deleted // true' "$insp2_file")
+  st_del2=$(jq -r '.state.deleted | if . == null then "null" else tostring end' "$insp2_file")
   local ok_not_del2=$([[ "$st_del2" == "false" ]] && echo "true" || echo "false")
   record_assertion "once2_state_deleted_false" "false" "$st_del2" "$ok_not_del2"
 
@@ -366,7 +366,7 @@ I_GC_04() {
   local gen last_cnt is_del
   gen=$(jq -r '.state.generation' "$insp_file")
   last_cnt=$(jq -r '.state.last_cnt' "$insp_file")
-  is_del=$(jq -r '.state.deleted // true' "$insp_file")
+  is_del=$(jq -r '.state.deleted | if . == null then "null" else tostring end' "$insp_file")
 
   local ok_gen=$([[ "$gen" -eq 1 ]] && echo "true" || echo "false")
   record_assertion "inspect_generation_1" "1" "$gen" "$ok_gen"
