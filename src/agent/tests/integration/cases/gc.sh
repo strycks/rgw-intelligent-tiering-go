@@ -56,10 +56,22 @@ I_GC_01() {
   local ok_sched=$([[ "$sched_has" == "true" ]] && echo "true" || echo "false")
   record_assertion "schedule_has_t_plus_1" "true" "$sched_has" "$ok_sched"
 
-  # 4. wait_day_closed t+1; once
+  # 4. wait_day_closed t+1; once (drain up to 3 passes per §16.3 note)
   wait_day_closed "$expected_next"
-  agent_json "once" -- once
-  local once_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once.out"
+  local once_calls=0
+  local combined_once_log="${CURRENT_CASE_DIR}/combined_once.log"
+  rm -f "$combined_once_log"
+
+  while [[ $once_calls -lt 3 ]]; do
+    once_calls=$(( once_calls + 1 ))
+    agent_json "once_pass_${once_calls}" -- once
+    cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once_pass_${once_calls}.out" >> "$combined_once_log"
+    if ! schedule_has_inst "tiering-v1-d60" "$expected_next" "$b_id" "$k_hex"; then
+      break
+    fi
+  done
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/combined_once.log")
+  local once_file="$combined_once_log"
 
   # Find jobs for K in once output:
   # exactly one job with path=gc, result=committed, state_deleted=true, counters_deleted=1
@@ -267,9 +279,21 @@ I_GC_03() {
   local ok_sched_has=$([[ "$sched_has" == "true" ]] && echo "true" || echo "false")
   record_assertion "hook_schedule_has_t_plus_1" "true" "$sched_has" "$ok_sched_has"
 
-  # 5. run regular once
-  agent_json "once2" -- once
-  local once2_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once2.out"
+  # 5. run regular once (drain up to 3 passes per §16.3 note)
+  local once_calls=0
+  local combined_once_log="${CURRENT_CASE_DIR}/combined_once.log"
+  rm -f "$combined_once_log"
+
+  while [[ $once_calls -lt 3 ]]; do
+    once_calls=$(( once_calls + 1 ))
+    agent_json "once2_pass_${once_calls}" -- once
+    cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once2_pass_${once_calls}.out" >> "$combined_once_log"
+    if ! schedule_has_inst "tiering-v1-d60" "$expected_next" "$b_id" "$k_hex"; then
+      break
+    fi
+  done
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/combined_once.log")
+  local once2_file="$combined_once_log"
 
   # 2nd run: job K path=gc, discover_outcome=NOT_FOUND, committed
   local gc_jobs2
@@ -336,7 +360,14 @@ I_GC_04() {
   local t_plus_1=$(( t + 1 ))
 
   wait_day_closed "$t_plus_1"
-  agent_json "once_gc" -- once
+  local once_calls=0
+  while [[ $once_calls -lt 3 ]]; do
+    once_calls=$(( once_calls + 1 ))
+    agent_json "once_gc_pass_${once_calls}" -- once
+    if ! schedule_has_inst "tiering-v1-d60" "$t_plus_1" "$b_id" "$k_hex"; then
+      break
+    fi
+  done
 
   # 2. Wait fresh day, PUT K again + GET, flush
   wait_fresh_day
@@ -430,10 +461,31 @@ I_GC_05() {
   local ok_next=$([[ "$next_eval_day" -eq "$expected_next" ]] && echo "true" || echo "false")
   record_assertion "eval2_next_eval_day" "$expected_next" "$next_eval_day" "$ok_next"
 
-  # wait_day_closed t+1; once
+  # wait_day_closed t+1; once (drain up to 3 passes per §16.3 note)
   wait_day_closed "$expected_next"
-  agent_json "once" -- once
-  local once_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once.out"
+  local once_calls=0
+  local combined_once_log="${CURRENT_CASE_DIR}/combined_once.log"
+  rm -f "$combined_once_log"
+
+  while [[ $once_calls -lt 3 ]]; do
+    once_calls=$(( once_calls + 1 ))
+    agent_json "once_pass_${once_calls}" -- once
+    cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once_pass_${once_calls}.out" >> "$combined_once_log"
+    local cur_sched_days
+    cur_sched_days=$(schedule_days_inst "tiering-v1-d60" "$b_id" "$k_hex")
+    local has_due=false
+    for d_item in $(echo "$cur_sched_days" | jq -r '.[]'); do
+      if [[ "$d_item" -le "$expected_next" ]]; then
+        has_due=true
+        break
+      fi
+    done
+    if [[ "$has_due" == "false" ]]; then
+      break
+    fi
+  done
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/combined_once.log")
+  local once_file="$combined_once_log"
 
   # job path=gc (exactly one job for K with path=gc, all others no_data per §16.3)
   local gc_jobs
