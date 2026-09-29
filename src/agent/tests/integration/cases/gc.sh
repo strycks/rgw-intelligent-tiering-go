@@ -471,16 +471,7 @@ I_GC_05() {
     once_calls=$(( once_calls + 1 ))
     agent_json "once_pass_${once_calls}" -- once
     cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once_pass_${once_calls}.out" >> "$combined_once_log"
-    local cur_sched_days
-    cur_sched_days=$(schedule_days_inst "tiering-v1-d60" "$b_id" "$k_hex")
-    local has_due=false
-    for d_item in $(echo "$cur_sched_days" | jq -r '.[]'); do
-      if [[ "$d_item" -le "$expected_next" ]]; then
-        has_due=true
-        break
-      fi
-    done
-    if [[ "$has_due" == "false" ]]; then
+    if ! schedule_has_inst "tiering-v1-d60" "$expected_next" "$b_id" "$k_hex"; then
       break
     fi
   done
