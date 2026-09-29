@@ -225,6 +225,6 @@ O_01() {
   record_assertion "versioned_key_delta" "observed" "$d_ver" "true"
   record_assertion "unversioned_key_delta" "observed" "$d_unver" "true"
 
-  run_cmd "cleanup_ver_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$k" --version-id "$ver_id"
+  run_cmd "cleanup_ver_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$k" --version-id="$ver_id"
   write_result "$id" "OBSERVED"
 }

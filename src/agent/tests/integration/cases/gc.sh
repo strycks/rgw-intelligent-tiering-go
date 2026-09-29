@@ -400,7 +400,7 @@ I_GC_05() {
   k_hex=$(key_hex "$k" "$v")
 
   # GET v
-  run_cmd "get_obj" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-ver --key "$k" --version-id "$v" "${CURRENT_CASE_DIR}/get.tmp"
+  run_cmd "get_obj" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-ver --key "$k" --version-id="$v" "${CURRENT_CASE_DIR}/get.tmp"
   wait_flush
 
   # eval K\xFFv -> live state
@@ -412,7 +412,7 @@ I_GC_05() {
   wait_day_closed "$d_init"
 
   # delete-object --version-id v
-  run_cmd "del_ver" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$k" --version-id "$v"
+  run_cmd "del_ver" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$k" --version-id="$v"
 
   # eval -> tombstone
   agent_json "eval2" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
