@@ -149,9 +149,11 @@ def main():
 
     # 3. Unit Tests
     # Find unit_registry.tsv
+    real_script_dir = os.path.dirname(os.path.realpath(__file__))
     registry_candidates = [
         os.path.join(ws, "src/agent/tests/unit_registry.tsv"),
         os.path.join(ws, "tests/unit_registry.tsv"),
+        os.path.abspath(os.path.join(real_script_dir, "../unit_registry.tsv")),
         os.path.abspath(os.path.join(os.path.dirname(__file__), "../unit_registry.tsv")),
     ]
     reg_file = None
