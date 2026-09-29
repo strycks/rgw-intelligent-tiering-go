@@ -62,3 +62,17 @@ func (c *Cache) Get(ctx context.Context, tenant, bucketInstance string) (*protoc
 	c.items[key] = ctl
 	return ctl, nil
 }
+
+// Invalidate removes the cached entry for (tenant, bucketInstance).
+func (c *Cache) Invalidate(tenant, bucketInstance string) {
+	key := cacheKey(tenant, bucketInstance)
+	c.mu.Lock()
+	delete(c.items, key)
+	c.mu.Unlock()
+}
+
+// MarkDeleted delegates to ControlStore.MarkDeleted and always invalidates the cache (PLAN_v1 §9.4).
+func (c *Cache) MarkDeleted(ctx context.Context, tenant, bucketInstance string, day int64) error {
+	defer c.Invalidate(tenant, bucketInstance)
+	return c.store.MarkDeleted(ctx, tenant, bucketInstance, day)
+}

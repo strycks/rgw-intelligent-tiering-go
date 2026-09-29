@@ -20,14 +20,20 @@ type FakeStateStore struct {
 	mu   sync.Mutex
 	data map[string]map[string][]byte // oid -> key -> val
 
-	readCalls int
-	casCalls  int
+	readCalls      int
+	casCalls       int
+	casDeleteCalls int
+	removeOIDCalls int
 
 	// Fault injection hooks for unit tests per FIX_v1 §6.2
-	NextCASError  error
-	NextReadError error
-	ReadHook      func(n int, oid, key string) error
-	CASHook       func(n int, oid, key string, old, new []byte) error
+	NextCASError       error
+	NextReadError      error
+	NextCASDeleteError error
+	NextRemoveOIDError error
+	ReadHook           func(n int, oid, key string) error
+	CASHook            func(n int, oid, key string, old, new []byte) error
+	CASDeleteHook      func(n int, oid, key string, old []byte) error
+	RemoveOIDHook      func(n int, oid string) error
 }
 
 func NewFakeStateStore() *FakeStateStore {
@@ -46,6 +52,18 @@ func (s *FakeStateStore) CASCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.casCalls
+}
+
+func (s *FakeStateStore) CASDeleteCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.casDeleteCalls
+}
+
+func (s *FakeStateStore) RemoveOIDCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.removeOIDCalls
 }
 
 func (s *FakeStateStore) Set(oid, key string, val []byte) {
@@ -157,6 +175,90 @@ func (s *FakeStateStore) CAS(ctx context.Context, oid, key string, old, new []by
 	copy(newCp, new)
 	omap[key] = newCp
 	return nil
+}
+
+func (s *FakeStateStore) CASDelete(ctx context.Context, oid, key string, old []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.casDeleteCalls++
+	n := s.casDeleteCalls
+	hook := s.CASDeleteHook
+	nextErr := s.NextCASDeleteError
+	s.NextCASDeleteError = nil
+	s.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(n, oid, key, old); err != nil {
+			return err
+		}
+	}
+	if nextErr != nil {
+		return nextErr
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	omap, exists := s.data[oid]
+	if !exists {
+		return ErrObjectNotFound
+	}
+
+	current, keyPresent := omap[key]
+	var currentBytes []byte
+	if keyPresent {
+		currentBytes = current
+	}
+
+	if !bytes.Equal(currentBytes, old) {
+		return ErrCASConflict
+	}
+
+	delete(omap, key)
+	return nil
+}
+
+func (s *FakeStateStore) RemoveOID(ctx context.Context, oid string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.removeOIDCalls++
+	n := s.removeOIDCalls
+	hook := s.RemoveOIDHook
+	nextErr := s.NextRemoveOIDError
+	s.NextRemoveOIDError = nil
+	s.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(n, oid); err != nil {
+			return err
+		}
+	}
+	if nextErr != nil {
+		return nextErr
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	delete(s.data, oid)
+	return nil
+}
+
+func (s *FakeStateStore) OIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	oids := make([]string, 0, len(s.data))
+	for oid := range s.data {
+		oids = append(oids, oid)
+	}
+	sort.Strings(oids)
+	return oids
 }
 
 // FakeScheduleStore implements ScheduleStore in-memory.
@@ -413,10 +515,20 @@ func (s *FakeScheduleStore) HasKey(ctx context.Context, oid, key string) (bool, 
 type FakeCounterStore struct {
 	mu        sync.Mutex
 	data      map[string]map[string]string // oid -> key -> string (decimal)
-	readCalls int
+	readCalls      int
+	readRawCalls   int
+	cmpDeleteCalls int
+	removeOIDCalls int
 
 	ReadHook      func(n int, oid, key string) error
-	NextReadError error
+	ReadRawHook   func(n int, oid, key string) error
+	CmpDeleteHook func(n int, oid, key string, expected []byte) error
+	RemoveOIDHook func(n int, oid string) error
+
+	NextReadError      error
+	NextReadRawError   error
+	NextCmpDeleteError error
+	NextRemoveOIDError error
 }
 
 func NewFakeCounterStore() *FakeCounterStore {
@@ -429,6 +541,24 @@ func (s *FakeCounterStore) ReadCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.readCalls
+}
+
+func (s *FakeCounterStore) ReadRawCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readRawCalls
+}
+
+func (s *FakeCounterStore) CmpDeleteCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cmpDeleteCalls
+}
+
+func (s *FakeCounterStore) RemoveOIDCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.removeOIDCalls
 }
 
 func (s *FakeCounterStore) Set(oid, key string, val int64) {
@@ -559,17 +689,180 @@ func (s *FakeCounterStore) ReadPage(ctx context.Context, oid, startAfter string,
 	return res, more, nil
 }
 
+func (s *FakeCounterStore) ReadRaw(ctx context.Context, oid, key string) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	s.mu.Lock()
+	s.readRawCalls++
+	n := s.readRawCalls
+	hook := s.ReadRawHook
+	if hook == nil {
+		hook = s.ReadHook
+	}
+	nextErr := s.NextReadRawError
+	if nextErr == nil {
+		nextErr = s.NextReadError
+		s.NextReadError = nil
+	} else {
+		s.NextReadRawError = nil
+	}
+
+	if hook != nil {
+		s.mu.Unlock()
+		if err := hook(n, oid, key); err != nil {
+			return nil, false, err
+		}
+		s.mu.Lock()
+	}
+	if nextErr != nil {
+		s.mu.Unlock()
+		return nil, false, nextErr
+	}
+
+	omap, ok := s.data[oid]
+	if !ok {
+		s.mu.Unlock()
+		return nil, false, nil
+	}
+	strVal, ok := omap[key]
+	if !ok {
+		s.mu.Unlock()
+		return nil, false, nil
+	}
+	s.mu.Unlock()
+
+	return []byte(strVal), true, nil
+}
+
+func (s *FakeCounterStore) CmpDelete(ctx context.Context, oid, key string, expected []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.cmpDeleteCalls++
+	n := s.cmpDeleteCalls
+	hook := s.CmpDeleteHook
+	nextErr := s.NextCmpDeleteError
+	s.NextCmpDeleteError = nil
+
+	if hook != nil {
+		s.mu.Unlock()
+		if err := hook(n, oid, key, expected); err != nil {
+			return err
+		}
+		s.mu.Lock()
+	}
+	if nextErr != nil {
+		s.mu.Unlock()
+		return nextErr
+	}
+
+	defer s.mu.Unlock()
+
+	omap, ok := s.data[oid]
+	if !ok {
+		return ErrObjectNotFound
+	}
+
+	strVal, keyPresent := omap[key]
+	var currentBytes []byte
+	if keyPresent {
+		currentBytes = []byte(strVal)
+	}
+
+	if !bytes.Equal(currentBytes, expected) {
+		return ErrCASConflict
+	}
+
+	delete(omap, key)
+	return nil
+}
+
+func (s *FakeCounterStore) RemoveOID(ctx context.Context, oid string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.removeOIDCalls++
+	n := s.removeOIDCalls
+	hook := s.RemoveOIDHook
+	nextErr := s.NextRemoveOIDError
+	s.NextRemoveOIDError = nil
+
+	if hook != nil {
+		s.mu.Unlock()
+		if err := hook(n, oid); err != nil {
+			return err
+		}
+		s.mu.Lock()
+	}
+	if nextErr != nil {
+		s.mu.Unlock()
+		return nextErr
+	}
+
+	defer s.mu.Unlock()
+
+	delete(s.data, oid)
+	return nil
+}
+
+func (s *FakeCounterStore) OIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	oids := make([]string, 0, len(s.data))
+	for oid := range s.data {
+		oids = append(oids, oid)
+	}
+	sort.Strings(oids)
+	return oids
+}
+
 // FakeControlStore implements ControlStore in-memory.
 type FakeControlStore struct {
 	mu        sync.Mutex
 	controls  map[string]*protocol.BucketControl // tenant\x00bucketInstance -> ctl
 	stateOIDs []string
+
+	readCalls        int
+	markDeletedCalls int
+	markPurgedCalls  int
+
+	ReadHook        func(n int, tenant, bucketInstance string) error
+	MarkDeletedHook func(n int, tenant, bucketInstance string, day int64) error
+	MarkPurgedHook  func(n int, tenant, bucketInstance string) error
+
+	NextReadError        error
+	NextMarkDeletedError error
+	NextMarkPurgedError  error
 }
 
 func NewFakeControlStore() *FakeControlStore {
 	return &FakeControlStore{
 		controls: make(map[string]*protocol.BucketControl),
 	}
+}
+
+func (s *FakeControlStore) ReadCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readCalls
+}
+
+func (s *FakeControlStore) MarkDeletedCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.markDeletedCalls
+}
+
+func (s *FakeControlStore) MarkPurgedCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.markPurgedCalls
 }
 
 func (s *FakeControlStore) Set(tenant, bucketInstance string, ctl *protocol.BucketControl) {
@@ -590,12 +883,112 @@ func (s *FakeControlStore) Read(ctx context.Context, tenant, bucketInstance stri
 	}
 
 	s.mu.Lock()
+	s.readCalls++
+	n := s.readCalls
+	hook := s.ReadHook
+	nextErr := s.NextReadError
+	s.NextReadError = nil
+
+	if hook != nil {
+		s.mu.Unlock()
+		if err := hook(n, tenant, bucketInstance); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+	}
+	if nextErr != nil {
+		s.mu.Unlock()
+		return nil, nextErr
+	}
+
 	defer s.mu.Unlock()
 	ctl, ok := s.controls[tenant+"\x00"+bucketInstance]
 	if !ok {
 		return nil, ErrObjectNotFound
 	}
-	return ctl, nil
+	cp := *ctl
+	return &cp, nil
+}
+
+func (s *FakeControlStore) MarkDeleted(ctx context.Context, tenant, bucketInstance string, day int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.markDeletedCalls++
+	n := s.markDeletedCalls
+	hook := s.MarkDeletedHook
+	nextErr := s.NextMarkDeletedError
+	s.NextMarkDeletedError = nil
+
+	if hook != nil {
+		s.mu.Unlock()
+		if err := hook(n, tenant, bucketInstance, day); err != nil {
+			return err
+		}
+		s.mu.Lock()
+	}
+	if nextErr != nil {
+		s.mu.Unlock()
+		return nextErr
+	}
+
+	defer s.mu.Unlock()
+
+	key := tenant + "\x00" + bucketInstance
+	ctl, ok := s.controls[key]
+	if !ok {
+		return ErrObjectNotFound
+	}
+	if ctl.ReshardStatus != protocol.ControlStatusActive {
+		return ErrCASConflict
+	}
+	newCtl := *ctl
+	newCtl.ReshardStatus = protocol.ControlStatusDeleted
+	newCtl.DeletedDay = day
+	s.controls[key] = &newCtl
+	return nil
+}
+
+func (s *FakeControlStore) MarkPurged(ctx context.Context, tenant, bucketInstance string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.markPurgedCalls++
+	n := s.markPurgedCalls
+	hook := s.MarkPurgedHook
+	nextErr := s.NextMarkPurgedError
+	s.NextMarkPurgedError = nil
+
+	if hook != nil {
+		s.mu.Unlock()
+		if err := hook(n, tenant, bucketInstance); err != nil {
+			return err
+		}
+		s.mu.Lock()
+	}
+	if nextErr != nil {
+		s.mu.Unlock()
+		return nextErr
+	}
+
+	defer s.mu.Unlock()
+
+	key := tenant + "\x00" + bucketInstance
+	ctl, ok := s.controls[key]
+	if !ok {
+		return ErrObjectNotFound
+	}
+	if ctl.ReshardStatus != protocol.ControlStatusDeleted {
+		return ErrCASConflict
+	}
+	newCtl := *ctl
+	newCtl.ReshardStatus = protocol.ControlStatusPurged
+	s.controls[key] = &newCtl
+	return nil
 }
 
 func (s *FakeControlStore) ListStateOIDs(ctx context.Context, fn func(oid string) error) error {

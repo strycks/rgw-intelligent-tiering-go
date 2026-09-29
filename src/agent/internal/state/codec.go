@@ -61,7 +61,8 @@ func validateState(s *State) error {
 		return ErrStateCorrupt
 	}
 	if s.Deleted {
-		if s.Score != 0 || s.NextEvalDay != -1 {
+		// Invariant: a tombstone always carries its GC due day.
+		if s.Score != 0 || s.NextEvalDay == -1 {
 			return ErrStateCorrupt
 		}
 	}

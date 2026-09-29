@@ -30,6 +30,14 @@ func (m *mockControlStore) ListStateOIDs(ctx context.Context, fn func(oid string
 	return nil
 }
 
+func (m *mockControlStore) MarkDeleted(ctx context.Context, tenant, bucketInstance string, day int64) error {
+	return nil
+}
+
+func (m *mockControlStore) MarkPurged(ctx context.Context, tenant, bucketInstance string) error {
+	return nil
+}
+
 func TestControlCache(t *testing.T) {
 	ctx := context.Background()
 
@@ -91,5 +99,69 @@ func TestControlCache(t *testing.T) {
 	}
 	if atomic.LoadInt32(&mMissing.readCount) != 2 {
 		t.Fatalf("expected 2 reads because missing is not cached, got %d", mMissing.readCount)
+	}
+}
+
+// U-CC-01: Get (cache ACTIVE) -> MarkDeleted ok -> Get; second time: MarkDeleted returns an error -> Get
+// Assert: After each MarkDeleted, Get re-reads the store (read count +1) and returns the new status; errors are returned unchanged
+func TestU_CC_01(t *testing.T) {
+	ctx := context.Background()
+	fs := store.NewFakeControlStore()
+	fs.Set("", "b1", &protocol.BucketControl{
+		BucketName:    "b1",
+		ReshardStatus: protocol.ControlStatusActive,
+		ShardVersion:  0,
+		NumShards:     1,
+	})
+
+	cache := New(fs)
+
+	// Step 1: Get (cache miss) -> returns ACTIVE, read count = 1
+	ctl1, err := cache.Get(ctx, "", "b1")
+	if err != nil || ctl1.ReshardStatus != protocol.ControlStatusActive {
+		t.Fatalf("step 1 Get failed: %v, ctl=%+v", err, ctl1)
+	}
+	if fs.ReadCalls() != 1 {
+		t.Fatalf("step 1 expected 1 read call, got %d", fs.ReadCalls())
+	}
+
+	// Step 1b: Get again -> cache hit, read count still 1
+	ctl1b, err := cache.Get(ctx, "", "b1")
+	if err != nil || ctl1b != ctl1 {
+		t.Fatalf("step 1b cached Get failed: %v", err)
+	}
+	if fs.ReadCalls() != 1 {
+		t.Fatalf("step 1b expected readCalls still 1, got %d", fs.ReadCalls())
+	}
+
+	// Step 2: MarkDeleted ok (day 20000)
+	if err := cache.MarkDeleted(ctx, "", "b1", 20000); err != nil {
+		t.Fatalf("step 2 MarkDeleted failed: %v", err)
+	}
+
+	// Step 3: Get -> cache miss (invalidated!), reads store again (read count = 2), returns DELETED
+	ctl2, err := cache.Get(ctx, "", "b1")
+	if err != nil || ctl2.ReshardStatus != protocol.ControlStatusDeleted || ctl2.DeletedDay != 20000 {
+		t.Fatalf("step 3 Get failed: %v, ctl=%+v", err, ctl2)
+	}
+	if fs.ReadCalls() != 2 {
+		t.Fatalf("step 3 expected 2 read calls, got %d", fs.ReadCalls())
+	}
+
+	// Step 4: MarkDeleted returns error
+	simErr := errors.New("simulated store error")
+	fs.NextMarkDeletedError = simErr
+	err = cache.MarkDeleted(ctx, "", "b1", 20001)
+	if !errors.Is(err, simErr) {
+		t.Fatalf("step 4 expected simulated error returned unchanged, got %v", err)
+	}
+
+	// Step 5: Get -> cache was invalidated despite error! Reads store again (read count = 3)
+	ctl3, err := cache.Get(ctx, "", "b1")
+	if err != nil || ctl3.ReshardStatus != protocol.ControlStatusDeleted {
+		t.Fatalf("step 5 Get failed: %v, ctl=%+v", err, ctl3)
+	}
+	if fs.ReadCalls() != 3 {
+		t.Fatalf("step 5 expected 3 read calls, got %d", fs.ReadCalls())
 	}
 }

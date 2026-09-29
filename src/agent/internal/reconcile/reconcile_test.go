@@ -71,7 +71,7 @@ func TestU_RC_01(t *testing.T) {
 
 	// Key 4: tombstone tot == last_cnt -> NO HINT
 	counterStore.Set(validCntOID, "k4", 2)
-	st4 := state.State{Generation: 2, Deleted: true, Score: 0, LastEvalDay: 90, NextEvalDay: -1, LastCnt: 2}
+	st4 := state.State{Generation: 2, Deleted: true, Score: 0, LastEvalDay: 90, NextEvalDay: 91, LastCnt: 2}
 	st4Raw, _ := state.Encode(st4)
 	_ = stateStore.CAS(ctx, oidState, "k4", nil, st4Raw)
 

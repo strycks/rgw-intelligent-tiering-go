@@ -115,6 +115,21 @@ func (s *rateLimitedCounterStore) ReadPage(ctx context.Context, oid, startAfter 
 	return s.cs.ReadPage(ctx, oid, startAfter, max)
 }
 
+func (s *rateLimitedCounterStore) ReadRaw(ctx context.Context, oid, key string) ([]byte, bool, error) {
+	if err := s.limiter.Wait(ctx); err != nil {
+		return nil, false, err
+	}
+	return s.cs.ReadRaw(ctx, oid, key)
+}
+
+func (s *rateLimitedCounterStore) CmpDelete(ctx context.Context, oid, key string, expected []byte) error {
+	return s.cs.CmpDelete(ctx, oid, key, expected)
+}
+
+func (s *rateLimitedCounterStore) RemoveOID(ctx context.Context, oid string) error {
+	return s.cs.RemoveOID(ctx, oid)
+}
+
 type Reconciler struct {
 	cfg          *config.ResolvedConfig
 	ds           int64

@@ -11,7 +11,7 @@ import (
 func TestU_ST_01(t *testing.T) {
 	s1Hex := "010000000000000000000007400400000000000000000000000050f000000000000050f5000000000000002a"
 	s2Hex := "0102000000000000000000083fe800000000000000000000000050f0ffffffffffffffff000000000000002a000001a0c4506c0004434f4c441030313233343536373839616263646566"
-	s3Hex := "010100000000000000000009000000000000000000000000000050f1ffffffffffffffff0000000000000032"
+	s3Hex := "010100000000000000000009000000000000000000000000000050f100000000000050f20000000000000032"
 
 	// S1
 	s1Bytes, _ := hex.DecodeString(s1Hex)
@@ -56,7 +56,7 @@ func TestU_ST_01(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decode S3: %v", err)
 	}
-	if s3.Generation != 9 || s3.Score != 0 || s3.LastEvalDay != 20721 || s3.NextEvalDay != -1 || s3.LastCnt != 50 || !s3.Deleted || s3.Pending != nil {
+	if s3.Generation != 9 || s3.Score != 0 || s3.LastEvalDay != 20721 || s3.NextEvalDay != 20722 || s3.LastCnt != 50 || !s3.Deleted || s3.Pending != nil {
 		t.Fatalf("S3 decoded mismatch: %+v", s3)
 	}
 	enc3, err := Encode(s3)
@@ -159,7 +159,7 @@ func TestU_ST_02(t *testing.T) {
 	assertCorrupt("PENDING with next != -1", bPendNext)
 
 	// DELETED with score 1
-	s3Hex := "010100000000000000000009000000000000000000000000000050f1ffffffffffffffff0000000000000032"
+	s3Hex := "010100000000000000000009000000000000000000000000000050f100000000000050f20000000000000032"
 	s3Bytes, _ := hex.DecodeString(s3Hex)
 	bDelScore1 := append([]byte(nil), s3Bytes...)
 	binaryBigEndianPutUint64(bDelScore1[12:20], math.Float64bits(1.0))
@@ -194,5 +194,62 @@ func TestU_ST_03(t *testing.T) {
 		uint64(b[16])<<24 | uint64(b[17])<<16 | uint64(b[18])<<8 | uint64(b[19])
 	if scoreBits != 0 {
 		t.Fatalf("scoreBits = 0x%x; want 0 (+0.0)", scoreBits)
+	}
+}
+
+// U-ST-04: Encode/Decode the new S3; Decode the old S3; Encode tombstone NextEvalDay=-1; tombstone NextEvalDay == LastEvalDay
+func TestU_ST_04(t *testing.T) {
+	// 1. new S3 round-trips to the exact hex of §8.1
+	s3Hex := "010100000000000000000009000000000000000000000000000050f100000000000050f20000000000000032"
+	s3Bytes, _ := hex.DecodeString(s3Hex)
+	s3, err := Decode(s3Bytes)
+	if err != nil {
+		t.Fatalf("Decode new S3 failed: %v", err)
+	}
+	if s3.Generation != 9 || s3.Score != 0 || s3.LastEvalDay != 20721 || s3.NextEvalDay != 20722 || s3.LastCnt != 50 || !s3.Deleted {
+		t.Fatalf("unexpected decoded S3: %+v", s3)
+	}
+	enc, err := Encode(s3)
+	if err != nil {
+		t.Fatalf("Encode new S3 failed: %v", err)
+	}
+	if hex.EncodeToString(enc) != s3Hex {
+		t.Fatalf("Encode new S3 hex mismatch: got %s want %s", hex.EncodeToString(enc), s3Hex)
+	}
+
+	// 2. Decode the old S3 -> ErrStateCorrupt
+	s3OldHex := "010100000000000000000009000000000000000000000000000050f1ffffffffffffffff0000000000000032"
+	s3OldBytes, _ := hex.DecodeString(s3OldHex)
+	_, err = Decode(s3OldBytes)
+	if !errors.Is(err, ErrStateCorrupt) {
+		t.Fatalf("expected ErrStateCorrupt on old S3 decode, got %v", err)
+	}
+
+	// 3. Encode tombstone NextEvalDay=-1 -> ErrStateCorrupt
+	sBadNext := State{
+		Generation:  9,
+		Score:       0,
+		LastEvalDay: 20721,
+		NextEvalDay: -1,
+		LastCnt:     50,
+		Deleted:     true,
+	}
+	_, err = Encode(sBadNext)
+	if !errors.Is(err, ErrStateCorrupt) {
+		t.Fatalf("expected ErrStateCorrupt on tombstone with NextEvalDay=-1, got %v", err)
+	}
+
+	// 4. Tombstone NextEvalDay == LastEvalDay -> ErrStateCorrupt
+	sEqNext := State{
+		Generation:  9,
+		Score:       0,
+		LastEvalDay: 20721,
+		NextEvalDay: 20721,
+		LastCnt:     50,
+		Deleted:     true,
+	}
+	_, err = Encode(sEqNext)
+	if !errors.Is(err, ErrStateCorrupt) {
+		t.Fatalf("expected ErrStateCorrupt on tombstone with NextEvalDay==LastEvalDay, got %v", err)
 	}
 }

@@ -14,6 +14,69 @@ import (
 	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
+// Item represents one ingress counter record in a Snapshot.
+type Item struct {
+	IngressID uint32
+	OID       string
+	Present   bool
+	Raw       []byte
+	Value     int64
+}
+
+// Snapshot holds the access counter records and sum across all ingress instances.
+type Snapshot struct {
+	Items []Item
+	Total int64
+}
+
+// TakeSnapshot reads every ingress counter of key in ingress-file order with ReadRaw,
+// parses with protocol.ParseCanonicalInt64 (invalid -> ErrCounterInvalid) and checked-adds (ErrCounterOverflow).
+func TakeSnapshot(
+	ctx context.Context,
+	cs store.CounterStore,
+	ingressIDs []uint32,
+	tenant, bucketInstance string,
+	shardVersion, shard uint64,
+	key string,
+) (Snapshot, error) {
+	snap := Snapshot{
+		Items: make([]Item, 0, len(ingressIDs)),
+	}
+	var tot int64
+	for _, ingressID := range ingressIDs {
+		oidCnt := protocol.CounterOID(tenant, bucketInstance, shardVersion, ingressID, shard)
+		raw, present, err := cs.ReadRaw(ctx, oidCnt, key)
+		if err != nil {
+			return Snapshot{}, fmt.Errorf("read counter raw %s: %w", oidCnt, err)
+		}
+		if !present {
+			snap.Items = append(snap.Items, Item{
+				IngressID: ingressID,
+				OID:       oidCnt,
+				Present:   false,
+			})
+			continue
+		}
+		val, err := protocol.ParseCanonicalInt64(string(raw))
+		if err != nil {
+			return Snapshot{}, store.ErrCounterInvalid
+		}
+		if tot > math.MaxInt64-val {
+			return Snapshot{}, store.ErrCounterOverflow
+		}
+		tot += val
+		snap.Items = append(snap.Items, Item{
+			IngressID: ingressID,
+			OID:       oidCnt,
+			Present:   true,
+			Raw:       raw,
+			Value:     val,
+		})
+	}
+	snap.Total = tot
+	return snap, nil
+}
+
 // Total sums counters for identity over ingressIDs in file order (PLAN_v1 §7.3, FIX_v1 §5.8).
 func Total(
 	ctx context.Context,
@@ -23,23 +86,9 @@ func Total(
 	shardVersion, shard uint64,
 	key string,
 ) (int64, error) {
-	var tot int64
-	for _, ingressID := range ingressIDs {
-		oidCnt := protocol.CounterOID(tenant, bucketInstance, shardVersion, ingressID, shard)
-		v, present, err := cs.Read(ctx, oidCnt, key)
-		if err != nil {
-			return 0, fmt.Errorf("read counter %s: %w", oidCnt, err)
-		}
-		if !present {
-			continue
-		}
-		if v < 0 {
-			return 0, store.ErrCounterInvalid
-		}
-		if tot > math.MaxInt64-v {
-			return 0, store.ErrCounterOverflow
-		}
-		tot += v
+	snap, err := TakeSnapshot(ctx, cs, ingressIDs, tenant, bucketInstance, shardVersion, shard, key)
+	if err != nil {
+		return 0, err
 	}
-	return tot, nil
+	return snap.Total, nil
 }

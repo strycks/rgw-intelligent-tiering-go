@@ -53,6 +53,8 @@ type Config struct {
 	ReconcileOpsPerSec        *int          `json:"reconcile_ops_per_sec,omitempty"`
 	MetricsIntervalMs         *int          `json:"metrics_interval_ms,omitempty"`
 	ShutdownGraceMs           *int          `json:"shutdown_grace_ms,omitempty"`
+	GCAfterDays               *int          `json:"gc_after_days,omitempty"`
+	GCSpreadDays              *int          `json:"gc_spread_days,omitempty"`
 	Policy                    policy.Policy `json:"policy"`
 	hasPolicy                 bool
 }
@@ -86,6 +88,8 @@ type ResolvedConfig struct {
 	ReconcileOpsPerSec       int
 	MetricsIntervalMs        int
 	ShutdownGraceMs          int
+	GCAfterDays              int
+	GCSpreadDays             int
 	Policy                   policy.Policy
 }
 
@@ -229,6 +233,8 @@ func Load(r io.Reader) (*ResolvedConfig, error) {
 		ReconcileOpsPerSec:       defaultInt(raw.ReconcileOpsPerSec, 100),
 		MetricsIntervalMs:        defaultInt(raw.MetricsIntervalMs, 10000),
 		ShutdownGraceMs:          defaultInt(raw.ShutdownGraceMs, 30000),
+		GCAfterDays:              defaultInt(raw.GCAfterDays, 1),
+		GCSpreadDays:             defaultInt(raw.GCSpreadDays, 7),
 		Policy:                   raw.Policy,
 	}
 
@@ -429,6 +435,12 @@ func (c *ResolvedConfig) ValidateStatic() error {
 	}
 	if c.ShutdownGraceMs < 0 || c.ShutdownGraceMs > 600000 {
 		return fmt.Errorf("%w: shutdown_grace_ms must be 0..600000", ErrConfigValidation)
+	}
+	if c.GCAfterDays < 1 || c.GCAfterDays > 3650 {
+		return fmt.Errorf("%w: gc_after_days must be 1..3650", ErrConfigValidation)
+	}
+	if c.GCSpreadDays < 1 || c.GCSpreadDays > 365 {
+		return fmt.Errorf("%w: gc_spread_days must be 1..365", ErrConfigValidation)
 	}
 	if err := policy.Validate(c.Policy); err != nil {
 		return fmt.Errorf("%w: policy validation failed: %v", ErrConfigValidation, err)

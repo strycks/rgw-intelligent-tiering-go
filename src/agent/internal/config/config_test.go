@@ -6,6 +6,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -254,5 +255,57 @@ func TestU_CFG_02(t *testing.T) {
 		if !tc.wantError && errMode != nil {
 			t.Errorf("LoadFileForMode (%s): unexpected error: %v", tc.desc, errMode)
 		}
+	}
+}
+
+// TestU_CFG_03 tests gc_after_days and gc_spread_days configuration validation per PLAN_v1 §15.3.
+func TestU_CFG_03(t *testing.T) {
+	cephConf := writeTempFile(t, "# ceph conf")
+	keyring := writeTempFile(t, "# keyring")
+	ingressFile := writeTempFile(t, "1\n2\n")
+
+	// 1. absent -> 1 and 7
+	base := validMinimalJSON(cephConf, keyring, ingressFile)
+	cfg, err := Load(strings.NewReader(base))
+	if err != nil {
+		t.Fatalf("expected valid config when gc fields absent, got %v", err)
+	}
+	if cfg.GCAfterDays != 1 {
+		t.Fatalf("expected default GCAfterDays=1, got %d", cfg.GCAfterDays)
+	}
+	if cfg.GCSpreadDays != 7 {
+		t.Fatalf("expected default GCSpreadDays=7, got %d", cfg.GCSpreadDays)
+	}
+
+	invalidCases := []struct {
+		name    string
+		snippet string
+	}{
+		// gc_after_days
+		{"gc_after_days 0", `"gc_after_days": 0`},
+		{"gc_after_days 3651", `"gc_after_days": 3651`},
+		{"gc_after_days null", `"gc_after_days": null`},
+		{"gc_after_days string", `"gc_after_days": "1"`},
+		{"gc_after_days float", `"gc_after_days": 1.5`},
+
+		// gc_spread_days
+		{"gc_spread_days 0", `"gc_spread_days": 0`},
+		{"gc_spread_days 366", `"gc_spread_days": 366`},
+		{"gc_spread_days null", `"gc_spread_days": null`},
+		{"gc_spread_days string", `"gc_spread_days": "1"`},
+		{"gc_spread_days float", `"gc_spread_days": 1.5`},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			jsonStr := strings.Replace(base, `"policy":`, tc.snippet+",\n\"policy\":", 1)
+			_, err := Load(strings.NewReader(jsonStr))
+			if err == nil {
+				t.Fatalf("expected ErrConfigValidation for %s, got nil", tc.name)
+			}
+			if !errors.Is(err, ErrConfigValidation) {
+				t.Fatalf("expected errors.Is(err, ErrConfigValidation) for %s, got %v", tc.name, err)
+			}
+		})
 	}
 }

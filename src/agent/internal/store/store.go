@@ -32,6 +32,11 @@ type KV struct {
 type StateStore interface {
 	Read(ctx context.Context, oid, key string) ([]byte, error) // (nil, nil) = absent
 	CAS(ctx context.Context, oid, key string, old, new []byte) error
+	// CASDelete: omap_cmp2(key, EQ, old) + omap_rm_keys2(key); old must be non-empty.
+	// ErrCASConflict on mismatch, ErrObjectNotFound when the object is absent.
+	CASDelete(ctx context.Context, oid, key string, old []byte) error
+	// RemoveOID removes the whole state object; absent -> nil.
+	RemoveOID(ctx context.Context, oid string) error
 }
 
 type ScheduleStore interface {
@@ -45,13 +50,24 @@ type ScheduleStore interface {
 
 type CounterStore interface {
 	Read(ctx context.Context, oid, key string) (value int64, present bool, err error)
+	// ReadRaw returns the stored bytes without parsing; (nil,false,nil) when absent.
+	ReadRaw(ctx context.Context, oid, key string) ([]byte, bool, error)
 	ListOIDs(ctx context.Context, fn func(oid string) error) error
 	ReadPage(ctx context.Context, oid, startAfter string, max int) (kvs []KV, more bool, err error)
+	// CmpDelete: omap_cmp2(key, EQ, expected) + omap_rm_keys2(key), no create.
+	// ErrCASConflict on mismatch (including key absent while object exists), ErrObjectNotFound when object absent.
+	CmpDelete(ctx context.Context, oid, key string, expected []byte) error
+	RemoveOID(ctx context.Context, oid string) error // absent -> nil
 }
 
 type ControlStore interface {
 	Read(ctx context.Context, tenant, bucketInstance string) (*protocol.BucketControl, error)
 	ListStateOIDs(ctx context.Context, fn func(oid string) error) error
+	// MarkDeleted: on ControlOID, omap_cmp2("reshard_status", EQ, "ACTIVE")
+	//   + omap_set2({"reshard_status":"DELETED","deleted_day":canonical(day)}); no create.
+	MarkDeleted(ctx context.Context, tenant, bucketInstance string, day int64) error
+	// MarkPurged: omap_cmp2("reshard_status", EQ, "DELETED") + omap_set2({"reshard_status":"PURGED"}); no create.
+	MarkPurged(ctx context.Context, tenant, bucketInstance string) error
 }
 
 type ModeStore interface {

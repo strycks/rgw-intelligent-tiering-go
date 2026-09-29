@@ -26,6 +26,8 @@
   "reconcile_ops_per_sec": 100,
   "metrics_interval_ms": 10000,
   "shutdown_grace_ms": 30000,
+  "gc_after_days": 1,
+  "gc_spread_days": 7,
   "policy": {
     "ewma_alpha": 0.5,
     "tiers": [

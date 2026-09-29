@@ -10,6 +10,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 func TestU_CAS_F(t *testing.T) {
@@ -70,5 +72,179 @@ func TestU_CAS_F(t *testing.T) {
 	readVal, err = s.Read(ctx, oid, key)
 	if err != nil || !bytes.Equal(readVal, v3) {
 		t.Fatalf("expected updated value %q, got %q", v3, readVal)
+	}
+}
+
+// U-CAS-F2: Fake CASDelete, CmpDelete, MarkDeleted, MarkPurged, RemoveOID
+// Per §9.2: object absent → ErrObjectNotFound; key absent + object present → ErrCASConflict;
+// match → key is deleted, object remains; wrong control status → ErrCASConflict; RemoveOID on an absent object → nil
+func TestU_CAS_F2(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. FakeStateStore CASDelete
+	ss := NewFakeStateStore()
+	oidState := "state.oid"
+
+	// 1a. Object absent -> ErrObjectNotFound
+	err := ss.CASDelete(ctx, oidState, "k1", []byte("val1"))
+	if !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("CASDelete on absent object expected ErrObjectNotFound, got %v", err)
+	}
+
+	// Create object with "k2"
+	ss.Set(oidState, "k2", []byte("val2"))
+
+	// 1b. Key absent while object present -> ErrCASConflict
+	err = ss.CASDelete(ctx, oidState, "k1", []byte("val1"))
+	if !errors.Is(err, ErrCASConflict) {
+		t.Fatalf("CASDelete on absent key in existing object expected ErrCASConflict, got %v", err)
+	}
+
+	// Put "k1"
+	ss.Set(oidState, "k1", []byte("val1"))
+
+	// 1c. Old mismatch -> ErrCASConflict
+	err = ss.CASDelete(ctx, oidState, "k1", []byte("wrong"))
+	if !errors.Is(err, ErrCASConflict) {
+		t.Fatalf("CASDelete with mismatched old expected ErrCASConflict, got %v", err)
+	}
+
+	// 1d. Matching old -> success, key deleted, object still present
+	err = ss.CASDelete(ctx, oidState, "k1", []byte("val1"))
+	if err != nil {
+		t.Fatalf("CASDelete with matching old failed: %v", err)
+	}
+	val, err := ss.Read(ctx, oidState, "k1")
+	if err != nil || val != nil {
+		t.Fatalf("expected k1 to be absent after CASDelete, got %q, err=%v", val, err)
+	}
+	val2, err := ss.Read(ctx, oidState, "k2")
+	if err != nil || !bytes.Equal(val2, []byte("val2")) {
+		t.Fatalf("expected k2 to remain present in object, got %q, err=%v", val2, err)
+	}
+
+	// 2. FakeCounterStore CmpDelete
+	cs := NewFakeCounterStore()
+	oidCnt := "cnt.oid"
+
+	// 2a. Object absent -> ErrObjectNotFound
+	err = cs.CmpDelete(ctx, oidCnt, "k1", []byte("10"))
+	if !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("CmpDelete on absent object expected ErrObjectNotFound, got %v", err)
+	}
+
+	// Create object with "k2"
+	cs.Set(oidCnt, "k2", 20)
+
+	// 2b. Key absent while object present -> ErrCASConflict
+	err = cs.CmpDelete(ctx, oidCnt, "k1", []byte("10"))
+	if !errors.Is(err, ErrCASConflict) {
+		t.Fatalf("CmpDelete on absent key in existing object expected ErrCASConflict, got %v", err)
+	}
+
+	// Put "k1" = 10
+	cs.Set(oidCnt, "k1", 10)
+
+	// 2c. Expected mismatch -> ErrCASConflict
+	err = cs.CmpDelete(ctx, oidCnt, "k1", []byte("99"))
+	if !errors.Is(err, ErrCASConflict) {
+		t.Fatalf("CmpDelete with mismatched expected value expected ErrCASConflict, got %v", err)
+	}
+
+	// 2d. Matching expected -> success, key deleted, object still present
+	err = cs.CmpDelete(ctx, oidCnt, "k1", []byte("10"))
+	if err != nil {
+		t.Fatalf("CmpDelete with matching expected failed: %v", err)
+	}
+	raw, present, err := cs.ReadRaw(ctx, oidCnt, "k1")
+	if err != nil || present || raw != nil {
+		t.Fatalf("expected k1 to be absent after CmpDelete, got present=%v, raw=%q, err=%v", present, raw, err)
+	}
+	raw2, present2, err := cs.ReadRaw(ctx, oidCnt, "k2")
+	if err != nil || !present2 || string(raw2) != "20" {
+		t.Fatalf("expected k2 to remain in object, got present=%v, raw=%q, err=%v", present2, raw2, err)
+	}
+
+	// 3. FakeControlStore MarkDeleted & MarkPurged
+	ctlStore := NewFakeControlStore()
+
+	// 3a. Control absent -> ErrObjectNotFound
+	err = ctlStore.MarkDeleted(ctx, "", "b1", 100)
+	if !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("MarkDeleted on absent control expected ErrObjectNotFound, got %v", err)
+	}
+	err = ctlStore.MarkPurged(ctx, "", "b1")
+	if !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("MarkPurged on absent control expected ErrObjectNotFound, got %v", err)
+	}
+
+	// Set control with status DELETED
+	ctlStore.Set("", "b1", &protocol.BucketControl{
+		BucketName:    "b1",
+		ReshardStatus: protocol.ControlStatusDeleted,
+		DeletedDay:    50,
+	})
+
+	// 3b. MarkDeleted on non-ACTIVE status -> ErrCASConflict
+	err = ctlStore.MarkDeleted(ctx, "", "b1", 100)
+	if !errors.Is(err, ErrCASConflict) {
+		t.Fatalf("MarkDeleted on DELETED status expected ErrCASConflict, got %v", err)
+	}
+
+	// 3c. MarkPurged on DELETED status -> success, status becomes PURGED
+	err = ctlStore.MarkPurged(ctx, "", "b1")
+	if err != nil {
+		t.Fatalf("MarkPurged on DELETED status failed: %v", err)
+	}
+	ctl, err := ctlStore.Read(ctx, "", "b1")
+	if err != nil || ctl.ReshardStatus != protocol.ControlStatusPurged {
+		t.Fatalf("expected status PURGED, got %v, ctl=%+v", err, ctl)
+	}
+
+	// 3d. MarkPurged on PURGED status (not DELETED) -> ErrCASConflict
+	err = ctlStore.MarkPurged(ctx, "", "b1")
+	if !errors.Is(err, ErrCASConflict) {
+		t.Fatalf("MarkPurged on PURGED status expected ErrCASConflict, got %v", err)
+	}
+
+	// Reset to ACTIVE
+	ctlStore.Set("", "b1", &protocol.BucketControl{
+		BucketName:    "b1",
+		ReshardStatus: protocol.ControlStatusActive,
+	})
+
+	// 3e. MarkDeleted on ACTIVE status -> success, status becomes DELETED, deleted_day set
+	err = ctlStore.MarkDeleted(ctx, "", "b1", 200)
+	if err != nil {
+		t.Fatalf("MarkDeleted on ACTIVE status failed: %v", err)
+	}
+	ctl, err = ctlStore.Read(ctx, "", "b1")
+	if err != nil || ctl.ReshardStatus != protocol.ControlStatusDeleted || ctl.DeletedDay != 200 {
+		t.Fatalf("expected status DELETED with DeletedDay 200, got %v, ctl=%+v", err, ctl)
+	}
+
+	// 4. RemoveOID: absent -> nil; present -> removed
+	// StateStore RemoveOID
+	if err := ss.RemoveOID(ctx, "absent.oid"); err != nil {
+		t.Fatalf("RemoveOID on absent state oid expected nil, got %v", err)
+	}
+	if err := ss.RemoveOID(ctx, oidState); err != nil {
+		t.Fatalf("RemoveOID on present state oid failed: %v", err)
+	}
+	val2, err = ss.Read(ctx, oidState, "k2")
+	if err != nil || val2 != nil {
+		t.Fatalf("expected oidState to be completely removed, got %v, err=%v", val2, err)
+	}
+
+	// CounterStore RemoveOID
+	if err := cs.RemoveOID(ctx, "absent.oid"); err != nil {
+		t.Fatalf("RemoveOID on absent counter oid expected nil, got %v", err)
+	}
+	if err := cs.RemoveOID(ctx, oidCnt); err != nil {
+		t.Fatalf("RemoveOID on present counter oid failed: %v", err)
+	}
+	raw2, present2, err = cs.ReadRaw(ctx, oidCnt, "k2")
+	if err != nil || present2 || raw2 != nil {
+		t.Fatalf("expected oidCnt to be completely removed, got %v, present=%v", err, present2)
 	}
 }

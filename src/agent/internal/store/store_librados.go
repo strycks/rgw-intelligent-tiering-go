@@ -203,6 +203,34 @@ func (s *libradosStateStore) CAS(ctx context.Context, oid, key string, old, new 
 	})
 }
 
+func (s *libradosStateStore) CASDelete(ctx context.Context, oid, key string, old []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(old) == 0 {
+		return fmt.Errorf("%w: CASDelete old must be non-empty", ErrPermanent)
+	}
+	return radosop.Operate(s.ioctx, oid, radosop.CmpSet{
+		CreateIdempotent: false,
+		CmpEq:            []radosop.KV{{Key: key, Val: old}},
+		Rm:               []string{key},
+	})
+}
+
+func (s *libradosStateStore) RemoveOID(ctx context.Context, oid string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := s.ioctx.Delete(oid)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return nil
+		}
+		return mapWriteError("remove_state_oid", oid, err)
+	}
+	return nil
+}
+
 // libradosScheduleStore
 type libradosScheduleStore struct {
 	ioctx *rados.IOContext
@@ -408,6 +436,55 @@ func (s *libradosCounterStore) ReadPage(ctx context.Context, oid, startAfter str
 	return kvs, step.More(), nil
 }
 
+func (s *libradosCounterStore) ReadRaw(ctx context.Context, oid, key string) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	op := rados.CreateReadOp()
+	defer op.Release()
+	it := op.GetOmapValuesByKeys([]string{key})
+	err := op.Operate(s.ioctx, oid, rados.OperationNoFlag)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return nil, false, nil
+		}
+		return nil, false, mapReadError("read_counter_raw", oid, err)
+	}
+	entry, err := it.Next()
+	if err != nil {
+		return nil, false, mapReadError("read_counter_raw", oid, err)
+	}
+	if entry == nil {
+		return nil, false, nil
+	}
+	return entry.Value, true, nil
+}
+
+func (s *libradosCounterStore) CmpDelete(ctx context.Context, oid, key string, expected []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return radosop.Operate(s.ioctx, oid, radosop.CmpSet{
+		CreateIdempotent: false,
+		CmpEq:            []radosop.KV{{Key: key, Val: expected}},
+		Rm:               []string{key},
+	})
+}
+
+func (s *libradosCounterStore) RemoveOID(ctx context.Context, oid string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := s.ioctx.Delete(oid)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return nil
+		}
+		return mapWriteError("remove_counter_oid", oid, err)
+	}
+	return nil
+}
+
 // libradosControlStore
 type libradosControlStore struct {
 	ioctx *rados.IOContext
@@ -465,6 +542,42 @@ func (s *libradosControlStore) ListStateOIDs(ctx context.Context, fn func(oid st
 		return mapReadError("list_state_oids", "", err)
 	}
 	return nil
+}
+
+func (s *libradosControlStore) MarkDeleted(ctx context.Context, tenant, bucketInstance string, day int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if day < 0 {
+		return fmt.Errorf("%w: deleted_day cannot be negative", ErrPermanent)
+	}
+	controlOID := protocol.ControlOID(tenant, bucketInstance)
+	return radosop.Operate(s.ioctx, controlOID, radosop.CmpSet{
+		CreateIdempotent: false,
+		CmpEq: []radosop.KV{
+			{Key: protocol.ControlKeyReshardStatus, Val: []byte(protocol.ControlStatusActive)},
+		},
+		Set: []radosop.KV{
+			{Key: protocol.ControlKeyReshardStatus, Val: []byte(protocol.ControlStatusDeleted)},
+			{Key: protocol.ControlKeyDeletedDay, Val: []byte(strconv.FormatInt(day, 10))},
+		},
+	})
+}
+
+func (s *libradosControlStore) MarkPurged(ctx context.Context, tenant, bucketInstance string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	controlOID := protocol.ControlOID(tenant, bucketInstance)
+	return radosop.Operate(s.ioctx, controlOID, radosop.CmpSet{
+		CreateIdempotent: false,
+		CmpEq: []radosop.KV{
+			{Key: protocol.ControlKeyReshardStatus, Val: []byte(protocol.ControlStatusDeleted)},
+		},
+		Set: []radosop.KV{
+			{Key: protocol.ControlKeyReshardStatus, Val: []byte(protocol.ControlStatusPurged)},
+		},
+	})
 }
 
 // libradosModeStore
