@@ -125,6 +125,13 @@ If bit 0 (`SNAPSHOT_PRESENT`) is 0, then `mtime_ns`, `olh_epoch`, and `size` mus
 Outcomes `0` and `> 13` are invalid.
 Only `COMPLETED` and `ALREADY_IN_TARGET` guarantee that the object of the expected generation resides in the target storage class.
 
+| Case | outcome | error_code |
+|---|---|---|
+| Bucket instance does not exist (`get_bucket` ENOENT) | `NOT_FOUND` | `-2002` |
+| Object/version does not exist (index entry absent or delete marker) | `NOT_FOUND` | `-2` |
+
+Callers distinguish a deleted bucket from a deleted object only by `error_code`; the message text is diagnostic and not a contract.
+
 ### 3.3. TRANSITION classification
 
 Pre-check decisions (`pre_*`) are returned before the native call; see §3.2 and the daemon

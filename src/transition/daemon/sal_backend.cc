@@ -462,7 +462,7 @@ Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
   if (r == -ENOENT) {
     Response resp;
     resp.outcome = Outcome::NotFound;
-    resp.error_code = -ENOENT;
+    resp.error_code = -kErrNoSuchBucket;
     resp.job_id = req.job_id;
     resp.message = "bucket not found";
     return resp;
@@ -642,7 +642,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
   if (r == -ENOENT) {
     Response resp;
     resp.outcome = Outcome::NotFound;
-    resp.error_code = -ENOENT;
+    resp.error_code = -kErrNoSuchBucket;
     resp.job_id = req.job_id;
     resp.message = "bucket not found";
     return {resp, "pre_bucket_not_found"};

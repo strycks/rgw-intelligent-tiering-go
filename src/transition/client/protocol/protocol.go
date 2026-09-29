@@ -138,6 +138,14 @@ type Response struct {
 	Message       string
 }
 
+// ErrorCodeNoSuchBucket is error_code of a NOT_FOUND response when the bucket instance itself is gone.
+const ErrorCodeNoSuchBucket int32 = -2002
+
+// IsBucketNotFound reports NOT_FOUND caused by a missing bucket instance (get_bucket ENOENT).
+func (r Response) IsBucketNotFound() bool {
+	return r.Outcome == OutcomeNotFound && r.ErrorCode == ErrorCodeNoSuchBucket
+}
+
 // StorageKey constructs the canonical binary storage key K.
 // - Unversioned or versionID == "null": K = objectName
 // - Versioned: K = objectName || 0xFF || versionID

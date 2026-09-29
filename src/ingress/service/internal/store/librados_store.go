@@ -269,7 +269,7 @@ func (s *LibradosStore) ReadBucketControl(ctx context.Context, bucket protocol.B
 	s.controlMu.Lock()
 	defer s.controlMu.Unlock()
 
-	reqKeys := []string{"bucket_name", "shard_version", "num_shards", "reshard_status", "target_num_shards"}
+	reqKeys := protocol.ControlFields
 
 	op := rados.CreateReadOp()
 	defer op.Release()

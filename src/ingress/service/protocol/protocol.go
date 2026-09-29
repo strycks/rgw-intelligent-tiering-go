@@ -42,9 +42,25 @@ const (
 	// Bootstrap constants for Bucket Control auto-provisioning (section 9.1)
 	BootstrapShardVersion    uint64 = 0
 	BootstrapNumShards       uint64 = 65536
-	BootstrapReshardStatus          = "ACTIVE"
+	BootstrapReshardStatus          = ControlStatusActive
 	BootstrapTargetNumShards uint64 = 65536
+
+	ControlStatusActive     = "ACTIVE"
+	ControlStatusResharding = "RESHARDING"
+	ControlStatusDeleted    = "DELETED"
+	ControlStatusPurged     = "PURGED"
+	ControlKeyDeletedDay    = "deleted_day"
 )
+
+// ControlFields is the exact OMAP key list every reader requests from a bucket control object.
+var ControlFields = []string{
+	"bucket_name",
+	"shard_version",
+	"num_shards",
+	"reshard_status",
+	"target_num_shards",
+	"deleted_day",
+}
 
 // ============================================================================
 // Standard Protocol Error Definitions
@@ -365,16 +381,18 @@ func EffectiveNamespace(base string, ds int64) string {
 	return fmt.Sprintf("%s-d%d", base, ds)
 }
 
-// BucketControl represents the 5 textual OMAP fields stored in state pool at OID T.B
+// BucketControl represents the textual OMAP fields stored in state pool at OID T.B
 type BucketControl struct {
 	BucketName      string `json:"bucket_name"`
 	ShardVersion    uint64 `json:"shard_version"`
 	NumShards       uint64 `json:"num_shards"`
-	ReshardStatus   string `json:"reshard_status"` // "ACTIVE" or "RESHARDING"
+	ReshardStatus   string `json:"reshard_status"`
 	TargetNumShards uint64 `json:"target_num_shards"`
+	DeletedDay      int64  `json:"deleted_day"`
 }
 
-// ParseBucketControl validates that all 5 required fields are present and canonical.
+// ParseBucketControl validates that the 5 required fields are present and canonical,
+// and strictly validates deleted_day based on reshard_status (docs/PLANS/gc/PLAN_v1.md §6.1).
 func ParseBucketControl(fields map[string][]byte) (*BucketControl, error) {
 	reqKeys := []string{"bucket_name", "shard_version", "num_shards", "reshard_status", "target_num_shards"}
 	for _, k := range reqKeys {
@@ -404,12 +422,30 @@ func ParseBucketControl(fields map[string][]byte) (*BucketControl, error) {
 		return nil, fmt.Errorf("%w: invalid target_num_shards %q: %v", ErrControlCorrupt, tgtShardsStr, err)
 	}
 
+	var deletedDay int64 = -1
+	if status == ControlStatusDeleted || status == ControlStatusPurged {
+		raw, exists := fields[ControlKeyDeletedDay]
+		if !exists {
+			return nil, fmt.Errorf("%w: missing required %q for status %s", ErrControlCorrupt, ControlKeyDeletedDay, status)
+		}
+		val, err := ParseCanonicalInt64(string(raw))
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid %q %q: %v", ErrControlCorrupt, ControlKeyDeletedDay, string(raw), err)
+		}
+		deletedDay = val
+	} else {
+		if _, exists := fields[ControlKeyDeletedDay]; exists {
+			return nil, fmt.Errorf("%w: unexpected %q present for status %s", ErrControlCorrupt, ControlKeyDeletedDay, status)
+		}
+	}
+
 	return &BucketControl{
 		BucketName:      bucketName,
 		ShardVersion:    shardVer,
 		NumShards:       numShards,
 		ReshardStatus:   status,
 		TargetNumShards: tgtShards,
+		DeletedDay:      deletedDay,
 	}, nil
 }
 

@@ -420,13 +420,7 @@ func (s *libradosControlStore) Read(ctx context.Context, tenant, bucketInstance 
 	controlOID := protocol.ControlOID(tenant, bucketInstance)
 	op := rados.CreateReadOp()
 	defer op.Release()
-	fields := []string{
-		"bucket_name",
-		"shard_version",
-		"num_shards",
-		"reshard_status",
-		"target_num_shards",
-	}
+	fields := protocol.ControlFields
 	it := op.GetOmapValuesByKeys(fields)
 	err := op.Operate(s.ioctx, controlOID, rados.OperationNoFlag)
 	if err != nil {

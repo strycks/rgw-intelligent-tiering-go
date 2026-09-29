@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -340,5 +341,74 @@ func TestNoCollision(t *testing.T) {
 	// Ensure UTF-8 'ÿ' encodes as c3 bf bytes, distinct from literal 0xFF
 	if !strings.Contains(hex.EncodeToString([]byte(k3)), "c3bf") {
 		t.Errorf("expected c3bf in k3 hex, got %s", hex.EncodeToString([]byte(k3)))
+	}
+}
+
+func TestU_PCTL_01(t *testing.T) {
+	baseFields := func(status string) map[string][]byte {
+		return map[string][]byte{
+			"bucket_name":       []byte("test-bucket"),
+			"shard_version":    []byte("0"),
+			"num_shards":       []byte("64"),
+			"reshard_status":   []byte(status),
+			"target_num_shards": []byte("64"),
+		}
+	}
+
+	// (a) ACTIVE without deleted_day -> ok, DeletedDay=-1
+	fieldsA := baseFields(ControlStatusActive)
+	ctrlA, err := ParseBucketControl(fieldsA)
+	if err != nil {
+		t.Fatalf("(a) ParseBucketControl failed: %v", err)
+	}
+	if ctrlA.DeletedDay != -1 {
+		t.Errorf("(a) got DeletedDay=%d, want -1", ctrlA.DeletedDay)
+	}
+
+	// (b) DELETED deleted_day="20000" -> ok, DeletedDay=20000
+	fieldsB := baseFields(ControlStatusDeleted)
+	fieldsB[ControlKeyDeletedDay] = []byte("20000")
+	ctrlB, err := ParseBucketControl(fieldsB)
+	if err != nil {
+		t.Fatalf("(b) ParseBucketControl failed: %v", err)
+	}
+	if ctrlB.DeletedDay != 20000 {
+		t.Errorf("(b) got DeletedDay=%d, want 20000", ctrlB.DeletedDay)
+	}
+
+	// (c) DELETED missing deleted_day -> ErrControlCorrupt
+	fieldsC := baseFields(ControlStatusDeleted)
+	_, errC := ParseBucketControl(fieldsC)
+	if !errors.Is(errC, ErrControlCorrupt) {
+		t.Errorf("(c) expected ErrControlCorrupt, got %v", errC)
+	}
+
+	// (d) DELETED deleted_day in {"-1", "01", "x"} -> ErrControlCorrupt
+	for _, badVal := range []string{"-1", "01", "x"} {
+		fieldsD := baseFields(ControlStatusDeleted)
+		fieldsD[ControlKeyDeletedDay] = []byte(badVal)
+		_, errD := ParseBucketControl(fieldsD)
+		if !errors.Is(errD, ErrControlCorrupt) {
+			t.Errorf("(d) for val %q: expected ErrControlCorrupt, got %v", badVal, errD)
+		}
+	}
+
+	// (e) PURGED "5" -> ok 5
+	fieldsE := baseFields(ControlStatusPurged)
+	fieldsE[ControlKeyDeletedDay] = []byte("5")
+	ctrlE, err := ParseBucketControl(fieldsE)
+	if err != nil {
+		t.Fatalf("(e) ParseBucketControl failed: %v", err)
+	}
+	if ctrlE.DeletedDay != 5 {
+		t.Errorf("(e) got DeletedDay=%d, want 5", ctrlE.DeletedDay)
+	}
+
+	// (f) ACTIVE with deleted_day="3" -> ErrControlCorrupt
+	fieldsF := baseFields(ControlStatusActive)
+	fieldsF[ControlKeyDeletedDay] = []byte("3")
+	_, errF := ParseBucketControl(fieldsF)
+	if !errors.Is(errF, ErrControlCorrupt) {
+		t.Errorf("(f) expected ErrControlCorrupt, got %v", errF)
 	}
 }

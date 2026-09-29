@@ -303,3 +303,31 @@ func TestResponseNegatives(t *testing.T) {
 		t.Error("expected error on trailing bytes")
 	}
 }
+
+func TestU_TPB_01(t *testing.T) {
+	if ErrorCodeNoSuchBucket != -2002 {
+		t.Fatalf("expected ErrorCodeNoSuchBucket == -2002, got %d", ErrorCodeNoSuchBucket)
+	}
+
+	tests := []struct {
+		name      string
+		outcome   Outcome
+		errorCode int32
+		want      bool
+	}{
+		{"(NOT_FOUND, -2002)", OutcomeNotFound, -2002, true},
+		{"(NOT_FOUND, -2)", OutcomeNotFound, -2, false},
+		{"(DISCOVERED, -2002)", OutcomeDiscovered, -2002, false},
+		{"(UNKNOWN, -2002)", OutcomeUnknown, -2002, false},
+	}
+
+	for _, tc := range tests {
+		resp := Response{
+			Outcome:   tc.outcome,
+			ErrorCode: tc.errorCode,
+		}
+		if got := resp.IsBucketNotFound(); got != tc.want {
+			t.Errorf("IsBucketNotFound for %s = %v; want %v", tc.name, got, tc.want)
+		}
+	}
+}
