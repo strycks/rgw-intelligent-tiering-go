@@ -30,7 +30,8 @@ RGW Process (Lua postrequest -> C sender)
    - Chunks keys by batch_max_keys and batch_max_bytes
    - Reads existing totals from Ceph OMAP (absent -> 0)
    - Prepares new totals = existing + delta (checked addition preventing overflow)
-   - Retries SET with exact same prepared totals (no read/add replay)
+   - Writes counter totals via atomic Compare-And-Swap (omap_cmp2 asserting expected old totals)
+   - On CAS mismatch (conflict with GC deletion or concurrent writer), re-reads existing totals and retries up to counter_cas_conflict_max_attempts
    - Upserts daily evaluation hint into schedule pool OID D.T.B.V.S (D = UTC epoch day)
 ```
 
@@ -83,6 +84,11 @@ At startup, the ingress service reads the global record `tiering.mode` from the 
 | RADOS read error (transient, e.g. ETIMEDOUT, EAGAIN) | Retries with backoff up to startup timeout; exits on exhaustion | 1 |
 | RADOS permission/access error (EACCES, EPERM) | Aborts immediately without retry | 1 |
 
+### 3.2. Deleted Buckets Handling and CAS Migration
+
+- **Deleted Buckets**: When bucket control status is `DELETED` or `PURGED`, the bucket is permanently removed or pending purge. Ingress drops access event deltas for such buckets (`control_deleted_bucket`, `dropped_deltas_deleted_bucket`) and continues normal operation without parking the worker or failing the service.
+- **CAS Decision Supersession**: The earlier "no CAS" decision in `docs/PLANS/ingress/PLAN_v3.md` §14 assumed counters would never be deleted. To enable safe garbage collection of deleted object counters without resurrecting deleted keys, `docs/PLANS/gc/PLAN_v1.md` (Decisions D1–D2) replaces blind `SetOmap` with compare-and-swap (`CASCounters` using `omap_cmp2`).
+
 ---
 
 ## 4. Bounded Retries and Fault Handling (v3 Sections 26 & 27)
@@ -94,8 +100,9 @@ All retries are strictly bounded by both maximum attempt counts and monotonic el
 | Counter Handoff | `handoff_max_attempts` (5) / `handoff_max_elapsed_ms` (10s) | Checks budget before attempt. Drops active map on exhaustion with saturating delta accounting (`dropped_delta_handoff`), decrements active gauges, allocates clean map |
 | Control Resolution | `control_max_attempts` (5) / `control_max_elapsed_ms` (10s) | Shared budget covers all 4 backend phases (Read, Create, Readback, Repair). Every backend call consumes 1 attempt. Followers wait with their own remaining budget. Drops deltas of unresolvable bucket (`dropped_delta_control`), continues processing other buckets |
 | Counter Read | `counter_read_max_attempts` (5) / `counter_read_max_elapsed_ms` (10s) | Drops unread chunk (`dropped_delta_read`), does not write counter/schedule, continues to next chunk |
-| Counter Set (Confirmed Not-Applied) | `counter_set_max_attempts` (5) / `counter_set_max_elapsed_ms` (10s) | Drops chunk delta (`dropped_delta_set`), decrements `pending_prepared_chunks`, continues to next chunk |
-| Counter Set (Unknown Outcome) | Fails immediately (no retry) | Increments `set_unknown` and `unresolved_delta`. Marks service unhealthy (`ready_state=0`), parks worker without dequeueing further batches, retains `pending_prepared_chunks` |
+| Counter CAS (Conflict / Mismatch) | `counter_cas_conflict_max_attempts` (5) | On CAS mismatch (`ErrCASConflict`), re-reads existing totals and recalculates new totals. If exhausted, drops chunk delta (`dropped_delta_conflict`), increments `set_conflict_retry_exhausted`, decrements `pending_prepared_chunks`, continues to next chunk |
+| Counter CAS (Confirmed Not-Applied) | `counter_set_max_attempts` (5) / `counter_set_max_elapsed_ms` (10s) | Retries with backoff. If exhausted, drops chunk delta (`dropped_delta_set`), decrements `pending_prepared_chunks`, continues to next chunk |
+| Counter CAS (Unknown Outcome) | Fails immediately (no blind retry) | Increments `set_unknown` and `unresolved_delta`. Reads back OMAP to classify: if prepared values match, records `set_unknown_applied` and `ghost_commits`; if old values match, records `set_unknown_not_applied`; if values differ from both, records `set_unknown_conflict`. Marks service unhealthy (`ready_state=0`), parks worker without dequeueing further batches, retains `pending_prepared_chunks` |
 | Schedule Upsert | `schedule_max_attempts` (3) / `schedule_max_elapsed_ms` (10s) | Records `schedule_missing`, completes chunk (committed counter delta is never undone or marked lost) |
 
 ---
@@ -151,7 +158,7 @@ Every RADOS backend call is executed as a single compound atomic operation on th
 2. `CreateBucketControlExclusive`: Single `WriteOp.Create(rados.CreateExclusive)` + `SetOmap` (all 5 bootstrap defaults).
 3. `RepairBucketName`: Single `WriteOp.AssertExists()` + `SetOmap` (updating `bucket_name` only; fail if control missing).
 4. `ReadCounters`: Single `ReadOp.GetOmapValuesByKeys(keys)`. If object is absent (`ENOENT`), returns baseline 0 for all keys.
-5. `SetCounters`: Single `WriteOp.Create(rados.CreateIdempotent)` + `SetOmap` (updating cumulative totals).
+5. `CASCounters`: Single `WriteOp.Create(rados.CreateIdempotent)` + `omap_cmp2` assertions on existing values + `SetOmap` (updating cumulative totals atomically).
 6. `UpsertSchedule`: Single `WriteOp.Create(rados.CreateIdempotent)` + `SetOmap` (writing daily schedule markers ASCII `"1"`).
 
 ### 7.3. Contextual Error Classification and Fail-Closed Policy (Section 29.5 & 29.6)
