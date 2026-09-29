@@ -1,5 +1,5 @@
 // Purpose: Low-level compound RADOS write operations with atomic omap compare (omap_cmp2).
-// Spec reference: PLAN_v1.md §8.1, §8.2.
+// Spec reference: PLAN_v1.md §8.1, §8.2; docs/PLANS/gc/PLAN_v1.md §5.
 // Key Invariant: Executes create, omap_cmp2, omap_set2, and omap_rm_keys2 in a single atomic compound op.
 // Boundary: Direct cgo interface with librados; requires build tag librados.
 

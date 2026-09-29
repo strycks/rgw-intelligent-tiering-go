@@ -9,8 +9,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/strycks/rgw-tiering-agent/internal/radosop"
 	"github.com/strycks/rgw-tiering-ingress/protocol"
+	"github.com/strycks/rgw-tiering-ingress/radosop"
 )
 
 var (

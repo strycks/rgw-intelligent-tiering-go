@@ -1,5 +1,5 @@
 // Purpose: Common error variables for radosop compound operations.
-// Spec reference: PLAN_v1.md §8.1.
+// Spec reference: PLAN_v1.md §8.1; docs/PLANS/gc/PLAN_v1.md §5.
 // Key Invariant: Independent error sentinels preventing circular imports between store and radosop.
 // Boundary: Exported error sentinels shared with store package.
 

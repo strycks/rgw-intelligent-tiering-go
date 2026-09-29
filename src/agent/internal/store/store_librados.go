@@ -17,8 +17,8 @@ import (
 
 	"github.com/ceph/go-ceph/rados"
 	"github.com/strycks/rgw-tiering-agent/internal/config"
-	"github.com/strycks/rgw-tiering-agent/internal/radosop"
 	"github.com/strycks/rgw-tiering-ingress/protocol"
+	"github.com/strycks/rgw-tiering-ingress/radosop"
 )
 
 func mapReadError(op, oid string, err error) error {
