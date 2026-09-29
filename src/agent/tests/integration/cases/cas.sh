@@ -11,7 +11,7 @@ run_cas_test() {
   local ns="cas-test-${RANDOM}"
   local keyring="${CEPH_BUILD}/helper.keyring"
 
-  run_cmd "go_test" -- go test -C "${WS}/src/agent" -v -tags 'librados integration' ./internal/radosop \
+  run_cmd "go_test" -- go test -C "${WS}/src/ingress/service" -v -tags 'librados integration' ./radosop \
     -run TestCASBasic \
     -args -conf "$conf" -keyring "$keyring" -pool tiering-state -ns "$ns"
 
