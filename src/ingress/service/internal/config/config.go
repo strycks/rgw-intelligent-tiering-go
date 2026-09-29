@@ -38,9 +38,10 @@ type Config struct {
 	ControlMaxElapsedMs      int    `json:"control_max_elapsed_ms"`
 	CounterReadMaxAttempts   int    `json:"counter_read_max_attempts"`
 	CounterReadMaxElapsedMs  int    `json:"counter_read_max_elapsed_ms"`
-	CounterSetMaxAttempts    int    `json:"counter_set_max_attempts"`
-	CounterSetMaxElapsedMs   int    `json:"counter_set_max_elapsed_ms"`
-	ScheduleMaxAttempts      int    `json:"schedule_max_attempts"`
+	CounterSetMaxAttempts         int    `json:"counter_set_max_attempts"`
+	CounterSetMaxElapsedMs        int    `json:"counter_set_max_elapsed_ms"`
+	CounterCASConflictMaxAttempts int    `json:"counter_cas_conflict_max_attempts"`
+	ScheduleMaxAttempts           int    `json:"schedule_max_attempts"`
 	ScheduleMaxElapsedMs     int    `json:"schedule_max_elapsed_ms"`
 	ShutdownGraceMs          int    `json:"shutdown_grace_ms"`
 	CephCluster              string `json:"ceph_cluster"`
@@ -85,9 +86,10 @@ func DefaultConfig() Config {
 		ControlMaxElapsedMs:      10000,
 		CounterReadMaxAttempts:   5,
 		CounterReadMaxElapsedMs:  10000,
-		CounterSetMaxAttempts:    5,
-		CounterSetMaxElapsedMs:   10000,
-		ScheduleMaxAttempts:      3,
+		CounterSetMaxAttempts:         5,
+		CounterSetMaxElapsedMs:        10000,
+		CounterCASConflictMaxAttempts: 5,
+		ScheduleMaxAttempts:           3,
 		ScheduleMaxElapsedMs:     10000,
 		ShutdownGraceMs:          10000,
 		CephCluster:              "ceph",
@@ -280,6 +282,9 @@ func (c *Config) Validate() error {
 	}
 	if err := validatePositiveMs("counter_set_max_elapsed_ms", c.CounterSetMaxElapsedMs); err != nil {
 		return err
+	}
+	if c.CounterCASConflictMaxAttempts < 1 || c.CounterCASConflictMaxAttempts > 100 {
+		return fmt.Errorf("counter_cas_conflict_max_attempts (%d) must be in range 1..100", c.CounterCASConflictMaxAttempts)
 	}
 	if c.ScheduleMaxAttempts < 1 {
 		return errors.New("schedule_max_attempts must be >= 1")

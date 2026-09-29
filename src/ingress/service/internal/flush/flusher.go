@@ -101,6 +101,11 @@ func (f *Flusher) FlushBatch(ctx context.Context, batch DeltaBatch) error {
 				resolvedBuckets[objID.Bucket] = nil
 				continue
 			}
+			if errors.Is(err, store.ErrControlDeleted) {
+				// docs/PLANS/gc/PLAN_v1.md §7.5: deleted bucket drop
+				resolvedBuckets[objID.Bucket] = nil
+				continue
+			}
 			if errors.Is(err, store.ErrBudgetExhausted) {
 				// Section 26.3, 27.1: Drop delta of this bucket only, continue with other buckets
 				resolvedBuckets[objID.Bucket] = nil
@@ -121,6 +126,8 @@ func (f *Flusher) FlushBatch(ctx context.Context, batch DeltaBatch) error {
 				f.collector.AddDroppedDeltaControl(uint64(entry.Count))
 			} else if errors.Is(err, store.ErrControlResharding) {
 				f.collector.AddDroppedDeltasBlockedBucket(uint64(entry.Count))
+			} else if errors.Is(err, store.ErrControlDeleted) {
+				f.collector.AddDroppedDeltasDeletedBucket(uint64(entry.Count))
 			} else {
 				// Unclassified or unexpected error resolving bucket: fail closed (section 29.6)
 				f.collector.SetReadyState(false)
@@ -221,6 +228,15 @@ func (f *Flusher) splitIntoChunks(keys []string) [][]string {
 	return chunks
 }
 
+type unknownResolveResult int
+
+const (
+	resolveApplied unknownResolveResult = iota
+	resolveNotApplied
+	resolveConflict
+	resolveUnresolved
+)
+
 func (f *Flusher) processChunk(
 	ctx context.Context,
 	g *GroupInfo,
@@ -238,9 +254,20 @@ func (f *Flusher) processChunk(
 		}
 	}
 
-	// ==========================================
-	// Phase 1: UNREAD -> READ_RETRY -> PREPARED (sections 26.3, 27.2)
-	// ==========================================
+	conflicts := 0
+	var lastPrepared map[string]int64
+	var lastValidKeys []string
+	var lastChunkDelta uint64
+
+	setBudget := retry.NewRetryBudget(f.cfg.CounterSetMaxAttempts, f.cfg.CounterSetMaxElapsed(), f.cfg.RetryBase(), f.cfg.RetryMax())
+
+	var validChunkKeys []string
+	var chunkCommittedDelta uint64
+	var prepared map[string]int64
+	var expect map[string][]byte
+
+ROUND:
+	// Phase 1 READ — keep the budget unchanged, drop, park as today
 	var existingTotals map[string]store.CounterValue
 	readBudget := retry.NewRetryBudget(f.cfg.CounterReadMaxAttempts, f.cfg.CounterReadMaxElapsed(), f.cfg.RetryBase(), f.cfg.RetryMax())
 
@@ -295,15 +322,29 @@ func (f *Flusher) processChunk(
 		}
 	}
 
-	// Section 27.2: If context was canceled while/after read completed, do not start set!
-	if ctx.Err() != nil {
-		return ctx.Err()
+	// Phase 1b GHOST CHECK (Invariant I2)
+	// Invariant: A counter value equal to prepared[k] can only have been produced by an op of this very chunk (ingress is the only incrementing writer of the key in its counter OID, GC only deletes)
+	if lastPrepared != nil {
+		ghostMatch := false
+		for k, prepVal := range lastPrepared {
+			if cv, present := existingTotals[k]; present && cv.Status == store.CounterValid && cv.Value == prepVal {
+				ghostMatch = true
+				break
+			}
+		}
+		if ghostMatch {
+			f.collector.IncGhostCommits()
+			validChunkKeys = lastValidKeys
+			chunkCommittedDelta = lastChunkDelta
+			goto COMMITTED
+		}
 	}
 
-	// Compute prepared immutable totals: checked_add(old, delta) (sections 13.2, 25.2, 28.2)
-	prepared := make(map[string]int64, len(chunkKeys))
-	validChunkKeys := make([]string, 0, len(chunkKeys))
-	var chunkCommittedDelta uint64
+	// PREPARE — keep the prepared/oldTotal/invalid reset/overflow calculation unchanged
+	prepared = make(map[string]int64, len(chunkKeys))
+	expect = make(map[string][]byte, len(chunkKeys))
+	validChunkKeys = make([]string, 0, len(chunkKeys))
+	chunkCommittedDelta = 0
 
 	for _, k := range chunkKeys {
 		objID := protocol.ObjectID{Bucket: bucketID, Key: k}
@@ -317,15 +358,19 @@ func (f *Flusher) processChunk(
 			switch cv.Status {
 			case store.CounterAbsent:
 				oldTotal = 0
+				expect[k] = []byte{}
 			case store.CounterValid:
 				oldTotal = cv.Value
+				expect[k] = []byte(cv.Raw)
 			case store.CounterInvalid:
 				// Invalid persisted counter: baseline 0, write accumulated delta (section 25.2)
 				f.collector.IncInvalidCounterResets()
 				oldTotal = 0
+				expect[k] = []byte(cv.Raw)
 			}
 		} else {
 			oldTotal = 0
+			expect[k] = []byte{}
 		}
 
 		// Checked addition against integer overflow (section 25.2, 28.2 item 4)
@@ -348,97 +393,153 @@ func (f *Flusher) processChunk(
 		return nil
 	}
 
-	// ==========================================
-	// Phase 2: PREPARED -> SET_RETRY -> COUNTER_COMMITTED (sections 26.3, 27.2, 28.2)
-	// ==========================================
 	f.collector.AddPendingPreparedChunks(1)
 	f.preparedHeld++
 
-	setBudget := retry.NewRetryBudget(f.cfg.CounterSetMaxAttempts, f.cfg.CounterSetMaxElapsed(), f.cfg.RetryBase(), f.cfg.RetryMax())
+	// Phase 2 SET
 	for {
 		if ctx.Err() != nil {
-			f.collector.AddPendingPreparedChunks(-1)
-			f.preparedHeld--
+			if f.preparedHeld > 0 {
+				f.collector.AddPendingPreparedChunks(-1)
+				f.preparedHeld--
+			}
 			return ctx.Err()
 		}
 		if !setBudget.CanAttempt() {
-			// All attempts completed and confirmed not-applied (section 26.3, 27.2)
 			f.collector.IncSetRetryExhausted()
 			f.collector.AddDroppedDeltaSet(chunkCommittedDelta)
-			f.collector.AddPendingPreparedChunks(-1)
-			f.preparedHeld--
-			for _, k := range validChunkKeys {
-				delete(batch, protocol.ObjectID{Bucket: bucketID, Key: k})
-			}
-			return nil // Drop delta chunk, continue with next chunk
-		}
-
-		setBudget.RecordAttempt()
-		f.collector.IncSetAttempts()
-		err := f.store.SetCounters(ctx, g.CounterOID, prepared)
-		if err == nil {
-			// Counter commit confirmed success (section 27.2)
-			f.collector.AddCommittedCounterDelta(chunkCommittedDelta)
-			f.collector.AddPendingPreparedChunks(-1)
-			f.preparedHeld--
-			for _, k := range validChunkKeys {
-				delete(batch, protocol.ObjectID{Bucket: bucketID, Key: k})
-			}
-			break
-		}
-
-		f.collector.IncSetErrors()
-		if store.IsPermanent(err) {
-			f.collector.IncPermanentErrors()
-			f.collector.SetReadyState(false)
-			// Park worker, retain f.preparedHeld (section 28.2 item 5)!
-			return store.WithPhase("counter_set", err)
-		}
-		if errors.Is(err, store.ErrUnknownOutcome) {
-			f.collector.IncSetUnknown()
-			f.collector.AddUnresolvedDelta(chunkCommittedDelta)
-			f.collector.SetReadyState(false)
-			for _, k := range validChunkKeys {
-				delete(batch, protocol.ObjectID{Bucket: bucketID, Key: k})
-			}
-			// Park worker, retain f.preparedHeld (section 28.2 item 5)!
-			return store.WithPhase("counter_set", err)
-		}
-
-		if !errors.Is(err, store.ErrTransient) {
-			// Section 29.6: Unclassified write error lacking proof: treat conservatively as unresolved
-			f.collector.IncSetUnknown()
-			f.collector.AddUnresolvedDelta(chunkCommittedDelta)
-			f.collector.SetReadyState(false)
-			for _, k := range validChunkKeys {
-				delete(batch, protocol.ObjectID{Bucket: bucketID, Key: k})
-			}
-			// Park worker, retain f.preparedHeld (section 28.2 item 5)!
-			return store.WithPhase("counter_set", err)
-		}
-
-		if ctx.Err() != nil {
-			f.collector.AddPendingPreparedChunks(-1)
-			f.preparedHeld--
-			return ctx.Err()
-		}
-
-		// Confirmed transient not-applied: retry with exact prepared totals
-		if !setBudget.Sleep(ctx, f.rng) {
-			if ctx.Err() != nil {
+			if f.preparedHeld > 0 {
 				f.collector.AddPendingPreparedChunks(-1)
 				f.preparedHeld--
-				return ctx.Err()
 			}
-			f.collector.IncSetRetryExhausted()
-			f.collector.AddDroppedDeltaSet(chunkCommittedDelta)
-			f.collector.AddPendingPreparedChunks(-1)
-			f.preparedHeld--
 			for _, k := range validChunkKeys {
 				delete(batch, protocol.ObjectID{Bucket: bucketID, Key: k})
 			}
 			return nil
 		}
+
+		setBudget.RecordAttempt()
+		f.collector.IncSetAttempts()
+		lastPrepared = prepared
+		lastValidKeys = validChunkKeys
+		lastChunkDelta = chunkCommittedDelta
+
+		// Invariant: Every ingress counter write is a CAS against the value just read (or "must be absent" if it was read as absent)
+		err := f.store.CASCounters(ctx, g.CounterOID, expect, prepared)
+		if err == nil {
+			goto COMMITTED
+		}
+
+		if errors.Is(err, store.ErrCASConflict) {
+			goto CONFLICT
+		}
+
+		if store.IsPermanent(err) {
+			f.collector.IncPermanentErrors()
+			f.collector.SetReadyState(false)
+			// Park worker, retain f.preparedHeld
+			return store.WithPhase("counter_set", err)
+		}
+
+		if errors.Is(err, store.ErrTransient) {
+			f.collector.IncSetErrors()
+			if ctx.Err() != nil {
+				if f.preparedHeld > 0 {
+					f.collector.AddPendingPreparedChunks(-1)
+					f.preparedHeld--
+				}
+				return ctx.Err()
+			}
+			if !setBudget.Sleep(ctx, f.rng) {
+				if ctx.Err() != nil {
+					if f.preparedHeld > 0 {
+						f.collector.AddPendingPreparedChunks(-1)
+						f.preparedHeld--
+					}
+					return ctx.Err()
+				}
+				f.collector.IncSetRetryExhausted()
+				f.collector.AddDroppedDeltaSet(chunkCommittedDelta)
+				if f.preparedHeld > 0 {
+					f.collector.AddPendingPreparedChunks(-1)
+					f.preparedHeld--
+				}
+				for _, k := range validChunkKeys {
+					delete(batch, protocol.ObjectID{Bucket: bucketID, Key: k})
+				}
+				return nil
+			}
+			continue
+		}
+
+		// ErrUnknownOutcome or an unclassified error:
+		f.collector.IncSetUnknown()
+		r := f.resolveUnknown(ctx, g.CounterOID, validChunkKeys, expect, prepared)
+		switch r {
+		case resolveApplied:
+			f.collector.IncSetUnknownApplied()
+			goto COMMITTED
+		case resolveNotApplied:
+			f.collector.IncSetUnknownNotApplied()
+			if !setBudget.Sleep(ctx, f.rng) {
+				if ctx.Err() != nil {
+					if f.preparedHeld > 0 {
+						f.collector.AddPendingPreparedChunks(-1)
+						f.preparedHeld--
+					}
+					return ctx.Err()
+				}
+				f.collector.IncSetRetryExhausted()
+				f.collector.AddDroppedDeltaSet(chunkCommittedDelta)
+				if f.preparedHeld > 0 {
+					f.collector.AddPendingPreparedChunks(-1)
+					f.preparedHeld--
+				}
+				for _, k := range validChunkKeys {
+					delete(batch, protocol.ObjectID{Bucket: bucketID, Key: k})
+				}
+				return nil
+			}
+			continue
+		case resolveConflict:
+			f.collector.IncSetUnknownConflict()
+			goto CONFLICT
+		case resolveUnresolved:
+			f.collector.AddUnresolvedDelta(chunkCommittedDelta)
+			f.collector.SetReadyState(false)
+			for _, k := range validChunkKeys {
+				delete(batch, protocol.ObjectID{Bucket: bucketID, Key: k})
+			}
+			// Keep preparedHeld, park worker
+			return store.WithPhase("counter_set", err)
+		}
+	}
+
+CONFLICT:
+	f.collector.IncSetConflicts()
+	conflicts++
+	if f.preparedHeld > 0 {
+		f.collector.AddPendingPreparedChunks(-1)
+		f.preparedHeld--
+	}
+	if conflicts >= f.cfg.CounterCASConflictMaxAttempts {
+		f.collector.IncSetConflictRetryExhausted()
+		f.collector.AddDroppedDeltaConflict(chunkCommittedDelta)
+		for _, k := range validChunkKeys {
+			delete(batch, protocol.ObjectID{Bucket: bucketID, Key: k})
+		}
+		return nil // no park, ready_state unchanged
+	}
+	goto ROUND // re-read, recompute from the new value
+
+COMMITTED:
+	f.collector.AddCommittedCounterDelta(chunkCommittedDelta)
+	if f.preparedHeld > 0 {
+		f.collector.AddPendingPreparedChunks(-1)
+		f.preparedHeld--
+	}
+	for _, k := range validChunkKeys {
+		delete(batch, protocol.ObjectID{Bucket: bucketID, Key: k})
 	}
 
 	// ==========================================
@@ -507,4 +608,86 @@ func (f *Flusher) processChunk(
 	}
 
 	return nil
+}
+
+// resolveUnknown reads back counters with read budget to classify an unknown outcome.
+//
+// Invariant: A counter value equal to prepared[k] can only have been produced by an op of this very chunk (ingress is the only incrementing writer of the key in its counter OID, GC only deletes)
+//
+// Required note in the comment: the case where the op was applied and then GC deleted every key of the chunk cannot be
+// told apart from "not applied and then GC deleted"; the spec chooses conflict -> the delta is added again to the
+// new lifetime of the key. GC only deletes keys of tombstoned objects, so this deviation only affects deleted objects.
+func (f *Flusher) resolveUnknown(
+	ctx context.Context,
+	oid string,
+	keys []string,
+	expect map[string][]byte,
+	prepared map[string]int64,
+) unknownResolveResult {
+	readBudget := retry.NewRetryBudget(f.cfg.CounterReadMaxAttempts, f.cfg.CounterReadMaxElapsed(), f.cfg.RetryBase(), f.cfg.RetryMax())
+	var cur map[string]store.CounterValue
+
+	for {
+		if ctx.Err() != nil {
+			return resolveUnresolved
+		}
+		if !readBudget.CanAttempt() {
+			return resolveUnresolved
+		}
+
+		readBudget.RecordAttempt()
+		f.collector.IncReadAttempts()
+		totals, err := f.store.ReadCounters(ctx, oid, keys)
+		if err == nil {
+			cur = totals
+			break
+		}
+
+		f.collector.IncReadErrors()
+		if store.IsPermanent(err) {
+			return resolveUnresolved
+		}
+
+		if !errors.Is(err, store.ErrTransient) {
+			return resolveUnresolved
+		}
+
+		if !readBudget.Sleep(ctx, f.rng) {
+			return resolveUnresolved
+		}
+	}
+
+	// 1. applied if ∃k: cur[k].Status == CounterValid && cur[k].Value == prepared[k].
+	for _, k := range keys {
+		if cv, ok := cur[k]; ok && cv.Status == store.CounterValid && cv.Value == prepared[k] {
+			return resolveApplied
+		}
+	}
+
+	// 2. notApplied if ∀k: (expect[k] empty and cur[k].Status == CounterAbsent) or (expect[k] not empty, cur[k].Status != CounterAbsent and cur[k].Raw == string(expect[k])).
+	allNotApplied := true
+	for _, k := range keys {
+		exp := expect[k]
+		cv, ok := cur[k]
+		if !ok {
+			cv = store.CounterValue{Status: store.CounterAbsent}
+		}
+		if len(exp) == 0 {
+			if cv.Status != store.CounterAbsent {
+				allNotApplied = false
+				break
+			}
+		} else {
+			if cv.Status == store.CounterAbsent || cv.Raw != string(exp) {
+				allNotApplied = false
+				break
+			}
+		}
+	}
+	if allNotApplied {
+		return resolveNotApplied
+	}
+
+	// 3. Otherwise conflict.
+	return resolveConflict
 }

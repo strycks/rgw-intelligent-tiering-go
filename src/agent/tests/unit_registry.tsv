@@ -88,3 +88,16 @@ U-LUA-PUT-01	ingress	protocol	TestU_LUA_PUT_01
 U-ING-ERR-01	ingress	internal/store	TestU_ING_ERR_01
 U-PCTL-01	ingress	protocol	TestU_PCTL_01	ParseBucketControl: (a) ACTIVE without deleted_day; (b) DELETED deleted_day="20000"; (c) DELETED missing deleted_day; (d) DELETED deleted_day in {"-1","01","x"}; (e) PURGED "5"; (f) ACTIVE with deleted_day="3"
 U-TPB-01	transition	protocol	TestU_TPB_01	IsBucketNotFound for (NOT_FOUND, -2002), (NOT_FOUND, -2), (DISCOVERED, -2002), (UNKNOWN, -2002)
+U-ICAS-01	ingress	internal/store	TestU_ICAS_01	FakeStore CASCounters 3 key: (a) every expect matches (1 absent, 1 valid, 1 invalid raw "007"); (b) 1 wrong key
+U-ICAS-02	ingress	internal/flush	TestU_ICAS_02	Key has 5, delta 1. the 1st CASHook deletes the key (simulated GC)
+U-ICAS-03	ingress	internal/flush	TestU_ICAS_03	counter_cas_conflict_max_attempts=3; the nth CASHook sets key = 1000*n (always conflicts, never equal to the prepared value)
+U-ICAS-04	ingress	internal/flush	TestU_ICAS_04	CASResults=[CASUnknownApplied], key 10, delta 2
+U-ICAS-05	ingress	internal/flush	TestU_ICAS_05	CASResults=[CASUnknownNotApplied, CASApply], key 10, delta 2
+U-ICAS-06	ingress	internal/flush	TestU_ICAS_06	Op "ma": CASResults=[CASUnknownNotApplied], then the 2nd CASHook sets key = 12 (old op arrives late) before comparing
+U-ICAS-07	ingress	internal/flush	TestU_ICAS_07	CASResults=[CASUnknownApplied] and right after that the test deletes the key (GC) before the readback (using the read hook)
+U-ICAS-08	ingress	internal/flush	TestU_ICAS_08	CASResults=[CASUnknownNotApplied], ReadCounters keeps failing with transient (read budget 2)
+U-ICAS-09	ingress	internal/store	TestU_ICAS_09	Fence an old op: counter 112; call CASCounters(expect "100", totals 107)
+U-ICAS-10	ingress	internal/flush	TestU_ICAS_10	Key raw "007" (invalid), delta 3
+U-ICTL-01	ingress	internal/store	TestU_ICTL_01	Cache: control status DELETED then PURGED (2 buckets)
+U-ICTL-02	ingress	internal/flush	TestU_ICTL_02	Batch 2 bucket: A DELETED (delta 4), B ACTIVE (delta 1)
+U-ICFG-01	ingress	internal/config	TestU_ICFG_01	counter_cas_conflict_max_attempts: absent, 0, 101, 5

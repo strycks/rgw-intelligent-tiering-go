@@ -633,6 +633,12 @@ func TestSetUnknownOutcomeParksWorker(t *testing.T) {
 	// Return ErrUnknownOutcome on Set
 	st.SetFailuresLeft = 1
 	st.SetErrorToReturn = store.ErrUnknownOutcome
+	st.ReadHook = func(n int, oid string) error {
+		if n > 1 { // n == 1 is initial counter read; subsequent read is in resolveUnknown
+			return store.ErrPermanent
+		}
+		return nil
+	}
 
 	err := fl.FlushBatch(ctx, batch)
 	if err == nil {
@@ -906,6 +912,12 @@ func TestFlusherCancellationSemantics(t *testing.T) {
 		}
 		st.SetFailuresLeft = 1
 		st.SetErrorToReturn = store.ErrUnknownOutcome
+		st.ReadHook = func(n int, oid string) error {
+			if n > 1 { // n == 1 is initial counter read; subsequent read is in resolveUnknown
+				return store.ErrPermanent
+			}
+			return nil
+		}
 
 		cache := store.NewBucketControlCache(st, col)
 		fl := NewFlusher(0, &cfg, st, cache, col)
@@ -930,5 +942,514 @@ func TestFlusherCancellationSemantics(t *testing.T) {
 			t.Errorf("expected 0 committed/dropped on unknown, got committed=%d dropped=%d",
 				snap.CommittedCounterDelta, snap.ShutdownDroppedDelta)
 		}
+	}
+}
+
+// TestU_ICAS_02 tests CASHook deleting key on attempt 1 (simulating GC), retrying from scratch per PLAN_v1 §15.1.
+func TestU_ICAS_02(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	cfg.IngressID = 1
+	cfg.FlushIntervalMs = 15
+	st := store.NewFakeStore()
+	col := observability.NewCollector()
+	col.SetReadyState(true)
+
+	b1 := protocol.BucketID{Tenant: "t1", Instance: "b1"}
+	st.Controls[b1.String()] = &store.BucketControl{
+		BucketName:      "b1",
+		ShardVersion:    0,
+		NumShards:       64,
+		ReshardStatus:   protocol.ControlStatusActive,
+		TargetNumShards: 64,
+	}
+
+	k1, _ := protocol.BuildStorageKey("file.txt", 'u', "")
+	shardNum := protocol.ObjectShardID(protocol.DJB32([]byte(k1)), 64)
+	ctrlOID := protocol.CounterOID("t1", "b1", 0, cfg.IngressID, shardNum)
+
+	// Pre-seed key with 5
+	st.Counters[ctrlOID] = map[string]int64{k1: 5}
+
+	// CASHook deletes key on attempt 1 (simulates GC)
+	st.CASHook = func(n int, oid string) error {
+		if n == 1 {
+			st.DeleteCounterKey(oid, k1)
+		}
+		return nil
+	}
+
+	cache := store.NewBucketControlCache(st, col)
+	fl := NewFlusher(0, &cfg, st, cache, col)
+
+	batch := DeltaBatch{
+		protocol.ObjectID{Bucket: b1, Key: k1}: &DeltaEntry{BucketName: "b1", Count: 1},
+	}
+
+	err := fl.FlushBatch(ctx, batch)
+	if err != nil {
+		t.Fatalf("FlushBatch failed: %v", err)
+	}
+
+	snap := col.Snapshot()
+	if st.GetCounter(ctrlOID, k1) != 1 {
+		t.Fatalf("final counter = %d; want 1", st.GetCounter(ctrlOID, k1))
+	}
+	if snap.SetConflicts != 1 {
+		t.Fatalf("set_conflicts = %d; want 1", snap.SetConflicts)
+	}
+	if snap.CommittedCounterDelta != 1 {
+		t.Fatalf("committed_counter_delta = %d; want 1", snap.CommittedCounterDelta)
+	}
+	if st.ScheduleCalls < 1 {
+		t.Fatalf("expected schedule upserted, got %d calls", st.ScheduleCalls)
+	}
+	if snap.ReadyState != 1 {
+		t.Fatalf("ready_state = %d; want 1", snap.ReadyState)
+	}
+}
+
+// TestU_ICAS_03 tests counter_cas_conflict_max_attempts=3 exhausting retries per PLAN_v1 §15.1.
+func TestU_ICAS_03(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	cfg.IngressID = 1
+	cfg.CounterCASConflictMaxAttempts = 3
+	cfg.FlushIntervalMs = 15
+	st := store.NewFakeStore()
+	col := observability.NewCollector()
+	col.SetReadyState(true)
+
+	b1 := protocol.BucketID{Tenant: "t1", Instance: "b1"}
+	st.Controls[b1.String()] = &store.BucketControl{
+		BucketName:      "b1",
+		ShardVersion:    0,
+		NumShards:       64,
+		ReshardStatus:   protocol.ControlStatusActive,
+		TargetNumShards: 64,
+	}
+
+	k1, _ := protocol.BuildStorageKey("file.txt", 'u', "")
+
+	// CASHook on attempt n sets key = 1000*n (always conflict, doesn't match prepared)
+	st.CASHook = func(n int, oid string) error {
+		if st.Counters[oid] == nil {
+			st.Counters[oid] = make(map[string]int64)
+		}
+		st.Counters[oid][k1] = int64(1000 * n)
+		return nil
+	}
+
+	cache := store.NewBucketControlCache(st, col)
+	fl := NewFlusher(0, &cfg, st, cache, col)
+
+	batch := DeltaBatch{
+		protocol.ObjectID{Bucket: b1, Key: k1}: &DeltaEntry{BucketName: "b1", Count: 5},
+	}
+
+	err := fl.FlushBatch(ctx, batch)
+	if err != nil {
+		t.Fatalf("expected flush to return nil on conflict exhaustion, got: %v", err)
+	}
+
+	snap := col.Snapshot()
+	if st.CASCalls != 3 {
+		t.Fatalf("expected 3 CAS calls, got %d", st.CASCalls)
+	}
+	if snap.SetConflictRetryExhausted != 1 {
+		t.Fatalf("set_conflict_retry_exhausted = %d; want 1", snap.SetConflictRetryExhausted)
+	}
+	if snap.DroppedDeltaConflict != 5 {
+		t.Fatalf("dropped_delta_conflict = %d; want 5", snap.DroppedDeltaConflict)
+	}
+	if st.ScheduleCalls != 0 {
+		t.Fatalf("expected 0 schedule calls, got %d", st.ScheduleCalls)
+	}
+	if snap.ReadyState != 1 {
+		t.Fatalf("ready_state = %d; want 1", snap.ReadyState)
+	}
+}
+
+// TestU_ICAS_04 tests CASResults=[CASUnknownApplied], key 10, delta 2 per PLAN_v1 §15.1.
+func TestU_ICAS_04(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	cfg.IngressID = 1
+	cfg.FlushIntervalMs = 15
+	st := store.NewFakeStore()
+	col := observability.NewCollector()
+	col.SetReadyState(true)
+
+	b1 := protocol.BucketID{Tenant: "t1", Instance: "b1"}
+	st.Controls[b1.String()] = &store.BucketControl{
+		BucketName:      "b1",
+		ShardVersion:    0,
+		NumShards:       64,
+		ReshardStatus:   protocol.ControlStatusActive,
+		TargetNumShards: 64,
+	}
+
+	k1, _ := protocol.BuildStorageKey("file.txt", 'u', "")
+	shardNum := protocol.ObjectShardID(protocol.DJB32([]byte(k1)), 64)
+	ctrlOID := protocol.CounterOID("t1", "b1", 0, cfg.IngressID, shardNum)
+
+	st.Counters[ctrlOID] = map[string]int64{k1: 10}
+	st.CASResults = []store.CASResult{store.CASUnknownApplied}
+
+	cache := store.NewBucketControlCache(st, col)
+	fl := NewFlusher(0, &cfg, st, cache, col)
+
+	batch := DeltaBatch{
+		protocol.ObjectID{Bucket: b1, Key: k1}: &DeltaEntry{BucketName: "b1", Count: 2},
+	}
+
+	err := fl.FlushBatch(ctx, batch)
+	if err != nil {
+		t.Fatalf("FlushBatch failed: %v", err)
+	}
+
+	snap := col.Snapshot()
+	if st.GetCounter(ctrlOID, k1) != 12 {
+		t.Fatalf("counter = %d; want 12 (not 14)", st.GetCounter(ctrlOID, k1))
+	}
+	if snap.SetUnknown != 1 {
+		t.Fatalf("set_unknown = %d; want 1", snap.SetUnknown)
+	}
+	if snap.SetUnknownApplied != 1 {
+		t.Fatalf("set_unknown_applied = %d; want 1", snap.SetUnknownApplied)
+	}
+	if st.CASCalls != 1 {
+		t.Fatalf("expected 1 CAS call, got %d", st.CASCalls)
+	}
+	if st.ScheduleCalls < 1 {
+		t.Fatalf("expected schedule upserted, got %d calls", st.ScheduleCalls)
+	}
+	if snap.ReadyState != 1 {
+		t.Fatalf("ready_state = %d; want 1", snap.ReadyState)
+	}
+}
+
+// TestU_ICAS_05 tests CASResults=[CASUnknownNotApplied, CASApply], key 10, delta 2 per PLAN_v1 §15.1.
+func TestU_ICAS_05(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	cfg.IngressID = 1
+	cfg.FlushIntervalMs = 15
+	st := store.NewFakeStore()
+	col := observability.NewCollector()
+
+	b1 := protocol.BucketID{Tenant: "t1", Instance: "b1"}
+	st.Controls[b1.String()] = &store.BucketControl{
+		BucketName:      "b1",
+		ShardVersion:    0,
+		NumShards:       64,
+		ReshardStatus:   protocol.ControlStatusActive,
+		TargetNumShards: 64,
+	}
+
+	k1, _ := protocol.BuildStorageKey("file.txt", 'u', "")
+	shardNum := protocol.ObjectShardID(protocol.DJB32([]byte(k1)), 64)
+	ctrlOID := protocol.CounterOID("t1", "b1", 0, cfg.IngressID, shardNum)
+
+	st.Counters[ctrlOID] = map[string]int64{k1: 10}
+	st.CASResults = []store.CASResult{store.CASUnknownNotApplied, store.CASApply}
+
+	cache := store.NewBucketControlCache(st, col)
+	fl := NewFlusher(0, &cfg, st, cache, col)
+
+	batch := DeltaBatch{
+		protocol.ObjectID{Bucket: b1, Key: k1}: &DeltaEntry{BucketName: "b1", Count: 2},
+	}
+
+	err := fl.FlushBatch(ctx, batch)
+	if err != nil {
+		t.Fatalf("FlushBatch failed: %v", err)
+	}
+
+	snap := col.Snapshot()
+	if st.GetCounter(ctrlOID, k1) != 12 {
+		t.Fatalf("counter = %d; want 12", st.GetCounter(ctrlOID, k1))
+	}
+	if st.CASCalls != 2 {
+		t.Fatalf("expected 2 CAS calls, got %d", st.CASCalls)
+	}
+	if snap.SetUnknownNotApplied != 1 {
+		t.Fatalf("set_unknown_not_applied = %d; want 1", snap.SetUnknownNotApplied)
+	}
+}
+
+// TestU_ICAS_06 tests ghost commit: CASResults=[CASUnknownNotApplied], CASHook #2 sets key=12 before cmp per PLAN_v1 §15.1.
+func TestU_ICAS_06(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	cfg.IngressID = 1
+	cfg.FlushIntervalMs = 15
+	st := store.NewFakeStore()
+	col := observability.NewCollector()
+
+	b1 := protocol.BucketID{Tenant: "t1", Instance: "b1"}
+	st.Controls[b1.String()] = &store.BucketControl{
+		BucketName:      "b1",
+		ShardVersion:    0,
+		NumShards:       64,
+		ReshardStatus:   protocol.ControlStatusActive,
+		TargetNumShards: 64,
+	}
+
+	k1, _ := protocol.BuildStorageKey("file.txt", 'u', "")
+	shardNum := protocol.ObjectShardID(protocol.DJB32([]byte(k1)), 64)
+	ctrlOID := protocol.CounterOID("t1", "b1", 0, cfg.IngressID, shardNum)
+
+	st.Counters[ctrlOID] = map[string]int64{k1: 10}
+	st.CASResults = []store.CASResult{store.CASUnknownNotApplied}
+
+	// CASHook on call 2 sets key = 12 (simulates late arrival of first op before compare)
+	st.CASHook = func(n int, oid string) error {
+		if n == 2 {
+			st.Counters[oid][k1] = 12
+		}
+		return nil
+	}
+
+	cache := store.NewBucketControlCache(st, col)
+	fl := NewFlusher(0, &cfg, st, cache, col)
+
+	batch := DeltaBatch{
+		protocol.ObjectID{Bucket: b1, Key: k1}: &DeltaEntry{BucketName: "b1", Count: 2},
+	}
+
+	err := fl.FlushBatch(ctx, batch)
+	if err != nil {
+		t.Fatalf("FlushBatch failed: %v", err)
+	}
+
+	snap := col.Snapshot()
+	if st.GetCounter(ctrlOID, k1) != 12 {
+		t.Fatalf("final counter = %d; want 12", st.GetCounter(ctrlOID, k1))
+	}
+	if snap.GhostCommits != 1 {
+		t.Fatalf("ghost_commits = %d; want 1", snap.GhostCommits)
+	}
+	if st.CASCalls != 2 {
+		t.Fatalf("total CAS count = %d; want 2", st.CASCalls)
+	}
+	if snap.CommittedCounterDelta != 2 {
+		t.Fatalf("committed_counter_delta = %d; want 2", snap.CommittedCounterDelta)
+	}
+}
+
+// TestU_ICAS_07 tests CASUnknownApplied then GC deletes key before readback per PLAN_v1 §15.1.
+func TestU_ICAS_07(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	cfg.IngressID = 1
+	cfg.FlushIntervalMs = 15
+	st := store.NewFakeStore()
+	col := observability.NewCollector()
+
+	b1 := protocol.BucketID{Tenant: "t1", Instance: "b1"}
+	st.Controls[b1.String()] = &store.BucketControl{
+		BucketName:      "b1",
+		ShardVersion:    0,
+		NumShards:       64,
+		ReshardStatus:   protocol.ControlStatusActive,
+		TargetNumShards: 64,
+	}
+
+	k1, _ := protocol.BuildStorageKey("file.txt", 'u', "")
+	shardNum := protocol.ObjectShardID(protocol.DJB32([]byte(k1)), 64)
+	ctrlOID := protocol.CounterOID("t1", "b1", 0, cfg.IngressID, shardNum)
+
+	st.Counters[ctrlOID] = map[string]int64{k1: 10}
+	st.CASResults = []store.CASResult{store.CASUnknownApplied}
+
+	// Read hook: read 1 is initial read; read 2 is during resolveUnknown. Delete key at read 2!
+	st.ReadHook = func(n int, oid string) error {
+		if n == 2 {
+			st.DeleteCounterKey(oid, k1)
+		}
+		return nil
+	}
+
+	cache := store.NewBucketControlCache(st, col)
+	fl := NewFlusher(0, &cfg, st, cache, col)
+
+	batch := DeltaBatch{
+		protocol.ObjectID{Bucket: b1, Key: k1}: &DeltaEntry{BucketName: "b1", Count: 2},
+	}
+
+	err := fl.FlushBatch(ctx, batch)
+	if err != nil {
+		t.Fatalf("FlushBatch failed: %v", err)
+	}
+
+	snap := col.Snapshot()
+	if snap.SetUnknownConflict != 1 {
+		t.Fatalf("set_unknown_conflict = %d; want 1", snap.SetUnknownConflict)
+	}
+	// Final counter should be delta (2)
+	if st.GetCounter(ctrlOID, k1) != 2 {
+		t.Fatalf("final counter = %d; want 2 (delta)", st.GetCounter(ctrlOID, k1))
+	}
+}
+
+// TestU_ICAS_08 tests CASUnknownNotApplied with transient read error exhausting read budget -> parks worker per PLAN_v1 §15.1.
+func TestU_ICAS_08(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	cfg.IngressID = 1
+	cfg.CounterReadMaxAttempts = 2
+	cfg.FlushIntervalMs = 15
+	st := store.NewFakeStore()
+	col := observability.NewCollector()
+	col.SetReadyState(true)
+
+	b1 := protocol.BucketID{Tenant: "t1", Instance: "b1"}
+	st.Controls[b1.String()] = &store.BucketControl{
+		BucketName:      "b1",
+		ShardVersion:    0,
+		NumShards:       64,
+		ReshardStatus:   protocol.ControlStatusActive,
+		TargetNumShards: 64,
+	}
+
+	k1, _ := protocol.BuildStorageKey("file.txt", 'u', "")
+
+	st.CASResults = []store.CASResult{store.CASUnknownNotApplied}
+	// Fail subsequent reads (in resolveUnknown) with transient error
+	st.ReadHook = func(n int, oid string) error {
+		if n > 1 {
+			return store.ErrTransient
+		}
+		return nil
+	}
+
+	cache := store.NewBucketControlCache(st, col)
+	fl := NewFlusher(0, &cfg, st, cache, col)
+
+	batch := DeltaBatch{
+		protocol.ObjectID{Bucket: b1, Key: k1}: &DeltaEntry{BucketName: "b1", Count: 3},
+	}
+
+	err := fl.FlushBatch(ctx, batch)
+	if err == nil {
+		t.Fatal("expected FlushBatch to return error, got nil")
+	}
+
+	snap := col.Snapshot()
+	if snap.ReadyState != 0 {
+		t.Fatalf("ready_state = %d; want 0", snap.ReadyState)
+	}
+	if snap.UnresolvedDelta != 3 {
+		t.Fatalf("unresolved_delta = %d; want 3", snap.UnresolvedDelta)
+	}
+	if snap.PendingPreparedChunks != 1 {
+		t.Fatalf("pending_prepared_chunks = %d; want 1", snap.PendingPreparedChunks)
+	}
+}
+
+// TestU_ICAS_10 tests invalid raw counter "007" being reset to delta 3 with CAS expect "007" per PLAN_v1 §15.1.
+func TestU_ICAS_10(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	cfg.IngressID = 1
+	cfg.FlushIntervalMs = 15
+	st := store.NewFakeStore()
+	col := observability.NewCollector()
+
+	b1 := protocol.BucketID{Tenant: "t1", Instance: "b1"}
+	st.Controls[b1.String()] = &store.BucketControl{
+		BucketName:      "b1",
+		ShardVersion:    0,
+		NumShards:       64,
+		ReshardStatus:   protocol.ControlStatusActive,
+		TargetNumShards: 64,
+	}
+
+	k1, _ := protocol.BuildStorageKey("file.txt", 'u', "")
+	shardNum := protocol.ObjectShardID(protocol.DJB32([]byte(k1)), 64)
+	ctrlOID := protocol.CounterOID("t1", "b1", 0, cfg.IngressID, shardNum)
+
+	// Pre-seed raw invalid counter "007"
+	st.SetRawCounter(ctrlOID, k1, "007")
+
+	cache := store.NewBucketControlCache(st, col)
+	fl := NewFlusher(0, &cfg, st, cache, col)
+
+	batch := DeltaBatch{
+		protocol.ObjectID{Bucket: b1, Key: k1}: &DeltaEntry{BucketName: "b1", Count: 3},
+	}
+
+	err := fl.FlushBatch(ctx, batch)
+	if err != nil {
+		t.Fatalf("FlushBatch failed: %v", err)
+	}
+
+	snap := col.Snapshot()
+	if st.GetCounter(ctrlOID, k1) != 3 {
+		t.Fatalf("counter = %d; want 3", st.GetCounter(ctrlOID, k1))
+	}
+	if snap.InvalidCounterResets != 1 {
+		t.Fatalf("invalid_counter_resets = %d; want 1", snap.InvalidCounterResets)
+	}
+}
+
+// TestU_ICTL_02 tests batch with 2 buckets: A DELETED (delta 4), B ACTIVE (delta 1) per PLAN_v1 §15.1.
+func TestU_ICTL_02(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	cfg.IngressID = 1
+	cfg.FlushIntervalMs = 15
+	st := store.NewFakeStore()
+	col := observability.NewCollector()
+	col.SetReadyState(true)
+
+	bA := protocol.BucketID{Tenant: "t1", Instance: "b-del"}
+	bB := protocol.BucketID{Tenant: "t1", Instance: "b-act"}
+
+	st.Controls[bA.String()] = &store.BucketControl{
+		BucketName:      "b-del",
+		ShardVersion:    0,
+		NumShards:       64,
+		ReshardStatus:   protocol.ControlStatusDeleted,
+		TargetNumShards: 64,
+		DeletedDay:      20000,
+	}
+	st.Controls[bB.String()] = &store.BucketControl{
+		BucketName:      "b-act",
+		ShardVersion:    0,
+		NumShards:       64,
+		ReshardStatus:   protocol.ControlStatusActive,
+		TargetNumShards: 64,
+	}
+
+	kA, _ := protocol.BuildStorageKey("objA.txt", 'u', "")
+	kB, _ := protocol.BuildStorageKey("objB.txt", 'u', "")
+
+	cache := store.NewBucketControlCache(st, col)
+	fl := NewFlusher(0, &cfg, st, cache, col)
+
+	batch := DeltaBatch{
+		protocol.ObjectID{Bucket: bA, Key: kA}: &DeltaEntry{BucketName: "b-del", Count: 4},
+		protocol.ObjectID{Bucket: bB, Key: kB}: &DeltaEntry{BucketName: "b-act", Count: 1},
+	}
+
+	err := fl.FlushBatch(ctx, batch)
+	if err != nil {
+		t.Fatalf("expected FlushBatch to succeed, got: %v", err)
+	}
+
+	snap := col.Snapshot()
+	if snap.DroppedDeltasDeletedBucket != 4 {
+		t.Fatalf("dropped_deltas_deleted_bucket = %d; want 4", snap.DroppedDeltasDeletedBucket)
+	}
+
+	shardNumB := protocol.ObjectShardID(protocol.DJB32([]byte(kB)), 64)
+	oidB := protocol.CounterOID("t1", "b-act", 0, cfg.IngressID, shardNumB)
+	if st.GetCounter(oidB, kB) != 1 {
+		t.Fatalf("counter of B = %d; want 1", st.GetCounter(oidB, kB))
+	}
+	if snap.ReadyState != 1 {
+		t.Fatalf("ready_state = %d; want 1", snap.ReadyState)
 	}
 }

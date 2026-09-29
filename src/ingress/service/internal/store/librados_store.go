@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"sync"
 	"syscall"
 
 	"github.com/ceph/go-ceph/rados"
 	"github.com/strycks/rgw-tiering-ingress/protocol"
+	"github.com/strycks/rgw-tiering-ingress/radosop"
 )
 
 // RadosConfig holds all cluster connection and pool configuration settings
@@ -430,34 +432,68 @@ func (s *LibradosStore) ReadCounters(ctx context.Context, oid string, keys []str
 	return res, nil
 }
 
-// SetCounters writes frozen absolute totals via CreateIdempotent + SetOmap in a single WriteOp (sections 13.3, 29.2)
-func (s *LibradosStore) SetCounters(ctx context.Context, oid string, totals map[string]int64) error {
+func mapRadosopError(op, oid string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var cat error
+	switch {
+	case errors.Is(err, radosop.ErrCASConflict):
+		cat = ErrCASConflict
+	case errors.Is(err, radosop.ErrObjectNotFound):
+		cat = ErrCASConflict
+	case errors.Is(err, radosop.ErrTransient):
+		cat = ErrTransient
+	case errors.Is(err, radosop.ErrUnknownOutcome):
+		cat = ErrUnknownOutcome
+	case errors.Is(err, radosop.ErrPermanent):
+		cat = ErrPermanent
+	default:
+		cat = ErrUnknownOutcome
+	}
+	return fmt.Errorf("%s %s: %w: %w", op, oid, cat, err)
+}
+
+// CASCounters executes ONE compound write op on counter oid in the cnt pool via radosop.Operate (docs/PLANS/gc/PLAN_v1.md §7.2)
+func (s *LibradosStore) CASCounters(ctx context.Context, oid string, expect map[string][]byte, totals map[string]int64) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
+	}
+
+	if len(expect) == 0 || len(expect) != len(totals) {
+		return fmt.Errorf("%w: CASCounters keys(expect) must equal keys(totals) and be non-empty", ErrPermanent)
+	}
+	for k := range totals {
+		if _, ok := expect[k]; !ok {
+			return fmt.Errorf("%w: CASCounters key %q in totals missing from expect", ErrPermanent, k)
+		}
+	}
+
+	keys := make([]string, 0, len(totals))
+	for k := range totals {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	cmpEq := make([]radosop.KV, len(keys))
+	set := make([]radosop.KV, len(keys))
+	for i, k := range keys {
+		cmpEq[i] = radosop.KV{Key: k, Val: expect[k]}
+		set[i] = radosop.KV{Key: k, Val: []byte(strconv.FormatInt(totals[k], 10))}
 	}
 
 	w := s.getWorker(ctx)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if len(totals) == 0 {
-		return nil
-	}
-
-	op := rados.CreateWriteOp()
-	defer op.Release()
-
-	op.Create(rados.CreateIdempotent)
-
-	pairs := make(map[string][]byte, len(totals))
-	for k, v := range totals {
-		pairs[k] = []byte(strconv.FormatInt(v, 10))
-	}
-	op.SetOmap(pairs)
-
-	err := op.Operate(w.counterIoctx, oid, rados.OperationNoFlag)
+	// Invariant: Every ingress counter write is a CAS against the value just read (or "must be absent" if it was read as absent)
+	err := radosop.Operate(w.counterIoctx, oid, radosop.CmpSet{
+		CreateIdempotent: true,
+		CmpEq:            cmpEq,
+		Set:              set,
+	})
 	if err != nil {
-		return s.mapError(err, "SetCounters", true)
+		return mapRadosopError("CASCounters", oid, err)
 	}
 
 	return nil

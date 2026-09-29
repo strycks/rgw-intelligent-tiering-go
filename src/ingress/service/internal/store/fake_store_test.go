@@ -523,3 +523,162 @@ func TestU_ING_ERR_01(t *testing.T) {
 		t.Fatalf("expected IsPermanent(err) to be true, got false")
 	}
 }
+
+// TestU_ICAS_01 tests FakeStore CASCounters 3 keys per PLAN_v1 §15.1.
+func TestU_ICAS_01(t *testing.T) {
+	ctx := context.Background()
+	st := NewFakeStore()
+	oid := "counter_oid_1"
+
+	// Setup: k1 absent, k2 valid (10), k3 invalid raw ("007")
+	st.Counters[oid] = map[string]int64{"k2": 10}
+	st.SetRawCounter(oid, "k3", "007")
+
+	// (a) every expect matches (1 absent, 1 valid, 1 invalid raw "007")
+	expectMatch := map[string][]byte{
+		"k1": {},
+		"k2": []byte("10"),
+		"k3": []byte("007"),
+	}
+	totals := map[string]int64{
+		"k1": 1,
+		"k2": 15,
+		"k3": 3,
+	}
+
+	err := st.CASCounters(ctx, oid, expectMatch, totals)
+	if err != nil {
+		t.Fatalf("(a) CASCounters failed: %v", err)
+	}
+
+	// 3 key = totals, RawCounters of the invalid key are removed
+	if st.GetCounter(oid, "k1") != 1 || st.GetCounter(oid, "k2") != 15 || st.GetCounter(oid, "k3") != 3 {
+		t.Fatalf("(a) unexpected counter values: k1=%d k2=%d k3=%d",
+			st.GetCounter(oid, "k1"), st.GetCounter(oid, "k2"), st.GetCounter(oid, "k3"))
+	}
+	if st.RawCounters[oid] != nil {
+		if _, ok := st.RawCounters[oid]["k3"]; ok {
+			t.Fatalf("(a) expected k3 in RawCounters to be deleted")
+		}
+	}
+
+	// (b) 1 wrong key
+	expectMismatch := map[string][]byte{
+		"k1": []byte("99"), // wrong (k1 is actually 1)
+		"k2": []byte("15"),
+		"k3": []byte("3"),
+	}
+	totals2 := map[string]int64{
+		"k1": 20,
+		"k2": 30,
+		"k3": 40,
+	}
+
+	historyLenBefore := len(st.SetHistory)
+	err2 := st.CASCounters(ctx, oid, expectMismatch, totals2)
+	if !errors.Is(err2, ErrCASConflict) {
+		t.Fatalf("(b) expected ErrCASConflict, got %v", err2)
+	}
+
+	// ErrCASConflict, all 3 keys keep their old values, SetHistory gets no new entry
+	if st.GetCounter(oid, "k1") != 1 || st.GetCounter(oid, "k2") != 15 || st.GetCounter(oid, "k3") != 3 {
+		t.Fatalf("(b) counters changed on conflict: k1=%d k2=%d k3=%d",
+			st.GetCounter(oid, "k1"), st.GetCounter(oid, "k2"), st.GetCounter(oid, "k3"))
+	}
+	if len(st.SetHistory) != historyLenBefore {
+		t.Fatalf("(b) expected SetHistory not added on conflict, got len %d want %d",
+			len(st.SetHistory), historyLenBefore)
+	}
+}
+
+// TestU_ICAS_09 tests fencing an old op: counter 112, CASCounters(expect "100", totals 107) -> ErrCASConflict, value still 112 per PLAN_v1 §15.1.
+func TestU_ICAS_09(t *testing.T) {
+	ctx := context.Background()
+	st := NewFakeStore()
+	oid := "counter_oid_fence"
+
+	st.Counters[oid] = map[string]int64{"obj1": 112}
+
+	expect := map[string][]byte{"obj1": []byte("100")}
+	totals := map[string]int64{"obj1": 107}
+
+	err := st.CASCounters(ctx, oid, expect, totals)
+	if !errors.Is(err, ErrCASConflict) {
+		t.Fatalf("expected ErrCASConflict, got %v", err)
+	}
+	if st.GetCounter(oid, "obj1") != 112 {
+		t.Fatalf("expected counter obj1 to remain 112, got %d", st.GetCounter(oid, "obj1"))
+	}
+}
+
+// TestU_ICTL_01 tests cache control status DELETED then PURGED for 2 buckets per PLAN_v1 §15.1.
+func TestU_ICTL_01(t *testing.T) {
+	ctx := context.Background()
+	st := NewFakeStore()
+	col := observability.NewCollector()
+	cache := NewBucketControlCache(st, col)
+
+	b1 := protocol.BucketID{Tenant: "t1", Instance: "b-del"}
+	b2 := protocol.BucketID{Tenant: "t1", Instance: "b-purge"}
+
+	st.Controls[b1.String()] = &BucketControl{
+		BucketName:      "b-del",
+		ShardVersion:    0,
+		NumShards:       64,
+		ReshardStatus:   protocol.ControlStatusDeleted,
+		TargetNumShards: 64,
+		DeletedDay:      20000,
+	}
+	st.Controls[b2.String()] = &BucketControl{
+		BucketName:      "b-purge",
+		ShardVersion:    0,
+		NumShards:       64,
+		ReshardStatus:   protocol.ControlStatusPurged,
+		TargetNumShards: 64,
+		DeletedDay:      20000,
+	}
+
+	// First call bucket 1 -> ErrControlDeleted, IsPermanent=false
+	_, err1 := cache.GetOrCreate(ctx, b1, "b-del")
+	if !errors.Is(err1, ErrControlDeleted) {
+		t.Fatalf("b1 expected ErrControlDeleted, got %v", err1)
+	}
+	if IsPermanent(err1) {
+		t.Fatalf("b1 expected IsPermanent(ErrControlDeleted)==false, got true")
+	}
+
+	// Second call bucket 1 -> cached, does NOT call store
+	readsBefore := st.ControlReadCalls
+	_, err1Again := cache.GetOrCreate(ctx, b1, "b-del")
+	if !errors.Is(err1Again, ErrControlDeleted) {
+		t.Fatalf("b1 again expected ErrControlDeleted, got %v", err1Again)
+	}
+	if st.ControlReadCalls != readsBefore {
+		t.Fatalf("b1 second call expected 0 store reads, got %d", st.ControlReadCalls-readsBefore)
+	}
+
+	// First call bucket 2 -> ErrControlDeleted, IsPermanent=false
+	_, err2 := cache.GetOrCreate(ctx, b2, "b-purge")
+	if !errors.Is(err2, ErrControlDeleted) {
+		t.Fatalf("b2 expected ErrControlDeleted, got %v", err2)
+	}
+	if IsPermanent(err2) {
+		t.Fatalf("b2 expected IsPermanent(ErrControlDeleted)==false, got true")
+	}
+
+	// Second call bucket 2 -> cached, does NOT call store
+	readsBefore2 := st.ControlReadCalls
+	_, err2Again := cache.GetOrCreate(ctx, b2, "b-purge")
+	if !errors.Is(err2Again, ErrControlDeleted) {
+		t.Fatalf("b2 again expected ErrControlDeleted, got %v", err2Again)
+	}
+	if st.ControlReadCalls != readsBefore2 {
+		t.Fatalf("b2 second call expected 0 store reads, got %d", st.ControlReadCalls-readsBefore2)
+	}
+
+	// Check metric control_deleted_bucket = 2
+	snap := col.Snapshot()
+	if snap.ControlDeletedBucket != 2 {
+		t.Fatalf("expected control_deleted_bucket = 2, got %d", snap.ControlDeletedBucket)
+	}
+}

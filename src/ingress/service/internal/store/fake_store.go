@@ -1,12 +1,23 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strconv"
 	"sync"
 
 	"github.com/strycks/rgw-tiering-ingress/protocol"
+)
+
+type CASResult int
+
+const (
+	CASApply CASResult = iota
+	CASUnknownApplied
+	CASUnknownNotApplied
+	CASTransient
+	CASPermanent
 )
 
 type FakeStore struct {
@@ -33,6 +44,8 @@ type FakeStore struct {
 
 	// History of absolute totals passed to SetCounters
 	SetHistory []map[string]int64
+
+	CASCalls int
 
 	// Fault injection controls
 	ControlReadFailuresLeft    int
@@ -61,8 +74,11 @@ type FakeStore struct {
 	BlockReadCh        chan struct{}
 	BlockControlReadCh chan struct{}
 
-	// Hooks
+	// Hooks and CAS controls
 	OnSetCounters func()
+	CASHook       func(n int, oid string) error
+	CASResults    []CASResult
+	ReadHook      func(n int, oid string) error
 }
 
 func NewFakeStore() *FakeStore {
@@ -189,9 +205,19 @@ func (f *FakeStore) ReadCounters(ctx context.Context, oid string, keys []string)
 	}
 
 	f.mu.Lock()
+	f.ReadCalls++
+	n := f.ReadCalls
+	f.mu.Unlock()
+
+	if f.ReadHook != nil {
+		if err := f.ReadHook(n, oid); err != nil {
+			return nil, err
+		}
+	}
+
+	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.ReadCalls++
 	if f.FailRead {
 		return nil, f.ReadErrorToReturn
 	}
@@ -231,6 +257,136 @@ func (f *FakeStore) ReadCounters(ctx context.Context, oid string, keys []string)
 	}
 
 	return res, nil
+}
+
+// DeleteCounterKey deletes a counter key from both Counters and RawCounters maps.
+func (f *FakeStore) DeleteCounterKey(oid, key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.Counters[oid] != nil {
+		delete(f.Counters[oid], key)
+	}
+	if f.RawCounters[oid] != nil {
+		delete(f.RawCounters[oid], key)
+	}
+}
+
+// CASCounters implements Store.CASCounters with atomic CAS simulation (docs/PLANS/gc/PLAN_v1.md §7.3).
+func (f *FakeStore) CASCounters(ctx context.Context, oid string, expect map[string][]byte, totals map[string]int64) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	if len(expect) == 0 || len(expect) != len(totals) {
+		return fmt.Errorf("%w: CASCounters keys(expect) must equal keys(totals) and be non-empty", ErrPermanent)
+	}
+	for k := range totals {
+		if _, ok := expect[k]; !ok {
+			return fmt.Errorf("%w: CASCounters key %q in totals missing from expect", ErrPermanent, k)
+		}
+	}
+
+	f.mu.Lock()
+	f.CASCalls++
+	f.SetCalls++
+	n := f.CASCalls
+	if f.OnSetCounters != nil {
+		f.OnSetCounters()
+	}
+	f.mu.Unlock()
+
+	if f.CASHook != nil {
+		if err := f.CASHook(n, oid); err != nil {
+			return err
+		}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	recordHistory := func() {
+		snap := make(map[string]int64, len(totals))
+		for k, v := range totals {
+			snap[k] = v
+		}
+		f.SetHistory = append(f.SetHistory, snap)
+	}
+
+	hasCASQueue := len(f.CASResults) > 0
+	var casResult CASResult = CASApply
+	if hasCASQueue {
+		casResult = f.CASResults[0]
+		f.CASResults = f.CASResults[1:]
+
+		switch casResult {
+		case CASTransient:
+			recordHistory()
+			return ErrTransient
+		case CASPermanent:
+			recordHistory()
+			return ErrPermanent
+		case CASUnknownNotApplied:
+			recordHistory()
+			return ErrUnknownOutcome
+		}
+	} else if f.SetFailuresLeft > 0 && !f.ApplyThenErrorOnSet {
+		f.SetFailuresLeft--
+		recordHistory()
+		return f.SetErrorToReturn
+	}
+
+	// Compare
+	rawObj := f.RawCounters[oid]
+	intObj := f.Counters[oid]
+
+	for k, exp := range expect {
+		var cur []byte
+		present := false
+		if rawObj != nil {
+			if rawStr, ok := rawObj[k]; ok {
+				cur = []byte(rawStr)
+				present = true
+			}
+		}
+		if !present && intObj != nil {
+			if val, ok := intObj[k]; ok {
+				cur = []byte(strconv.FormatInt(val, 10))
+				present = true
+			}
+		}
+
+		if len(exp) == 0 {
+			if present {
+				return ErrCASConflict
+			}
+		} else {
+			if !present || !bytes.Equal(cur, exp) {
+				return ErrCASConflict
+			}
+		}
+	}
+
+	// All matched -> record history and apply
+	recordHistory()
+	if f.Counters[oid] == nil {
+		f.Counters[oid] = make(map[string]int64)
+	}
+	for k, v := range totals {
+		f.Counters[oid][k] = v
+		if f.RawCounters[oid] != nil {
+			delete(f.RawCounters[oid], k)
+		}
+	}
+
+	if hasCASQueue && casResult == CASUnknownApplied {
+		return ErrUnknownOutcome
+	}
+	if !hasCASQueue && f.SetFailuresLeft > 0 && f.ApplyThenErrorOnSet {
+		f.SetFailuresLeft--
+		return f.SetErrorToReturn
+	}
+
+	return nil
 }
 
 func (f *FakeStore) SetCounters(ctx context.Context, oid string, totals map[string]int64) error {

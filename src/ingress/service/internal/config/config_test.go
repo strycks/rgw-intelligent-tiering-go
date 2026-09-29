@@ -264,3 +264,40 @@ func TestConfigDurationOverflow(t *testing.T) {
 	}
 	cfg.RadosOsdOpTimeoutSeconds = 0
 }
+
+func TestU_ICFG_01(t *testing.T) {
+	// (a) absent -> default 5
+	tmpDir := t.TempDir()
+	confPath := filepath.Join(tmpDir, "config_absent.json")
+	if err := os.WriteFile(confPath, []byte(`{"socket_path": "/run/test.sock"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(confPath)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if cfg.CounterCASConflictMaxAttempts != 5 {
+		t.Fatalf("expected CounterCASConflictMaxAttempts = 5 when absent, got %d", cfg.CounterCASConflictMaxAttempts)
+	}
+
+	// (b) 0 -> validate error
+	cfg0 := DefaultConfig()
+	cfg0.CounterCASConflictMaxAttempts = 0
+	if err := cfg0.Validate(); err == nil {
+		t.Fatal("expected validation error for CounterCASConflictMaxAttempts=0, got nil")
+	}
+
+	// (c) 101 -> validate error
+	cfg101 := DefaultConfig()
+	cfg101.CounterCASConflictMaxAttempts = 101
+	if err := cfg101.Validate(); err == nil {
+		t.Fatal("expected validation error for CounterCASConflictMaxAttempts=101, got nil")
+	}
+
+	// (d) 5 -> ok
+	cfg5 := DefaultConfig()
+	cfg5.CounterCASConflictMaxAttempts = 5
+	if err := cfg5.Validate(); err != nil {
+		t.Fatalf("expected validation success for CounterCASConflictMaxAttempts=5, got %v", err)
+	}
+}

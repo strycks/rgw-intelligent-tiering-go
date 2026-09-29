@@ -153,8 +153,8 @@ func (c *BucketControlCache) GetOrCreateWithBudget(
 			return ctrl, nil
 		}
 
-		// For permanent failures (RESHARDING or Corrupt), store negative cache entry to block bucket writes
-		if errors.Is(err, ErrControlResharding) || errors.Is(err, ErrControlCorrupt) {
+		// For permanent failures (RESHARDING, Corrupt, or DELETED/PURGED), store negative cache entry to block bucket writes
+		if errors.Is(err, ErrControlResharding) || errors.Is(err, ErrControlCorrupt) || errors.Is(err, ErrControlDeleted) {
 			c.entries[bucket] = &CachedBucketEntry{Err: err}
 			if c.collector != nil {
 				c.collector.SetControlCacheEntries(int64(len(c.entries)))
@@ -503,7 +503,13 @@ func (c *BucketControlCache) validateControl(ctrl *BucketControl) (*BucketContro
 		}
 		return nil, ErrControlCorrupt
 	}
-	if ctrl.ReshardStatus == "RESHARDING" {
+	if ctrl.ReshardStatus == protocol.ControlStatusDeleted || ctrl.ReshardStatus == protocol.ControlStatusPurged {
+		if c.collector != nil {
+			c.collector.IncControlDeletedBucket()
+		}
+		return nil, ErrControlDeleted
+	}
+	if ctrl.ReshardStatus == protocol.ControlStatusResharding {
 		if c.collector != nil {
 			c.collector.IncControlBlockedResharding()
 		}

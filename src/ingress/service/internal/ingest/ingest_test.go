@@ -557,6 +557,12 @@ func TestWorkerPark_UnknownSetAndQueuedJob(t *testing.T) {
 	st := store.NewFakeStore()
 	st.SetFailuresLeft = 1
 	st.SetErrorToReturn = store.ErrUnknownOutcome
+	st.ReadHook = func(n int, oid string) error {
+		if n > 1 { // n == 1 is initial counter read; subsequent read is in resolveUnknown
+			return store.ErrPermanent
+		}
+		return nil
+	}
 
 	col := observability.NewCollector()
 	mgr := NewManager(&cfg, st, col)

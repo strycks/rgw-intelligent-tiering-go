@@ -22,8 +22,10 @@ var (
 	ErrInvalidCounter      = protocol.ErrInvalidCounter
 	ErrControlCorrupt      = protocol.ErrControlCorrupt
 	ErrControlResharding   = errors.New("bucket is currently resharding (writes blocked)")
+	ErrControlDeleted      = errors.New("bucket control is DELETED or PURGED (bucket removed)")
 	ErrControlNameConflict = errors.New("bucket name mismatch with cached control record")
 	ErrBudgetExhausted     = retry.ErrBudgetExhausted
+	ErrCASConflict         = errors.New("counter compare-and-swap conflict (ECANCELED)")
 )
 
 // IsPermanent returns true if err indicates a permanent non-retryable store or control error (sections 25.3, 28.3).
@@ -121,9 +123,13 @@ type Store interface {
 	// If the value is malformed or exceeds math.MaxInt64, returns CounterInvalid.
 	ReadCounters(ctx context.Context, oid string, keys []string) (map[string]CounterValue, error)
 
-	// SetCounters writes absolute cumulative totals into counter_oid in the cnt pool.
-	// Uses CREATE_IDEMPOTENT + OMAP SET2.
-	SetCounters(ctx context.Context, oid string, totals map[string]int64) error
+	// CASCounters executes ONE compound write op on counter oid in the cnt pool:
+	//   CREATE_IDEMPOTENT
+	//   for each key k (sorted ascending): omap_cmp2(k, EQ, expect[k])   // empty expect = key must be absent
+	//   omap_set2(k -> canonical decimal of totals[k]) for all keys
+	// keys(expect) must equal keys(totals) and be non-empty, else a programming error is returned
+	// (wrap ErrPermanent). Returns ErrCASConflict when any comparison fails; nothing is applied then.
+	CASCounters(ctx context.Context, oid string, expect map[string][]byte, totals map[string]int64) error
 
 	// UpsertSchedule writes key markers with ASCII byte "1" into schedule_oid in the schedule pool.
 	UpsertSchedule(ctx context.Context, oid string, keys []string) error

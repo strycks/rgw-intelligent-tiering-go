@@ -44,6 +44,8 @@ type Metrics struct {
 	ControlRetryExhausted      uint64 `json:"control_retry_exhausted"`
 	DroppedDeltasBlockedBucket uint64 `json:"dropped_deltas_blocked_bucket"`
 	DroppedDeltaControl        uint64 `json:"dropped_delta_control"`
+	ControlDeletedBucket       uint64 `json:"control_deleted_bucket"`
+	DroppedDeltasDeletedBucket uint64 `json:"dropped_deltas_deleted_bucket"`
 
 	// Counter RADOS I/O
 	ReadAttempts               uint64 `json:"read_attempts"`
@@ -52,7 +54,14 @@ type Metrics struct {
 	DroppedDeltaRead           uint64 `json:"dropped_delta_read"`
 	SetAttempts                uint64 `json:"set_attempts"`
 	SetErrors                  uint64 `json:"set_errors"`
+	SetConflicts               uint64 `json:"set_conflicts"`
+	SetConflictRetryExhausted  uint64 `json:"set_conflict_retry_exhausted"`
+	DroppedDeltaConflict       uint64 `json:"dropped_delta_conflict"`
 	SetUnknown                 uint64 `json:"set_unknown"`
+	SetUnknownApplied          uint64 `json:"set_unknown_applied"`
+	SetUnknownNotApplied       uint64 `json:"set_unknown_not_applied"`
+	SetUnknownConflict         uint64 `json:"set_unknown_conflict"`
+	GhostCommits               uint64 `json:"ghost_commits"`
 	SetRetryExhausted          uint64 `json:"set_retry_exhausted"`
 	DroppedDeltaSet            uint64 `json:"dropped_delta_set"`
 	PendingPreparedChunks      int64  `json:"pending_prepared_chunks"`
@@ -138,6 +147,8 @@ func (c *Collector) IncControlRetryAttempts()              { atomic.AddUint64(&c
 func (c *Collector) IncControlRetryExhausted()             { atomic.AddUint64(&c.m.ControlRetryExhausted, 1) }
 func (c *Collector) AddDroppedDeltasBlockedBucket(n uint64) { atomicAddSaturating(&c.m.DroppedDeltasBlockedBucket, n) }
 func (c *Collector) AddDroppedDeltaControl(n uint64)        { atomicAddSaturating(&c.m.DroppedDeltaControl, n) }
+func (c *Collector) IncControlDeletedBucket()               { atomic.AddUint64(&c.m.ControlDeletedBucket, 1) }
+func (c *Collector) AddDroppedDeltasDeletedBucket(n uint64) { atomicAddSaturating(&c.m.DroppedDeltasDeletedBucket, n) }
 
 // Counter metrics
 func (c *Collector) IncReadAttempts()                 { atomic.AddUint64(&c.m.ReadAttempts, 1) }
@@ -146,7 +157,14 @@ func (c *Collector) IncReadRetryExhausted()           { atomic.AddUint64(&c.m.Re
 func (c *Collector) AddDroppedDeltaRead(n uint64)     { atomicAddSaturating(&c.m.DroppedDeltaRead, n) }
 func (c *Collector) IncSetAttempts()                  { atomic.AddUint64(&c.m.SetAttempts, 1) }
 func (c *Collector) IncSetErrors()                    { atomic.AddUint64(&c.m.SetErrors, 1) }
+func (c *Collector) IncSetConflicts()                 { atomic.AddUint64(&c.m.SetConflicts, 1) }
+func (c *Collector) IncSetConflictRetryExhausted()    { atomic.AddUint64(&c.m.SetConflictRetryExhausted, 1) }
+func (c *Collector) AddDroppedDeltaConflict(n uint64) { atomicAddSaturating(&c.m.DroppedDeltaConflict, n) }
 func (c *Collector) IncSetUnknown()                   { atomic.AddUint64(&c.m.SetUnknown, 1) }
+func (c *Collector) IncSetUnknownApplied()            { atomic.AddUint64(&c.m.SetUnknownApplied, 1) }
+func (c *Collector) IncSetUnknownNotApplied()         { atomic.AddUint64(&c.m.SetUnknownNotApplied, 1) }
+func (c *Collector) IncSetUnknownConflict()           { atomic.AddUint64(&c.m.SetUnknownConflict, 1) }
+func (c *Collector) IncGhostCommits()                 { atomic.AddUint64(&c.m.GhostCommits, 1) }
 func (c *Collector) IncSetRetryExhausted()            { atomic.AddUint64(&c.m.SetRetryExhausted, 1) }
 func (c *Collector) AddDroppedDeltaSet(n uint64)      { atomicAddSaturating(&c.m.DroppedDeltaSet, n) }
 func (c *Collector) AddPendingPreparedChunks(n int64) { atomic.AddInt64(&c.m.PendingPreparedChunks, n) }
@@ -210,13 +228,22 @@ func (c *Collector) Snapshot() Metrics {
 		ControlRetryExhausted:      atomic.LoadUint64(&c.m.ControlRetryExhausted),
 		DroppedDeltasBlockedBucket: atomic.LoadUint64(&c.m.DroppedDeltasBlockedBucket),
 		DroppedDeltaControl:        atomic.LoadUint64(&c.m.DroppedDeltaControl),
+		ControlDeletedBucket:       atomic.LoadUint64(&c.m.ControlDeletedBucket),
+		DroppedDeltasDeletedBucket: atomic.LoadUint64(&c.m.DroppedDeltasDeletedBucket),
 		ReadAttempts:               atomic.LoadUint64(&c.m.ReadAttempts),
 		ReadErrors:                 atomic.LoadUint64(&c.m.ReadErrors),
 		ReadRetryExhausted:         atomic.LoadUint64(&c.m.ReadRetryExhausted),
 		DroppedDeltaRead:           atomic.LoadUint64(&c.m.DroppedDeltaRead),
 		SetAttempts:                atomic.LoadUint64(&c.m.SetAttempts),
 		SetErrors:                  atomic.LoadUint64(&c.m.SetErrors),
+		SetConflicts:               atomic.LoadUint64(&c.m.SetConflicts),
+		SetConflictRetryExhausted:  atomic.LoadUint64(&c.m.SetConflictRetryExhausted),
+		DroppedDeltaConflict:       atomic.LoadUint64(&c.m.DroppedDeltaConflict),
 		SetUnknown:                 atomic.LoadUint64(&c.m.SetUnknown),
+		SetUnknownApplied:          atomic.LoadUint64(&c.m.SetUnknownApplied),
+		SetUnknownNotApplied:       atomic.LoadUint64(&c.m.SetUnknownNotApplied),
+		SetUnknownConflict:         atomic.LoadUint64(&c.m.SetUnknownConflict),
+		GhostCommits:               atomic.LoadUint64(&c.m.GhostCommits),
 		SetRetryExhausted:          atomic.LoadUint64(&c.m.SetRetryExhausted),
 		DroppedDeltaSet:            atomic.LoadUint64(&c.m.DroppedDeltaSet),
 		PendingPreparedChunks:      atomic.LoadInt64(&c.m.PendingPreparedChunks),

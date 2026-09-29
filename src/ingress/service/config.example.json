@@ -21,6 +21,7 @@
   "counter_read_max_elapsed_ms": 10000,
   "counter_set_max_attempts": 5,
   "counter_set_max_elapsed_ms": 10000,
+  "counter_cas_conflict_max_attempts": 5,
   "schedule_max_attempts": 3,
   "schedule_max_elapsed_ms": 10000,
   "shutdown_grace_ms": 10000,
