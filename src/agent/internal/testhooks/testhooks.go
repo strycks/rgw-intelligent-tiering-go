@@ -1,5 +1,5 @@
 // Purpose: Crash injection and pause test hooks for concurrency and crash-recovery verification.
-// Spec reference: PLAN_v1.md section 21.3; docs/PLANS/gc/FIX_v1.md section 5.5.
+// Spec reference: PLAN_v1.md section 21.3; docs/PLANS/gc/FIX_v1.md section 5.5; docs/PLANS/gc/FIX_v2.md §5.
 // Key Invariant: Triggers at most once for the first matching job in the process; parses env strictly.
 // Boundary: In-process test execution hook controller.
 
@@ -41,11 +41,10 @@ var (
 	triggered    int32
 )
 
-// ParseKeyFilterHex parses the optional key filter. "" -> ("", false, nil).
-// A non-empty value must be an even-length hex string (upper or lower case); it returns the decoded
-// raw key bytes as a string. Anything else wraps ErrInvalidHook.
+// ParseKeyFilterHex parses the optional key filter. Only "" means no filter: ("", false, nil).
+// Any other value must be an even-length hex string (upper or lower case) with no other characters,
+// including whitespace; it returns the decoded raw key bytes as a string. Anything else wraps ErrInvalidHook.
 func ParseKeyFilterHex(s string) (key string, set bool, err error) {
-	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", false, nil
 	}

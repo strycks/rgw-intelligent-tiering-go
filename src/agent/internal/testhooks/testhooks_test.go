@@ -47,3 +47,24 @@ func TestU_HOOK_02(t *testing.T) {
 		t.Fatalf("expected ErrInvalidHook, got %v", err)
 	}
 }
+
+// U-HOOK-04: ParseKeyFilterHex in stub build rejects whitespace.
+func TestU_HOOK_04(t *testing.T) {
+	k, set, err := ParseKeyFilterHex("")
+	if err != nil || set || k != "" {
+		t.Fatalf("expected (\"\", false, nil), got (%q, %v, %v)", k, set, err)
+	}
+
+	k, set, err = ParseKeyFilterHex("6b31")
+	if err != nil || !set || k != "k1" {
+		t.Fatalf("expected (\"k1\", true, nil), got (%q, %v, %v)", k, set, err)
+	}
+
+	bad := []string{" ", "\t\n", " 6b31", "6b31 ", "6b 31", "\n6b31"}
+	for _, s := range bad {
+		k, set, err := ParseKeyFilterHex(s)
+		if !errors.Is(err, ErrInvalidHook) || set || k != "" {
+			t.Fatalf("expected ErrInvalidHook, set=false, key=\"\" for %q, got (%q, %v, %v)", s, k, set, err)
+		}
+	}
+}

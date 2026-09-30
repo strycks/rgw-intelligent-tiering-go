@@ -147,3 +147,42 @@ func TestU_HOOK_03(t *testing.T) {
 		t.Fatalf("expected %s not to be recreated on second trigger of k1", pReached)
 	}
 }
+
+// U-HOOK-04: Key filter with whitespace rejected in testhooks build; InitFromEnv errors and does not enable hook.
+func TestU_HOOK_04(t *testing.T) {
+	bad := []string{" ", "\t\n", " 6b31", "6b31 ", "6b 31", "\n6b31"}
+	// (a) ParseKeyFilterHex with all bad strings
+	for _, s := range bad {
+		k, set, err := ParseKeyFilterHex(s)
+		if !errors.Is(err, ErrInvalidHook) || set || k != "" {
+			t.Fatalf("expected ErrInvalidHook, set=false, key=\"\" for %q, got (%q, %v, %v)", s, k, set, err)
+		}
+	}
+
+	// (b) Reset state
+	t.Setenv(EnvVar, "")
+	t.Setenv(KeyFilterEnvVar, "")
+	if err := InitFromEnv(); err != nil {
+		t.Fatalf("expected nil on reset, got %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	pPath := filepath.Join(tmpDir, "p")
+	pReached := pPath + ".reached"
+
+	for _, f := range []string{" ", "\t\n"} {
+		t.Setenv(EnvVar, "gc_after_counters:pause:"+pPath)
+		t.Setenv(KeyFilterEnvVar, f)
+		err := InitFromEnv()
+		if !errors.Is(err, ErrInvalidHook) {
+			t.Fatalf("expected ErrInvalidHook for filter %q, got %v", f, err)
+		}
+		if IsEnabled() {
+			t.Fatalf("expected IsEnabled()==false for filter %q", f)
+		}
+		TriggerKey(PointGCAfterCounters, "k9")
+		if _, err := os.Stat(pReached); !os.IsNotExist(err) {
+			t.Fatalf("expected %s not to exist after TriggerKey with invalid filter %q", pReached, f)
+		}
+	}
+}

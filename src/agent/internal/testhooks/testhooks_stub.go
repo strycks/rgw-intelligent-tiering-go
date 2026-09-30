@@ -1,5 +1,5 @@
 // Purpose: No-op stub for test hooks when compiled without testhooks build tag.
-// Spec reference: PLAN_v1.md section 21.3; docs/PLANS/gc/FIX_v1.md section 5.5.
+// Spec reference: PLAN_v1.md section 21.3; docs/PLANS/gc/FIX_v1.md section 5.5; docs/PLANS/gc/FIX_v2.md §5.
 // Key Invariant: In production builds, test hooks are compiled out completely and have zero overhead.
 // Boundary: In-process test execution hook stub.
 
@@ -28,11 +28,10 @@ const (
 
 var ErrInvalidHook = errors.New("invalid test hook specification")
 
-// ParseKeyFilterHex parses the optional key filter. "" -> ("", false, nil).
-// A non-empty value must be an even-length hex string (upper or lower case); it returns the decoded
-// raw key bytes as a string. Anything else wraps ErrInvalidHook.
+// ParseKeyFilterHex parses the optional key filter. Only "" means no filter: ("", false, nil).
+// Any other value must be an even-length hex string (upper or lower case) with no other characters,
+// including whitespace; it returns the decoded raw key bytes as a string. Anything else wraps ErrInvalidHook.
 func ParseKeyFilterHex(s string) (key string, set bool, err error) {
-	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", false, nil
 	}

@@ -139,6 +139,7 @@ U-GC-25	agent	internal/worker	TestU_GC_25	IDs [1,2]; GC deletes both counters th
 U-OBS-04	agent	internal/observability	TestU_OBS_04	Marshal JobLog and MetricsSnapshot
 U-HOOK-02	agent	internal/testhooks	TestU_HOOK_02	ParseHookSpec("gc_after_counters:exit"), ("gc_after_counters:pause:/x"), ("gc_after_counter:exit")
 U-HOOK-03	agent	internal/testhooks	TestU_HOOK_03	Filter hooks by key hex: parse, configuration errors, TriggerKey fires only for the right key and only once
+U-HOOK-04	agent	internal/testhooks	TestU_HOOK_04	A key filter containing whitespace (all of it, leading/trailing, inside) is rejected in both builds; InitFromEnv fails and does not enable the hook
 U-RC-06	agent	internal/reconcile	TestU_RC_06	Key is in the counter page but ReadHook makes Read/ReadRaw see it absent (GC just deleted it); state absent
 U-RC-07	agent	internal/reconcile	TestU_RC_07	Bucket DELETED deleted_day=100, today 100 (not due yet, after 1), has counter/state/schedule
 U-RC-08	agent	internal/reconcile	TestU_RC_08	Bucket B="bk" DELETED deleted_day=98, today 100; OID: state .bk.0.3, .bk.1.7; cnt .bk.0.1.3, .bk.0.9.3 (ID 9 is not in the file); schedule 99..bk.0.3; control .bk; another bucket B2="bk.0" has state .bk.0.0.3, control .bk.0 (ACTIVE)
