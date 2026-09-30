@@ -110,6 +110,8 @@ Example configuration (`config.example.json`):
   "reconcile_ops_per_sec": 100,
   "metrics_interval_ms": 10000,
   "shutdown_grace_ms": 30000,
+  "gc_after_days": 1,
+  "gc_spread_days": 7,
   "policy": {
     "ewma_alpha": 0.5,
     "tiers": [
@@ -180,7 +182,7 @@ Output:
 
 ### 5.5. `reconcile` (State Repair and Bucket Purge)
 
-Scans counter OMAP keys across ingress IDs, charges rate limits, and repairs missing schedule hints. In addition, when buckets have been marked `DELETED` in bucket control for at least `gc_after_days`, `reconcile` purges all orphaned state, counter, and schedule OIDs for the bucket and marks it `PURGED`:
+Scans counter OMAP keys across ingress IDs, charges rate limits, and repairs missing schedule hints (keys whose counter total is `0` get no hint; buckets whose control is `DELETED` or `PURGED` are skipped). It then purges deleted buckets that are due (§6.2):
 
 ```bash
 rgw-tiering-agent reconcile --config /path/to/agent.json [--dry-run]
@@ -207,42 +209,56 @@ rgw-tiering-agent mode set --config /path/to/agent.json --day-seconds 60
 
 ## 6. Garbage Collection
 
-The agent implements automatic garbage collection for deleted objects and deleted buckets to reclaim OMAP storage across RADOS pools (`tiering-state`, `tiering-cnt`, `tiering-schedule`).
+Garbage collection removes the tiering state and access counters of objects that no longer exist, and every OID of buckets that were deleted. It runs inside the normal Worker and `reconcile` flows; there is no separate GC process.
 
 ### 6.1. Deleted Object Lifecycle
 
-1. **Tombstone Creation**: When object evaluation or transition encounter `NOT_FOUND` from `DISCOVER` (with `error_code != -2002`), the worker converts the state into a tombstone: `deleted = true`, `score = 0.0`, `last_eval_day = today`, `last_cnt = tot`, and `next_eval_day = gc_day`.
-   The GC due day is calculated as:
-   $$\text{gc\_day} = \text{today} + \max(1, \text{gc\_after\_days}) + (\text{DJB32}(K) \pmod{\max(1, \text{gc\_spread\_days})})$$
-   A schedule hint is inserted for `gc_day`.
-2. **GC Due Evaluation**: When the scheduler emits a job for `gc_day` after the day is closed, the worker evaluates the tombstone:
-   - **`tot > last_cnt`**: New accesses occurred. The worker runs `DISCOVER`. If the object exists, it is revived (`deleted = false`); if not found, the tombstone is refreshed with new `last_cnt` and a new `gc_day`.
-   - **`tot == last_cnt`**: No new accesses. The worker executes `gcCollect`: deletes each present counter via atomic `cmp-delete` (`omap_cmp2` + `omap_rm_keys`), deletes the state via atomic CAS-delete (`omap_cmp2` + `omap_rm_keys`), and removes the schedule entry (`path: "gc"`).
-   - **`tot < last_cnt`**: Access counts dropped (e.g. partial crash recovery or clock anomaly). The worker runs `DISCOVER`. If not found, it proceeds with `gcCollect`; if bucket not found, it marks the bucket `DELETED`; if found, it revives the object.
-   - **`today < next_eval_day` or manual `eval` ($D = -1$)**: Follows path `gc_wait`, preserving state and schedule without pruning.
-3. **Orphaned Schedule Cleanup**: If a schedule entry is evaluated where the state is absent and `tot == 0`, the worker follows path `no_data` and removes the schedule entry.
+1. **Tombstone creation.** When evaluation (or a resumed or committed transition) learns from `rgw-tier-transitiond` that the object is `NOT_FOUND` with an `error_code` other than `-2002`, the Worker CAS-writes a tombstone state: `deleted = true`, `score = 0`, `last_eval_day = today`, `last_cnt = tot` (the counter total read by this job) and `next_eval_day = gc_day`. It inserts a schedule entry for `gc_day` and only then deletes the current entry (if its day is closed).
+2. **GC due day.**
+
+   ```text
+   off    = fnv1a64(InflightKey) mod gc_spread_days
+   gc_day = AddDays(AddDays(today, gc_after_days), off)
+   ```
+
+   `InflightKey` encodes tenant, bucket instance, shard version, shard and object key, so the offset spreads GC work independently of the shard. `AddDays` is overflow-checked; an overflow drops the job with `drop_reason = overflow`.
+3. **Job for a tombstone.** Branches are checked in this order:
+   - `tot > last_cnt` (new accesses): normal evaluation with `DISCOVER`. Found: the object is revived (`revived = true`). `NOT_FOUND`: a new tombstone with a new `gc_day`. Bucket not found (`-2002`): path `bucket_deleted` (§6.2).
+   - Manual `eval` (job day `< 0`) or `today < next_eval_day`: path `gc_wait`. The entry for `next_eval_day` is (re)inserted, then the current entry is deleted; nothing is removed.
+   - `tot == last_cnt`: path `gc`, without `DISCOVER`.
+   - `tot < last_cnt` (counters already partly removed, e.g. a GC interrupted by a crash): one `DISCOVER`. Object `NOT_FOUND`: path `gc`. Bucket not found: `bucket_deleted`. Found: revived.
+4. **Path `gc`.** For every ingress counter that was present in the snapshot (in `ingress_ids_file` order) the Worker issues one compound op `omap_cmp2(key, EQ, <raw value read by this job>)` + `omap_rm_keys`. A key that is already absent counts as removed by another GC. If a counter changed (ingress wrote after the snapshot), GC stops with `result = conflict` and keeps the state and the entry. After every counter is gone, the state is CAS-deleted against the exact bytes read at the start of the job, then the current entry is deleted. The job log reports `state_deleted` and `counters_deleted` (the number of counter keys this job actually removed, also when the job stops early).
+5. **Leftover entries.** A job whose state is absent and whose counter total is `0` takes path `no_data`: the entry is deleted without `DISCOVER` and no state is created. `reconcile` inserts no hint for a key whose total is `0`.
+6. **Manual `eval`** never deletes counters or state; it may create or refresh a tombstone. `inspect` shows the GC due day of a tombstone as `next_eval_day`.
 
 ### 6.2. Deleted Bucket Lifecycle
 
-1. **Bucket Deletion Detection**: When `DISCOVER` returns `NOT_FOUND` with `error_code = -2002` (`ErrorCodeNoSuchBucket`), the worker marks the bucket control status from `ACTIVE` to `DELETED` with `deleted_day = today`.
-2. **Fast-Drop in Workers and Ingress**: Subsequent jobs for this bucket follow path `bucket_deleted` (schedule entries removed without calling `DISCOVER`). Ingress drops access events for `DELETED` or `PURGED` buckets without parking.
-3. **Reconciler Purge**: When `reconcile` runs, if $\text{today} \ge \text{deleted\_day} + \text{gc\_after\_days}$, all surviving OIDs belonging to the bucket (in order: schedule, counter, state) are removed. If all removals succeed without error, control status is updated to `PURGED`. The control object itself is retained as a tombstone marker.
+1. **Detection.** When `DISCOVER` returns `NOT_FOUND` with `error_code = -2002` (bucket instance not found), the Worker CAS-updates the bucket control from `reshard_status = ACTIVE` to `DELETED` with `deleted_day = today` and deletes the current entry. State and counters of the object are not touched.
+2. **Fast path.** Every later job of a `DELETED` or `PURGED` bucket takes path `bucket_deleted`: the entry is deleted without reading state or counters and without `DISCOVER`. Ingress drops deltas of such buckets (metrics `control_deleted_bucket`, `dropped_deltas_deleted_bucket`) without parking.
+3. **Purge.** `reconcile` inserts no hints for `DELETED`/`PURGED` buckets. For a bucket whose status is `DELETED` and `today >= deleted_day + gc_after_days`, it removes every existing schedule OID, counter OID and state OID of the bucket (in that order), then CAS-updates the control from `DELETED` to `PURGED`. A failed removal or a failed `PURGED` update is counted as an error of that bucket and the bucket is not reported as purged; while its status is still `DELETED`, the next `reconcile` processes it again. The control object itself is never removed.
 
 ### 6.3. Configuration Parameters
 
-- `gc_after_days` (integer, default 7, range 1..365): Minimum days a tombstone or deleted bucket marker must age before it is eligible for garbage collection or purge.
-- `gc_spread_days` (integer, default 3, range 1..30): Window of days across which tombstone GC due days are hashed to avoid thundering-herd I/O spikes.
+| Field | Default | Valid range | Meaning |
+|---|---:|---|---|
+| `gc_after_days` | 1 | 1..3650 | Minimum number of days between tombstone creation (or the bucket's `deleted_day`) and GC or purge |
+| `gc_spread_days` | 7 | 1..365 | Width of the window over which tombstone GC days are spread |
 
-### 6.4. Observability and Metrics
+Both fields are validated strictly like every other field: `null`, a wrong JSON type or an out-of-range value is a configuration error (exit code 2). Values are never clamped.
 
-- **Job Paths**: `gc`, `gc_wait`, `no_data`, `bucket_deleted`.
-- **Drop / Conflict Reasons**: `stale_deleted`, `stale_generation`, `cas_failed`, `cas_mismatch`.
-- **Metrics**:
-  - `agent_gc_total`: Total successful GC completions.
-  - `agent_gc_counters_deleted_total`: Total counter keys deleted by GC.
-  - `agent_gc_state_deleted_total`: Total state records deleted by GC.
-  - `agent_gc_conflicts_total`: Total CAS/cmp conflicts encountered during GC.
-  - `agent_gc_bucket_purged_total`: Total buckets successfully purged by reconciler.
+### 6.4. Observability
+
+- Job paths added by GC: `no_data`, `gc_wait`, `gc`, `bucket_deleted`.
+- Job log keys `state_deleted` (bool) and `counters_deleted` (int) follow `entry_deleted`.
+- `drop_reason` values added by GC: `gc_counter_delete`, `gc_counter_unknown`, `control_write`, `bucket_mark_conflict`, `bucket_mark_unknown`. `result = conflict` is used when a counter or the state changed concurrently.
+- Metrics snapshot keys: `path_no_data`, `path_gc_wait`, `path_gc`, `path_bucket_deleted`, `gc_state_deleted`, `gc_counter_deleted`, `gc_counter_conflict`, `bucket_marked_deleted`. `gc_state_deleted` and `gc_counter_deleted` are incremented only by GC jobs that end with `result = committed`; keys removed by a GC job that stopped early appear only in that job's `counters_deleted`.
+- `reconcile` prints one `reconcile_purge` line per due bucket:
+
+  ```json
+  {"ts":"...","event":"reconcile_purge","dry_run":false,"tenant":"","bucket_instance":"...","deleted_day":123,"state_oids":2,"counter_oids":2,"schedule_oids":1,"removed":5,"errors":0,"purged":true}
+  ```
+
+  `state_oids`, `counter_oids` and `schedule_oids` are the OIDs found; `removed` counts successful removals (0 in dry-run); `errors` counts failed removals and a failed `PURGED` update; `purged` is true only when the control became `PURGED`. The `reconcile_summary` line ends with `deleted_buckets`, `purge_due_buckets`, `purged_buckets`, `removed_oids`.
 
 ## 7. Observability, Logging, and Drop Reasons
 
@@ -253,10 +269,10 @@ Structured JSON logs are emitted on stdout:
   - `control_error`, `control_missing`, `control_resharding`
   - `stale_shard_version`, `bad_shard`, `shard_mismatch`
   - `state_read`, `state_corrupt`, `state_write`
-  - `counter`, `clock_regression`, `cas_unknown`, `overflow`
-  - `discover_not_found`, `discover_transient`, `discover_permanent`, `discover_unknown`
+  - `counter`, `clock_regression`, `cas_unknown`, `cas_unknown_not_applied`, `overflow`, `score_invalid`
+  - `discover_not_found`, `discover_transient`, `discover_permanent`, `discover_unknown`, `discover_rpc`, `discover_no_snapshot`
   - `schedule_insert`, `rados_permanent`
-  - `stale_deleted`, `stale_generation`, `cas_failed`, `cas_mismatch`
+  - `gc_counter_delete`, `gc_counter_unknown`, `control_write`, `bucket_mark_conflict`, `bucket_mark_unknown`
 
 ## 8. Known Limitations
 
@@ -277,3 +293,5 @@ Per design specifications (PLAN_v1 §23 and GC PLAN_v1 §20):
 13. **Multiple Instance Redundancy**: Multiple agent instances can run concurrently without corruption due to CAS fences, but they will perform redundant evaluations as schedule sharding is not implemented in v1.
 14. **Transition Exceeding Lease**: If an RGW native transition operation takes longer than `lease_ms`, another worker may resume the transition. The RADOS compare-and-swap fence prevents corruption, but redundant I/O may occur.
 15. **Versioning Semantics for Non-Versioned GET**: GET requests without an explicit `versionId` on versioned buckets record the version ID returned by RGW (observed behavior documented in O-01).
+16. **Bucket IDs that extend another bucket ID**: Bucket control and state share one pool and namespace, and their OIDs join the tenant, the bucket instance ID and numeric tokens with `.`. RGW builds bucket instance IDs as `<zone_id>.<n>.<m>`; the default zone ID is a UUID without dots, but `radosgw-admin zone create --zone-id` accepts arbitrary IDs. If one bucket instance ID equals another bucket instance ID followed by `.<number>.<number>` (possible only with custom zone IDs containing dots and a shared tiering pool), the control object of the longer ID and a state object of the shorter ID are the same RADOS object: state writes can overwrite control fields, and a `reconcile` purge of the shorter bucket can remove the control object of the other bucket. Use zone IDs without `.` (the default).
+17. **GC metrics count committed jobs only**: `gc_counter_deleted` and `gc_state_deleted` are incremented only when a GC job commits; counter keys removed by a GC job that stopped early (conflict or error) are visible only in that job's `counters_deleted` log field.
