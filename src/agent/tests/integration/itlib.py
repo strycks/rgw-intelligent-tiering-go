@@ -118,28 +118,62 @@ def get_ceph_flags():
 def read_control(ns, bucket_instance, tenant="", allow_missing=False):
     control_oid = f"{tenant}.{bucket_instance}" if tenant else f".{bucket_instance}"
     flags = get_ceph_flags()
-    required_fields = ["bucket_name", "shard_version", "num_shards", "reshard_status", "target_num_shards"]
-    control = {}
+    fields = [
+        "bucket_name",
+        "shard_version",
+        "num_shards",
+        "reshard_status",
+        "target_num_shards",
+        "deleted_day",
+    ]
+    raw_vals = {}
 
-    for field in required_fields:
-        field_hex = field.encode("utf-8").hex()
-        data, err = it_omap_get("tiering-state", ns, control_oid, field_hex, flags)
-        if err or not data or not data.get("object_exists") or not data.get("key_present"):
-            if not allow_missing:
-                sys.stderr.write(f"Error: missing control field {field} on {control_oid}: {err}\n")
+    for f in fields:
+        f_hex = f.encode("utf-8").hex()
+        data, err = it_omap_get("tiering-state", ns, control_oid, f_hex, flags)
+        if err:
+            sys.stderr.write(f"Error: backend error reading control field {f} on {control_oid}: {err}\n")
             return None
-        val_bytes = bytes.fromhex(data["value_hex"])
-        control[field] = val_bytes.decode("utf-8", errors="replace")
+        if not data.get("object_exists"):
+            if not allow_missing:
+                sys.stderr.write(f"Error: control object {control_oid} not found\n")
+            return None
+        if data.get("key_present"):
+            val_bytes = bytes.fromhex(data["value_hex"])
+            raw_vals[f] = val_bytes.decode("utf-8", errors="replace")
+
+    for f in fields[:5]:
+        if f not in raw_vals:
+            sys.stderr.write(f"Error: missing control field {f} on {control_oid}\n")
+            return None
 
     try:
-        shard_version = parse_canonical_uint64(control["shard_version"], 0, MAX_UINT64)
-        num_shards = parse_canonical_uint64(control["num_shards"], 1, MAX_SHARD_COUNT)
-        target_num_shards = parse_canonical_uint64(control["target_num_shards"], 1, MAX_SHARD_COUNT)
-        reshard_status = control["reshard_status"]
-        bucket_name = control["bucket_name"]
+        bucket_name = raw_vals["bucket_name"]
+        shard_version = parse_canonical_uint64(raw_vals["shard_version"], 0, MAX_UINT64)
+        num_shards = parse_canonical_uint64(raw_vals["num_shards"], 1, MAX_SHARD_COUNT)
+        reshard_status = raw_vals["reshard_status"]
+        target_num_shards = parse_canonical_uint64(raw_vals["target_num_shards"], 1, MAX_SHARD_COUNT)
     except Exception as e:
         sys.stderr.write(f"Error validating control object {control_oid}: {e}\n")
         return None
+
+    deleted_day = -1
+    if reshard_status in ("DELETED", "PURGED"):
+        if "deleted_day" not in raw_vals:
+            sys.stderr.write(f"Error: missing deleted_day for status {reshard_status} on {control_oid}\n")
+            return None
+        try:
+            deleted_day = parse_canonical_int64(raw_vals["deleted_day"])
+            if deleted_day < 0 or deleted_day > MAX_INT64:
+                sys.stderr.write(f"Error: deleted_day out of range on {control_oid}: {deleted_day}\n")
+                return None
+        except Exception as e:
+            sys.stderr.write(f"Error parsing deleted_day on {control_oid}: {e}\n")
+            return None
+    else:
+        if "deleted_day" in raw_vals:
+            sys.stderr.write(f"Error: unexpected deleted_day present for status {reshard_status} on {control_oid}\n")
+            return None
 
     return {
         "tenant": tenant,
@@ -149,6 +183,7 @@ def read_control(ns, bucket_instance, tenant="", allow_missing=False):
         "num_shards": num_shards,
         "target_num_shards": target_num_shards,
         "reshard_status": reshard_status,
+        "deleted_day": deleted_day,
     }
 
 def cmd_identity(ns, bucket_instance, key_hex, tenant=""):
@@ -281,6 +316,77 @@ def cmd_schedule_has(ns, day_str, bucket_instance, key_hex, tenant=""):
         sys.exit(0)
     else:
         sys.exit(1)
+
+def cmd_schedule_get(ns, day_str, bucket_instance, key_hex, tenant=""):
+    try:
+        day = parse_canonical_int64(day_str)
+        if day < 0 or day > MAX_INT64:
+            raise ValueError("day out of bounds")
+        k_bytes = bytes.fromhex(key_hex)
+    except Exception as e:
+        sys.stderr.write(f"Invalid day or key_hex: {e}\n")
+        sys.exit(2)
+
+    ctrl = read_control(ns, bucket_instance, tenant)
+    if not ctrl:
+        sys.exit(1)
+
+    shard = object_shard_id(djb32(k_bytes), ctrl["num_shards"])
+    shard_version = ctrl["shard_version"]
+    oid = f"{day}.{tenant}.{bucket_instance}.{shard_version}.{shard}"
+    flags = get_ceph_flags()
+    data, err = it_omap_get("tiering-schedule", ns, oid, key_hex, flags)
+    if err:
+        sys.stderr.write(f"Error getting schedule key {oid}: {err}\n")
+        sys.exit(1)
+
+    out = {
+        "oid": oid,
+        "object_exists": bool(data.get("object_exists")),
+        "key_present": bool(data.get("key_present")),
+    }
+    print(json.dumps(out))
+    sys.exit(0)
+
+def cmd_schedule_days_strict(ns, bucket_instance, key_hex, tenant=""):
+    try:
+        k_bytes = bytes.fromhex(key_hex)
+    except Exception as e:
+        sys.stderr.write(f"Invalid key_hex: {e}\n")
+        sys.exit(2)
+
+    ctrl = read_control(ns, bucket_instance, tenant)
+    if not ctrl:
+        sys.exit(1)
+
+    shard = object_shard_id(djb32(k_bytes), ctrl["num_shards"])
+    shard_version = ctrl["shard_version"]
+
+    flags = get_ceph_flags()
+    oids, err = it_omap_ls("tiering-schedule", ns, flags)
+    if err:
+        sys.stderr.write(f"Error listing schedule pool: {err}\n")
+        sys.exit(1)
+
+    days = []
+    for oid in oids:
+        info = parse_schedule_oid(oid)
+        if not info:
+            continue
+        if (info["tenant"] == tenant and
+            info["bucket_instance"] == bucket_instance and
+            info["shard_version"] == shard_version and
+            info["shard"] == shard):
+            data, err = it_omap_get("tiering-schedule", ns, oid, key_hex, flags)
+            if err:
+                sys.stderr.write(f"Error getting schedule key {oid}: {err}\n")
+                sys.exit(1)
+            if data.get("object_exists") and data.get("key_present"):
+                days.append(info["day"])
+
+    days.sort()
+    print(json.dumps(days))
+    sys.exit(0)
 
 def cmd_schedule_days(ns, bucket_instance, key_hex, tenant=""):
     ctrl = read_control(ns, bucket_instance, tenant)
@@ -472,7 +578,7 @@ def cmd_agent_json(template_path, output_path, *overrides):
 
 def main():
     if len(sys.argv) < 2:
-        sys.stderr.write("Usage: itlib.py <identity|cnt_total|schedule_has|schedule_days|bucket_oids|state_raw|cnt_raw|control_fields|agent_json> ...\n")
+        sys.stderr.write("Usage: itlib.py <identity|cnt_total|schedule_has|schedule_get|schedule_days|schedule_days_strict|bucket_oids|state_raw|cnt_raw|control_fields|agent_json> ...\n")
         sys.exit(1)
 
     cmd = sys.argv[1]
@@ -498,6 +604,20 @@ def main():
             sys.exit(1)
         tenant = args[4] if len(args) > 4 else ""
         sys.exit(cmd_schedule_has(args[0], args[1], args[2], args[3], tenant))
+
+    elif cmd == "schedule_get":
+        if len(args) < 4:
+            sys.stderr.write("Usage: itlib.py schedule_get <ns> <day> <bucket_instance> <key_hex> [tenant]\n")
+            sys.exit(1)
+        tenant = args[4] if len(args) > 4 else ""
+        sys.exit(cmd_schedule_get(args[0], args[1], args[2], args[3], tenant))
+
+    elif cmd == "schedule_days_strict":
+        if len(args) < 3:
+            sys.stderr.write("Usage: itlib.py schedule_days_strict <ns> <bucket_instance> <key_hex> [tenant]\n")
+            sys.exit(1)
+        tenant = args[3] if len(args) > 3 else ""
+        sys.exit(cmd_schedule_days_strict(args[0], args[1], args[2], tenant))
 
     elif cmd == "schedule_days":
         if len(args) < 3:

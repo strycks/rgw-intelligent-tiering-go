@@ -296,5 +296,180 @@ class TestItlib(unittest.TestCase):
             self.assertEqual(cm.exception.code, 1)
 
 
+    @patch("itlib.it_omap_get")
+    def test_read_control_active_ok(self, mock_get):
+        def get_side_effect(pool, ns, oid, key_hex, flags=None):
+            f = bytes.fromhex(key_hex).decode("utf-8")
+            vals = {
+                "bucket_name": "mybucket",
+                "shard_version": "0",
+                "num_shards": "64",
+                "reshard_status": "ACTIVE",
+                "target_num_shards": "64",
+            }
+            if f in vals:
+                return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
+            return {"object_exists": True, "key_present": False, "value_hex": ""}, None
+        mock_get.side_effect = get_side_effect
+        res = itlib.read_control("ns", "b1")
+        self.assertIsNotNone(res)
+        self.assertEqual(res["deleted_day"], -1)
+        self.assertEqual(res["reshard_status"], "ACTIVE")
+
+    @patch("itlib.it_omap_get")
+    def test_read_control_deleted_ok(self, mock_get):
+        def get_side_effect(pool, ns, oid, key_hex, flags=None):
+            f = bytes.fromhex(key_hex).decode("utf-8")
+            vals = {
+                "bucket_name": "mybucket",
+                "shard_version": "0",
+                "num_shards": "64",
+                "reshard_status": "DELETED",
+                "target_num_shards": "64",
+                "deleted_day": "7",
+            }
+            if f in vals:
+                return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
+            return {"object_exists": True, "key_present": False, "value_hex": ""}, None
+        mock_get.side_effect = get_side_effect
+        res = itlib.read_control("ns", "b1")
+        self.assertIsNotNone(res)
+        self.assertEqual(res["deleted_day"], 7)
+        self.assertEqual(res["reshard_status"], "DELETED")
+
+    @patch("itlib.it_omap_get")
+    def test_read_control_deleted_missing_day(self, mock_get):
+        def get_side_effect(pool, ns, oid, key_hex, flags=None):
+            f = bytes.fromhex(key_hex).decode("utf-8")
+            vals = {
+                "bucket_name": "mybucket",
+                "shard_version": "0",
+                "num_shards": "64",
+                "reshard_status": "DELETED",
+                "target_num_shards": "64",
+            }
+            if f in vals:
+                return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
+            return {"object_exists": True, "key_present": False, "value_hex": ""}, None
+        mock_get.side_effect = get_side_effect
+        res = itlib.read_control("ns", "b1")
+        self.assertIsNone(res)
+
+    @patch("itlib.it_omap_get")
+    def test_read_control_deleted_bad_day(self, mock_get):
+        for bad_val in ["01", "-1", "x"]:
+            with self.subTest(bad_val=bad_val):
+                def get_side_effect(pool, ns, oid, key_hex, flags=None):
+                    f = bytes.fromhex(key_hex).decode("utf-8")
+                    vals = {
+                        "bucket_name": "mybucket",
+                        "shard_version": "0",
+                        "num_shards": "64",
+                        "reshard_status": "DELETED",
+                        "target_num_shards": "64",
+                        "deleted_day": bad_val,
+                    }
+                    if f in vals:
+                        return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
+                    return {"object_exists": True, "key_present": False, "value_hex": ""}, None
+                mock_get.side_effect = get_side_effect
+                res = itlib.read_control("ns", "b1")
+                self.assertIsNone(res)
+
+    @patch("itlib.it_omap_get")
+    def test_read_control_active_with_day(self, mock_get):
+        def get_side_effect(pool, ns, oid, key_hex, flags=None):
+            f = bytes.fromhex(key_hex).decode("utf-8")
+            vals = {
+                "bucket_name": "mybucket",
+                "shard_version": "0",
+                "num_shards": "64",
+                "reshard_status": "ACTIVE",
+                "target_num_shards": "64",
+                "deleted_day": "3",
+            }
+            if f in vals:
+                return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
+            return {"object_exists": True, "key_present": False, "value_hex": ""}, None
+        mock_get.side_effect = get_side_effect
+        res = itlib.read_control("ns", "b1")
+        self.assertIsNone(res)
+
+    @patch("itlib.it_omap_get")
+    def test_read_control_backend_error(self, mock_get):
+        def get_side_effect(pool, ns, oid, key_hex, flags=None):
+            f = bytes.fromhex(key_hex).decode("utf-8")
+            if f == "num_shards":
+                return None, "rados EIO"
+            vals = {
+                "bucket_name": "mybucket",
+                "shard_version": "0",
+                "reshard_status": "ACTIVE",
+                "target_num_shards": "64",
+            }
+            if f in vals:
+                return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
+            return {"object_exists": True, "key_present": False, "value_hex": ""}, None
+        mock_get.side_effect = get_side_effect
+        res = itlib.read_control("ns", "b1")
+        self.assertIsNone(res)
+
+    @patch("itlib.read_control")
+    @patch("itlib.it_omap_get")
+    def test_schedule_get_json(self, mock_get, mock_ctrl):
+        import json
+        mock_ctrl.return_value = {
+            "tenant": "",
+            "bucket_instance": "b1",
+            "shard_version": 0,
+            "num_shards": 64,
+        }
+        # Key absent -> exit 0, key_present is False
+        mock_get.return_value = ({"object_exists": True, "key_present": False}, None)
+        import io
+        captured = io.StringIO()
+        with patch("sys.stdout", captured):
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_schedule_get("ns", "5", "b1", "6b31")
+            self.assertEqual(cm.exception.code, 0)
+            out = json.loads(captured.getvalue())
+            self.assertFalse(out["key_present"])
+            self.assertTrue(out["object_exists"])
+
+        # Key present -> exit 0, key_present is True
+        mock_get.return_value = ({"object_exists": True, "key_present": True}, None)
+        captured = io.StringIO()
+        with patch("sys.stdout", captured):
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_schedule_get("ns", "5", "b1", "6b31")
+            self.assertEqual(cm.exception.code, 0)
+            out = json.loads(captured.getvalue())
+            self.assertTrue(out["key_present"])
+
+        # Error -> exit 1
+        mock_get.return_value = (None, "rados error")
+        with self.assertRaises(SystemExit) as cm:
+            itlib.cmd_schedule_get("ns", "5", "b1", "6b31")
+        self.assertEqual(cm.exception.code, 1)
+
+    @patch("itlib.read_control")
+    @patch("itlib.it_omap_ls")
+    @patch("itlib.it_omap_get")
+    def test_schedule_days_strict_error(self, mock_get, mock_ls, mock_ctrl):
+        mock_ctrl.return_value = {
+            "tenant": "",
+            "bucket_instance": "b1",
+            "shard_version": 0,
+            "num_shards": 1,
+        }
+        # ls ok with 1 matching OID
+        mock_ls.return_value = (["5..b1.0.0"], None)
+        # get returns error -> exit 1, does not print []
+        mock_get.return_value = (None, "rados EIO")
+        with self.assertRaises(SystemExit) as cm:
+            itlib.cmd_schedule_days_strict("ns", "b1", "6b31")
+        self.assertEqual(cm.exception.code, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

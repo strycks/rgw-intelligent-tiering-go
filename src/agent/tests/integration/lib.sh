@@ -76,6 +76,13 @@ print(json.dumps({
   CURRENT_ASSERTIONS+=("$json_assert")
 }
 
+assert_eq() {
+  local name="$1" expected="$2" actual="$3"
+  local ok=false
+  [[ "$actual" == "$expected" ]] && ok=true
+  record_assertion "$name" "$expected" "$actual" "$ok"
+}
+
 float_eq() {
   python3 -c '
 import sys
@@ -294,12 +301,15 @@ cnt_raw_inst() {
 }
 
 schedule_has_inst() {
-  local ns="$1"
-  local d="$2"
-  local b_inst="$3"
-  local k_hex="$4"
-  local tenant="${5:-}"
-  python3 "$ITLIB_PY" schedule_has "$ns" "$d" "$b_inst" "$k_hex" "$tenant"
+  # Prints {"oid","object_exists","key_present"}; rc != 0 means the read failed (never "absent").
+  local ns="$1" d="$2" b_inst="$3" k_hex="$4" tenant="${5:-}"
+  python3 "$ITLIB_PY" schedule_get "$ns" "$d" "$b_inst" "$k_hex" "$tenant"
+}
+
+schedule_days_inst() {
+  # Prints a JSON array of days holding K; rc != 0 means a listing or read failed.
+  local ns="$1" b_inst="$2" k_hex="$3" tenant="${4:-}"
+  python3 "$ITLIB_PY" schedule_days_strict "$ns" "$b_inst" "$k_hex" "$tenant"
 }
 
 control_fields_inst() {
@@ -398,4 +408,52 @@ if reason:
 with open(sys.argv[6], "w") as f:
     json.dump(data, f, indent=2)
 ' "$id" "$status" "$asserts_json" "$ev_json" "$reason" "$out_file"
+}
+
+current_day() {
+  local ds="${1:-60}"
+  echo $(( $(date +%s) / ds ))
+}
+
+key_jobs_summary() {
+  # Summarises every job log line of key K in a once/eval output file (non-job lines are ignored).
+  local file="$1" k_hex="$2"
+  jq -cs --arg k "$k_hex" '
+    [ .[] | select(type == "object" and .event == "job" and .key_hex == $k) ] as $j
+    | ($j | map(select(.path == "gc"))) as $gc
+    | {
+        total: ($j | length),
+        first: (if ($j | length) > 0 then $j[0] else null end),
+        first_path: (if ($j | length) > 0 then $j[0].path else "none" end),
+        gc_count: ($gc | length),
+        gc: (if ($gc | length) == 1 then $gc[0] else null end),
+        other_not_no_data: ($j | map(select(.path != "gc" and (.path != "no_data" or .result != "committed"))) | length),
+        revived_count: ($j | map(select(.revived == true)) | length)
+      }' "$file"
+}
+
+gc_drain() {
+  # Runs `once` up to max_passes times until no schedule entry of K remains on a day <= last_day.
+  # Every pass output is appended to <label>.log; the schedule days after each pass go to <label>.drain.jsonl.
+  local label="$1" b_inst="$2" k_hex="$3" last_day="$4" max_passes="${5:-4}"
+  local combined="${CURRENT_CASE_DIR}/${label}.log"
+  local trace="${CURRENT_CASE_DIR}/${label}.drain.jsonl"
+  : > "$combined"
+  : > "$trace"
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${label}.log" "results/${CURRENT_CASE_ID}/${label}.drain.jsonl")
+  DRAIN_PASSES=0
+  DRAIN_REMAINING=-1
+  local i days remaining
+  for (( i = 1; i <= max_passes; i++ )); do
+    agent_json "${label}_pass_${i}" -- once
+    cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-${label}_pass_${i}.out" >> "$combined"
+    days=$(schedule_days_inst "tiering-v1-d60" "$b_inst" "$k_hex")
+    remaining=$(jq --argjson L "$last_day" '[.[] | select(. <= $L)] | length' <<< "$days")
+    jq -cn --argjson pass "$i" --argjson days "$days" --argjson remaining "$remaining"       '{pass: $pass, days_after: $days, closed_remaining: $remaining}' >> "$trace"
+    DRAIN_PASSES=$i
+    DRAIN_REMAINING=$remaining
+    if [[ "$remaining" -eq 0 ]]; then
+      break
+    fi
+  done
 }

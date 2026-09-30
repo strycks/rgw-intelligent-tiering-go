@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Purpose: Offline harness validation for rgw-tiering-agent integration test runner (no Ceph required).
-# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.5.
-# Key Invariant: Tests runner validation, exit codes, and result enforcement across all 11 failure/success modes.
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.5 and docs/PLANS/gc/FIX_v1.md section 7.5.
+# Key Invariant: Tests runner validation, exit codes, and result enforcement across all failure/success modes.
 # Boundary: Pure offline shell test; runs without Ceph, RADOS, or daemon dependencies.
 
 set -euo pipefail
@@ -39,7 +39,7 @@ echo "=== Step 1c: Syntax check cases/gc.sh ==="
 bash -n "${SCRIPT_DIR}/cases/gc.sh"
 echo "cases/gc.sh syntax OK"
 
-echo "=== Step 2: Running runner selftests across 11 scenarios ==="
+echo "=== Step 2: Running runner selftests ==="
 
 TMP_WS=$(mktemp -d /tmp/agent-selftest.XXXXXX)
 trap 'rm -rf "$TMP_WS"' EXIT
@@ -53,40 +53,125 @@ mkdir -p "${WS}/bin" "${WS}/run"
 touch "${WS}/bin/it-omap"
 chmod +x "${WS}/bin/it-omap"
 
-echo "=== Step 2a: Verify *_inst helpers exit != 0 when it-omap fails ==="
-cat <<'EOF' > "${WS}/bin/failing-it-omap"
-#!/bin/sh
-echo "mock rados error" >&2
-exit 1
+echo "=== Step 2a: Mock it-omap fault injection and helper validation ==="
+cat <<'EOF' > "${WS}/bin/mock-it-omap"
+#!/usr/bin/env python3
+# Mock it-omap for selftest: serves one ACTIVE control ".b_inst" and fails on demand via MOCK_FAIL.
+import json, os, sys
+args = sys.argv[1:]
+mode = args[0]
+opts = dict(zip(args[1::2], args[2::2]))
+pool, oid, key_hex = opts.get("--pool"), opts.get("--oid", ""), opts.get("--key-hex", "")
+kind = "control" if (pool == "tiering-state" and oid == ".b_inst") else "data"
+for spec in filter(None, os.environ.get("MOCK_FAIL", "").split(",")):
+    parts = spec.split(":")
+    if parts[0] == mode and parts[1] == pool and (len(parts) < 3 or parts[2] == kind):
+        sys.stderr.write("mock rados error\n")
+        sys.exit(1)
+if mode == "ls":
+    oids = json.loads(os.environ.get("MOCK_SCHED_OIDS", "[]")) if pool == "tiering-schedule" else []
+    print(json.dumps({"oids": oids}))
+    sys.exit(0)
+if kind == "control":
+    fields = {"bucket_name": "b", "shard_version": "0", "num_shards": "1",
+              "reshard_status": "ACTIVE", "target_num_shards": "1"}
+    name = bytes.fromhex(key_hex).decode()
+    if name in fields:
+        print(json.dumps({"object_exists": True, "key_present": True, "value_hex": fields[name].encode().hex()}))
+    else:
+        print(json.dumps({"object_exists": True, "key_present": False, "value_hex": ""}))
+    sys.exit(0)
+present = pool == "tiering-schedule" and key_hex == os.environ.get("MOCK_SCHED_KEY_HEX", "")
+print(json.dumps({"object_exists": present, "key_present": present, "value_hex": "31" if present else ""}))
 EOF
-chmod +x "${WS}/bin/failing-it-omap"
+chmod +x "${WS}/bin/mock-it-omap"
 
 (
-  export IT_OMAP_BIN="${WS}/bin/failing-it-omap"
+  export IT_OMAP_BIN="${WS}/bin/mock-it-omap"
   export ITLIB_PY="${SCRIPT_DIR}/itlib.py"
   source "${SCRIPT_DIR}/lib.sh"
 
-  for helper_call in \
-    "state_raw_inst ns b_inst 00" \
-    "cnt_raw_inst ns b_inst 00 ing1" \
-    "schedule_has_inst ns 1 b_inst 00" \
-    "control_fields_inst ns b_inst" \
-    "bucket_oids_inst pool ns b_inst"
-  do
+  echo "--- Testing failure matrix F1..F8 ---"
+  run_f() {
+    local label="$1"
+    shift
     set +e
-    $helper_call > /dev/null 2>&1
-    rc=$?
+    "$@" > /dev/null 2>&1
+    local rc=$?
     set -e
     if [[ "$rc" -eq 0 ]]; then
-      echo "FAIL: $helper_call unexpectedly succeeded with failing it-omap" >&2
+      echo "FAIL: $label unexpectedly succeeded (rc=0)" >&2
       exit 1
     fi
-    echo "  OK: $helper_call exited $rc on it-omap failure"
-  done
+    echo "  OK: $label rc=$rc"
+  }
+
+  ( export MOCK_FAIL="get:tiering-state:data"; run_f "F1 state_raw_inst data fail" state_raw_inst ns b_inst 6b31 )
+  ( export MOCK_FAIL="get:tiering-cnt"; run_f "F2 cnt_raw_inst cnt fail" cnt_raw_inst ns b_inst 6b31 1 )
+  ( export MOCK_FAIL="get:tiering-schedule"; run_f "F3 schedule_has_inst sched fail" schedule_has_inst ns 5 b_inst 6b31 )
+  ( export MOCK_FAIL="get:tiering-state:control"; run_f "F4 schedule_has_inst ctrl fail" schedule_has_inst ns 5 b_inst 6b31 )
+  ( export MOCK_FAIL="ls:tiering-schedule"; run_f "F5 schedule_days_inst ls fail" schedule_days_inst ns b_inst 6b31 )
+  ( export MOCK_SCHED_OIDS='["5..b_inst.0.0"]' MOCK_FAIL="get:tiering-schedule"; run_f "F6 schedule_days_inst get fail" schedule_days_inst ns b_inst 6b31 )
+  ( export MOCK_FAIL="get:tiering-state:control"; run_f "F7 control_fields_inst ctrl fail" control_fields_inst ns b_inst )
+  ( export MOCK_FAIL="ls:tiering-cnt"; run_f "F8 bucket_oids_inst ls fail" bucket_oids_inst tiering-cnt ns b_inst )
+
+  echo "--- Testing success paths G1..G4 ---"
+  out=$(schedule_has_inst ns 5 b_inst 6b31)
+  jq -e '.key_present == false and .oid == "5..b_inst.0.0"' <<< "$out" >/dev/null
+  echo "  OK: G1 schedule_has_inst absent"
+
+  out=$(MOCK_SCHED_KEY_HEX="6b31" schedule_has_inst ns 5 b_inst 6b31)
+  jq -e '.key_present == true' <<< "$out" >/dev/null
+  echo "  OK: G2 schedule_has_inst present"
+
+  out=$(MOCK_SCHED_OIDS='["5..b_inst.0.0"]' MOCK_SCHED_KEY_HEX="6b31" schedule_days_inst ns b_inst 6b31)
+  jq -e '. == [5]' <<< "$out" >/dev/null
+  echo "  OK: G3 schedule_days_inst [5]"
+
+  out=$(cnt_raw_inst ns b_inst 6b31 1)
+  jq -e '.key_present == false' <<< "$out" >/dev/null
+  echo "  OK: G4 cnt_raw_inst absent"
+
+  echo "--- Testing key_jobs_summary L1..L4 ---"
+  cat <<'EOF' > "${WS}/l1.log"
+{"event":"job","key_hex":"6b31","path":"gc","result":"committed","state_deleted":true,"counters_deleted":1}
+{"event":"job","key_hex":"6b31","path":"no_data","result":"committed"}
+{"event":"job","key_hex":"6b32","path":"k0"}
+{"event":"pass_summary"}
+EOF
+  s1=$(key_jobs_summary "${WS}/l1.log" "6b31")
+  jq -e '.total == 2 and .gc_count == 1 and .first_path == "gc" and .other_not_no_data == 0 and .gc.counters_deleted == 1' <<< "$s1" >/dev/null
+  echo "  OK: L1 key_jobs_summary gc committed"
+
+  cat <<'EOF' > "${WS}/l2.log"
+{"event":"job","key_hex":"6b31","path":"gc","result":"dropped"}
+{"event":"job","key_hex":"6b31","path":"gc","result":"committed"}
+EOF
+  s2=$(key_jobs_summary "${WS}/l2.log" "6b31")
+  jq -e '.gc_count == 2 and .gc == null' <<< "$s2" >/dev/null
+  echo "  OK: L2 key_jobs_summary multiple gc"
+
+  cat <<'EOF' > "${WS}/l3.log"
+{"event":"job","key_hex":"6b31","path":"gc","result":"committed"}
+{"event":"job","key_hex":"6b31","path":"k0","result":"committed"}
+EOF
+  s3=$(key_jobs_summary "${WS}/l3.log" "6b31")
+  jq -e '.other_not_no_data == 1' <<< "$s3" >/dev/null
+  echo "  OK: L3 key_jobs_summary other not no_data"
+
+  cat <<'EOF' > "${WS}/l4.log"
+{"event":"job","key_hex":"6b31","path":"no_data","result":"dropped"}
+EOF
+  s4=$(key_jobs_summary "${WS}/l4.log" "6b31")
+  jq -e '.other_not_no_data == 1 and .gc_count == 0 and .first_path == "no_data"' <<< "$s4" >/dev/null
+  echo "  OK: L4 key_jobs_summary no_data dropped"
 )
 
 MOCK_CASES_DIR="${WS}/mock_cases"
 mkdir -p "$MOCK_CASES_DIR"
+
+SCENARIOS_RUN=0
+LAST_RUN_ID=""
 
 run_scenario() {
   local desc="$1"
@@ -96,6 +181,7 @@ run_scenario() {
   local expected_exit="$5"
   local run_arg="${6:-$cid}"
 
+  SCENARIOS_RUN=$((SCENARIOS_RUN + 1))
   echo "Testing scenario: $desc..."
 
   # Setup fresh case file
@@ -131,6 +217,7 @@ EOF
     fi
   fi
 
+  LAST_RUN_ID="$run_id"
   echo "  OK: $desc (exit=$actual_exit, status=${expected_status:-none})"
 }
 
@@ -194,7 +281,44 @@ run_scenario "OBSERVED for ID other than O-01" "I-CAS-01" '
   write_result "I-CAS-01" "OBSERVED"
 ' "ERROR" 2
 
-# 11. dependency not PASS -> dependent case NOT_RUN
+# 11. helper error schedule -> ERROR, exit 2
+export IT_OMAP_BIN="${WS}/bin/mock-it-omap"
+export ITLIB_PY="${SCRIPT_DIR}/itlib.py"
+export MOCK_FAIL="get:tiering-schedule"
+run_scenario "helper schedule error" "I-GC-01" '
+  init_case I-GC-01
+  s=$(schedule_has_inst ns 5 b_inst 6b31)
+  assert_eq x false "$(jq -r .key_present <<< "$s")"
+  write_result I-GC-01 "$CURRENT_STATUS"
+' "ERROR" 2
+
+res_file="${WS}/it/${LAST_RUN_ID}/results/I-GC-01.json"
+if [[ -f "$res_file" ]]; then
+  if jq -e '.assertions[]? | select(.name == "x" and .ok == true)' "$res_file" >/dev/null 2>&1; then
+    echo "FAIL [helper schedule error]: result file contains assertion x with ok=true" >&2
+    exit 1
+  fi
+fi
+unset MOCK_FAIL
+
+# 12. drain error listing -> ERROR, exit 2
+cat <<'EOF' > "${WS}/bin/rgw-tiering-agent"
+#!/usr/bin/env bash
+echo '{"event":"job","key_hex":"6b31","path":"gc","result":"committed"}'
+exit 0
+EOF
+chmod +x "${WS}/bin/rgw-tiering-agent"
+
+export MOCK_FAIL="ls:tiering-schedule"
+run_scenario "drain listing error" "I-GC-01" '
+  init_case I-GC-01
+  gc_drain drain b_inst 6b31 5 4
+  write_result I-GC-01 PASS
+' "ERROR" 2
+unset MOCK_FAIL
+
+# 13. dependency not PASS -> dependent case NOT_RUN
+SCENARIOS_RUN=$((SCENARIOS_RUN + 1))
 echo "Testing scenario: dependency not PASS..."
 run_id="run-dep-$(date -u +%s%N)"
 cat <<EOF > "${MOCK_CASES_DIR}/mock.sh"
@@ -220,5 +344,5 @@ if ! grep -q -- "--- NOT_RUN I-E2E-02" "$out_dep"; then
 fi
 echo "  OK: dependency not PASS (status=NOT_RUN)"
 
-echo "=== All selftest scenarios passed successfully! ==="
+echo "=== All ${SCENARIOS_RUN} selftest scenarios passed successfully! ==="
 exit 0

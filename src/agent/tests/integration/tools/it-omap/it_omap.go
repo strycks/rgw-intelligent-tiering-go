@@ -99,6 +99,9 @@ func runLS(conn *rados.Conn, pool, ns string) error {
 	for iter.Next() {
 		oids = append(oids, iter.Value())
 	}
+	if err := iter.Err(); err != nil {
+		return fmt.Errorf("list pool %q ns %q: %w", pool, ns, err)
+	}
 	if oids == nil {
 		oids = []string{}
 	}

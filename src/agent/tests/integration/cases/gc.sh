@@ -1,657 +1,620 @@
 #!/usr/bin/env bash
-# Purpose: Garbage collection and bucket purge integration tests (I-GC-01..06).
-# Spec reference: docs/PLANS/gc/PLAN_v1.md §16.3.
-# Key Invariant: Tombstones collected after gc_after_days; deleted buckets purged in reconciler.
+# Purpose: Garbage collection and deleted-bucket purge integration cases (I-GC-01..06).
+# Spec reference: docs/PLANS/gc/FIX_v1.md section 7.4 (supersedes docs/PLANS/gc/PLAN_v1.md section 16.3 for these IDs).
+# Key Invariant: GC assertions are evaluated over every once pass of a drain; helper errors abort the case (ERROR) and are never read as absent.
+# Boundary: Runs through run.sh against the vstart test cluster; touches only it-unver, it-ver and it-gc-* buckets.
 
 set -euo pipefail
 
-I_GC_01() {
-  local id="I-GC-01"
-  init_case "$id"
-  wait_fresh_day
+# Why drain is used: The Scheduler scans closed days in ascending order and skips jobs matching
+# an in-flight InflightKey (which does not contain day). When key K has multiple closed entries
+# (PUT day ingress hint, next_eval_day entry from eval, GC due entry), a single once pass often
+# processes only the earliest entry for K; subsequent entries are deduped. The PLAN_v1 section 16.3
+# note ("same once pass") was therefore non-deterministic. Drain repeatedly calls once (<= 4 passes,
+# each being exactly one scheduler pass) until no entry of K remains on a day <= target; all assertions
+# evaluate over all jobs of K across all passes.
+# Why wait for a fresh day before deleting object: eval on a state with last_eval_day == today
+# takes the k0 branch (agent PLAN_v1 section 11.4) and does not create a tombstone.
 
-  local k="case-${id}-${RANDOM}"
-  local k_hex
-  k_hex=$(key_hex "$k")
-  local b_id
-  b_id=$(bucket_id it-unver)
+gc_prologue_unver() {
+  # P1: put object
+  run_cmd put_obj -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$K" --body /etc/issue
 
-  # 1. PUT K, GET 1 time, wait_flush
-  run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
-  run_cmd "get_obj" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get.tmp"
+  # P2: get object & wait flush
+  run_cmd get_obj -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$K" "${CURRENT_CASE_DIR}/get.tmp"
   wait_flush
 
-  # 2. eval -> live state
-  agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  # P3: eval1 & inspect live state
+  agent_json eval1 -- eval --tenant "" --bucket-instance "$B" --key-hex "$KH"
+  agent_json inspect_live -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KH"
+  local insp_live="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_live.out"
+  D_INIT=$(jq -r '.state.last_eval_day' "$insp_live")
+  local live_del
+  live_del=$(jq -r '.state.deleted | tostring' "$insp_live")
+  assert_eq live_state_deleted false "$live_del"
 
-  local nowSec_init d_init
-  nowSec_init=$(date +%s)
-  d_init=$(( nowSec_init / 60 ))
-  wait_day_closed "$d_init"
+  # P4: wait day closed D_INIT
+  wait_day_closed "$D_INIT"
 
-  # 3. delete-object K, eval -> tombstone
-  run_cmd "delete_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
-  agent_json "eval2" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  # P5: delete object
+  run_cmd delete_obj -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$K"
 
-  agent_json "inspect_tomb" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local insp_tomb_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tomb.out"
+  # P6: eval2 & inspect tombstone
+  agent_json eval2 -- eval --tenant "" --bucket-instance "$B" --key-hex "$KH"
+  agent_json inspect_tomb -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KH"
+  local insp_tomb="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tomb.out"
+  T=$(jq -r '.state.last_eval_day' "$insp_tomb")
+  GEN_TOMB=$(jq -r '.state.generation' "$insp_tomb")
+  local tomb_del
+  tomb_del=$(jq -r '.state.deleted | tostring' "$insp_tomb")
+  assert_eq tomb_deleted true "$tomb_del"
+  local after_live="false"
+  [[ "$T" -gt "$D_INIT" ]] && after_live="true"
+  assert_eq tomb_day_after_live true "$after_live"
+  local next_eval
+  next_eval=$(jq -r '.state.next_eval_day' "$insp_tomb")
+  assert_eq tomb_next_eval_day "$((T+1))" "$next_eval"
 
-  # Check eval2: deleted=true, next_eval_day=t+1, schedule_has_inst(t+1)
-  local t next_eval_day is_deleted
-  is_deleted=$(jq -r '.state.deleted // false' "$insp_tomb_file")
-  t=$(jq -r '.state.last_eval_day' "$insp_tomb_file")
-  next_eval_day=$(jq -r '.state.next_eval_day' "$insp_tomb_file")
-  local expected_next=$(( t + 1 ))
+  # P7: schedule has entry at T+1
+  local sched_res
+  sched_res=$(schedule_has_inst "$NS" $((T+1)) "$B" "$KH")
+  local sched_pres
+  sched_pres=$(jq -r '.key_present | tostring' <<< "$sched_res")
+  assert_eq tomb_schedule_t_plus_1 true "$sched_pres"
+}
 
-  local ok_del=$([[ "$is_deleted" == "true" ]] && echo "true" || echo "false")
-  record_assertion "eval2_is_deleted" "true" "$is_deleted" "$ok_del"
+gc_assert_set_a() {
+  local S_json="$1"
+  local last_day="$2"
 
-  local ok_next=$([[ "$next_eval_day" -eq "$expected_next" ]] && echo "true" || echo "false")
-  record_assertion "eval2_next_eval_day" "$expected_next" "$next_eval_day" "$ok_next"
+  assert_eq drain_closed_entries_remaining 0 "$DRAIN_REMAINING"
 
-  local sched_has=false
-  if schedule_has_inst "tiering-v1-d60" "$next_eval_day" "$b_id" "$k_hex"; then
-    sched_has=true
-  fi
-  local ok_sched=$([[ "$sched_has" == "true" ]] && echo "true" || echo "false")
-  record_assertion "schedule_has_t_plus_1" "true" "$sched_has" "$ok_sched"
+  local gc_cnt
+  gc_cnt=$(jq -r '.gc_count' <<< "$S_json")
+  assert_eq gc_job_count 1 "$gc_cnt"
 
-  # 4. wait_day_closed t+1; once (drain up to 3 passes per §16.3 note)
-  wait_day_closed "$expected_next"
-  local once_calls=0
-  local combined_once_log="${CURRENT_CASE_DIR}/combined_once.log"
-  rm -f "$combined_once_log"
+  local f_path
+  f_path=$(jq -r '.first_path' <<< "$S_json")
+  assert_eq gc_job_is_first_key_job gc "$f_path"
 
-  while [[ $once_calls -lt 3 ]]; do
-    once_calls=$(( once_calls + 1 ))
-    agent_json "once_pass_${once_calls}" -- once
-    cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once_pass_${once_calls}.out" >> "$combined_once_log"
-    if ! schedule_has_inst "tiering-v1-d60" "$expected_next" "$b_id" "$k_hex"; then
-      break
-    fi
-  done
-  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/combined_once.log")
-  local once_file="$combined_once_log"
+  local gc_res
+  gc_res=$(jq -r '.gc.result' <<< "$S_json")
+  assert_eq gc_job_result committed "$gc_res"
 
-  # Find jobs for K in once output:
-  # exactly one job with path=gc, result=committed, state_deleted=true, counters_deleted=1
-  # all other jobs for K must have path=no_data (per §16.3)
-  local gc_jobs other_non_nodata_jobs
-  gc_jobs=$(jobs_where "$once_file" '.key_hex == "'"$k_hex"'" and .path == "gc" and .result == "committed" and .state_deleted == true and .counters_deleted == 1')
-  local gc_count
-  gc_count=$(echo "$gc_jobs" | grep -c '^{"ts"' || true)
-  local ok_gc=$([[ "$gc_count" -eq 1 ]] && echo "true" || echo "false")
-  record_assertion "job_gc_committed_once" "1" "$gc_count" "$ok_gc"
+  local st_del
+  st_del=$(jq -r '.gc.state_deleted | tostring' <<< "$S_json")
+  assert_eq gc_job_state_deleted true "$st_del"
 
-  other_non_nodata_jobs=$(jobs_where "$once_file" '.key_hex == "'"$k_hex"'" and .path != "gc" and .path != "no_data"')
-  local other_count
-  other_count=$(echo "$other_non_nodata_jobs" | grep -c '^{"ts"' || true)
-  local ok_other=$([[ "$other_count" -eq 0 ]] && echo "true" || echo "false")
-  record_assertion "all_other_jobs_no_data" "0" "$other_count" "$ok_other"
+  local entry_del
+  entry_del=$(jq -r '.gc.entry_deleted | tostring' <<< "$S_json")
+  assert_eq gc_job_entry_deleted true "$entry_del"
 
-  # state_raw_inst key absent
+  local other_cnt
+  other_cnt=$(jq -r '.other_not_no_data' <<< "$S_json")
+  assert_eq other_key_jobs_not_no_data 0 "$other_cnt"
+
   local st_raw
-  st_raw=$(state_raw_inst "tiering-v1-d60" "$b_id" "$k_hex")
-  local st_present
-  st_present=$(echo "$st_raw" | jq -r '.key_present // false')
-  local ok_st_absent=$([[ "$st_present" == "false" ]] && echo "true" || echo "false")
-  record_assertion "state_key_absent" "false" "$st_present" "$ok_st_absent"
+  st_raw=$(state_raw_inst "$NS" "$B" "$KH")
+  local st_pres
+  st_pres=$(jq -r '.key_present | tostring' <<< "$st_raw")
+  assert_eq state_key_present_after false "$st_pres"
 
-  # cnt_raw_inst(..., 1) key absent
-  local cnt_raw
-  cnt_raw=$(cnt_raw_inst "tiering-v1-d60" "$b_id" "$k_hex" "1")
-  local cnt_present
-  cnt_present=$(echo "$cnt_raw" | jq -r '.key_present // false')
-  local ok_cnt_absent=$([[ "$cnt_present" == "false" ]] && echo "true" || echo "false")
-  record_assertion "cnt_key_absent" "false" "$cnt_present" "$ok_cnt_absent"
+  local sched_raw
+  sched_raw=$(schedule_has_inst "$NS" "$last_day" "$B" "$KH")
+  local sched_pres
+  sched_pres=$(jq -r '.key_present | tostring' <<< "$sched_raw")
+  assert_eq schedule_t_plus_1_present_after false "$sched_pres"
+}
 
-  # entry t+1 absent
-  local sched_after=false
-  if schedule_has_inst "tiering-v1-d60" "$expected_next" "$b_id" "$k_hex"; then
-    sched_after=true
-  fi
-  local ok_sched_after=$([[ "$sched_after" == "false" ]] && echo "true" || echo "false")
-  record_assertion "schedule_t_plus_1_absent" "false" "$sched_after" "$ok_sched_after"
+I_GC_01() {
+  init_case "I-GC-01"
+  wait_fresh_day
 
-  write_result "$id" "$CURRENT_STATUS"
+  local NS="tiering-v1-d60"
+  local B
+  B=$(bucket_id it-unver)
+  local K="case-I-GC-01-${RANDOM}"
+  local KH
+  KH=$(key_hex "$K")
+
+  local D_INIT T GEN_TOMB
+  gc_prologue_unver
+
+  wait_day_closed $((T+1))
+  gc_drain drain "$B" "$KH" $((T+1)) 4
+  local S
+  S=$(key_jobs_summary "${CURRENT_CASE_DIR}/drain.log" "$KH")
+  echo "$S" > "${CURRENT_CASE_DIR}/drain.summary.json"
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/drain.summary.json")
+
+  gc_assert_set_a "$S" $((T+1))
+
+  local cnts_del
+  cnts_del=$(jq -r '.gc.counters_deleted' <<< "$S")
+  assert_eq gc_job_counters_deleted 1 "$cnts_del"
+
+  local disc_out
+  disc_out=$(jq -r '.gc.discover_outcome | if . == "" then "none" else . end' <<< "$S")
+  assert_eq gc_job_discover_outcome none "$disc_out"
+
+  local c_raw
+  c_raw=$(cnt_raw_inst "$NS" "$B" "$KH" 1)
+  local cnt_pres
+  cnt_pres=$(jq -r '.key_present | tostring' <<< "$c_raw")
+  assert_eq cnt_key_present_after false "$cnt_pres"
+
+  write_result "$CURRENT_CASE_ID" "$CURRENT_STATUS"
 }
 
 I_GC_02() {
-  local id="I-GC-02"
-  init_case "$id"
+  init_case "I-GC-02"
   wait_fresh_day
 
-  local k="case-${id}-${RANDOM}"
-  local k_hex
-  k_hex=$(key_hex "$k")
-  local b_id
-  b_id=$(bucket_id it-unver)
+  local NS="tiering-v1-d60"
+  local B
+  B=$(bucket_id it-unver)
+  local K="case-I-GC-02-${RANDOM}"
+  local KH
+  KH=$(key_hex "$K")
 
-  # 1. PUT, GET, flush, eval -> live state
-  run_cmd "put_obj1" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
-  run_cmd "get_obj1" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get1.tmp"
-  wait_flush
-  agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local D_INIT T GEN_TOMB
+  gc_prologue_unver
 
-  local nowSec_init d_init
-  nowSec_init=$(date +%s)
-  d_init=$(( nowSec_init / 60 ))
-  wait_day_closed "$d_init"
-
-  # 2. delete; eval -> tombstone (t)
-  run_cmd "delete_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
-  agent_json "eval2" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  agent_json "inspect_tomb" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local insp_tomb_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tomb.out"
-  local t
-  t=$(jq -r '.state.last_eval_day' "$insp_tomb_file")
-
-  # 3. PUT again + GET (same day t), flush
-  run_cmd "put_obj2" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
-  run_cmd "get_obj2" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get2.tmp"
+  local put_day
+  put_day=$(current_day)
+  run_cmd put_obj2 -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$K" --body /etc/issue
+  run_cmd get_obj2 -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$K" "${CURRENT_CASE_DIR}/get2.tmp"
   wait_flush
 
-  # 4. wait_day_closed t; once (once 1)
-  wait_day_closed "$t"
-  agent_json "once1" -- once
-  local once1_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once1.out"
+  wait_day_closed "$T"
+  agent_json once1 -- once
+  local S1
+  S1=$(key_jobs_summary "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once1.out" "$KH")
+  echo "$S1" > "${CURRENT_CASE_DIR}/once1.summary.json"
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/once1.summary.json")
 
-  # once 1: job K revived=true
-  local revived_job
-  revived_job=$(jobs_where "$once1_file" '.key_hex == "'"$k_hex"'" and .revived == true')
-  local has_revived
-  has_revived=$(echo "$revived_job" | grep -c '^{"ts"' || true)
-  local ok_revived=$([[ "$has_revived" -ge 1 ]] && echo "true" || echo "false")
-  record_assertion "once1_job_revived_true" "true" "$ok_revived" "$ok_revived"
+  agent_json inspect1 -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KH"
+  local insp1="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect1.out"
 
-  # inspect state after once 1: deleted=false
-  agent_json "inspect1" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local insp1_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect1.out"
+  wait_day_closed $((T+1))
+  gc_drain drain2 "$B" "$KH" $((T+1)) 4
+  local S2
+  S2=$(key_jobs_summary "${CURRENT_CASE_DIR}/drain2.log" "$KH")
+  echo "$S2" > "${CURRENT_CASE_DIR}/drain2.summary.json"
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/drain2.summary.json")
+
+  agent_json inspect_final -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KH"
+  local insp_final="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_final.out"
+
+  run_cmd cleanup_obj -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$K"
+
+  assert_eq reput_same_day_as_t "$T" "$put_day"
+
+  local revived
+  revived=$(jq -r '.first.revived | tostring' <<< "$S1")
+  assert_eq once1_first_key_job_revived true "$revived"
+
+  local first_res
+  first_res=$(jq -r '.first.result' <<< "$S1")
+  assert_eq once1_first_key_job_result committed "$first_res"
+
+  local rev_cnt
+  rev_cnt=$(jq -r '.revived_count' <<< "$S1")
+  assert_eq once1_revived_job_count 1 "$rev_cnt"
+
   local st_del1
-  st_del1=$(jq -r '.state.deleted | if . == null then "null" else tostring end' "$insp1_file")
-  local ok_not_del=$([[ "$st_del1" == "false" ]] && echo "true" || echo "false")
-  record_assertion "once1_state_deleted_false" "false" "$st_del1" "$ok_not_del"
+  st_del1=$(jq -r '.state.deleted | tostring' "$insp1")
+  assert_eq once1_state_deleted false "$st_del1"
 
-  # 5. wait_day_closed t+1; once (once 2)
-  local t_plus_1=$(( t + 1 ))
-  wait_day_closed "$t_plus_1"
-  agent_json "once2" -- once
-  local once2_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once2.out"
+  assert_eq drain2_closed_entries_remaining 0 "$DRAIN_REMAINING"
 
-  # once 2: no job for K with path=gc
-  local gc_jobs2
-  gc_jobs2=$(jobs_where "$once2_file" '.key_hex == "'"$k_hex"'" and .path == "gc"')
-  local gc_count2
-  gc_count2=$(echo "$gc_jobs2" | grep -c '^{"ts"' || true)
-  local ok_no_gc=$([[ "$gc_count2" -eq 0 ]] && echo "true" || echo "false")
-  record_assertion "once2_no_gc_job" "0" "$gc_count2" "$ok_no_gc"
+  local drain2_gc_cnt
+  drain2_gc_cnt=$(jq -r '.gc_count' <<< "$S2")
+  assert_eq drain2_gc_job_count 0 "$drain2_gc_cnt"
 
-  # state remains (key_present=true, deleted=false)
-  local st_raw2
-  st_raw2=$(state_raw_inst "tiering-v1-d60" "$b_id" "$k_hex")
-  local st_present2
-  st_present2=$(echo "$st_raw2" | jq -r '.key_present // false')
-  local ok_st_pres=$([[ "$st_present2" == "true" ]] && echo "true" || echo "false")
-  record_assertion "once2_state_present" "true" "$st_present2" "$ok_st_pres"
+  local st_raw_final
+  st_raw_final=$(state_raw_inst "$NS" "$B" "$KH")
+  local final_st_pres
+  final_st_pres=$(jq -r '.key_present | tostring' <<< "$st_raw_final")
+  assert_eq final_state_key_present true "$final_st_pres"
 
-  agent_json "inspect2" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local insp2_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect2.out"
-  local st_del2
-  st_del2=$(jq -r '.state.deleted | if . == null then "null" else tostring end' "$insp2_file")
-  local ok_not_del2=$([[ "$st_del2" == "false" ]] && echo "true" || echo "false")
-  record_assertion "once2_state_deleted_false" "false" "$st_del2" "$ok_not_del2"
+  local final_st_del
+  final_st_del=$(jq -r '.state.deleted | tostring' "$insp_final")
+  assert_eq final_state_deleted false "$final_st_del"
 
-  # counter remains (key_present=true)
-  local cnt_raw2
-  cnt_raw2=$(cnt_raw_inst "tiering-v1-d60" "$b_id" "$k_hex" "1")
-  local cnt_pres2
-  cnt_pres2=$(echo "$cnt_raw2" | jq -r '.key_present // false')
-  local ok_cnt_pres=$([[ "$cnt_pres2" == "true" ]] && echo "true" || echo "false")
-  record_assertion "once2_cnt_present" "true" "$cnt_pres2" "$ok_cnt_pres"
+  local c_raw_final
+  c_raw_final=$(cnt_raw_inst "$NS" "$B" "$KH" 1)
+  local final_c_pres
+  final_c_pres=$(jq -r '.key_present | tostring' <<< "$c_raw_final")
+  assert_eq final_cnt_key_present true "$final_c_pres"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
-  write_result "$id" "$CURRENT_STATUS"
+  write_result "$CURRENT_CASE_ID" "$CURRENT_STATUS"
 }
 
 I_GC_03() {
-  local id="I-GC-03"
-  init_case "$id"
+  init_case "I-GC-03"
   wait_fresh_day
 
-  local k="case-${id}-${RANDOM}"
-  local k_hex
-  k_hex=$(key_hex "$k")
-  local b_id
-  b_id=$(bucket_id it-unver)
+  local NS="tiering-v1-d60"
+  local B
+  B=$(bucket_id it-unver)
+  local K="case-I-GC-03-${RANDOM}"
+  local KH
+  KH=$(key_hex "$K")
 
-  # 1. PUT, GET, flush, eval -> live state
-  run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
-  run_cmd "get_obj" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get.tmp"
-  wait_flush
-  agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local D_INIT T GEN_TOMB
+  gc_prologue_unver
 
-  local nowSec_init d_init
-  nowSec_init=$(date +%s)
-  d_init=$(( nowSec_init / 60 ))
-  wait_day_closed "$d_init"
+  wait_day_closed $((T+1))
 
-  # 2. delete-object, eval -> tombstone
-  run_cmd "delete_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
-  agent_json "eval2" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  agent_json "inspect_tomb" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local insp_tomb_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tomb.out"
-  local t
-  t=$(jq -r '.state.last_eval_day' "$insp_tomb_file")
-  local expected_next=$(( t + 1 ))
+  RGW_TIERING_AGENT_TEST_HOOK=gc_after_counters:exit RGW_TIERING_AGENT_TEST_HOOK_KEY_HEX="$KH" \
+    run_cmd_allow_fail once_hook -- "${WS}/bin/rgw-tiering-agent-testhooks" once --config "${WS}/agent.json"
+  local hook_rc
+  hook_rc=$(cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once_hook.rc")
+  assert_eq hook_exit_code 86 "$hook_rc"
 
-  # 3. wait_day_closed t+1
-  wait_day_closed "$expected_next"
+  local c_raw_hook
+  c_raw_hook=$(cnt_raw_inst "$NS" "$B" "$KH" 1)
+  local hook_c_pres
+  hook_c_pres=$(jq -r '.key_present | tostring' <<< "$c_raw_hook")
+  assert_eq hook_cnt_key_present false "$hook_c_pres"
 
-  # 4. run rgw-tiering-agent-testhooks once with hook gc_after_counters:exit
-  local code=0
-  RGW_TIERING_AGENT_TEST_HOOK="gc_after_counters:exit" run_cmd_allow_fail "once_hook" -- \
-    "${WS}/bin/rgw-tiering-agent-testhooks" once --config "${WS}/agent.json" || code=$?
+  agent_json inspect_after_hook -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KH"
+  local insp_hook="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_after_hook.out"
 
-  local ok_code=$([[ "$code" -eq 86 ]] && echo "true" || echo "false")
-  record_assertion "testhook_exit_86" "86" "$code" "$ok_code"
+  local hook_st_del
+  hook_st_del=$(jq -r '.state.deleted | tostring' "$insp_hook")
+  assert_eq hook_state_deleted true "$hook_st_del"
 
-  # Check: counter absent
-  local cnt_raw
-  cnt_raw=$(cnt_raw_inst "tiering-v1-d60" "$b_id" "$k_hex" "1")
-  local cnt_present
-  cnt_present=$(echo "$cnt_raw" | jq -r '.key_present // false')
-  local ok_cnt_absent=$([[ "$cnt_present" == "false" ]] && echo "true" || echo "false")
-  record_assertion "hook_cnt_absent" "false" "$cnt_present" "$ok_cnt_absent"
+  local hook_gen
+  hook_gen=$(jq -r '.state.generation' "$insp_hook")
+  assert_eq hook_state_generation "$GEN_TOMB" "$hook_gen"
 
-  # Check: state remains (tombstone)
-  local st_raw
-  st_raw=$(state_raw_inst "tiering-v1-d60" "$b_id" "$k_hex")
-  local st_present
-  st_present=$(echo "$st_raw" | jq -r '.key_present // false')
-  local ok_st_present=$([[ "$st_present" == "true" ]] && echo "true" || echo "false")
-  record_assertion "hook_state_present" "true" "$st_present" "$ok_st_present"
+  local hook_next
+  hook_next=$(jq -r '.state.next_eval_day' "$insp_hook")
+  assert_eq hook_state_next_eval_day "$((T+1))" "$hook_next"
 
-  # Check: entry t+1 remains
-  local sched_has=false
-  if schedule_has_inst "tiering-v1-d60" "$expected_next" "$b_id" "$k_hex"; then
-    sched_has=true
-  fi
-  local ok_sched_has=$([[ "$sched_has" == "true" ]] && echo "true" || echo "false")
-  record_assertion "hook_schedule_has_t_plus_1" "true" "$sched_has" "$ok_sched_has"
+  local sched_hook
+  sched_hook=$(schedule_has_inst "$NS" $((T+1)) "$B" "$KH")
+  local sched_hook_pres
+  sched_hook_pres=$(jq -r '.key_present | tostring' <<< "$sched_hook")
+  assert_eq hook_schedule_t_plus_1_present true "$sched_hook_pres"
 
-  # 5. run regular once (drain up to 3 passes per §16.3 note)
-  local once_calls=0
-  local combined_once_log="${CURRENT_CASE_DIR}/combined_once.log"
-  rm -f "$combined_once_log"
+  gc_drain drain "$B" "$KH" $((T+1)) 4
+  local S
+  S=$(key_jobs_summary "${CURRENT_CASE_DIR}/drain.log" "$KH")
+  echo "$S" > "${CURRENT_CASE_DIR}/drain.summary.json"
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/drain.summary.json")
 
-  while [[ $once_calls -lt 3 ]]; do
-    once_calls=$(( once_calls + 1 ))
-    agent_json "once2_pass_${once_calls}" -- once
-    cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once2_pass_${once_calls}.out" >> "$combined_once_log"
-    if ! schedule_has_inst "tiering-v1-d60" "$expected_next" "$b_id" "$k_hex"; then
-      break
-    fi
-  done
-  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/combined_once.log")
-  local once2_file="$combined_once_log"
+  gc_assert_set_a "$S" $((T+1))
 
-  # 2nd run: job K path=gc, discover_outcome=NOT_FOUND, committed
-  local gc_jobs2
-  gc_jobs2=$(jobs_where "$once2_file" '.key_hex == "'"$k_hex"'" and .path == "gc" and .discover_outcome == "NOT_FOUND" and .result == "committed"')
-  local gc_count2
-  gc_count2=$(echo "$gc_jobs2" | grep -c '^{"ts"' || true)
-  local ok_gc2=$([[ "$gc_count2" -eq 1 ]] && echo "true" || echo "false")
-  record_assertion "once2_job_gc_committed" "1" "$gc_count2" "$ok_gc2"
+  local cnts_del
+  cnts_del=$(jq -r '.gc.counters_deleted' <<< "$S")
+  assert_eq gc_job_counters_deleted 0 "$cnts_del"
 
-  local other_non_nodata_jobs2
-  other_non_nodata_jobs2=$(jobs_where "$once2_file" '.key_hex == "'"$k_hex"'" and .path != "gc" and .path != "no_data"')
-  local other_count2
-  other_count2=$(echo "$other_non_nodata_jobs2" | grep -c '^{"ts"' || true)
-  local ok_other2=$([[ "$other_count2" -eq 0 ]] && echo "true" || echo "false")
-  record_assertion "once2_all_other_jobs_no_data" "0" "$other_count2" "$ok_other2"
+  local disc_out
+  disc_out=$(jq -r '.gc.discover_outcome | if . == "" then "none" else . end' <<< "$S")
+  assert_eq gc_job_discover_outcome NOT_FOUND "$disc_out"
 
-  # Check: state absent
-  local st_raw2
-  st_raw2=$(state_raw_inst "tiering-v1-d60" "$b_id" "$k_hex")
-  local st_present2
-  st_present2=$(echo "$st_raw2" | jq -r '.key_present // false')
-  local ok_st_absent2=$([[ "$st_present2" == "false" ]] && echo "true" || echo "false")
-  record_assertion "once2_state_absent" "false" "$st_present2" "$ok_st_absent2"
-
-  # Check: entry t+1 absent
-  local sched_after2=false
-  if schedule_has_inst "tiering-v1-d60" "$expected_next" "$b_id" "$k_hex"; then
-    sched_after2=true
-  fi
-  local ok_sched_after2=$([[ "$sched_after2" == "false" ]] && echo "true" || echo "false")
-  record_assertion "once2_schedule_t_plus_1_absent" "false" "$sched_after2" "$ok_sched_after2"
-
-  write_result "$id" "$CURRENT_STATUS"
+  write_result "$CURRENT_CASE_ID" "$CURRENT_STATUS"
 }
 
 I_GC_04() {
-  local id="I-GC-04"
-  init_case "$id"
+  init_case "I-GC-04"
   wait_fresh_day
 
-  local k="case-${id}-${RANDOM}"
-  local k_hex
-  k_hex=$(key_hex "$k")
-  local b_id
-  b_id=$(bucket_id it-unver)
+  local NS="tiering-v1-d60"
+  local B
+  B=$(bucket_id it-unver)
+  local K="case-I-GC-04-${RANDOM}"
+  local KH
+  KH=$(key_hex "$K")
 
-  # 1. Complete GC cycle as in I-GC-01
-  run_cmd "put_obj1" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
-  run_cmd "get_obj1" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get1.tmp"
-  wait_flush
-  agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  local D_INIT T GEN_TOMB
+  gc_prologue_unver
 
-  local nowSec_init d_init
-  nowSec_init=$(date +%s)
-  d_init=$(( nowSec_init / 60 ))
-  wait_day_closed "$d_init"
+  wait_day_closed $((T+1))
+  gc_drain drain "$B" "$KH" $((T+1)) 4
+  local S
+  S=$(key_jobs_summary "${CURRENT_CASE_DIR}/drain.log" "$KH")
+  echo "$S" > "${CURRENT_CASE_DIR}/drain.summary.json"
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/drain.summary.json")
 
-  run_cmd "delete_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
-  agent_json "eval2" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  agent_json "inspect_tomb" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local insp_tomb_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tomb.out"
-  local t
-  t=$(jq -r '.state.last_eval_day' "$insp_tomb_file")
-  local t_plus_1=$(( t + 1 ))
+  assert_eq pre_drain_closed_entries_remaining 0 "$DRAIN_REMAINING"
 
-  wait_day_closed "$t_plus_1"
-  local once_calls=0
-  while [[ $once_calls -lt 3 ]]; do
-    once_calls=$(( once_calls + 1 ))
-    agent_json "once_gc_pass_${once_calls}" -- once
-    if ! schedule_has_inst "tiering-v1-d60" "$t_plus_1" "$b_id" "$k_hex"; then
-      break
-    fi
-  done
+  local pre_gc_cnt
+  pre_gc_cnt=$(jq -r '.gc_count' <<< "$S")
+  assert_eq pre_gc_job_count 1 "$pre_gc_cnt"
 
-  # 2. Wait fresh day, PUT K again + GET, flush
+  local pre_gc_res
+  pre_gc_res=$(jq -r '.gc.result' <<< "$S")
+  assert_eq pre_gc_job_result committed "$pre_gc_res"
+
+  local st_pre
+  st_pre=$(state_raw_inst "$NS" "$B" "$KH")
+  local st_pre_pres
+  st_pre_pres=$(jq -r '.key_present | tostring' <<< "$st_pre")
+  assert_eq pre_state_key_present false "$st_pre_pres"
+
+  local c_pre
+  c_pre=$(cnt_raw_inst "$NS" "$B" "$KH" 1)
+  local c_pre_pres
+  c_pre_pres=$(jq -r '.key_present | tostring' <<< "$c_pre")
+  assert_eq pre_cnt_key_present false "$c_pre_pres"
+
   wait_fresh_day
-  local nowSec today_put
-  nowSec=$(date +%s)
-  today_put=$(( nowSec / 60 ))
-
-  run_cmd "put_obj2" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
-  run_cmd "get_obj2" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get2.tmp"
+  local put_day
+  put_day=$(current_day)
+  run_cmd put_obj2 -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$K" --body /etc/issue
+  run_cmd get_obj2 -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$K" "${CURRENT_CASE_DIR}/get2.tmp"
   wait_flush
 
-  # wait_day_closed for the PUT day; once
-  wait_day_closed "$today_put"
-  agent_json "once_eval" -- once
+  local get_day
+  get_day=$(current_day)
+  wait_day_closed "$put_day"
 
-  # cnt_total = 2 (baseline from 0, the old value is not added)
-  local cnt_res
-  cnt_res=$(cnt_total "tiering-v1-d60" "it-unver" "$k_hex")
+  agent_json once_eval -- once
   local tot
-  tot=$(echo "$cnt_res" | jq -r '.total // 0')
-  local ok_tot=$([[ "$tot" -eq 2 ]] && echo "true" || echo "false")
-  record_assertion "cnt_total_is_2" "2" "$tot" "$ok_tot"
+  tot=$(cnt_total "$NS" it-unver "$KH")
 
-  # inspect: generation=1, last_cnt=2, deleted=false
-  agent_json "inspect" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local insp_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect.out"
-  local gen last_cnt is_del
-  gen=$(jq -r '.state.generation' "$insp_file")
-  last_cnt=$(jq -r '.state.last_cnt' "$insp_file")
-  is_del=$(jq -r '.state.deleted | if . == null then "null" else tostring end' "$insp_file")
+  agent_json inspect_new -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KH"
+  local insp_new="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_new.out"
 
-  local ok_gen=$([[ "$gen" -eq 1 ]] && echo "true" || echo "false")
-  record_assertion "inspect_generation_1" "1" "$gen" "$ok_gen"
+  run_cmd cleanup_obj -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$K"
 
-  local ok_last_cnt=$([[ "$last_cnt" -eq 2 ]] && echo "true" || echo "false")
-  record_assertion "inspect_last_cnt_2" "2" "$last_cnt" "$ok_last_cnt"
+  assert_eq reput_same_day "$put_day" "$get_day"
 
-  local ok_not_del=$([[ "$is_del" == "false" ]] && echo "true" || echo "false")
-  record_assertion "inspect_deleted_false" "false" "$is_del" "$ok_not_del"
+  local tot_val
+  tot_val=$(jq -r '.total' <<< "$tot")
+  assert_eq cnt_total_after 2 "$tot_val"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
-  write_result "$id" "$CURRENT_STATUS"
+  local new_gen
+  new_gen=$(jq -r '.state.generation' "$insp_new")
+  assert_eq new_generation 1 "$new_gen"
+
+  local new_lcnt
+  new_lcnt=$(jq -r '.state.last_cnt' "$insp_new")
+  assert_eq new_last_cnt 2 "$new_lcnt"
+
+  local new_del
+  new_del=$(jq -r '.state.deleted | tostring' "$insp_new")
+  assert_eq new_deleted false "$new_del"
+
+  write_result "$CURRENT_CASE_ID" "$CURRENT_STATUS"
 }
 
 I_GC_05() {
-  local id="I-GC-05"
-  init_case "$id"
+  init_case "I-GC-05"
   wait_fresh_day
 
-  local k="case-${id}-${RANDOM}"
-  local b_id
-  b_id=$(bucket_id it-ver)
+  local NS="tiering-v1-d60"
+  local B
+  B=$(bucket_id it-ver)
+  local K="case-I-GC-05-${RANDOM}"
 
-  # PUT K into it-ver
-  run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-ver --key "$k" --body /etc/issue
-  local put_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-put_obj.out"
-  local v
-  v=$(jq -r .VersionId "$put_file")
+  run_cmd put_obj -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-ver --key "$K" --body /etc/issue
+  local put_out="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-put_obj.out"
+  local V
+  V=$(jq -r '.VersionId' "$put_out")
+  local v_pres="false"
+  [[ -n "$V" && "$V" != "null" ]] && v_pres="true"
+  assert_eq put_version_id_present true "$v_pres"
 
-  local k_hex
-  k_hex=$(key_hex "$k" "$v")
+  local KH
+  KH=$(key_hex "$K" "$V")
 
-  # GET v
-  run_cmd "get_obj" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-ver --key "$k" --version-id="$v" "${CURRENT_CASE_DIR}/get.tmp"
+  run_cmd get_obj -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-ver --key "$K" --version-id "$V" "${CURRENT_CASE_DIR}/get.tmp"
   wait_flush
 
-  # eval K\xFFv -> live state
-  agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
+  # P3-P4 on it-ver
+  agent_json eval1 -- eval --tenant "" --bucket-instance "$B" --key-hex "$KH"
+  agent_json inspect_live -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KH"
+  local insp_live="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_live.out"
+  local D_INIT
+  D_INIT=$(jq -r '.state.last_eval_day' "$insp_live")
+  local live_del
+  live_del=$(jq -r '.state.deleted | tostring' "$insp_live")
+  assert_eq live_state_deleted false "$live_del"
 
-  local nowSec_init d_init
-  nowSec_init=$(date +%s)
-  d_init=$(( nowSec_init / 60 ))
-  wait_day_closed "$d_init"
+  wait_day_closed "$D_INIT"
 
-  # delete-object --version-id v
-  run_cmd "del_ver" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$k" --version-id="$v"
+  run_cmd delete_ver -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$K" --version-id "$V"
 
-  # eval -> tombstone
-  agent_json "eval2" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  agent_json "inspect_tomb" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
-  local insp_tomb_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tomb.out"
-  local t next_eval_day is_deleted
-  is_deleted=$(jq -r '.state.deleted // false' "$insp_tomb_file")
-  t=$(jq -r '.state.last_eval_day' "$insp_tomb_file")
-  next_eval_day=$(jq -r '.state.next_eval_day' "$insp_tomb_file")
-  local expected_next=$(( t + 1 ))
+  # P6-P7
+  agent_json eval2 -- eval --tenant "" --bucket-instance "$B" --key-hex "$KH"
+  agent_json inspect_tomb -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KH"
+  local insp_tomb="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_tomb.out"
+  local T
+  T=$(jq -r '.state.last_eval_day' "$insp_tomb")
+  local tomb_del
+  tomb_del=$(jq -r '.state.deleted | tostring' "$insp_tomb")
+  assert_eq tomb_deleted true "$tomb_del"
 
-  local ok_del=$([[ "$is_deleted" == "true" ]] && echo "true" || echo "false")
-  record_assertion "eval2_is_deleted" "true" "$is_deleted" "$ok_del"
+  local after_live="false"
+  [[ "$T" -gt "$D_INIT" ]] && after_live="true"
+  assert_eq tomb_day_after_live true "$after_live"
 
-  local ok_next=$([[ "$next_eval_day" -eq "$expected_next" ]] && echo "true" || echo "false")
-  record_assertion "eval2_next_eval_day" "$expected_next" "$next_eval_day" "$ok_next"
+  local next_eval
+  next_eval=$(jq -r '.state.next_eval_day' "$insp_tomb")
+  assert_eq tomb_next_eval_day "$((T+1))" "$next_eval"
 
-  # wait_day_closed t+1; once (drain up to 3 passes per §16.3 note)
-  wait_day_closed "$expected_next"
-  local once_calls=0
-  local combined_once_log="${CURRENT_CASE_DIR}/combined_once.log"
-  rm -f "$combined_once_log"
+  local sched_res
+  sched_res=$(schedule_has_inst "$NS" $((T+1)) "$B" "$KH")
+  local sched_pres
+  sched_pres=$(jq -r '.key_present | tostring' <<< "$sched_res")
+  assert_eq tomb_schedule_t_plus_1 true "$sched_pres"
 
-  while [[ $once_calls -lt 3 ]]; do
-    once_calls=$(( once_calls + 1 ))
-    agent_json "once_pass_${once_calls}" -- once
-    cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once_pass_${once_calls}.out" >> "$combined_once_log"
-    if ! schedule_has_inst "tiering-v1-d60" "$expected_next" "$b_id" "$k_hex"; then
-      break
-    fi
-  done
-  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/combined_once.log")
-  local once_file="$combined_once_log"
+  wait_day_closed $((T+1))
+  gc_drain drain "$B" "$KH" $((T+1)) 4
+  local S
+  S=$(key_jobs_summary "${CURRENT_CASE_DIR}/drain.log" "$KH")
+  echo "$S" > "${CURRENT_CASE_DIR}/drain.summary.json"
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/drain.summary.json")
 
-  # job path=gc (exactly one job for K with path=gc, all others no_data per §16.3)
-  local gc_jobs
-  gc_jobs=$(jobs_where "$once_file" '.key_hex == "'"$k_hex"'" and .path == "gc" and .result == "committed" and .state_deleted == true and .counters_deleted == 1')
-  local gc_count
-  gc_count=$(echo "$gc_jobs" | grep -c '^{"ts"' || true)
-  local ok_gc=$([[ "$gc_count" -eq 1 ]] && echo "true" || echo "false")
-  record_assertion "job_gc_committed_once" "1" "$gc_count" "$ok_gc"
+  gc_assert_set_a "$S" $((T+1))
 
-  local other_non_nodata_jobs
-  other_non_nodata_jobs=$(jobs_where "$once_file" '.key_hex == "'"$k_hex"'" and .path != "gc" and .path != "no_data"')
-  local other_count
-  other_count=$(echo "$other_non_nodata_jobs" | grep -c '^{"ts"' || true)
-  local ok_other=$([[ "$other_count" -eq 0 ]] && echo "true" || echo "false")
-  record_assertion "all_other_jobs_no_data" "0" "$other_count" "$ok_other"
+  local cnts_del
+  cnts_del=$(jq -r '.gc.counters_deleted' <<< "$S")
+  assert_eq gc_job_counters_deleted 1 "$cnts_del"
 
-  # state absent
-  local st_raw
-  st_raw=$(state_raw_inst "tiering-v1-d60" "$b_id" "$k_hex")
-  local st_present
-  st_present=$(echo "$st_raw" | jq -r '.key_present // false')
-  local ok_st_absent=$([[ "$st_present" == "false" ]] && echo "true" || echo "false")
-  record_assertion "state_key_absent" "false" "$st_present" "$ok_st_absent"
+  local disc_out
+  disc_out=$(jq -r '.gc.discover_outcome | if . == "" then "none" else . end' <<< "$S")
+  assert_eq gc_job_discover_outcome none "$disc_out"
 
-  # counter absent
-  local cnt_raw
-  cnt_raw=$(cnt_raw_inst "tiering-v1-d60" "$b_id" "$k_hex" "1")
-  local cnt_present
-  cnt_present=$(echo "$cnt_raw" | jq -r '.key_present // false')
-  local ok_cnt_absent=$([[ "$cnt_present" == "false" ]] && echo "true" || echo "false")
-  record_assertion "cnt_key_absent" "false" "$cnt_present" "$ok_cnt_absent"
+  local c_raw
+  c_raw=$(cnt_raw_inst "$NS" "$B" "$KH" 1)
+  local cnt_pres
+  cnt_pres=$(jq -r '.key_present | tostring' <<< "$c_raw")
+  assert_eq cnt_key_present_after false "$cnt_pres"
 
-  write_result "$id" "$CURRENT_STATUS"
+  write_result "$CURRENT_CASE_ID" "$CURRENT_STATUS"
 }
 
 I_GC_06() {
-  local id="I-GC-06"
-  init_case "$id"
+  init_case "I-GC-06"
   wait_fresh_day
 
-  local b="it-gc-${RANDOM}"
-  # Create bucket with placement :intelligent-tiering
-  run_cmd "create_bucket" -- aws --endpoint-url "$endpoint" s3api create-bucket \
-    --bucket "$b" --create-bucket-configuration LocationConstraint=":intelligent-tiering"
+  local NS="tiering-v1-d60"
+  local BK="it-gc-${RANDOM}"
+  run_cmd create_bucket -- aws --endpoint-url "$endpoint" s3api create-bucket --bucket "$BK" --create-bucket-configuration LocationConstraint=":intelligent-tiering"
+  local B
+  B=$(bucket_id "$BK")
 
-  local b_inst
-  b_inst=$(bucket_id "$b")
+  local K1="k1-${RANDOM}"
+  local K2="k2-${RANDOM}"
+  local KH1
+  KH1=$(key_hex "$K1")
+  local KH2
+  KH2=$(key_hex "$K2")
 
-  local k1="case-${id}-k1-${RANDOM}"
-  local k2="case-${id}-k2-${RANDOM}"
-  local k1_hex k2_hex
-  k1_hex=$(key_hex "$k1")
-  k2_hex=$(key_hex "$k2")
-
-  # PUT 2 keys + GET, flush
-  run_cmd "put_k1" -- aws --endpoint-url "$endpoint" s3api put-object --bucket "$b" --key "$k1" --body /etc/issue
-  run_cmd "get_k1" -- aws --endpoint-url "$endpoint" s3api get-object --bucket "$b" --key "$k1" "${CURRENT_CASE_DIR}/get1.tmp"
-  run_cmd "put_k2" -- aws --endpoint-url "$endpoint" s3api put-object --bucket "$b" --key "$k2" --body /etc/issue
-  run_cmd "get_k2" -- aws --endpoint-url "$endpoint" s3api get-object --bucket "$b" --key "$k2" "${CURRENT_CASE_DIR}/get2.tmp"
+  run_cmd put_k1 -- aws --endpoint-url "$endpoint" s3api put-object --bucket "$BK" --key "$K1" --body /etc/issue
+  run_cmd get_k1 -- aws --endpoint-url "$endpoint" s3api get-object --bucket "$BK" --key "$K1" "${CURRENT_CASE_DIR}/get_k1.tmp"
+  run_cmd put_k2 -- aws --endpoint-url "$endpoint" s3api put-object --bucket "$BK" --key "$K2" --body /etc/issue
+  run_cmd get_k2 -- aws --endpoint-url "$endpoint" s3api get-object --bucket "$BK" --key "$K2" "${CURRENT_CASE_DIR}/get_k2.tmp"
   wait_flush
 
-  # eval both -> state
-  agent_json "eval_k1" -- eval --tenant "" --bucket-instance "$b_inst" --key-hex "$k1_hex"
-  agent_json "eval_k2" -- eval --tenant "" --bucket-instance "$b_inst" --key-hex "$k2_hex"
+  agent_json eval_k1 -- eval --tenant "" --bucket-instance "$B" --key-hex "$KH1"
+  agent_json eval_k2 -- eval --tenant "" --bucket-instance "$B" --key-hex "$KH2"
 
-  local nowSec_init d_init
-  nowSec_init=$(date +%s)
-  d_init=$(( nowSec_init / 60 ))
-  wait_day_closed "$d_init"
+  agent_json inspect_k1 -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KH1"
+  local insp_k1="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_k1.out"
+  local D_INIT
+  D_INIT=$(jq -r '.state.last_eval_day' "$insp_k1")
+  local k1_del
+  k1_del=$(jq -r '.state.deleted | tostring' "$insp_k1")
+  assert_eq live_k1_state_deleted false "$k1_del"
 
-  # Delete 2 objects then delete the bucket
-  run_cmd "del_k1" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket "$b" --key "$k1"
-  run_cmd "del_k2" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket "$b" --key "$k2"
-  run_cmd "del_bucket" -- aws --endpoint-url "$endpoint" s3api delete-bucket --bucket "$b"
+  wait_day_closed "$D_INIT"
 
-  # eval key 1
-  agent_json "eval_del" -- eval --tenant "" --bucket-instance "$b_inst" --key-hex "$k1_hex"
-  local eval_del_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-eval_del.out"
+  run_cmd del_k1 -- aws --endpoint-url "$endpoint" s3api delete-object --bucket "$BK" --key "$K1"
+  run_cmd del_k2 -- aws --endpoint-url "$endpoint" s3api delete-object --bucket "$BK" --key "$K2"
+  run_cmd del_bkt -- aws --endpoint-url "$endpoint" s3api delete-bucket --bucket "$BK"
 
-  # After eval: job path=bucket_deleted
-  local del_job
-  del_job=$(jobs_where "$eval_del_file" '.path == "bucket_deleted"')
-  local has_del_path
-  has_del_path=$(echo "$del_job" | grep -c '^{"ts"' || true)
-  local ok_del_path=$([[ "$has_del_path" -ge 1 ]] && echo "true" || echo "false")
-  record_assertion "eval_path_bucket_deleted" "true" "$ok_del_path" "$ok_del_path"
+  local day_before
+  day_before=$(current_day)
+  agent_json eval_del -- eval --tenant "" --bucket-instance "$B" --key-hex "$KH1"
+  local eval_del_out="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-eval_del.out"
+  local day_after
+  day_after=$(current_day)
 
-  # control_fields_inst: reshard_status=DELETED, deleted_day=d
-  local ctl_fields
-  ctl_fields=$(control_fields_inst "tiering-v1-d60" "$b_inst")
-  local r_status d
-  r_status=$(echo "$ctl_fields" | jq -r '.reshard_status // empty')
-  d=$(echo "$ctl_fields" | jq -r '.deleted_day // empty')
+  local bkt_del_jobs
+  bkt_del_jobs=$(jq -s --arg k "$KH1" '[.[] | select(type == "object" and .event == "job" and .key_hex == $k and .path == "bucket_deleted" and .result == "committed")] | length' "$eval_del_out")
+  assert_eq eval_del_bucket_deleted_jobs 1 "$bkt_del_jobs"
 
-  local ok_rstatus=$([[ "$r_status" == "DELETED" ]] && echo "true" || echo "false")
-  record_assertion "control_reshard_status_deleted" "DELETED" "$r_status" "$ok_rstatus"
+  local ctl
+  ctl=$(control_fields_inst "$NS" "$B")
+  local ctl_status
+  ctl_status=$(jq -r '.reshard_status' <<< "$ctl")
+  assert_eq control_status_after_eval DELETED "$ctl_status"
 
-  local ok_d=$([[ -n "$d" && "$d" != "null" ]] && echo "true" || echo "false")
-  record_assertion "control_deleted_day_present" "true" "$ok_d" "$ok_d"
+  local d
+  d=$(jq -r '.deleted_day' <<< "$ctl")
+  local in_win="false"
+  [[ "$d" -ge "$day_before" && "$d" -le "$day_after" ]] && in_win="true"
+  assert_eq control_deleted_day_in_eval_window true "$in_win"
 
-  # reconcile (run A) - not yet due
-  agent_json "rec_a" -- reconcile
-  local rec_a_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-rec_a.out"
+  agent_json rec_a -- reconcile
+  local rec_a_out="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-rec_a.out"
+  local rec_a_lines
+  rec_a_lines=$(jq -s --arg b "$B" '[.[] | select(.event == "reconcile_purge" and .bucket_instance == $b)] | length' "$rec_a_out")
+  assert_eq rec_a_purge_lines 0 "$rec_a_lines"
 
-  # Run A: no reconcile_purge for b_inst
-  local purge_a
-  purge_a=$(jobs_where "$rec_a_file" '.event == "reconcile_purge" and .bucket_instance == "'"$b_inst"'"')
-  local purge_a_count
-  purge_a_count=$(echo "$purge_a" | grep -c '^{"ts"' || true)
-  local ok_purge_a=$([[ "$purge_a_count" -eq 0 ]] && echo "true" || echo "false")
-  record_assertion "rec_a_no_purge" "0" "$purge_a_count" "$ok_purge_a"
+  local oids_a
+  oids_a=$(bucket_oids_inst tiering-state "$NS" "$B")
+  local other_oids_a_ge_1="false"
+  local oids_a_besides_ctrl
+  oids_a_besides_ctrl=$(jq --arg ctl ".$B" '[.[] | select(. != $ctl)] | length' <<< "$oids_a")
+  [[ "$oids_a_besides_ctrl" -ge 1 ]] && other_oids_a_ge_1="true"
+  assert_eq rec_a_state_oids_besides_control_ge_1 true "$other_oids_a_ge_1"
 
-  # bucket_oids_inst state still has >= 1 OID
-  local st_oids_a
-  st_oids_a=$(bucket_oids_inst "tiering-state" "tiering-v1-d60" "$b_inst")
-  local st_oids_a_len
-  st_oids_a_len=$(echo "$st_oids_a" | jq 'length')
-  local ok_st_oids_a=$([[ "$st_oids_a_len" -ge 1 ]] && echo "true" || echo "false")
-  record_assertion "rec_a_state_oids_ge_1" "true" "$ok_st_oids_a" "$ok_st_oids_a"
-
-  # wait_day_closed d (d = deleted_day)
   wait_day_closed "$d"
 
-  # reconcile (run B) - now due!
-  agent_json "rec_b" -- reconcile
-  local rec_b_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-rec_b.out"
+  agent_json rec_b -- reconcile
+  local rec_b_out="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-rec_b.out"
+  local rec_b_lines
+  rec_b_lines=$(jq -s --arg b "$B" '[.[] | select(.event == "reconcile_purge" and .bucket_instance == $b)] | length' "$rec_b_out")
+  assert_eq rec_b_purge_lines 1 "$rec_b_lines"
 
-  # Run B: there is a reconcile_purge line for b_inst with purged=true, errors=0
-  local purge_b
-  purge_b=$(jobs_where "$rec_b_file" '.event == "reconcile_purge" and .bucket_instance == "'"$b_inst"'" and .purged == true and .errors == 0')
-  local purge_b_count
-  purge_b_count=$(echo "$purge_b" | grep -c '^{"ts"' || true)
-  local ok_purge_b=$([[ "$purge_b_count" -ge 1 ]] && echo "true" || echo "false")
-  record_assertion "rec_b_purged_true_errors_0" "true" "$ok_purge_b" "$ok_purge_b"
+  local rec_b_line
+  rec_b_line=$(jq -s --arg b "$B" '[.[] | select(.event == "reconcile_purge" and .bucket_instance == $b)][0]' "$rec_b_out")
+  local rec_b_p
+  rec_b_p=$(jq -r '.purged | tostring' <<< "$rec_b_line")
+  assert_eq rec_b_purged true "$rec_b_p"
 
-  # bucket_oids_inst in the state pool has only the control OID left (OID == f".{b_inst}")
-  local st_oids_b
-  st_oids_b=$(bucket_oids_inst "tiering-state" "tiering-v1-d60" "$b_inst")
-  local expected_ctrl_oid=".${b_inst}"
-  local st_b_match
-  st_b_match=$(echo "$st_oids_b" | jq -r --arg exp "$expected_ctrl_oid" 'length == 1 and .[0] == $exp')
-  local ok_st_b=$([[ "$st_b_match" == "true" ]] && echo "true" || echo "false")
-  record_assertion "rec_b_state_only_control_oid" "true" "$st_b_match" "$ok_st_b"
+  local rec_b_e
+  rec_b_e=$(jq -r '.errors' <<< "$rec_b_line")
+  assert_eq rec_b_errors 0 "$rec_b_e"
 
-  # cnt and schedule pools have no OID of b_inst left
-  local cnt_oids_b sched_oids_b
-  cnt_oids_b=$(bucket_oids_inst "tiering-cnt" "tiering-v1-d60" "$b_inst")
-  sched_oids_b=$(bucket_oids_inst "tiering-schedule" "tiering-v1-d60" "$b_inst")
-  local cnt_b_len sched_b_len
-  cnt_b_len=$(echo "$cnt_oids_b" | jq 'length')
-  sched_b_len=$(echo "$sched_oids_b" | jq 'length')
-  local ok_cnt_clean=$([[ "$cnt_b_len" -eq 0 ]] && echo "true" || echo "false")
-  local ok_sched_clean=$([[ "$sched_b_len" -eq 0 ]] && echo "true" || echo "false")
-  record_assertion "rec_b_cnt_oids_0" "0" "$cnt_b_len" "$ok_cnt_clean"
-  record_assertion "rec_b_sched_oids_0" "0" "$sched_b_len" "$ok_sched_clean"
+  local st_oids_rec
+  st_oids_rec=$(jq -r '.state_oids' <<< "$rec_b_line")
+  local st_ge_1="false"
+  [[ "$st_oids_rec" -ge 1 ]] && st_ge_1="true"
+  assert_eq rec_b_state_oids_ge_1 true "$st_ge_1"
 
-  # control reshard_status=PURGED
-  local ctl_b_after
-  ctl_b_after=$(control_fields_inst "tiering-v1-d60" "$b_inst")
-  local r_status_b
-  r_status_b=$(echo "$ctl_b_after" | jq -r '.reshard_status // empty')
-  local ok_r_status_b=$([[ "$r_status_b" == "PURGED" ]] && echo "true" || echo "false")
-  record_assertion "control_reshard_status_purged" "PURGED" "$r_status_b" "$ok_r_status_b"
+  local rem_rec
+  rem_rec=$(jq -r '.removed' <<< "$rec_b_line")
+  local cnt_oids_rec
+  cnt_oids_rec=$(jq -r '.counter_oids' <<< "$rec_b_line")
+  local sched_oids_rec
+  sched_oids_rec=$(jq -r '.schedule_oids' <<< "$rec_b_line")
+  local rem_eq="false"
+  [[ "$rem_rec" -eq $((st_oids_rec + cnt_oids_rec + sched_oids_rec)) ]] && rem_eq="true"
+  assert_eq rec_b_removed_equals_found true "$rem_eq"
 
-  # reconcile (run C)
-  agent_json "rec_c" -- reconcile
-  local rec_c_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-rec_c.out"
+  local oids_state
+  oids_state=$(bucket_oids_inst tiering-state "$NS" "$B")
+  local oids_cnt
+  oids_cnt=$(bucket_oids_inst tiering-cnt "$NS" "$B")
+  local oids_sched
+  oids_sched=$(bucket_oids_inst tiering-schedule "$NS" "$B")
 
-  # Run C: no reconcile_purge for b_inst
-  local purge_c
-  purge_c=$(jobs_where "$rec_c_file" '.event == "reconcile_purge" and .bucket_instance == "'"$b_inst"'"')
-  local purge_c_count
-  purge_c_count=$(echo "$purge_c" | grep -c '^{"ts"' || true)
-  local ok_purge_c=$([[ "$purge_c_count" -eq 0 ]] && echo "true" || echo "false")
-  record_assertion "rec_c_no_purge" "0" "$purge_c_count" "$ok_purge_c"
+  local st_only_ctrl
+  st_only_ctrl=$(jq -e --arg ctl ".$B" '. == [$ctl]' <<< "$oids_state" >/dev/null && echo true || echo false)
+  assert_eq rec_b_state_pool_only_control_oid true "$st_only_ctrl"
 
-  write_result "$id" "$CURRENT_STATUS"
+  local cnt_len
+  cnt_len=$(jq 'length' <<< "$oids_cnt")
+  assert_eq rec_b_cnt_oids 0 "$cnt_len"
+
+  local sched_len
+  sched_len=$(jq 'length' <<< "$oids_sched")
+  assert_eq rec_b_sched_oids 0 "$sched_len"
+
+  local ctl2
+  ctl2=$(control_fields_inst "$NS" "$B")
+  local ctl2_status
+  ctl2_status=$(jq -r '.reshard_status' <<< "$ctl2")
+  assert_eq control_status_after_purge PURGED "$ctl2_status"
+
+  local ctl2_del_day
+  ctl2_del_day=$(jq -r '.deleted_day' <<< "$ctl2")
+  assert_eq control_deleted_day_unchanged "$d" "$ctl2_del_day"
+
+  agent_json rec_c -- reconcile
+  local rec_c_out="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-rec_c.out"
+  local rec_c_lines
+  rec_c_lines=$(jq -s --arg b "$B" '[.[] | select(.event == "reconcile_purge" and .bucket_instance == $b)] | length' "$rec_c_out")
+  assert_eq rec_c_purge_lines 0 "$rec_c_lines"
+
+  write_result "$CURRENT_CASE_ID" "$CURRENT_STATUS"
 }
