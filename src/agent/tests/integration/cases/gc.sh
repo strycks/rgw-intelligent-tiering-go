@@ -247,10 +247,9 @@ I_GC_03() {
 
   wait_day_closed $((T+1))
 
+  local hook_rc=0
   RGW_TIERING_AGENT_TEST_HOOK=gc_after_counters:exit RGW_TIERING_AGENT_TEST_HOOK_KEY_HEX="$KH" \
-    run_cmd_allow_fail once_hook -- "${WS}/bin/rgw-tiering-agent-testhooks" once --config "${WS}/agent.json"
-  local hook_rc
-  hook_rc=$(cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once_hook.rc")
+    run_cmd_allow_fail once_hook -- "${WS}/bin/rgw-tiering-agent-testhooks" once --config "${WS}/agent.json" || hook_rc=$?
   assert_eq hook_exit_code 86 "$hook_rc"
 
   local c_raw_hook
