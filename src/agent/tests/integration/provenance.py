@@ -300,7 +300,10 @@ def cmd_render(ws, run_id):
         sorted_steps = sorted(steps.items(), key=lambda x: (x[1]["start"], x[0]))
         for sname, sdata in sorted_steps:
             all_recorded_steps_count += 1
+            is_inflight = (gname == "finalize" and sname == "provenance" and sdata["rc"] == "not evidenced")
             for k in ["cmd", "cwd", "rc", "start", "end"]:
+                if is_inflight and k in ("rc", "end"):
+                    continue
                 if sdata[k] == "not evidenced" or sdata[k] == "":
                     checks["Every recorded step has cmd, cwd, rc, start and end"] = False
             print(f"| {sname} | `{sdata['cwd']}` | {sdata['rc']} | {sdata['start']} | {sdata['end']} |")
