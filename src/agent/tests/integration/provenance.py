@@ -239,7 +239,7 @@ def cmd_render(ws, run_id):
     # Step group ordering: host, prepare, build, unit, selftest, integration-<RUN_ID>, finalize, finalize-scan
     def collect_steps_from_dir(dir_path):
         steps = {}
-        if not os.path.exists(dir_path):
+        if not os.path.exists(dir_path) or not os.path.isdir(dir_path):
             return steps
         for f in os.listdir(dir_path):
             if f.endswith(".cmd"):
@@ -280,7 +280,7 @@ def cmd_render(ws, run_id):
                 selftest_steps[name] = {"cwd": cwd, "rc": rc, "start": start, "end": end, "cmd": cmd}
     step_groups.append(("selftest", selftest_steps))
     # 6. integration-<RUN_ID>
-    integration_dirs = sorted(glob.glob(os.path.join(ws, "evidence/steps/integration-*")))
+    integration_dirs = [d for d in sorted(glob.glob(os.path.join(ws, "evidence/steps/integration-*"))) if os.path.isdir(d)]
     for idir in integration_dirs:
         gname = os.path.basename(idir)
         step_groups.append((gname, collect_steps_from_dir(idir)))

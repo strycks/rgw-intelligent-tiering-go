@@ -312,7 +312,7 @@ case "$PHASE" in
 
   finalize)
     if [[ -z "${RUN_ID:-}" ]]; then
-      latest_int="$(find "${WS}/evidence/steps" -maxdepth 1 -name 'integration-*' 2>/dev/null | sort | tail -n 1)"
+      latest_int="$(find "${WS}/evidence/steps" -maxdepth 1 -type d -name 'integration-*' 2>/dev/null | sort | tail -n 1)"
       if [[ -n "$latest_int" ]]; then
         RUN_ID="$(basename "$latest_int" | sed 's/^integration-//')"
       else

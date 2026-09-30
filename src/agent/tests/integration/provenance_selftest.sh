@@ -83,7 +83,8 @@ test_evlib_rc() {
 # 3. render-empty
 test_render_empty() {
   local empty_ws="$TEST_TMP/empty_ws"
-  mkdir -p "$empty_ws"
+  mkdir -p "$empty_ws/evidence/steps"
+  touch "$empty_ws/evidence/steps/integration-TEST_EMPTY.done"
 
   local out
   out="$(python3 "$PROV_PY" render --ws "$empty_ws" --run-id "TEST_EMPTY")"
