@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Purpose: Generate evidence/manifest.json per FIX_v1 §9.1.
-# Spec reference: docs/PLANS/agent/FIX_v1.md §9.1.
+# Purpose: Generate evidence/manifest.json per FIX_v1 §9.1 and FIX_v2 §6.2.
+# Spec reference: docs/PLANS/agent/FIX_v1.md §9.1; docs/PLANS/gc/FIX_v2.md §6.2.
 # Key Invariant: Exact sha256 of binaries and harness files; real Ceph commit read from CEPH_SOURCE.
 # Boundary: Executed on test environment prior to report generation.
 
@@ -22,6 +22,22 @@ def main():
     ws = os.environ.get("WS", "")
     if not ws:
         sys.stderr.write("WS environment variable must be set\n")
+        sys.exit(1)
+
+    host_git_head = os.environ.get("HOST_GIT_HEAD")
+    host_git_dirty_str = os.environ.get("HOST_GIT_DIRTY")
+    host_git_diff_sha256 = os.environ.get("HOST_GIT_DIFF_SHA256")
+
+    if not host_git_head or not host_git_dirty_str or not host_git_diff_sha256:
+        sys.stderr.write("HOST_GIT_HEAD, HOST_GIT_DIRTY, and HOST_GIT_DIFF_SHA256 must be set\n")
+        sys.exit(1)
+
+    if host_git_dirty_str.lower() == "true":
+        host_git_dirty = True
+    elif host_git_dirty_str.lower() == "false":
+        host_git_dirty = False
+    else:
+        sys.stderr.write(f"HOST_GIT_DIRTY must be 'true' or 'false', got {host_git_dirty_str!r}\n")
         sys.exit(1)
 
     ceph_src = os.environ.get("CEPH_SOURCE", "/work/rgw-tier-helper/source/ceph-v18.2.5")
@@ -61,22 +77,30 @@ def main():
     }
     bin_checksums = {}
     for name, p in bins.items():
+        if not os.path.exists(p) and name == "rgw_tiering_sender.so":
+            alt = os.path.join(ws, "build/sender/rgw_tiering_sender.so")
+            if os.path.exists(alt):
+                p = alt
         if os.path.exists(p):
             bin_checksums[name] = sha256_file(p)
         else:
             bin_checksums[name] = "missing"
 
     harness_checksums = {}
-    pattern = os.path.join(ws, "tests/integration/**")
+    pattern = os.path.join(ws, "src/agent/tests/integration/**")
+    agent_base = os.path.join(ws, "src/agent")
     for p in sorted(glob.glob(pattern, recursive=True)):
         if os.path.isfile(p):
-            rel = os.path.relpath(p, ws)
+            parts = p.split(os.sep)
+            if "__pycache__" in parts or p.endswith(".pyc"):
+                continue
+            rel = os.path.relpath(p, agent_base)
             harness_checksums[rel] = sha256_file(p)
 
     manifest = {
-        "host_git_head": os.environ.get("HOST_GIT_HEAD", "unknown"),
-        "host_git_dirty": os.environ.get("HOST_GIT_DIRTY", "false").lower() == "true",
-        "host_git_diff_sha256": os.environ.get("HOST_GIT_DIFF_SHA256", "unknown"),
+        "host_git_head": host_git_head,
+        "host_git_dirty": host_git_dirty,
+        "host_git_diff_sha256": host_git_diff_sha256,
         "ceph_commit": ceph_commit,
         "os_version": os_version,
         "go_version": go_ver,
