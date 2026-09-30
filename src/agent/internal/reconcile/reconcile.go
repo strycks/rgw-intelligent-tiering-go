@@ -646,6 +646,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 					}
 					if err := r.ctlStore.MarkPurged(ctx, db.tenant, db.bucketInstance); err != nil {
 						summary.Errors++
+						bucketErrors++ // the failed PURGED mark is an error of this bucket's purge
 					} else {
 						summary.PurgedBuckets++
 						purged = true

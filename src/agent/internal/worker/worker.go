@@ -411,7 +411,6 @@ func (w *Worker) gcCollect(
 	deleteKeyErr *bool,
 ) observability.JobLog {
 	jlog.Path = "gc"
-	countersDeleted := 0
 
 	for _, item := range snap.Items {
 		if !item.Present {
@@ -419,7 +418,7 @@ func (w *Worker) gcCollect(
 		}
 		err := w.counterStore.CmpDelete(ctx, item.OID, j.Key, item.Raw)
 		if err == nil {
-			countersDeleted++
+			jlog.CountersDeleted++
 			continue
 		}
 		if errors.Is(err, store.ErrObjectNotFound) {
@@ -433,7 +432,7 @@ func (w *Worker) gcCollect(
 				return *jlog
 			}
 			if !present {
-				continue // D7: another GC already deleted it
+				continue // D7: another GC already deleted this key
 			}
 			jlog.Result = "conflict"
 			if w.metrics != nil {
@@ -449,7 +448,7 @@ func (w *Worker) gcCollect(
 				return *jlog
 			}
 			if !present {
-				countersDeleted++
+				jlog.CountersDeleted++
 				continue
 			}
 			if bytes.Equal(raw2, item.Raw) {
@@ -501,10 +500,9 @@ func (w *Worker) gcCollect(
 	}
 
 	jlog.StateDeleted = true
-	jlog.CountersDeleted = countersDeleted
 	if w.metrics != nil {
 		w.metrics.IncGCStateDeleted()
-		w.metrics.AddGCCounterDeleted(uint64(countersDeleted))
+		w.metrics.AddGCCounterDeleted(uint64(jlog.CountersDeleted))
 	}
 	w.deleteEntryIfClosed(ctx, j, jlog, deleteKeyErr)
 	jlog.Result = "committed"

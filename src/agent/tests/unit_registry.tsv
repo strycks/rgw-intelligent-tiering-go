@@ -134,6 +134,8 @@ U-GC-20	agent	internal/worker	TestU_GC_20	MarkDeleted conflict: (a) store alread
 U-GC-21	agent	internal/worker	TestU_GC_21	(a) control deleted from the store before MarkDeleted; (b) MarkDeleted unknown + store DELETED; (c) unknown + store ACTIVE
 U-GC-22	agent	internal/worker	TestU_GC_22	PENDING state with expired lease (resume), Discover -2002
 U-GC-23	agent	internal/worker	TestU_GC_23	Tombstone next 99, last_cnt 10, I1 = 3, Discover -2002
+U-GC-24	agent	internal/worker	TestU_GC_24	IDs [1,2]; GC deletes I1 then I2 conflicts because ingress wrote it; counters_deleted=1, GC metrics do not increase
+U-GC-25	agent	internal/worker	TestU_GC_25	IDs [1,2]; GC deletes both counters then state CASDelete has a transient error; counters_deleted=2
 U-OBS-04	agent	internal/observability	TestU_OBS_04	Marshal JobLog and MetricsSnapshot
 U-HOOK-02	agent	internal/testhooks	TestU_HOOK_02	ParseHookSpec("gc_after_counters:exit"), ("gc_after_counters:pause:/x"), ("gc_after_counter:exit")
 U-RC-06	agent	internal/reconcile	TestU_RC_06	Key is in the counter page but ReadHook makes Read/ReadRaw see it absent (GC just deleted it); state absent
@@ -143,3 +145,4 @@ U-RC-09	agent	internal/reconcile	TestU_RC_09	As U-RC-08 but RemoveOID of 1 count
 U-RC-10	agent	internal/reconcile	TestU_RC_10	As U-RC-08 with dry-run
 U-RC-11	agent	internal/reconcile	TestU_RC_11	Bucket PURGED deleted_day=1
 U-RC-12	agent	internal/reconcile	TestU_RC_12	Spy limiter; U-RC-08 with 2500 schedule OIDs (of another bucket, not matching)
+U-RC-13	agent	internal/reconcile	TestU_RC_13	As U-RC-08; MarkPurged transient error / unknown-but-applied; errors count in errors of the reconcile_purge line

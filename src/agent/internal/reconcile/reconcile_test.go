@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -1002,4 +1003,204 @@ func TestU_RC_12(t *testing.T) {
 	if lim.tokens != expectedTotalTokens {
 		t.Fatalf("expected total tokens %d, got %d", expectedTotalTokens, lim.tokens)
 	}
+}
+
+// U-RC-13: As U-RC-08; MarkPurged transient error / unknown-but-applied; errors count in errors of the reconcile_purge line per FIX_v1 §5.4, §6.2.
+func TestU_RC_13(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+
+	setupFixture := func() (
+		*config.ResolvedConfig,
+		*clock.FakeClock,
+		*store.FakeStateStore,
+		*store.FakeCounterStore,
+		*store.FakeScheduleStore,
+		*store.FakeControlStore,
+	) {
+		clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+		cfg := &config.ResolvedConfig{
+			SchedulePageSize:   10,
+			ReconcileOpsPerSec: 100000,
+			GCAfterDays:        1,
+			GCSpreadDays:       7,
+		}
+		stateStore := store.NewFakeStateStore()
+		counterStore := store.NewFakeCounterStore()
+		schedStore := store.NewFakeScheduleStore()
+		ctlStore := store.NewFakeControlStore()
+
+		ctlBk := &protocol.BucketControl{
+			BucketName:    "bk",
+			NumShards:     4,
+			ShardVersion:  0,
+			ReshardStatus: protocol.ControlStatusDeleted,
+			DeletedDay:    98,
+		}
+		ctlStore.Set("", "bk", ctlBk)
+
+		ctlBk0 := &protocol.BucketControl{
+			BucketName:    "bk.0",
+			NumShards:     4,
+			ShardVersion:  0,
+			ReshardStatus: protocol.ControlStatusActive,
+		}
+		ctlStore.Set("", "bk.0", ctlBk0)
+
+		ctlStore.SetStateOIDs([]string{".bk", ".bk.0", ".bk.0.3", ".bk.1.7", ".bk.0.0.3"})
+		counterStore.Set(".bk.0.1.3", "k1", 1)
+		counterStore.Set(".bk.0.9.3", "k1", 1)
+		_ = schedStore.Insert(ctx, "99..bk.0.3", "k1")
+		_ = stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1"))
+		_ = stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2"))
+		_ = stateStore.CAS(ctx, ".bk.0.0.3", "k1", nil, []byte("raw3"))
+
+		return cfg, clk, stateStore, counterStore, schedStore, ctlStore
+	}
+
+	findPurgeLog := func(output string, bucketInstance string) *ReconcilePurgeLog {
+		for _, line := range strings.Split(output, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			var pl ReconcilePurgeLog
+			if err := json.Unmarshal([]byte(line), &pl); err == nil && pl.Event == "reconcile_purge" && pl.BucketInstance == bucketInstance {
+				return &pl
+			}
+		}
+		return nil
+	}
+
+	// (a) 1st run: NextMarkPurgedError = transient; 2nd run has no error.
+	t.Run("TransientError", func(t *testing.T) {
+		cfg, clk, stateStore, counterStore, schedStore, ctlStore := setupFixture()
+		rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+
+		ctlStore.NextMarkPurgedError = fmt.Errorf("%w: injected transient", store.ErrTransient)
+
+		var out1 bytes.Buffer
+		summary1, err := rec.Run(ctx, false, &out1)
+		if err != nil {
+			t.Fatalf("run 1 unexpected error: %v", err)
+		}
+
+		pLog1 := findPurgeLog(out1.String(), "bk")
+		if pLog1 == nil {
+			t.Fatal("run 1 expected reconcile_purge line for bk")
+		}
+		if pLog1.Removed != 5 {
+			t.Fatalf("run 1 expected removed==5, got %d", pLog1.Removed)
+		}
+		if pLog1.Errors != 1 {
+			t.Fatalf("run 1 expected errors==1, got %d", pLog1.Errors)
+		}
+		if pLog1.Purged {
+			t.Fatal("run 1 expected purged==false")
+		}
+		if summary1.Errors != 1 {
+			t.Fatalf("run 1 expected summary.Errors==1, got %d", summary1.Errors)
+		}
+		if summary1.PurgedBuckets != 0 {
+			t.Fatalf("run 1 expected summary.PurgedBuckets==0, got %d", summary1.PurgedBuckets)
+		}
+		if summary1.RemovedOIDs != 5 {
+			t.Fatalf("run 1 expected summary.RemovedOIDs==5, got %d", summary1.RemovedOIDs)
+		}
+		ctlAfter1, err := ctlStore.Read(ctx, "", "bk")
+		if err != nil || ctlAfter1.ReshardStatus != protocol.ControlStatusDeleted {
+			t.Fatalf("run 1 expected control status DELETED, got err=%v ctl=%+v", err, ctlAfter1)
+		}
+		if ctlStore.MarkPurgedCalls() != 1 {
+			t.Fatalf("run 1 expected MarkPurgedCalls()==1, got %d", ctlStore.MarkPurgedCalls())
+		}
+
+		// 2nd run has no error
+		ctlStore.NextMarkPurgedError = nil
+		var out2 bytes.Buffer
+		summary2, err := rec.Run(ctx, false, &out2)
+		if err != nil {
+			t.Fatalf("run 2 unexpected error: %v", err)
+		}
+
+		pLog2 := findPurgeLog(out2.String(), "bk")
+		if pLog2 == nil {
+			t.Fatal("run 2 expected reconcile_purge line for bk")
+		}
+		if pLog2.Errors != 0 {
+			t.Fatalf("run 2 expected errors==0, got %d", pLog2.Errors)
+		}
+		if !pLog2.Purged {
+			t.Fatal("run 2 expected purged==true")
+		}
+		ctlAfter2, err := ctlStore.Read(ctx, "", "bk")
+		if err != nil || ctlAfter2.ReshardStatus != protocol.ControlStatusPurged {
+			t.Fatalf("run 2 expected control status PURGED, got err=%v ctl=%+v", err, ctlAfter2)
+		}
+		if summary2.PurgedBuckets != 1 {
+			t.Fatalf("run 2 expected summary.PurgedBuckets==1, got %d", summary2.PurgedBuckets)
+		}
+	})
+
+	// (b) New fixture: MarkPurgedHook on call n==1 calls ctlStore.Set to make bk PURGED (DeletedDay 98) then returns unknown; then run a 2nd time.
+	t.Run("UnknownApplied", func(t *testing.T) {
+		cfg, clk, stateStore, counterStore, schedStore, ctlStore := setupFixture()
+		rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+
+		ctlStore.MarkPurgedHook = func(n int, tenant, bucketInstance string) error {
+			if n == 1 {
+				ctlStore.Set("", "bk", &protocol.BucketControl{
+					BucketName:    "bk",
+					NumShards:     4,
+					ShardVersion:  0,
+					ReshardStatus: protocol.ControlStatusPurged,
+					DeletedDay:    98,
+				})
+				return fmt.Errorf("%w: injected unknown", store.ErrUnknownOutcome)
+			}
+			return nil
+		}
+
+		var out1 bytes.Buffer
+		summary1, err := rec.Run(ctx, false, &out1)
+		if err != nil {
+			t.Fatalf("run 1 unexpected error: %v", err)
+		}
+
+		pLog1 := findPurgeLog(out1.String(), "bk")
+		if pLog1 == nil {
+			t.Fatal("run 1 expected reconcile_purge line for bk")
+		}
+		if pLog1.Errors != 1 {
+			t.Fatalf("run 1 expected errors==1, got %d", pLog1.Errors)
+		}
+		if pLog1.Purged {
+			t.Fatal("run 1 expected purged==false")
+		}
+		if summary1.Errors != 1 {
+			t.Fatalf("run 1 expected summary.Errors==1, got %d", summary1.Errors)
+		}
+		if summary1.PurgedBuckets != 0 {
+			t.Fatalf("run 1 expected summary.PurgedBuckets==0, got %d", summary1.PurgedBuckets)
+		}
+		ctlAfter1, err := ctlStore.Read(ctx, "", "bk")
+		if err != nil || ctlAfter1.ReshardStatus != protocol.ControlStatusPurged {
+			t.Fatalf("run 1 expected control status PURGED, got err=%v ctl=%+v", err, ctlAfter1)
+		}
+
+		// 2nd run: no reconcile_purge line for bk; summary purge_due_buckets==0
+		var out2 bytes.Buffer
+		summary2, err := rec.Run(ctx, false, &out2)
+		if err != nil {
+			t.Fatalf("run 2 unexpected error: %v", err)
+		}
+
+		pLog2 := findPurgeLog(out2.String(), "bk")
+		if pLog2 != nil {
+			t.Fatalf("run 2 expected no reconcile_purge line for bk, got %+v", pLog2)
+		}
+		if summary2.PurgeDueBuckets != 0 {
+			t.Fatalf("run 2 expected summary.PurgeDueBuckets==0, got %d", summary2.PurgeDueBuckets)
+		}
+	})
 }

@@ -2944,3 +2944,165 @@ func TestU_GC_23(t *testing.T) {
 		t.Fatal("expected tombstone state to be kept")
 	}
 }
+
+// U-GC-24: IDs [1,2]; GC deletes I1 then I2 conflicts because ingress wrote it; counters_deleted=1, GC metrics do not increase per FIX_v1 §5.3, §6.2.
+func TestU_GC_24(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	env.worker = NewWorker(0, env.cfg, env.ds, []uint32{1, 2}, env.clk, env.stateStore, env.counterStore, env.schedStore, env.ctlCache, env.trans, env.metrics, nil, nil)
+
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     6,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID1 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	cntOID2 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 2, j.Shard)
+	env.counterStore.Set(cntOID1, j.Key, 4)
+	env.counterStore.Set(cntOID2, j.Key, 2)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.counterStore.CmpDeleteHook = func(n int, oid, key string, expected []byte) error {
+		if n == 2 {
+			env.counterStore.Set(cntOID2, j.Key, 3)
+		}
+		return nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Path != "gc" || log.Result != "conflict" {
+		t.Fatalf("expected path=gc, result=conflict, got path=%s result=%s", log.Path, log.Result)
+	}
+	if log.CountersDeleted != 1 {
+		t.Fatalf("expected counters_deleted=1, got %d", log.CountersDeleted)
+	}
+	if log.StateDeleted {
+		t.Fatal("expected state_deleted=false")
+	}
+	if log.EntryDeleted {
+		t.Fatal("expected entry_deleted=false")
+	}
+
+	// I1 absent
+	_, hasI1, _ := env.counterStore.ReadRaw(context.Background(), cntOID1, j.Key)
+	if hasI1 {
+		t.Fatal("expected I1 to be deleted")
+	}
+	// I2 = 3
+	v2, hasI2, _ := env.counterStore.Read(context.Background(), cntOID2, j.Key)
+	if !hasI2 || v2 != 3 {
+		t.Fatalf("expected I2=3, got has=%v val=%d", hasI2, v2)
+	}
+
+	// state bytes equal to initial tombstone
+	stRaw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if !bytes.Equal(stRaw, tombRaw) {
+		t.Fatal("expected state bytes unchanged")
+	}
+
+	// entry 99 still present
+	hasSched, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if !hasSched {
+		t.Fatal("expected entry 99 to remain")
+	}
+
+	if env.counterStore.CmpDeleteCalls() != 2 {
+		t.Fatalf("expected CmpDeleteCalls==2, got %d", env.counterStore.CmpDeleteCalls())
+	}
+	if env.stateStore.CASDeleteCalls() != 0 {
+		t.Fatalf("expected CASDeleteCalls==0, got %d", env.stateStore.CASDeleteCalls())
+	}
+
+	snap := env.metrics.Snapshot(0, 0)
+	if snap.GCCounterConflict != 1 {
+		t.Fatalf("expected gc_counter_conflict=1, got %d", snap.GCCounterConflict)
+	}
+	if snap.GCCounterDeleted != 0 {
+		t.Fatalf("expected gc_counter_deleted=0, got %d", snap.GCCounterDeleted)
+	}
+	if snap.GCStateDeleted != 0 {
+		t.Fatalf("expected gc_state_deleted=0, got %d", snap.GCStateDeleted)
+	}
+}
+
+// U-GC-25: IDs [1,2]; GC deletes both counters then state CASDelete has a transient error; counters_deleted=2 per FIX_v1 §5.3, §6.2.
+func TestU_GC_25(t *testing.T) {
+	env := newTestEnv(100*60 + 20)
+	env.worker = NewWorker(0, env.cfg, env.ds, []uint32{1, 2}, env.clk, env.stateStore, env.counterStore, env.schedStore, env.ctlCache, env.trans, env.metrics, nil, nil)
+
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	tombSt := state.State{
+		Generation:  3,
+		Deleted:     true,
+		Score:       0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     6,
+	}
+	tombRaw, _ := state.Encode(tombSt)
+	_ = env.stateStore.CAS(context.Background(), oidState, j.Key, nil, tombRaw)
+
+	cntOID1 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	cntOID2 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 2, j.Shard)
+	env.counterStore.Set(cntOID1, j.Key, 4)
+	env.counterStore.Set(cntOID2, j.Key, 2)
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID99, j.Key)
+
+	env.stateStore.NextCASDeleteError = fmt.Errorf("%w: injected transient", store.ErrTransient)
+
+	log := env.worker.Process(context.Background(), j)
+	if log.Result != "dropped" || log.DropReason != "state_write" {
+		t.Fatalf("expected result=dropped, drop_reason=state_write, got result=%s drop_reason=%s", log.Result, log.DropReason)
+	}
+	if log.CountersDeleted != 2 {
+		t.Fatalf("expected counters_deleted=2, got %d", log.CountersDeleted)
+	}
+	if log.StateDeleted {
+		t.Fatal("expected state_deleted=false")
+	}
+	if log.EntryDeleted {
+		t.Fatal("expected entry_deleted=false")
+	}
+
+	// I1, I2 absent
+	_, hasI1, _ := env.counterStore.ReadRaw(context.Background(), cntOID1, j.Key)
+	if hasI1 {
+		t.Fatal("expected I1 to be deleted")
+	}
+	_, hasI2, _ := env.counterStore.ReadRaw(context.Background(), cntOID2, j.Key)
+	if hasI2 {
+		t.Fatal("expected I2 to be deleted")
+	}
+
+	// state bytes unchanged
+	stRaw, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if !bytes.Equal(stRaw, tombRaw) {
+		t.Fatal("expected state bytes unchanged")
+	}
+
+	// entry 99 still present
+	hasSched, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if !hasSched {
+		t.Fatal("expected entry 99 to remain")
+	}
+
+	snap := env.metrics.Snapshot(0, 0)
+	if snap.GCCounterDeleted != 0 {
+		t.Fatalf("expected gc_counter_deleted=0, got %d", snap.GCCounterDeleted)
+	}
+	if snap.GCStateDeleted != 0 {
+		t.Fatalf("expected gc_state_deleted=0, got %d", snap.GCStateDeleted)
+	}
+}
