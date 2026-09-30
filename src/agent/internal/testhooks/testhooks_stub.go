@@ -1,5 +1,5 @@
 // Purpose: No-op stub for test hooks when compiled without testhooks build tag.
-// Spec reference: PLAN_v1.md §21.3.
+// Spec reference: PLAN_v1.md §21.3; docs/PLANS/gc/FIX_v1.md §5.5.
 // Key Invariant: In production builds, test hooks are compiled out completely and have zero overhead.
 // Boundary: In-process test execution hook stub.
 
@@ -8,6 +8,7 @@
 package testhooks
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -20,9 +21,30 @@ const (
 
 	ActionExit  = "exit"
 	ActionPause = "pause"
+
+	EnvVar          = "RGW_TIERING_AGENT_TEST_HOOK"
+	KeyFilterEnvVar = "RGW_TIERING_AGENT_TEST_HOOK_KEY_HEX"
 )
 
 var ErrInvalidHook = errors.New("invalid test hook specification")
+
+// ParseKeyFilterHex parses the optional key filter. "" -> ("", false, nil).
+// A non-empty value must be an even-length hex string (upper or lower case); it returns the decoded
+// raw key bytes as a string. Anything else wraps ErrInvalidHook.
+func ParseKeyFilterHex(s string) (key string, set bool, err error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false, nil
+	}
+	if len(s)%2 != 0 {
+		return "", false, fmt.Errorf("%w: key filter hex must have even length, got %q", ErrInvalidHook, s)
+	}
+	raw, err := hex.DecodeString(s)
+	if err != nil {
+		return "", false, fmt.Errorf("%w: invalid key filter hex %q: %v", ErrInvalidHook, s, err)
+	}
+	return string(raw), true, nil
+}
 
 // ParseHookSpec parses `<point>:<action>[:<arg>]`.
 func ParseHookSpec(spec string) (point, action, arg string, err error) {
@@ -62,6 +84,9 @@ func ParseHookSpec(spec string) (point, action, arg string, err error) {
 func InitFromEnv() error {
 	return nil
 }
+
+// TriggerKey is a no-op when compiled without testhooks tag.
+func TriggerKey(point, key string) {}
 
 // Trigger is a no-op when compiled without testhooks tag.
 func Trigger(point string) {}

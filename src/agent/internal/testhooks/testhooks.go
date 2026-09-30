@@ -1,5 +1,5 @@
 // Purpose: Crash injection and pause test hooks for concurrency and crash-recovery verification.
-// Spec reference: PLAN_v1.md §21.3.
+// Spec reference: PLAN_v1.md §21.3; docs/PLANS/gc/FIX_v1.md §5.5.
 // Key Invariant: Triggers at most once for the first matching job in the process; parses env strictly.
 // Boundary: In-process test execution hook controller.
 
@@ -8,6 +8,7 @@
 package testhooks
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -24,7 +25,8 @@ const (
 	ActionExit  = "exit"
 	ActionPause = "pause"
 
-	EnvVar = "RGW_TIERING_AGENT_TEST_HOOK"
+	EnvVar          = "RGW_TIERING_AGENT_TEST_HOOK"
+	KeyFilterEnvVar = "RGW_TIERING_AGENT_TEST_HOOK_KEY_HEX"
 )
 
 var (
@@ -33,9 +35,29 @@ var (
 	activePoint  string
 	activeAction string
 	activeArg    string
+	keyFilter    string
+	keyFilterSet bool
 	hasHook      bool
 	triggered    int32
 )
+
+// ParseKeyFilterHex parses the optional key filter. "" -> ("", false, nil).
+// A non-empty value must be an even-length hex string (upper or lower case); it returns the decoded
+// raw key bytes as a string. Anything else wraps ErrInvalidHook.
+func ParseKeyFilterHex(s string) (key string, set bool, err error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false, nil
+	}
+	if len(s)%2 != 0 {
+		return "", false, fmt.Errorf("%w: key filter hex must have even length, got %q", ErrInvalidHook, s)
+	}
+	raw, err := hex.DecodeString(s)
+	if err != nil {
+		return "", false, fmt.Errorf("%w: invalid key filter hex %q: %v", ErrInvalidHook, s, err)
+	}
+	return string(raw), true, nil
+}
 
 // ParseHookSpec parses `<point>:<action>[:<arg>]`.
 func ParseHookSpec(spec string) (point, action, arg string, err error) {
@@ -72,20 +94,40 @@ func ParseHookSpec(spec string) (point, action, arg string, err error) {
 	return point, action, arg, nil
 }
 
-// InitFromEnv parses RGW_TIERING_AGENT_TEST_HOOK.
+// InitFromEnv parses RGW_TIERING_AGENT_TEST_HOOK and optional RGW_TIERING_AGENT_TEST_HOOK_KEY_HEX.
 func InitFromEnv() error {
 	spec := os.Getenv(EnvVar)
+	keyHex := os.Getenv(KeyFilterEnvVar)
+
+	k, kSet, kErr := ParseKeyFilterHex(keyHex)
+	if kErr != nil {
+		return kErr
+	}
+
 	if spec == "" {
+		if kSet {
+			return fmt.Errorf("%w: %s specified without %s", ErrInvalidHook, KeyFilterEnvVar, EnvVar)
+		}
 		hasHook = false
+		keyFilterSet = false
+		keyFilter = ""
 		return nil
 	}
+
 	p, a, arg, err := ParseHookSpec(spec)
 	if err != nil {
 		return err
 	}
+
+	if kSet && p != PointGCAfterCounters {
+		return fmt.Errorf("%w: %s is only supported for hook point %q, got %q", ErrInvalidHook, KeyFilterEnvVar, PointGCAfterCounters, p)
+	}
+
 	activePoint = p
 	activeAction = a
 	activeArg = arg
+	keyFilter = k
+	keyFilterSet = kSet
 	hasHook = true
 	atomic.StoreInt32(&triggered, 0)
 	return nil
@@ -94,6 +136,15 @@ func InitFromEnv() error {
 // IsEnabled returns true if a test hook is configured.
 func IsEnabled() bool {
 	return hasHook
+}
+
+// TriggerKey is Trigger for points that support a key filter. When a filter is configured and key
+// differs from it, the call is ignored and does not consume the single trigger of the process.
+func TriggerKey(point, key string) {
+	if keyFilterSet && key != keyFilter {
+		return
+	}
+	Trigger(point)
 }
 
 // Trigger executes the hook action if the current point matches and has not triggered before.

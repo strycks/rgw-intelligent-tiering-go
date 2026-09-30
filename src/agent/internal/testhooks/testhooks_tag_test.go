@@ -9,6 +9,8 @@ package testhooks
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -63,5 +65,85 @@ func TestU_HOOK_02(t *testing.T) {
 	_, _, _, err = ParseHookSpec("gc_after_counter:exit")
 	if !errors.Is(err, ErrInvalidHook) {
 		t.Fatalf("expected ErrInvalidHook, got %v", err)
+	}
+}
+
+// U-HOOK-03: Filter hooks by key hex: parse, configuration errors, TriggerKey fires only for the right key and only once per FIX_v1 §5.5, §6.2.
+func TestU_HOOK_03(t *testing.T) {
+	// (a) ParseKeyFilterHex with "", "6b31", "6B31", "6b3", "zz"
+	k, set, err := ParseKeyFilterHex("")
+	if err != nil || set || k != "" {
+		t.Fatalf("expected (\"\", false, nil), got (%q, %v, %v)", k, set, err)
+	}
+
+	k, set, err = ParseKeyFilterHex("6b31")
+	if err != nil || !set || k != "k1" {
+		t.Fatalf("expected (\"k1\", true, nil), got (%q, %v, %v)", k, set, err)
+	}
+
+	k, set, err = ParseKeyFilterHex("6B31")
+	if err != nil || !set || k != "k1" {
+		t.Fatalf("expected (\"k1\", true, nil), got (%q, %v, %v)", k, set, err)
+	}
+
+	_, _, err = ParseKeyFilterHex("6b3")
+	if !errors.Is(err, ErrInvalidHook) {
+		t.Fatalf("expected ErrInvalidHook for odd length, got %v", err)
+	}
+
+	_, _, err = ParseKeyFilterHex("zz")
+	if !errors.Is(err, ErrInvalidHook) {
+		t.Fatalf("expected ErrInvalidHook for invalid hex, got %v", err)
+	}
+
+	// (b) InitFromEnv (using t.Setenv)
+	// Case 1: empty hook + filter "6b31"
+	t.Setenv(EnvVar, "")
+	t.Setenv(KeyFilterEnvVar, "6b31")
+	err = InitFromEnv()
+	if !errors.Is(err, ErrInvalidHook) {
+		t.Fatalf("expected ErrInvalidHook when filter set without hook, got %v", err)
+	}
+
+	// Case 2: hook after_cas1:exit + filter "6b31"
+	t.Setenv(EnvVar, "after_cas1:exit")
+	t.Setenv(KeyFilterEnvVar, "6b31")
+	err = InitFromEnv()
+	if !errors.Is(err, ErrInvalidHook) {
+		t.Fatalf("expected ErrInvalidHook when filter set for after_cas1, got %v", err)
+	}
+
+	// Case 3: hook gc_after_counters:pause:<tmp>/p + filter "6b31"
+	tmpDir := t.TempDir()
+	pPath := filepath.Join(tmpDir, "p")
+	pReached := pPath + ".reached"
+
+	t.Setenv(EnvVar, "gc_after_counters:pause:"+pPath)
+	t.Setenv(KeyFilterEnvVar, "6b31")
+	err = InitFromEnv()
+	if err != nil {
+		t.Fatalf("expected nil error for valid gc_after_counters hook with filter, got %v", err)
+	}
+
+	// (c) After the valid init in (b), file <tmp>/p does not exist
+	// 1. TriggerKey with "k2" (mismatched key)
+	TriggerKey(PointGCAfterCounters, "k2")
+	if _, err := os.Stat(pReached); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to exist after mismatched key k2", pReached)
+	}
+
+	// 2. TriggerKey with "k1" (matching key)
+	TriggerKey(PointGCAfterCounters, "k1")
+	if _, err := os.Stat(pReached); err != nil {
+		t.Fatalf("expected %s to exist after matching key k1, err=%v", pReached, err)
+	}
+
+	// 3. Remove .reached and TriggerKey with "k1" again (should not trigger a second time)
+	if err := os.Remove(pReached); err != nil {
+		t.Fatalf("failed to remove %s: %v", pReached, err)
+	}
+	TriggerKey(PointGCAfterCounters, "k1")
+	if _, err := os.Stat(pReached); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not to be recreated on second trigger of k1", pReached)
 	}
 }

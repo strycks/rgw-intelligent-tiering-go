@@ -467,7 +467,7 @@ func (w *Worker) gcCollect(
 		return *jlog
 	}
 
-	testhooks.Trigger(testhooks.PointGCAfterCounters)
+	testhooks.TriggerKey(testhooks.PointGCAfterCounters, j.Key)
 
 	err := w.stateStore.CASDelete(ctx, oidState, j.Key, rawState)
 	if err != nil {
