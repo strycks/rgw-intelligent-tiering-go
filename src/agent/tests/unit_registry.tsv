@@ -110,6 +110,7 @@ U-CFG-03	agent	internal/config	TestU_CFG_03	gc_after_days/gc_spread_days: absent
 U-CS-02	agent	internal/countersum	TestU_CS_02	IDs [1,2]: I1 raw "5", I2 absent; then I2 raw "00"; then I1=MaxInt64, I2=1
 U-CAS-F2	agent	internal/store	TestU_CAS_F2	Fake CASDelete, CmpDelete, MarkDeleted, MarkPurged, RemoveOID
 U-CC-01	agent	internal/controlcache	TestU_CC_01	Get (cache ACTIVE) → MarkDeleted ok → Get; second time: MarkDeleted returns an error → Get
+U-CC-02	agent	internal/controlcache	TestU_CC_02	Get reading ACTIVE is blocked before publish; MarkDeleted+Invalidate run in between; a later Get must see DELETED
 U-GC-01	agent	internal/worker	TestU_GC_01	State absent, no counter, entry 99
 U-GC-02	agent	internal/worker	TestU_GC_02	As U-GC-01 with j.Day = -1
 U-GC-03	agent	internal/worker	TestU_GC_03	State live (gen 1, score 1.0, last_eval 98, next 99, last_cnt 4), counter 4, Discover NOT_FOUND ErrorCode=-2

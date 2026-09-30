@@ -1,7 +1,7 @@
-// Purpose: Read-only in-memory bucket-control cache for tiering agent workers.
-// Spec reference: PLAN_v1.md §9.
-// Key Invariant: Successful reads are cached immutably for process lifetime; errors and missing objects are never cached.
-// Boundary: In-memory cache layer in front of ControlStore; does not write or mutate bucket control.
+// Purpose: In-memory bucket-control cache for tiering agent workers.
+// Spec reference: PLAN_v1.md §9; docs/PLANS/gc/PLAN_v1.md §9.4; docs/PLANS/gc/FIX_v1.md §5.2.
+// Key Invariant: Successful reads are cached until invalidated; a read that started before an invalidation is never published; errors and missing objects are never cached.
+// Boundary: Cache layer in front of ControlStore; MarkDeleted delegates the write to ControlStore and always invalidates.
 
 package controlcache
 
@@ -14,15 +14,17 @@ import (
 )
 
 type Cache struct {
-	store store.ControlStore
-	mu    sync.RWMutex
-	items map[string]*protocol.BucketControl
+	store  store.ControlStore
+	mu     sync.RWMutex
+	items  map[string]*protocol.BucketControl
+	epochs map[string]uint64 // per-bucket invalidation counter; entries are never removed
 }
 
 func New(s store.ControlStore) *Cache {
 	return &Cache{
-		store: s,
-		items: make(map[string]*protocol.BucketControl),
+		store:  s,
+		items:  make(map[string]*protocol.BucketControl),
+		epochs: make(map[string]uint64),
 	}
 }
 
@@ -42,9 +44,10 @@ func (c *Cache) Get(ctx context.Context, tenant, bucketInstance string) (*protoc
 		c.mu.RUnlock()
 		return ctl, nil
 	}
+	startEpoch := c.epochs[key]
 	c.mu.RUnlock()
 
-	// Read outside mutex
+	// Read outside the mutex.
 	ctl, err := c.store.Read(ctx, tenant, bucketInstance)
 	if err != nil {
 		return nil, err
@@ -55,9 +58,13 @@ func (c *Cache) Get(ctx context.Context, tenant, bucketInstance string) (*protoc
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// First writer wins
 	if existing, ok := c.items[key]; ok {
 		return existing, nil
+	}
+	if c.epochs[key] != startEpoch {
+		// Invariant: I8 (support): a read that started before an invalidation is returned to its caller
+		// but never published, so a DELETED/PURGED marker cannot be hidden by a stale ACTIVE entry.
+		return ctl, nil
 	}
 	c.items[key] = ctl
 	return ctl, nil
@@ -68,6 +75,7 @@ func (c *Cache) Invalidate(tenant, bucketInstance string) {
 	key := cacheKey(tenant, bucketInstance)
 	c.mu.Lock()
 	delete(c.items, key)
+	c.epochs[key]++
 	c.mu.Unlock()
 }
 

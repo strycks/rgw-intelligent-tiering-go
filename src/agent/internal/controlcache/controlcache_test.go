@@ -8,6 +8,7 @@ package controlcache
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -163,5 +164,84 @@ func TestU_CC_01(t *testing.T) {
 	}
 	if fs.ReadCalls() != 3 {
 		t.Fatalf("step 5 expected 3 read calls, got %d", fs.ReadCalls())
+	}
+}
+
+type blockingControlStore struct {
+	store.ControlStore
+	reached chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingControlStore) Read(ctx context.Context, tenant, bucketInstance string) (*protocol.BucketControl, error) {
+	ctl, err := b.ControlStore.Read(ctx, tenant, bucketInstance)
+	b.once.Do(func() {
+		close(b.reached)
+		<-b.release
+	})
+	return ctl, err
+}
+
+// U-CC-02: Get reading ACTIVE is blocked before publish; MarkDeleted+Invalidate run in between; a later Get must see DELETED per FIX_v1 §5.2, §6.2.
+func TestU_CC_02(t *testing.T) {
+	ctx := context.Background()
+	fs := store.NewFakeControlStore()
+	fs.Set("", "b1", &protocol.BucketControl{
+		BucketName:    "b1",
+		ReshardStatus: protocol.ControlStatusActive,
+		ShardVersion:  0,
+		NumShards:     1,
+	})
+
+	reached := make(chan struct{})
+	release := make(chan struct{})
+	bs := &blockingControlStore{
+		ControlStore: fs,
+		reached:      reached,
+		release:      release,
+	}
+	cache := New(bs)
+
+	var ctlA *protocol.BucketControl
+	var errA error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ctlA, errA = cache.Get(ctx, "", "b1")
+	}()
+
+	<-reached
+	if err := cache.MarkDeleted(ctx, "", "b1", 100); err != nil {
+		t.Fatalf("MarkDeleted failed: %v", err)
+	}
+	close(release)
+	wg.Wait()
+
+	if errA != nil || ctlA == nil || ctlA.ReshardStatus != protocol.ControlStatusActive {
+		t.Fatalf("goroutine A expected ACTIVE, got err=%v, ctl=%+v", errA, ctlA)
+	}
+
+	ctlMain1, err := cache.Get(ctx, "", "b1")
+	if err != nil || ctlMain1 == nil {
+		t.Fatalf("main first Get failed: %v", err)
+	}
+	if ctlMain1.ReshardStatus != protocol.ControlStatusDeleted || ctlMain1.DeletedDay != 100 {
+		t.Fatalf("main first Get expected DELETED with day 100, got status=%s, day=%d", ctlMain1.ReshardStatus, ctlMain1.DeletedDay)
+	}
+	if fs.ReadCalls() != 2 {
+		t.Fatalf("expected ReadCalls==2 after first main Get, got %d", fs.ReadCalls())
+	}
+
+	ctlMain2, err := cache.Get(ctx, "", "b1")
+	if err != nil || ctlMain2 == nil {
+		t.Fatalf("main second Get failed: %v", err)
+	}
+	if ctlMain2.ReshardStatus != protocol.ControlStatusDeleted || ctlMain2.DeletedDay != 100 {
+		t.Fatalf("main second Get expected DELETED with day 100, got status=%s, day=%d", ctlMain2.ReshardStatus, ctlMain2.DeletedDay)
+	}
+	if fs.ReadCalls() != 2 {
+		t.Fatalf("expected ReadCalls still 2 after second main Get (cached), got %d", fs.ReadCalls())
 	}
 }
