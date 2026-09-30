@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Reconciler service (discovering lost hints and repairing schedule entries).
-// Spec reference: docs/PLANS/agent/FIX_v1.md §5.11, §5.8, PLAN_v1.md §16.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.11, section 5.8, PLAN_v1.md section 16.
 // Key Invariant: Inserts hints only for un-evaluated or un-indexed delta; rate-limited token budget on all RADOS boundaries.
 // Boundary: Subcommand reconcile logic; accesses ControlStore, CounterStore, StateStore, ScheduleStore.
 
@@ -221,7 +221,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 	// 1. Controls discovery
 	controls := make(map[string]*controlEntry)
 
-	// Listing state OIDs: 1 token before opening iterator per FIX_v1 §5.11
+	// Listing state OIDs: 1 token before opening iterator per FIX_v1 section 5.11
 	if err := r.limiter.Wait(ctx); err != nil {
 		return summary, err
 	}
@@ -264,7 +264,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 	}
 	summary.Controls = len(controls)
 
-	// Identify deleted and purge-due buckets per PLAN_v1 §11.2
+	// Identify deleted and purge-due buckets per PLAN_v1 section 11.2
 	type dueBucket struct {
 		tenant         string
 		bucketInstance string
@@ -298,7 +298,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 	}
 	summary.PurgeDueBuckets = len(dueList)
 
-	// Sort due buckets stably by tenant then bucketInstance per PLAN_v1 §11.2
+	// Sort due buckets stably by tenant then bucketInstance per PLAN_v1 section 11.2
 	sort.Slice(dueList, func(i, j int) bool {
 		if dueList[i].tenant != dueList[j].tenant {
 			return dueList[i].tenant < dueList[j].tenant
@@ -351,7 +351,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 				continue
 			}
 
-			// If bucket is due for purge, record for counter purge per PLAN_v1 §11.2
+			// If bucket is due for purge, record for counter purge per PLAN_v1 section 11.2
 			if _, isDue := dueMap[bKey]; isDue {
 				counterOIDsByDue[bKey] = append(counterOIDsByDue[bKey], oid)
 				break
@@ -439,7 +439,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 					continue
 				}
 
-				// If tot == 0: skip hint per PLAN_v1 §11.1 (D8), not an error
+				// If tot == 0: skip hint per PLAN_v1 section 11.1 (D8), not an error
 				if tot == 0 {
 					continue
 				}
@@ -510,7 +510,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		}
 	}
 
-	// 3. Purge deleted buckets (PLAN_v1 §11.2)
+	// 3. Purge deleted buckets (PLAN_v1 section 11.2)
 	if len(dueList) > 0 {
 		stateOIDsByDue := make(map[string][]string)
 
@@ -530,6 +530,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 				}
 			}
 
+			// Invariant: I9: only OIDs of DELETED buckets that are due are removed; a control OID T.B has zero trailing tokens and is never matched. Known limit (docs/PLANS/gc/FIX_v1.md G2): a bucket ID equal to another bucket ID plus ".<n>.<m>" makes its control OID indistinguishable from a state OID.
 			for bKey, db := range dueMap {
 				prefix := db.tenant + "." + db.bucketInstance + "."
 				if !strings.HasPrefix(oid, prefix) {

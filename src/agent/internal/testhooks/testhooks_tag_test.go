@@ -1,5 +1,5 @@
 // Purpose: Unit tests for test hooks parsing under testhooks build tag.
-// Spec reference: PLAN_v1.md §21.1 (U-HOOK-01), §21.3.
+// Spec reference: PLAN_v1.md section 21.1 (U-HOOK-01), section 21.3.
 // Key Invariant: Strict syntax enforcement for test hook specifications.
 // Boundary: In-process unit test.
 
@@ -50,7 +50,7 @@ func TestU_HOOK_01(t *testing.T) {
 }
 
 // U-HOOK-02: ParseHookSpec("gc_after_counters:exit"), ("gc_after_counters:pause:/x"), ("gc_after_counter:exit")
-// Assert: the first 2 are valid; the last one gives ErrInvalidHook
+// Assert: first 2 are valid; last is ErrInvalidHook
 func TestU_HOOK_02(t *testing.T) {
 	point, action, arg, err := ParseHookSpec("gc_after_counters:exit")
 	if err != nil || point != PointGCAfterCounters || action != ActionExit || arg != "" {
@@ -68,7 +68,7 @@ func TestU_HOOK_02(t *testing.T) {
 	}
 }
 
-// U-HOOK-03: Filter hooks by key hex: parse, configuration errors, TriggerKey fires only for the right key and only once per FIX_v1 §5.5, §6.2.
+// U-HOOK-03: Filter hook by key hex: parse, config error, TriggerKey triggers only target key and once per FIX_v1 section 5.5, section 6.2.
 func TestU_HOOK_03(t *testing.T) {
 	// (a) ParseKeyFilterHex with "", "6b31", "6B31", "6b3", "zz"
 	k, set, err := ParseKeyFilterHex("")
@@ -125,7 +125,7 @@ func TestU_HOOK_03(t *testing.T) {
 		t.Fatalf("expected nil error for valid gc_after_counters hook with filter, got %v", err)
 	}
 
-	// (c) After the valid init in (b), file <tmp>/p does not exist
+	// (c) After valid init in (b), file <tmp>/p does not exist
 	// 1. TriggerKey with "k2" (mismatched key)
 	TriggerKey(PointGCAfterCounters, "k2")
 	if _, err := os.Stat(pReached); !os.IsNotExist(err) {

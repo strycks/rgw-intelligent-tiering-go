@@ -197,9 +197,9 @@ func TestU_ST_03(t *testing.T) {
 	}
 }
 
-// U-ST-04: Encode/Decode the new S3; Decode the old S3; Encode tombstone NextEvalDay=-1; tombstone NextEvalDay == LastEvalDay
+// U-ST-04: Encode/Decode new S3; Decode old S3; Encode tombstone NextEvalDay=-1; tombstone NextEvalDay == LastEvalDay
 func TestU_ST_04(t *testing.T) {
-	// 1. new S3 round-trips to the exact hex of §8.1
+	// 1. New S3 round-trip matches hex section 8.1
 	s3Hex := "010100000000000000000009000000000000000000000000000050f100000000000050f20000000000000032"
 	s3Bytes, _ := hex.DecodeString(s3Hex)
 	s3, err := Decode(s3Bytes)
@@ -217,7 +217,7 @@ func TestU_ST_04(t *testing.T) {
 		t.Fatalf("Encode new S3 hex mismatch: got %s want %s", hex.EncodeToString(enc), s3Hex)
 	}
 
-	// 2. Decode the old S3 -> ErrStateCorrupt
+	// 2. Decode old S3 -> ErrStateCorrupt
 	s3OldHex := "010100000000000000000009000000000000000000000000000050f1ffffffffffffffff0000000000000032"
 	s3OldBytes, _ := hex.DecodeString(s3OldHex)
 	_, err = Decode(s3OldBytes)

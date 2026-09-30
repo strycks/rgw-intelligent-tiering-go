@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Purpose: Test runner and dispatcher for rgw-tiering-agent integration tests.
-# Spec reference: docs/PLANS/agent/FIX_v1.md §8.2, §8.4.
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.2, section 8.4.
 # Key Invariant: Enforces strict registry validation, subshell isolation, timeout, and result validation.
 # Boundary: Test harness runner; exits 0 on PASS, 1 on FAIL, 2 on harness error.
 

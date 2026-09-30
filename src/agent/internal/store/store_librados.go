@@ -1,5 +1,5 @@
 // Purpose: librados backed store implementations for State, Schedule, Counter, Control, and Mode.
-// Spec reference: PLAN_v1.md §5.1, §8.1, §8.3.
+// Spec reference: PLAN_v1.md section 5.1, section 8.1, section 8.3.
 // Key Invariant: Dedicated ioctx per worker/scheduler/reconciler; strict error mapping and CAS semantics.
 // Boundary: Interacts with Ceph cluster through go-ceph and radosop; requires librados build tag.
 
@@ -72,7 +72,7 @@ func NewLibradosConn(cfg *config.ResolvedConfig) (*LibradosConn, error) {
 		conn.Shutdown()
 		return nil, fmt.Errorf("conn.OpenIOContext(mode pool) error: %w", err)
 	}
-	// Note: mode ioctx has empty namespace per PLAN_v1 §5.1
+	// Note: mode ioctx has empty namespace per PLAN_v1 section 5.1
 
 	return &LibradosConn{
 		conn:      conn,

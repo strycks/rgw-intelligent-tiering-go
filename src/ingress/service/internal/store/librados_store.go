@@ -91,7 +91,7 @@ func (s *LibradosStore) mapError(err error, op string, isWrite bool) error {
 	return fmt.Errorf("%w: %s: %w", ErrPermanent, op, err)
 }
 
-// ReadModeDaySeconds reads day_seconds from tiering.mode in state pool without namespace per PLAN_v1 §5.1
+// ReadModeDaySeconds reads day_seconds from tiering.mode in state pool without namespace per PLAN_v1 section 5.1
 func ReadModeDaySeconds(ioctx *rados.IOContext) (int64, error) {
 	op := rados.CreateReadOp()
 	defer op.Release()
@@ -177,7 +177,7 @@ func NewLibradosStore(cfg RadosConfig) (*LibradosStore, error) {
 		conn.Shutdown()
 	}
 
-	// 1. Read mode from state pool (no namespace) per PLAN_v1 §5.1, §19.3
+	// 1. Read mode from state pool (no namespace) per PLAN_v1 section 5.1, section 19.3
 	modeIoctx, err := conn.OpenIOContext(cfg.StatePool)
 	if err != nil {
 		cleanupHandles()
@@ -454,7 +454,7 @@ func mapRadosopError(op, oid string, err error) error {
 	return fmt.Errorf("%s %s: %w: %w", op, oid, cat, err)
 }
 
-// CASCounters executes ONE compound write op on counter oid in the cnt pool via radosop.Operate (docs/PLANS/gc/PLAN_v1.md §7.2)
+// CASCounters executes ONE compound write op on counter oid in the cnt pool via radosop.Operate (docs/PLANS/gc/PLAN_v1.md section 7.2)
 func (s *LibradosStore) CASCounters(ctx context.Context, oid string, expect map[string][]byte, totals map[string]int64) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()

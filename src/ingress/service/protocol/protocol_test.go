@@ -85,7 +85,7 @@ func TestGoldenVectors(t *testing.T) {
 		t.Errorf("schOID = %s; want 20717..bucket-instance.0.27990", schOID)
 	}
 
-	// Vector 3: T="tenant1", B="zone.123.4", object_name="tài-liệu", version ID="V1"
+	// Vector 3: T="tenant1", B="zone.123.4", object_name="tai-lieu", version ID="V1"
 	// K hex: 74c3a0692d6c69e1bb8775ff5631
 	k3, err := BuildStorageKey("tài-liệu", 'v', "V1")
 	if err != nil {
@@ -322,7 +322,7 @@ func TestParseDaySeconds(t *testing.T) {
 
 // TestNoCollision verifies absence of collision across varied key representations
 func TestNoCollision(t *testing.T) {
-	// report vs report.123 vs reportÿ123 vs report\xff123 vs report\xff456
+	// report vs report.123 vs report_123 vs report\xff123 vs report\xff456
 	k1, _ := BuildStorageKey("report", 'u', "")
 	k2, _ := BuildStorageKey("report.123", 'u', "")
 	k3, _ := BuildStorageKey("reportÿ123", 'u', "")
@@ -338,7 +338,7 @@ func TestNoCollision(t *testing.T) {
 		seen[k] = true
 	}
 
-	// Ensure UTF-8 'ÿ' encodes as c3 bf bytes, distinct from literal 0xFF
+	// Ensure UTF-8 0xC3 0xBF encodes distinct from literal 0xFF
 	if !strings.Contains(hex.EncodeToString([]byte(k3)), "c3bf") {
 		t.Errorf("expected c3bf in k3 hex, got %s", hex.EncodeToString([]byte(k3)))
 	}

@@ -1,5 +1,5 @@
 // Purpose: Unit tests for countersum.Total.
-// Spec reference: docs/PLANS/agent/FIX_v1.md §5.8, §6.4 (U-CS-01).
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.8, section 6.4 (U-CS-01).
 // Key Invariant: Test absent, normal sum, error category preservation, and MaxInt64 overflow.
 // Boundary: Uses FakeCounterStore.
 
@@ -16,7 +16,7 @@ import (
 	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
-// U-CS-01: 3 ingress ID: absent, 5, 7; read error at the 2nd ID; MaxInt64 + 1 -> 12; error keeps its category; ErrCounterOverflow
+// U-CS-01: 3 ingress IDs: absent, 5, 7; read error on 2nd ID; MaxInt64 + 1 -> 12; error retains category; ErrCounterOverflow
 func TestU_CS_01(t *testing.T) {
 	ctx := context.Background()
 	ingressIDs := []uint32{1, 2, 3}
@@ -76,7 +76,7 @@ func TestU_CS_01(t *testing.T) {
 }
 
 // U-CS-02: IDs [1,2]: I1 raw "5", I2 absent; then I2 raw "00"; then I1=MaxInt64, I2=1
-// Assert: Items in the right order, Present, Raw byte, Total=5; ErrCounterInvalid; ErrCounterOverflow
+// Assert: Items in order, Present, Raw byte, Total=5; ErrCounterInvalid; ErrCounterOverflow
 func TestU_CS_02(t *testing.T) {
 	ctx := context.Background()
 	ingressIDs := []uint32{1, 2}

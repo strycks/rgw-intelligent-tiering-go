@@ -1,5 +1,5 @@
 // Purpose: Unit tests for Reconciler service covering U-RC-01.
-// Spec reference: PLAN_v1.md §16, §21.1 (U-RC-01).
+// Spec reference: PLAN_v1.md section 16, section 21.1 (U-RC-01).
 // Key Invariant: Hints inserted only for unindexed deltas; unknown ingress IDs and already evaluated counts skipped.
 // Boundary: In-memory reconciler tests.
 
@@ -23,7 +23,7 @@ import (
 	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
-// U-RC-01: reconcile: fake: key tot>last_cnt; state absent; state up to date (tot==last_cnt); tombstone tot==last_cnt; cnt OID of an I that is not in the file | hints for exactly 2 keys
+// U-RC-01: reconcile: fake: key tot>last_cnt; state absent; state sufficient (tot==last_cnt); tombstone tot==last_cnt; counter OID of ingress not in file | hint exactly 2 keys
 func TestU_RC_01(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -123,7 +123,7 @@ func TestU_RC_01(t *testing.T) {
 	}
 }
 
-// U-RC-02: counter overflows across 2 ingress IDs -> errors +1; no hint
+// U-RC-02: counter overflow across 2 ingress IDs -> errors +1; no hint
 func TestU_RC_02(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -169,7 +169,7 @@ func TestU_RC_02(t *testing.T) {
 	}
 }
 
-// U-RC-03: fake 2500 counter OID, 1 state OID; counting fake limiter -> token listing = 1 + ⌊2500/1000⌋ for counter; every Read/ReadPage/Insert has a token
+// U-RC-03: fake 2500 counter OIDs, 1 state OID; fake limiter counts -> listing tokens = 1 + floor(2500/1000) for counter; all Read/ReadPage/Insert have tokens
 type spyLimiter struct {
 	tokens int
 }
@@ -233,7 +233,7 @@ func TestU_RC_03(t *testing.T) {
 	}
 }
 
-// U-RC-04: cancel ctx midway -> returns ctx.Err(); no store op after the cancel
+// U-RC-04: cancel ctx midway -> returns ctx.Err(); no store ops after cancel
 func TestU_RC_04(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	nowSec := int64(100 * 60)
@@ -277,7 +277,7 @@ func TestU_RC_04(t *testing.T) {
 	}
 }
 
-// U-RC-05: dry-run with K containing 0xFF -> every stdout line parses with json.Decoder; key_hex is correct; inserted=false; 0 Insert
+// U-RC-05: dry-run with key K containing 0xFF -> every stdout line parses via json.Decoder; key_hex correct; inserted=false; 0 Insert
 func TestU_RC_05(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -347,7 +347,7 @@ func TestU_RC_05(t *testing.T) {
 	}
 }
 
-// U-RC-06: Key is in the counter page but ReadHook makes Read/ReadRaw see it absent (GC just deleted it); state absent -> 0 Insert; hints=0; errors=0; keys=1
+// U-RC-06: Key present in counter page but ReadHook makes Read/ReadRaw observe absent (concurrent GC delete); state absent -> 0 Insert; hints=0; errors=0; keys=1
 func TestU_RC_06(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -405,7 +405,7 @@ func TestU_RC_06(t *testing.T) {
 	}
 }
 
-// U-RC-07: Bucket DELETED deleted_day=100, today 100 (not due yet, after 1), has counter/state/schedule -> 0 hint for bucket; 0 RemoveOID; no reconcile_purge line; summary deleted_buckets=1, purge_due_buckets=0; ListStateOIDs called exactly once
+// U-RC-07: Bucket DELETED deleted_day=100, today 100 (not due, after 1), has counter/state/schedule -> 0 hints for bucket; 0 RemoveOID; no reconcile_purge line; summary deleted_buckets=1, purge_due_buckets=0; ListStateOIDs called exactly once
 func TestU_RC_07(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -479,7 +479,7 @@ func TestU_RC_07(t *testing.T) {
 	}
 }
 
-// U-RC-08: Bucket B="bk" DELETED deleted_day=98, today 100; OID: state .bk.0.3, .bk.1.7; cnt .bk.0.1.3, .bk.0.9.3 (ID 9 is not in the file); schedule 99..bk.0.3; control .bk; another bucket B2="bk.0" has state .bk.0.0.3, control .bk.0 (ACTIVE) -> Removes exactly the 5 OIDs of bk; does not remove .bk, .bk.0, .bk.0.0.3; MarkPurged(bk) called once; reconcile_purge log has the right counts 2/2/1, removed=5, purged=true; summary purged_buckets=1, removed_oids=5
+// U-RC-08: Bucket B="bk" DELETED deleted_day=98, today 100; OIDs: state .bk.0.3, .bk.1.7; cnt .bk.0.1.3, .bk.0.9.3 (ID 9 not in file); schedule 99..bk.0.3; control .bk; other bucket B2="bk.0" has state .bk.0.0.3, control .bk.0 (ACTIVE) -> Remove exactly 5 OIDs of bk; do not remove .bk, .bk.0, .bk.0.0.3; MarkPurged(bk) called once; reconcile_purge log counts 2/2/1, removed=5, purged=true; summary purged_buckets=1, removed_oids=5
 func TestU_RC_08(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -629,7 +629,7 @@ func TestU_RC_08(t *testing.T) {
 	}
 }
 
-// U-RC-09: As U-RC-08 but RemoveOID of 1 counter OID has a transient error; the 2nd run has no error -> 1st run: errors=1, purged=false, 0 MarkPurged, status still DELETED. 2nd run: purged=true
+// U-RC-09: Like U-RC-08 but RemoveOID on 1 counter OID returns transient error; retry 2nd time without error -> Run 1: errors=1, purged=false, 0 MarkPurged, status remains DELETED. Run 2: purged=true
 func TestU_RC_09(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -753,7 +753,7 @@ func TestU_RC_09(t *testing.T) {
 	}
 }
 
-// U-RC-10: As U-RC-08 with dry-run -> 0 RemoveOID; 0 MarkPurged; log dry_run=true, removed=0, purged=false, number of OIDs found as in U-RC-08
+// U-RC-10: Like U-RC-08 with dry-run -> 0 RemoveOID; 0 MarkPurged; log dry_run=true, removed=0, purged=false, OID counts match U-RC-08
 func TestU_RC_10(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -849,7 +849,7 @@ func TestU_RC_10(t *testing.T) {
 	}
 }
 
-// U-RC-11: Bucket PURGED deleted_day=1 -> 0 hint; 0 RemoveOID; no 2nd state listing; 0 calls to ScheduleStore.ListOIDs
+// U-RC-11: Bucket PURGED deleted_day=1 -> 0 hints; 0 RemoveOID; no second state listing; 0 ScheduleStore.ListOIDs
 func TestU_RC_11(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -911,7 +911,7 @@ func TestU_RC_11(t *testing.T) {
 	}
 }
 
-// U-RC-12: Spy limiter; U-RC-08 with 2500 schedule OIDs (of another bucket, not matching) -> Tokens for the extra listings: state 1 + ⌊n_state/1000⌋, schedule 1 + ⌊2500/1000⌋; each RemoveOID and MarkPurged takes exactly 1 token
+// U-RC-12: Spy limiter; U-RC-08 with 2500 schedule OIDs (other bucket, non-matching) -> Additional listing tokens: state 1 + floor(n_state/1000), schedule 1 + floor(2500/1000); exactly 1 token per RemoveOID and MarkPurged
 func TestU_RC_12(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -987,7 +987,7 @@ func TestU_RC_12(t *testing.T) {
 	//   + 5 (ControlStore.Read for 5 OIDs in stateOIDs)
 	//   + 1 (open CounterStore.ListOIDs)
 	//   = 7 tokens
-	// Extra listings:
+	// Additional listings:
 	//   State listing 2: 1 (open) + floor(5/1000) = 1 token
 	//   Schedule listing: 1 (open) + floor(2501/1000) = 1 + 2 = 3 tokens
 	// Removals and Mark:
@@ -1005,7 +1005,7 @@ func TestU_RC_12(t *testing.T) {
 	}
 }
 
-// U-RC-13: As U-RC-08; MarkPurged transient error / unknown-but-applied; errors count in errors of the reconcile_purge line per FIX_v1 §5.4, §6.2.
+// U-RC-13: Like U-RC-08; MarkPurged transient / unknown-outcome-applied error; error counts towards errors in reconcile_purge line per FIX_v1 section 5.4, section 6.2.
 func TestU_RC_13(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -1072,7 +1072,7 @@ func TestU_RC_13(t *testing.T) {
 		return nil
 	}
 
-	// (a) 1st run: NextMarkPurgedError = transient; 2nd run has no error.
+	// (a) Run 1: NextMarkPurgedError = transient; run 2 no error.
 	t.Run("TransientError", func(t *testing.T) {
 		cfg, clk, stateStore, counterStore, schedStore, ctlStore := setupFixture()
 		rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
@@ -1115,7 +1115,7 @@ func TestU_RC_13(t *testing.T) {
 			t.Fatalf("run 1 expected MarkPurgedCalls()==1, got %d", ctlStore.MarkPurgedCalls())
 		}
 
-		// 2nd run has no error
+		// Run 2: no error
 		ctlStore.NextMarkPurgedError = nil
 		var out2 bytes.Buffer
 		summary2, err := rec.Run(ctx, false, &out2)
@@ -1142,7 +1142,7 @@ func TestU_RC_13(t *testing.T) {
 		}
 	})
 
-	// (b) New fixture: MarkPurgedHook on call n==1 calls ctlStore.Set to make bk PURGED (DeletedDay 98) then returns unknown; then run a 2nd time.
+	// (b) New fixture: MarkPurgedHook on call n==1 calls ctlStore.Set to set bk PURGED (DeletedDay 98) then returns unknown; followed by run 2.
 	t.Run("UnknownApplied", func(t *testing.T) {
 		cfg, clk, stateStore, counterStore, schedStore, ctlStore := setupFixture()
 		rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
@@ -1188,7 +1188,7 @@ func TestU_RC_13(t *testing.T) {
 			t.Fatalf("run 1 expected control status PURGED, got err=%v ctl=%+v", err, ctlAfter1)
 		}
 
-		// 2nd run: no reconcile_purge line for bk; summary purge_due_buckets==0
+		// Run 2: no reconcile_purge line for bk; summary purge_due_buckets==0
 		var out2 bytes.Buffer
 		summary2, err := rec.Run(ctx, false, &out2)
 		if err != nil {

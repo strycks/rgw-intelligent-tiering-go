@@ -1,5 +1,5 @@
 // Purpose: Unit tests for FakeStateStore CAS semantics (U-CAS-F).
-// Spec reference: PLAN_v1.md §21.1 (U-CAS-F), §8.2 (E6-E8).
+// Spec reference: PLAN_v1.md section 21.1 (U-CAS-F), section 8.2 (E6-E8).
 // Key Invariant: Matches Ceph OMAP CMP2 semantics: empty old matches absent only; mismatch yields ErrCASConflict.
 // Boundary: In-memory store tests.
 
@@ -76,8 +76,8 @@ func TestU_CAS_F(t *testing.T) {
 }
 
 // U-CAS-F2: Fake CASDelete, CmpDelete, MarkDeleted, MarkPurged, RemoveOID
-// Per §9.2: object absent → ErrObjectNotFound; key absent + object present → ErrCASConflict;
-// match → key is deleted, object remains; wrong control status → ErrCASConflict; RemoveOID on an absent object → nil
+// Per section 9.2: absent object -> ErrObjectNotFound; absent key + existing object -> ErrCASConflict;
+// match -> key deleted, object remains; wrong control status -> ErrCASConflict; absent RemoveOID -> nil
 func TestU_CAS_F2(t *testing.T) {
 	ctx := context.Background()
 

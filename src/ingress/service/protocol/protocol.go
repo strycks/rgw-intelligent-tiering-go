@@ -298,7 +298,7 @@ func ScheduleOID(day int64, tenant, bucketInstance string, shardVersion, shardNu
 }
 
 // DayIndex calculates UTC day index = floor(unixSeconds / ds).
-// Returns error if unixSeconds < 0 or ds ∉ [1, 86400].
+// Returns error if unixSeconds < 0 or ds not in [1, 86400].
 func DayIndex(unixSeconds int64, ds int64) (int64, error) {
 	if unixSeconds < 0 {
 		return 0, errors.New("unix seconds cannot be negative")
@@ -393,7 +393,7 @@ type BucketControl struct {
 }
 
 // ParseBucketControl validates that the 5 required fields are present and canonical,
-// and strictly validates deleted_day based on reshard_status (docs/PLANS/gc/PLAN_v1.md §6.1).
+// and strictly validates deleted_day based on reshard_status (docs/PLANS/gc/PLAN_v1.md section 6.1).
 func ParseBucketControl(fields map[string][]byte) (*BucketControl, error) {
 	reqKeys := []string{"bucket_name", "shard_version", "num_shards", "reshard_status", "target_num_shards"}
 	for _, k := range reqKeys {

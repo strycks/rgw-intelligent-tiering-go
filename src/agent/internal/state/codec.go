@@ -1,5 +1,5 @@
 // Package state implements binary encoding and decoding for tiering_state v1.
-// Spec: docs/PLANS/agent/PLAN_v1.md §6
+// Spec: docs/PLANS/agent/PLAN_v1.md section 6
 // Invariant: Encode output is deterministic and always >= 44 bytes; Decode rejects all corrupt or unaligned bytes.
 // Boundary: Pure codec; does not manage storage OIDs or evaluate policy.
 
@@ -61,7 +61,7 @@ func validateState(s *State) error {
 		return ErrStateCorrupt
 	}
 	if s.Deleted {
-		// Invariant: a tombstone always carries its GC due day.
+		// Invariant: I10: a tombstone always has next_eval_day > last_eval_day (its GC due day).
 		if s.Score != 0 || s.NextEvalDay == -1 {
 			return ErrStateCorrupt
 		}

@@ -1,5 +1,5 @@
 // Purpose: In-memory bucket-control cache for tiering agent workers.
-// Spec reference: PLAN_v1.md §9; docs/PLANS/gc/PLAN_v1.md §9.4; docs/PLANS/gc/FIX_v1.md §5.2.
+// Spec reference: PLAN_v1.md section 9; docs/PLANS/gc/PLAN_v1.md section 9.4; docs/PLANS/gc/FIX_v1.md section 5.2.
 // Key Invariant: Successful reads are cached until invalidated; a read that started before an invalidation is never published; errors and missing objects are never cached.
 // Boundary: Cache layer in front of ControlStore; MarkDeleted delegates the write to ControlStore and always invalidates.
 
@@ -79,7 +79,7 @@ func (c *Cache) Invalidate(tenant, bucketInstance string) {
 	c.mu.Unlock()
 }
 
-// MarkDeleted delegates to ControlStore.MarkDeleted and always invalidates the cache (PLAN_v1 §9.4).
+// MarkDeleted delegates to ControlStore.MarkDeleted and always invalidates the cache (PLAN_v1 section 9.4).
 func (c *Cache) MarkDeleted(ctx context.Context, tenant, bucketInstance string, day int64) error {
 	defer c.Invalidate(tenant, bucketInstance)
 	return c.store.MarkDeleted(ctx, tenant, bucketInstance, day)

@@ -1,5 +1,5 @@
 // Purpose: Unit tests for lifecycle coordination (U-LC-01..U-LC-04).
-// Spec reference: docs/PLANS/agent/FIX_v1.md §5.1, §5.2, §6.4.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.1, section 5.2, section 6.4.
 // Key Invariant: Verifies graceful shutdown, queue draining under grace, and Once single-pass execution.
 // Boundary: In-memory tests using fake stores, transitioner, and clock.
 

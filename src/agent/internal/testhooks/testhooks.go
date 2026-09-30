@@ -1,5 +1,5 @@
 // Purpose: Crash injection and pause test hooks for concurrency and crash-recovery verification.
-// Spec reference: PLAN_v1.md §21.3; docs/PLANS/gc/FIX_v1.md §5.5.
+// Spec reference: PLAN_v1.md section 21.3; docs/PLANS/gc/FIX_v1.md section 5.5.
 // Key Invariant: Triggers at most once for the first matching job in the process; parses env strictly.
 // Boundary: In-process test execution hook controller.
 

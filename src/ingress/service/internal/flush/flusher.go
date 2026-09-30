@@ -102,7 +102,7 @@ func (f *Flusher) FlushBatch(ctx context.Context, batch DeltaBatch) error {
 				continue
 			}
 			if errors.Is(err, store.ErrControlDeleted) {
-				// docs/PLANS/gc/PLAN_v1.md §7.5: deleted bucket drop
+				// docs/PLANS/gc/PLAN_v1.md section 7.5: deleted bucket drop
 				resolvedBuckets[objID.Bucket] = nil
 				continue
 			}
@@ -364,7 +364,7 @@ ROUND:
 				oldTotal = cv.Value
 				expectVal = []byte(cv.Raw)
 			case store.CounterInvalid:
-				// Invalid persisted counter: baseline 0, write accumulated delta (ingress PLAN_v3 §25.2).
+				// Invalid persisted counter: baseline 0, write accumulated delta (ingress PLAN_v3 section 25.2).
 				f.collector.IncInvalidCounterResets()
 				oldTotal = 0
 				expectVal = []byte(cv.Raw)
@@ -374,7 +374,7 @@ ROUND:
 			expectVal = []byte{}
 		}
 
-		// Checked addition against integer overflow (ingress PLAN_v3 §25.2, §28.2 item 4).
+		// Checked addition against integer overflow (ingress PLAN_v3 section 25.2, section 28.2 item 4).
 		if entry.Count > math.MaxInt64-oldTotal {
 			f.collector.AddInvalidCounterDeltaDropped(uint64(entry.Count))
 			delete(batch, objID) // terminal: never recounted on shutdown

@@ -1,5 +1,5 @@
 // Purpose: Unit tests for test hooks parsing and stub behavior (U-HOOK-01).
-// Spec reference: PLAN_v1.md §21.1 (U-HOOK-01), §21.3.
+// Spec reference: PLAN_v1.md section 21.1 (U-HOOK-01), section 21.3.
 // Key Invariant: Valid specs parse correctly, invalid specs reject, stub is no-op.
 // Boundary: In-process unit test.
 
@@ -30,7 +30,7 @@ func TestU_HOOK_01(t *testing.T) {
 }
 
 // U-HOOK-02: ParseHookSpec("gc_after_counters:exit"), ("gc_after_counters:pause:/x"), ("gc_after_counter:exit")
-// Assert: the first 2 are valid; the last one gives ErrInvalidHook
+// Assert: first 2 are valid; last is ErrInvalidHook
 func TestU_HOOK_02(t *testing.T) {
 	point, action, arg, err := ParseHookSpec("gc_after_counters:exit")
 	if err != nil || point != PointGCAfterCounters || action != ActionExit || arg != "" {

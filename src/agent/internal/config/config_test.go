@@ -1,5 +1,5 @@
 // Purpose: Unit tests for agent config parsing, validation, and ingress IDs file parsing.
-// Spec reference: PLAN_v1.md §21.1 (U-CFG-01, U-IDS-01).
+// Spec reference: PLAN_v1.md section 21.1 (U-CFG-01, U-IDS-01).
 // Key Invariant: Rejects unknown fields, invalid values, and invalid IDs with proper errors.
 // Boundary: Unit tests only; uses temp files.
 
@@ -258,7 +258,7 @@ func TestU_CFG_02(t *testing.T) {
 	}
 }
 
-// TestU_CFG_03 tests gc_after_days and gc_spread_days configuration validation per PLAN_v1 §15.3.
+// TestU_CFG_03 tests gc_after_days and gc_spread_days configuration validation per PLAN_v1 section 15.3.
 func TestU_CFG_03(t *testing.T) {
 	cephConf := writeTempFile(t, "# ceph conf")
 	keyring := writeTempFile(t, "# keyring")

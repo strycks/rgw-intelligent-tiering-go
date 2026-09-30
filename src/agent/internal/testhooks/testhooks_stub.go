@@ -1,5 +1,5 @@
 // Purpose: No-op stub for test hooks when compiled without testhooks build tag.
-// Spec reference: PLAN_v1.md §21.3; docs/PLANS/gc/FIX_v1.md §5.5.
+// Spec reference: PLAN_v1.md section 21.3; docs/PLANS/gc/FIX_v1.md section 5.5.
 // Key Invariant: In production builds, test hooks are compiled out completely and have zero overhead.
 // Boundary: In-process test execution hook stub.
 

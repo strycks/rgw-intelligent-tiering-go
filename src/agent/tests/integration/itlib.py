@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Purpose: Shared Python library and CLI tool for integration tests (FIX_v1 §8.3).
-# Spec reference: docs/PLANS/agent/FIX_v1.md §8.3.
+# Purpose: Shared Python library and CLI tool for integration tests (FIX_v1 section 8.3).
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.3.
 # Key Invariant: Exact key/OID calculations, strict decimal parsing, and checked arithmetic.
 # Boundary: Used by lib.sh, test cases, and self-tests.
 

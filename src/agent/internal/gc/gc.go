@@ -1,5 +1,5 @@
-// Package gc implements garbage collection schedule due day calculations.
-// Spec: docs/PLANS/gc/PLAN_v1.md §8.3.
+// Purpose: Garbage collection due-day calculation for tombstones.
+// Spec reference: docs/PLANS/gc/PLAN_v1.md section 8.3.
 // Key Invariant: spreadDays >= 1 and afterDays >= 1; uses FNV-1a 64-bit on inflightKey.
 // Boundary: Pure calculation; does not perform RADOS I/O.
 

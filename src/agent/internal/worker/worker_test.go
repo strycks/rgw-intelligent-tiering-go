@@ -1,5 +1,5 @@
 // Purpose: Comprehensive unit tests for Worker execution logic covering U-WK-01 through U-WK-30.
-// Spec reference: PLAN_v1.md §21.2.
+// Spec reference: PLAN_v1.md section 21.2.
 // Key Invariant: Verifies path, result, state mutation, schedule entries, and metrics across all scenarios.
 // Boundary: Unit tests using fake store, fake transitioner, and fake clock.
 
@@ -335,7 +335,7 @@ func TestU_WK_08(t *testing.T) {
 	}
 }
 
-// U-WK-09: PENDING, lease still valid -> defer_pending; 0 DISCOVER; entry kept
+// U-WK-09: PENDING, lease active -> defer_pending; 0 DISCOVER; entry kept
 func TestU_WK_09(t *testing.T) {
 	nowMs := uint64(100 * 60 * 1000)
 	env := newTestEnv(100 * 60)
@@ -365,7 +365,7 @@ func TestU_WK_09(t *testing.T) {
 	}
 }
 
-// U-WK-10: PENDING with expired lease, DISCOVER class = target -> resume; 0 TRANSITION; 1 CAS; score unchanged
+// U-WK-10: PENDING expired lease, DISCOVER class = target -> resume; 0 TRANSITION; 1 CAS; score unchanged
 func TestU_WK_10(t *testing.T) {
 	nowMs := uint64(100 * 60 * 1000)
 	env := newTestEnv(100 * 60)
@@ -402,7 +402,7 @@ func TestU_WK_10(t *testing.T) {
 	}
 }
 
-// U-WK-11: PENDING with expired lease, not at target yet, COMPLETED -> CAS1' with a new job_id; 1 TRANSITION; CAS2; score/last_cnt unchanged
+// U-WK-11: PENDING expired lease, not at target, COMPLETED -> CAS1' new job_id; 1 TRANSITION; CAS2; score/last_cnt unchanged
 func TestU_WK_11(t *testing.T) {
 	nowMs := uint64(100 * 60 * 1000)
 	env := newTestEnv(100 * 60)
@@ -445,7 +445,7 @@ func TestU_WK_11(t *testing.T) {
 	}
 }
 
-// U-WK-12: like 11, tot > last_cnt -> after commit there is a hint in OID today
+// U-WK-12: like 11, tot > last_cnt -> after commit has hint OID today
 func TestU_WK_12(t *testing.T) {
 	nowMs := uint64(100 * 60 * 1000)
 	env := newTestEnv(100 * 60)
@@ -565,7 +565,7 @@ func TestU_WK_15(t *testing.T) {
 	}
 }
 
-// U-WK-16: tombstone last_cnt=10, tot=12, DISCOVER STANDARD -> revived; Δ=2; S=1; Deleted false; recalc
+// U-WK-16: tombstone last_cnt=10, tot=12, DISCOVER STANDARD -> revived; delta=2; S=1; Deleted false; recalc
 func TestU_WK_16(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -596,7 +596,7 @@ func TestU_WK_16(t *testing.T) {
 	}
 }
 
-// U-WK-17: state tombstone last_cnt == tot, next_eval_day = 102, job for day 99, today 100 -> path gc_wait, result committed, 0 CAS, 0 CmpDelete, 0 Discover, schedule 102 has K, entry 99 deleted
+// U-WK-17: state tombstone last_cnt == tot, next_eval_day = 102, job day 99, today 100 -> path gc_wait, result committed, 0 CAS, 0 CmpDelete, 0 Discover, schedule 102 has K, entry 99 deleted
 func TestU_WK_17(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -658,7 +658,7 @@ func TestU_WK_17(t *testing.T) {
 	}
 }
 
-// U-WK-18: recalc CAS conflict; re-read: last_eval_day >= D, next=X, not PENDING -> Insert X; entry deleted; conflict
+// U-WK-18: recalc CAS conflict; readback: last_eval_day >= D, next=X, not PENDING -> Insert X; entry deleted; conflict
 func TestU_WK_18(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -732,7 +732,7 @@ func TestU_WK_18(t *testing.T) {
 	}
 }
 
-// U-WK-19: CAS1 conflict; re-read: PENDING -> entry kept; conflict
+// U-WK-19: CAS1 conflict; readback: PENDING -> entry kept; conflict
 func TestU_WK_19(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -853,7 +853,7 @@ func TestU_WK_21(t *testing.T) {
 	}
 }
 
-// U-WK-22: job.Day > closed_day -> commits but the entry is not deleted
+// U-WK-22: job.Day > closed_day -> commit but entry not deleted
 func TestU_WK_22(t *testing.T) {
 	env := newTestEnv(100*60 + 20) // today = 100, closed_day = 99
 	j := defaultJob(100)          // day 100 is open!
@@ -876,7 +876,7 @@ func TestU_WK_22(t *testing.T) {
 	}
 }
 
-// U-WK-23: job.Day = -1 -> deletes no entry
+// U-WK-23: job.Day = -1 -> no entry deleted
 func TestU_WK_23(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(-1) // subcommand eval
@@ -899,7 +899,7 @@ func TestU_WK_23(t *testing.T) {
 	}
 }
 
-// U-WK-24: tot < last_cnt -> Δ=0; last_cnt = tot
+// U-WK-24: tot < last_cnt -> delta=0; last_cnt = tot
 func TestU_WK_24(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -928,7 +928,7 @@ func TestU_WK_24(t *testing.T) {
 	}
 }
 
-// U-WK-25: job.ShardVersion differs from control -> dropped stale_shard_version; no write
+// U-WK-25: job.ShardVersion mismatches control -> dropped stale_shard_version; no write
 func TestU_WK_25(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -975,7 +975,7 @@ func TestU_WK_27(t *testing.T) {
 	}
 }
 
-// U-WK-28: resume, p.Target is no longer in the policy -> commits as INVALID_REQUEST; next=today+1
+// U-WK-28: resume, p.Target no longer in policy -> commit as INVALID_REQUEST; next=today+1
 func TestU_WK_28(t *testing.T) {
 	nowMs := uint64(100 * 60 * 1000)
 	env := newTestEnv(100 * 60)
@@ -1044,7 +1044,7 @@ func TestU_WK_30(t *testing.T) {
 	}
 }
 
-// U-LC-05: backoff is waiting (BUSY, large retry_base_ms); cancel ctx -> transitionWithRetry returns immediately (< 1 s), outcome BUSY -> deferred
+// U-LC-05: backoff waiting (BUSY, large retry_base_ms); cancel ctx -> transitionWithRetry returns immediately (< 1 s), outcome BUSY -> deferred
 func TestU_LC_05(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -1095,7 +1095,7 @@ func TestU_LC_05(t *testing.T) {
 	}
 }
 
-// U-WK-31: CAS conflict; re-read LastEvalDay >= D, next=X; Insert(X) transient error -> entry D kept; 0 DeleteKey; dropped, schedule_insert
+// U-WK-31: CAS conflict; readback LastEvalDay >= D, next=X; Insert(X) transient error -> entry D kept; 0 DeleteKey; dropped, schedule_insert
 func TestU_WK_31(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -1169,7 +1169,7 @@ func TestU_WK_31(t *testing.T) {
 	}
 }
 
-// U-WK-32: as 31, Insert returns ErrUnknownOutcome -> entry D kept; 0 DeleteKey; dropped, schedule_insert
+// U-WK-32: like 31, Insert returns ErrUnknownOutcome -> entry D kept; 0 DeleteKey; dropped, schedule_insert
 func TestU_WK_32(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -1242,7 +1242,7 @@ func TestU_WK_32(t *testing.T) {
 	}
 }
 
-// U-WK-33: resume, p.Target is no longer in the policy, tot > last_cnt -> commits as INVALID_REQUEST; hint today; hint_moved=true; next=today+1; level error
+// U-WK-33: resume, p.Target no longer in policy, tot > last_cnt -> commit as INVALID_REQUEST; hint today; hint_moved=true; next=today+1; level error
 func TestU_WK_33(t *testing.T) {
 	env := newTestEnv(100*60 + 20) // today = 100
 	j := defaultJob(99)
@@ -1302,7 +1302,7 @@ func TestU_WK_33(t *testing.T) {
 	}
 }
 
-// U-WK-34: resume ALREADY_IN_TARGET, tot > last_cnt, Insert(today) fails -> dropped, schedule_insert; entry D kept; hint_moved=false
+// U-WK-34: resume ALREADY_IN_TARGET, tot > last_cnt, Insert(today) error -> dropped, schedule_insert; entry D kept; hint_moved=false
 func TestU_WK_34(t *testing.T) {
 	env := newTestEnv(100*60 + 20) // today = 100
 	j := defaultJob(99)
@@ -1362,7 +1362,7 @@ func TestU_WK_34(t *testing.T) {
 	}
 }
 
-// U-WK-35: resume TRANSITION COMPLETED, tot > last_cnt, Insert(today) fails -> as 34
+// U-WK-35: resume TRANSITION COMPLETED, tot > last_cnt, Insert(today) error -> like 34
 func TestU_WK_35(t *testing.T) {
 	env := newTestEnv(100*60 + 20) // today = 100
 	j := defaultJob(99)
@@ -1489,7 +1489,7 @@ func TestU_WK_36(t *testing.T) {
 	}
 }
 
-// U-WK-37: ds=60; state last_eval_day = T0; fake clock jumps to day T0+1 in CounterStore.Read -> uses today = T0+1 -> evaluates with k=1 (not k0)
+// U-WK-37: ds=60; state last_eval_day = T0; fake clock advances to day T0+1 in CounterStore.Read -> uses today = T0+1 -> evaluate with k=1 (not k0)
 func TestU_WK_37(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(100)
@@ -1535,7 +1535,7 @@ func TestU_WK_37(t *testing.T) {
 	}
 }
 
-// U-WK-38: clock returns a negative time -> dropped, clock_regression; 0 DISCOVER; 0 CAS
+// U-WK-38: clock returns negative time -> dropped, clock_regression; 0 DISCOVER; 0 CAS
 func TestU_WK_38(t *testing.T) {
 	env := newTestEnv(-10)
 	j := defaultJob(99)
@@ -1555,7 +1555,7 @@ func TestU_WK_38(t *testing.T) {
 	}
 }
 
-// U-WK-39: clock advance 7 s during DISCOVER, transition -> lease_until = time after DISCOVER + lease_ms
+// U-WK-39: clock advance 7 s in DISCOVER, transition -> lease_until = timestamp after DISCOVER + lease_ms
 func TestU_WK_39(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -1609,7 +1609,7 @@ func TestU_WK_39(t *testing.T) {
 	}
 }
 
-// U-WK-40: job.Day = closed_day(t_start)+1; clock advances during processing so that the day is closed at delete time -> entry deleted (uses the clock at delete time)
+// U-WK-40: job.Day = closed_day(t_start)+1; clock advance during processing so day is closed at deletion -> entry deleted (uses clock at deletion)
 func TestU_WK_40(t *testing.T) {
 	env := newTestEnv(100*60 + 10)
 	j := defaultJob(99)
@@ -1640,7 +1640,7 @@ func TestU_WK_40(t *testing.T) {
 	}
 }
 
-// U-WK-41: StateStore.Read returns an error wrapping ErrPermanent + EACCES -> dropped, rados_permanent, level error, metric rados_permanent=1
+// U-WK-41: StateStore.Read returns error wrapping ErrPermanent + EACCES -> dropped, rados_permanent, level error, metric rados_permanent=1
 func TestU_WK_41(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -1663,7 +1663,7 @@ func TestU_WK_41(t *testing.T) {
 	}
 }
 
-// U-WK-42: transitioner blocks for 50 ms -> duration_ms >= 50 on the value returned by Process; jobs_done increases by exactly 1
+// U-WK-42: transitioner blocks 50 ms -> duration_ms >= 50 on returned Process value; jobs_done incremented by 1
 func TestU_WK_42(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -1721,7 +1721,7 @@ func TestU_GC_01(t *testing.T) {
 	}
 }
 
-// U-GC-02: As U-GC-01 with j.Day = -1 -> path no_data; 0 DeleteKey; 0 Discover
+// U-GC-02: Like U-GC-01 with j.Day = -1 -> path no_data; 0 DeleteKey; 0 Discover
 func TestU_GC_02(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(-1)
@@ -1749,7 +1749,7 @@ func TestU_GC_02(t *testing.T) {
 	}
 }
 
-// U-GC-03: State live (gen 1, score 1.0, last_eval 98, next 99, last_cnt 4), counter 4, Discover NOT_FOUND ErrorCode=-2
+// U-GC-03: State active (gen 1, score 1.0, last_eval 98, next 99, last_cnt 4), counter 4, Discover NOT_FOUND ErrorCode=-2
 // Assert: path tombstone, committed; state: Deleted, gen 2, score 0, last_eval 100, next_eval 101, last_cnt 4; schedule 101 has K; entry 99 deleted; log next_eval_day=101
 func TestU_GC_03(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
@@ -1800,8 +1800,8 @@ func TestU_GC_03(t *testing.T) {
 	}
 }
 
-// U-GC-04: As U-GC-03 but the first Insert has a transient error; run a 2nd time (Insert ok)
-// Assert: 1st run: dropped, schedule_insert, state is already a tombstone, entry 99 kept. 2nd run: path gc_wait, 0 CAS, schedule 101 has K, entry 99 deleted
+// U-GC-04: Like U-GC-03 but first Insert transient error; run 2nd time (Insert ok)
+// Assert: Run 1: dropped, schedule_insert, state already tombstone, entry 99 kept. Run 2: path gc_wait, 0 CAS, schedule 101 has K, entry 99 deleted
 func TestU_GC_04(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -1868,7 +1868,7 @@ func TestU_GC_04(t *testing.T) {
 }
 
 // U-GC-05: Tombstone (gen 3, last_eval 97, next 99, last_cnt 10), counter I1 = 10, entry 99
-// Assert: path gc, committed; key K absent from the I1 counter OID and the state OID; entry 99 deleted; 0 Discover; state_deleted=true, counters_deleted=1; metric gc_state_deleted=1, gc_counter_deleted=1
+// Assert: path gc, committed; key K absent in counter OID I1 and state OID; entry 99 deleted; 0 Discover; state_deleted=true, counters_deleted=1; metric gc_state_deleted=1, gc_counter_deleted=1
 func TestU_GC_05(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -1982,8 +1982,8 @@ func TestU_GC_06(t *testing.T) {
 	}
 }
 
-// U-GC-07: As U-GC-05; CmpDelete hook sets I1 = 11 before comparing
-// Assert: result conflict; counter I1 = 11; state keeps its bytes; 0 CASDelete; entry 99 kept; gc_counter_conflict=1
+// U-GC-07: Like U-GC-05; CmpDelete hook sets I1 = 11 before compare
+// Assert: result conflict; counter I1 = 11; state bytes unchanged; 0 CASDelete; entry 99 kept; gc_counter_conflict=1
 func TestU_GC_07(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -2041,7 +2041,7 @@ func TestU_GC_07(t *testing.T) {
 	}
 }
 
-// U-GC-08: As U-GC-05; CmpDelete hook deletes key I1 before comparing (another GC)
+// U-GC-08: Like U-GC-05; CmpDelete hook deletes key I1 before compare (concurrent GC)
 // Assert: committed, state absent, counters_deleted=0, entry 99 deleted
 func TestU_GC_08(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
@@ -2086,8 +2086,8 @@ func TestU_GC_08(t *testing.T) {
 	}
 }
 
-// U-GC-09: As U-GC-05; the 1st CASDelete returns transient. Run again (Discover NOT_FOUND -2)
-// Assert: 1st run: dropped, state_write, counter absent, state remains, entry kept. 2nd run: path gc, discover_outcome=NOT_FOUND, 1 Discover, 0 CmpDelete, state absent, entry deleted
+// U-GC-09: Like U-GC-05; CASDelete run 1 returns transient. Retry (Discover NOT_FOUND -2)
+// Assert: Run 1: dropped, state_write, counter absent, state remains, entry kept. Run 2: path gc, discover_outcome=NOT_FOUND, 1 Discover, 0 CmpDelete, state absent, entry deleted
 func TestU_GC_09(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -2165,7 +2165,7 @@ func TestU_GC_09(t *testing.T) {
 	}
 }
 
-// U-GC-10: Tombstone last_cnt 10, next 99; I1 = 3; Discover DISCOVERED with a snapshot
+// U-GC-10: Tombstone last_cnt 10, next 99; I1 = 3; Discover DISCOVERED with snapshot
 // Assert: Revive: revived=true, state Deleted=false, last_cnt 3, delta=0; 0 CmpDelete; 0 CASDelete
 func TestU_GC_10(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
@@ -2224,7 +2224,7 @@ func TestU_GC_10(t *testing.T) {
 	}
 }
 
-// U-GC-11: Tombstone gen 3 last_cnt 10 next 105 (not due yet); I1 = 12; Discover NOT_FOUND -2
+// U-GC-11: Tombstone gen 3 last_cnt 10 next 105 (not due); I1 = 12; Discover NOT_FOUND -2
 // Assert: path tombstone; gen 4; last_cnt 12; next_eval 101; schedule 101 has K
 func TestU_GC_11(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
@@ -2268,7 +2268,7 @@ func TestU_GC_11(t *testing.T) {
 	}
 }
 
-// U-GC-12: As U-GC-11 but Discover DISCOVERED
+// U-GC-12: Like U-GC-11 but Discover DISCOVERED
 // Assert: revived=true; delta=2; state Deleted=false
 func TestU_GC_12(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
@@ -2311,7 +2311,7 @@ func TestU_GC_12(t *testing.T) {
 }
 
 // U-GC-13: Tombstone due (next 99), tot == last_cnt, j.Day=-1
-// Assert: path gc_wait; 0 CmpDelete; 0 CASDelete; 0 DeleteKey; Insert(99) is called
+// Assert: path gc_wait; 0 CmpDelete; 0 CASDelete; 0 DeleteKey; Insert(99) called
 func TestU_GC_13(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(-1)
@@ -2367,8 +2367,8 @@ func TestU_GC_13(t *testing.T) {
 	}
 }
 
-// U-GC-14: As U-GC-05; CASDelete hook replaces state with a revived copy (gen 4, Deleted=false, last_eval 100, next 103) before comparing
-// Assert: result conflict; state = the revived copy; schedule 103 has K; entry 99 deleted (onConflict)
+// U-GC-14: Like U-GC-05; CASDelete hook replaces state with revived version (gen 4, Deleted=false, last_eval 100, next 103) before compare
+// Assert: result conflict; state = revived version; schedule 103 has K; entry 99 deleted (onConflict)
 func TestU_GC_14(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -2428,7 +2428,7 @@ func TestU_GC_14(t *testing.T) {
 	}
 }
 
-// U-GC-15: As U-GC-05; CASDelete returns unknown: (a) hook has deleted the key; (b) key unchanged
+// U-GC-15: Like U-GC-05; CASDelete returns unknown: (a) hook deleted key; (b) key kept
 // Assert: (a) committed, entry deleted; (b) dropped, cas_unknown_not_applied, entry kept
 func TestU_GC_15(t *testing.T) {
 	// Subtest (a): key was deleted
@@ -2491,7 +2491,7 @@ func TestU_GC_15(t *testing.T) {
 	})
 }
 
-// U-GC-16: As U-GC-05; CmpDelete returns unknown: (a) hook has deleted the key; (b) key unchanged
+// U-GC-16: Like U-GC-05; CmpDelete returns unknown: (a) hook deleted key; (b) key kept
 // Assert: (a) committed, counters_deleted=1; (b) dropped, gc_counter_unknown, state remains, entry kept
 func TestU_GC_16(t *testing.T) {
 	// Subtest (a): key deleted
@@ -2556,7 +2556,7 @@ func TestU_GC_16(t *testing.T) {
 	})
 }
 
-// U-GC-17: As U-GC-05; CmpDelete returns an error wrapping ErrPermanent+EACCES
+// U-GC-17: Like U-GC-05; CmpDelete returns error wrapping ErrPermanent+EACCES
 // Assert: dropped, rados_permanent, level=error, entry kept
 func TestU_GC_17(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
@@ -2587,7 +2587,7 @@ func TestU_GC_17(t *testing.T) {
 	}
 }
 
-// U-GC-18: State live; Discover NOT_FOUND ErrorCode=-2002
+// U-GC-18: State active; Discover NOT_FOUND ErrorCode=-2002
 // Assert: path bucket_deleted, committed; control DELETED, deleted_day=100; state bytes unchanged; counter unchanged; entry 99 deleted; bucket_marked_deleted=1
 func TestU_GC_18(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
@@ -2638,7 +2638,7 @@ func TestU_GC_18(t *testing.T) {
 	}
 }
 
-// U-GC-19: Control already DELETED; then PURGED; each case runs with Day=99 and Day=-1
+// U-GC-19: Control DELETED pre-existing; then PURGED; each case run with Day=99 and Day=-1
 // Assert: path bucket_deleted; 0 state Read; 0 counter Read; 0 Discover; entry 99 deleted when Day=99; 0 DeleteKey when Day=-1
 func TestU_GC_19(t *testing.T) {
 	statuses := []string{protocol.ControlStatusDeleted, protocol.ControlStatusPurged}
@@ -2794,7 +2794,7 @@ func TestU_GC_20(t *testing.T) {
 	})
 }
 
-// U-GC-21: (a) control deleted from the store before MarkDeleted; (b) MarkDeleted unknown + store DELETED; (c) unknown + store ACTIVE
+// U-GC-21: (a) control deleted from store before MarkDeleted; (b) MarkDeleted unknown + store DELETED; (c) unknown + store ACTIVE
 // Assert: (a) dropped control_missing; (b) committed; (c) dropped bucket_mark_unknown
 func TestU_GC_21(t *testing.T) {
 	setup := func() (*testEnv, job.Job) {
@@ -2859,8 +2859,8 @@ func TestU_GC_21(t *testing.T) {
 	})
 }
 
-// U-GC-22: PENDING state with expired lease (resume), Discover -2002
-// Assert: path bucket_deleted; PENDING state keeps its bytes
+// U-GC-22: State PENDING expired lease (resume), Discover -2002
+// Assert: path bucket_deleted; state PENDING retains exact bytes
 func TestU_GC_22(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	j := defaultJob(99)
@@ -2945,7 +2945,7 @@ func TestU_GC_23(t *testing.T) {
 	}
 }
 
-// U-GC-24: IDs [1,2]; GC deletes I1 then I2 conflicts because ingress wrote it; counters_deleted=1, GC metrics do not increase per FIX_v1 §5.3, §6.2.
+// U-GC-24: IDs [1,2]; GC deletes I1 then I2 conflict on ingress write; counters_deleted=1, GC metric unchanged per FIX_v1 section 5.3, section 6.2.
 func TestU_GC_24(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	env.worker = NewWorker(0, env.cfg, env.ds, []uint32{1, 2}, env.clk, env.stateStore, env.counterStore, env.schedStore, env.ctlCache, env.trans, env.metrics, nil, nil)
@@ -3034,7 +3034,7 @@ func TestU_GC_24(t *testing.T) {
 	}
 }
 
-// U-GC-25: IDs [1,2]; GC deletes both counters then state CASDelete has a transient error; counters_deleted=2 per FIX_v1 §5.3, §6.2.
+// U-GC-25: IDs [1,2]; GC deletes both counters then state CASDelete fails transient; counters_deleted=2 per FIX_v1 section 5.3, section 6.2.
 func TestU_GC_25(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
 	env.worker = NewWorker(0, env.cfg, env.ds, []uint32{1, 2}, env.clk, env.stateStore, env.counterStore, env.schedStore, env.ctlCache, env.trans, env.metrics, nil, nil)

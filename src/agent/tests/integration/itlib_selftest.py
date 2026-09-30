@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Purpose: Unit tests for itlib.py (FIX_v1 §8.5).
-# Spec reference: docs/PLANS/agent/FIX_v1.md §8.5.
+# Purpose: Unit tests for itlib.py (FIX_v1 section 8.5).
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.5.
 # Key Invariant: Verifies decimal parsing, boundary checks, exact OID parsing, and golden hash vectors.
 # Boundary: Pure Python tests without requiring a running Ceph cluster.
 
@@ -78,7 +78,7 @@ class TestItlib(unittest.TestCase):
         s2 = itlib.object_shard_id(h2, 65536)
         self.assertEqual(s2, 27990)
 
-        # Golden vector 3: "tài-liệu\xffV1"
+        # Golden vector 3: "tai-lieu\xffV1"
         k3 = "tài-liệu".encode("utf-8") + b"\xffV1"
         h3 = itlib.djb32(k3)
         self.assertEqual(h3, 3444832101)

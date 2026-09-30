@@ -1,5 +1,5 @@
 // Purpose: Pure errno mapping for radosop compound operations without librados cgo.
-// Spec reference: docs/PLANS/agent/FIX_v1.md §5.9(a), (b), PLAN_v1.md §8.1; docs/PLANS/gc/PLAN_v1.md §5.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.9(a), (b), PLAN_v1.md section 8.1; docs/PLANS/gc/PLAN_v1.md section 5.
 // Key Invariant: Wraps category sentinel and underlying errno using fmt.Errorf with %w: %w.
 // Boundary: Pure error mapping; no cgo or ceph dependencies.
 

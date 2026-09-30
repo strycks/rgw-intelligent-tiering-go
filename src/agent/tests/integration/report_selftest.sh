@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Purpose: Offline validation for report.py (FIX_v1 §9.2).
-# Spec reference: docs/PLANS/agent/FIX_v1.md §9.2.
+# Purpose: Offline validation for report.py (FIX_v1 section 9.2).
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 9.2.
 # Key Invariant: Verifies that report.py correctly renders missing, failing, skipping, and invalid states without fabrication.
 # Boundary: Runs report.py against mock workspaces and validates output with grep.
 

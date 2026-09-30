@@ -1,7 +1,7 @@
 //go:build sendercapture
 
 // Purpose: Integration test for Lua/native sender PUT capture (U-LUA-PUT-01).
-// Spec reference: docs/PLANS/agent/FIX_v1.md §6.5.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 6.5.
 // Key Invariant: Verifies actual datagrams sent by native sender for versioned and unversioned PUTs.
 // Boundary: Requires compiled rgw_tiering_sender.so and lua binary; skips if environment variables are not set.
 

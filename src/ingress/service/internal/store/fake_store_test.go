@@ -497,7 +497,7 @@ func TestBucketControlSharedBudget(t *testing.T) {
 	}
 }
 
-// TestU_ING_ERR_01 tests ErrControlCorrupt wrapping ErrPermanent per FIX_v1 §7.1.
+// TestU_ING_ERR_01 tests ErrControlCorrupt wrapping ErrPermanent per FIX_v1 section 7.1.
 func TestU_ING_ERR_01(t *testing.T) {
 	// 1. ErrControlCorrupt wraps ErrPermanent
 	if !errors.Is(ErrControlCorrupt, ErrPermanent) {
@@ -524,7 +524,7 @@ func TestU_ING_ERR_01(t *testing.T) {
 	}
 }
 
-// TestU_ICAS_01 tests FakeStore CASCounters 3 keys per PLAN_v1 §15.1.
+// TestU_ICAS_01 tests FakeStore CASCounters 3 keys per PLAN_v1 section 15.1.
 func TestU_ICAS_01(t *testing.T) {
 	ctx := context.Background()
 	st := NewFakeStore()
@@ -534,7 +534,7 @@ func TestU_ICAS_01(t *testing.T) {
 	st.Counters[oid] = map[string]int64{"k2": 10}
 	st.SetRawCounter(oid, "k3", "007")
 
-	// (a) every expect matches (1 absent, 1 valid, 1 invalid raw "007")
+	// (a) all expect match (1 absent, 1 valid, 1 invalid raw "007")
 	expectMatch := map[string][]byte{
 		"k1": {},
 		"k2": []byte("10"),
@@ -551,7 +551,7 @@ func TestU_ICAS_01(t *testing.T) {
 		t.Fatalf("(a) CASCounters failed: %v", err)
 	}
 
-	// 3 key = totals, RawCounters of the invalid key are removed
+	// 3 keys = totals, RawCounters of invalid key deleted
 	if st.GetCounter(oid, "k1") != 1 || st.GetCounter(oid, "k2") != 15 || st.GetCounter(oid, "k3") != 3 {
 		t.Fatalf("(a) unexpected counter values: k1=%d k2=%d k3=%d",
 			st.GetCounter(oid, "k1"), st.GetCounter(oid, "k2"), st.GetCounter(oid, "k3"))
@@ -564,7 +564,7 @@ func TestU_ICAS_01(t *testing.T) {
 
 	// (b) 1 wrong key
 	expectMismatch := map[string][]byte{
-		"k1": []byte("99"), // wrong (k1 is actually 1)
+		"k1": []byte("99"), // wrong (actual k1 is 1)
 		"k2": []byte("15"),
 		"k3": []byte("3"),
 	}
@@ -580,7 +580,7 @@ func TestU_ICAS_01(t *testing.T) {
 		t.Fatalf("(b) expected ErrCASConflict, got %v", err2)
 	}
 
-	// ErrCASConflict, all 3 keys keep their old values, SetHistory gets no new entry
+	// ErrCASConflict, all 3 keys retain old values, SetHistory not added
 	if st.GetCounter(oid, "k1") != 1 || st.GetCounter(oid, "k2") != 15 || st.GetCounter(oid, "k3") != 3 {
 		t.Fatalf("(b) counters changed on conflict: k1=%d k2=%d k3=%d",
 			st.GetCounter(oid, "k1"), st.GetCounter(oid, "k2"), st.GetCounter(oid, "k3"))
@@ -591,7 +591,7 @@ func TestU_ICAS_01(t *testing.T) {
 	}
 }
 
-// TestU_ICAS_09 tests fencing an old op: counter 112, CASCounters(expect "100", totals 107) -> ErrCASConflict, value still 112 per PLAN_v1 §15.1.
+// TestU_ICAS_09 tests fence old op: counter 112, CASCounters(expect "100", totals 107) -> ErrCASConflict, value remains 112 per PLAN_v1 section 15.1.
 func TestU_ICAS_09(t *testing.T) {
 	ctx := context.Background()
 	st := NewFakeStore()
@@ -611,7 +611,7 @@ func TestU_ICAS_09(t *testing.T) {
 	}
 }
 
-// TestU_ICTL_01 tests cache control status DELETED then PURGED for 2 buckets per PLAN_v1 §15.1.
+// TestU_ICTL_01 tests cache control status DELETED then PURGED for 2 buckets per PLAN_v1 section 15.1.
 func TestU_ICTL_01(t *testing.T) {
 	ctx := context.Background()
 	st := NewFakeStore()

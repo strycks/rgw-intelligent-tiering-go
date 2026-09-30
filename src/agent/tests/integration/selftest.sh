@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Purpose: Offline harness validation for rgw-tiering-agent integration test runner (no Ceph required).
-# Spec reference: docs/PLANS/agent/FIX_v1.md §8.5.
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.5.
 # Key Invariant: Tests runner validation, exit codes, and result enforcement across all 11 failure/success modes.
 # Boundary: Pure offline shell test; runs without Ceph, RADOS, or daemon dependencies.
 
@@ -134,7 +134,7 @@ EOF
   echo "  OK: $desc (exit=$actual_exit, status=${expected_status:-none})"
 }
 
-# 1. valid PASS -> --- PASS, exit 0
+# 1. Valid PASS -> --- PASS, exit 0
 run_scenario "valid PASS" "I-CAS-01" '
   record_assertion "assert1" "1" "1" "true"
   write_result "I-CAS-01" "PASS"
@@ -146,19 +146,19 @@ run_scenario "FAIL one ok=false" "I-CAS-01" '
   write_result "I-CAS-01" "FAIL"
 ' "FAIL" 1
 
-# 3. a false command in the middle of a case -> ERROR, exit 2
+# 3. false command in case -> ERROR, exit 2
 run_scenario "false command mid-case" "I-CAS-01" '
   record_assertion "assert1" "1" "1" "true"
   false
   write_result "I-CAS-01" "PASS"
 ' "ERROR" 2
 
-# 4. no result written -> ERROR, exit 2
+# 4. result not recorded -> ERROR, exit 2
 run_scenario "no result written" "I-CAS-01" '
   :
 ' "ERROR" 2
 
-# 5. broken JSON -> ERROR, exit 2
+# 5. Corrupt JSON -> ERROR, exit 2
 run_scenario "JSON hong" "I-CAS-01" '
   mkdir -p "${WS}/it/${RUN_ID}/results"
   echo "{broken json" > "${WS}/it/${RUN_ID}/results/I-CAS-01.json"
@@ -170,7 +170,7 @@ run_scenario "wrong .id" "I-CAS-01" '
   write_result "WRONG-ID" "PASS"
 ' "ERROR" 2
 
-# 7. PASS but with ok=false -> ERROR, exit 2
+# 7. PASS with ok=false -> ERROR, exit 2
 run_scenario "PASS but with ok=false" "I-CAS-01" '
   record_assertion "assert1" "1" "2" "false"
   # Force status to PASS despite false assertion
@@ -178,17 +178,17 @@ run_scenario "PASS but with ok=false" "I-CAS-01" '
   write_result "I-CAS-01" "PASS"
 ' "ERROR" 2
 
-# 8. NOT_RUN without a reason -> ERROR, exit 2
+# 8. NOT_RUN without reason -> ERROR, exit 2
 run_scenario "NOT_RUN without reason" "I-CAS-01" '
   write_result "I-CAS-01" "NOT_RUN" ""
 ' "ERROR" 2
 
-# 9. unknown ID on the command line -> exit 2, runs no case
+# 9. Unknown ID on command line -> exit 2, runs no case
 run_scenario "unknown ID on command line" "UNKNOWN-ID-99" '
   :
 ' "" 2 "UNKNOWN-ID-99"
 
-# 10. OBSERVED for an ID other than O-01 -> ERROR, exit 2
+# 10. OBSERVED for non-O-01 ID -> ERROR, exit 2
 run_scenario "OBSERVED for ID other than O-01" "I-CAS-01" '
   record_assertion "obs1" "obs" "obs" "true"
   write_result "I-CAS-01" "OBSERVED"

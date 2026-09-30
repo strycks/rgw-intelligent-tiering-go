@@ -1,5 +1,5 @@
 // Purpose: Unit tests for store and radosop error mapping (U-ERR-01).
-// Spec reference: docs/PLANS/agent/FIX_v1.md §5.9(a), (b), §6.4 (U-ERR-01), PLAN_v1.md §8.1.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.9(a), (b), section 6.4 (U-ERR-01), PLAN_v1.md section 8.1.
 // Key Invariant: errors.Is must return true for both category sentinel and underlying errno.
 // Boundary: In-memory error mapping tests without Ceph.
 
@@ -57,7 +57,7 @@ func TestU_ERR_01(t *testing.T) {
 		{syscall.EINVAL, ErrPermanent},
 		{syscall.E2BIG, ErrPermanent},
 		{syscall.EOPNOTSUPP, ErrPermanent},
-		{syscall.ECANCELED, ErrUnknownOutcome}, // write without compare maps ECANCELED to unknown outcome per §5.9(b)
+		{syscall.ECANCELED, ErrUnknownOutcome}, // write without compare maps ECANCELED to unknown outcome per section 5.9(b)
 		{syscall.Errno(999), ErrUnknownOutcome}, // unknown errno for write is unknown outcome
 	}
 

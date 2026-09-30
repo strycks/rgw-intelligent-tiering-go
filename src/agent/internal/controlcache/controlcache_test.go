@@ -1,5 +1,5 @@
 // Purpose: Unit tests for in-memory bucket-control cache.
-// Spec reference: PLAN_v1.md §9.
+// Spec reference: PLAN_v1.md section 9.
 // Key Invariant: Hits are served from cache; misses fetch once; errors are not cached.
 // Boundary: In-memory tests using mock ControlStore.
 
@@ -103,8 +103,8 @@ func TestControlCache(t *testing.T) {
 	}
 }
 
-// U-CC-01: Get (cache ACTIVE) -> MarkDeleted ok -> Get; second time: MarkDeleted returns an error -> Get
-// Assert: After each MarkDeleted, Get re-reads the store (read count +1) and returns the new status; errors are returned unchanged
+// U-CC-01: Get (cache ACTIVE) -> MarkDeleted ok -> Get; run 2: MarkDeleted returns error -> Get
+// Assert: After each MarkDeleted, Get reads store again (read count +1) and returns new status; error returned as-is
 func TestU_CC_01(t *testing.T) {
 	ctx := context.Background()
 	fs := store.NewFakeControlStore()
@@ -183,7 +183,7 @@ func (b *blockingControlStore) Read(ctx context.Context, tenant, bucketInstance 
 	return ctl, err
 }
 
-// U-CC-02: Get reading ACTIVE is blocked before publish; MarkDeleted+Invalidate run in between; a later Get must see DELETED per FIX_v1 §5.2, §6.2.
+// U-CC-02: Get reading ACTIVE is blocked before publish; MarkDeleted+Invalidate interleaved; subsequent Get must see DELETED per FIX_v1 section 5.2, section 6.2.
 func TestU_CC_02(t *testing.T) {
 	ctx := context.Background()
 	fs := store.NewFakeControlStore()

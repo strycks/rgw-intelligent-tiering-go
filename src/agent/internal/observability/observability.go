@@ -1,5 +1,5 @@
 // Purpose: Structured JSON logging and cumulative atomic metrics for agent observability.
-// Spec reference: PLAN_v1.md §15.1, §15.2.
+// Spec reference: PLAN_v1.md section 15.1, section 15.2.
 // Key Invariant: JSON log keys follow exact specification order; metrics use thread-safe atomics.
 // Boundary: Stdout JSON formatting and metrics aggregation.
 
@@ -292,7 +292,7 @@ func KeyToHex(key string) string {
 	return hex.EncodeToString([]byte(key))
 }
 
-// JobLogLevel determines the log level for a job according to FIX_v1 §5.9(f).
+// JobLogLevel determines the log level for a job according to FIX_v1 section 5.9(f).
 func JobLogLevel(dropReason, transitionOutcome, blockedReason, result string, deleteKeyErr bool) string {
 	if dropReason == "rados_permanent" ||
 		transitionOutcome == "UNSUPPORTED" ||

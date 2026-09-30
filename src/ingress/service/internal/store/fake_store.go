@@ -45,7 +45,7 @@ type FakeStore struct {
 	// History of absolute totals passed to SetCounters
 	SetHistory []map[string]int64
 
-	// History of expect map passed to CASCounters (FIX_v1 §6.2)
+	// History of expect map passed to CASCounters (FIX_v1 section 6.2)
 	ExpectHistory []map[string]string
 
 	CASCalls int
@@ -275,7 +275,7 @@ func (f *FakeStore) DeleteCounterKey(oid, key string) {
 	}
 }
 
-// CASCounters implements Store.CASCounters with atomic CAS simulation (docs/PLANS/gc/PLAN_v1.md §7.3).
+// CASCounters implements Store.CASCounters with atomic CAS simulation (docs/PLANS/gc/PLAN_v1.md section 7.3).
 func (f *FakeStore) CASCounters(ctx context.Context, oid string, expect map[string][]byte, totals map[string]int64) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()

@@ -544,7 +544,7 @@ func TestWorkerPark_PartialCommitted_PermanentErrorLaterChunk(t *testing.T) {
 func TestWorkerPark_UnknownSetAndQueuedJob(t *testing.T) {
 	// Section 28.2:
 	// Unknown set + queued job -> unresolved only unknown chunk, dropped only confirmed unwritten;
-	// prepared gauge is released correctly, no later writes.
+	// prepared gauge release correct, no later writes.
 	tmpDir := t.TempDir()
 	cfg := config.DefaultConfig()
 	cfg.SocketPath = filepath.Join(tmpDir, "unk_set.sock")

@@ -1,5 +1,5 @@
 // Purpose: Aggregate cumulative access counters across ingress instances.
-// Spec reference: docs/PLANS/agent/FIX_v1.md §5.8, PLAN_v1.md §7.3.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.8, PLAN_v1.md section 7.3.
 // Key Invariant: Checked addition over ingress IDs in file order; overflow returns ErrCounterOverflow.
 // Boundary: Shared logic across worker, inspect, and reconcile; delegates I/O to store.CounterStore.
 
@@ -77,7 +77,7 @@ func TakeSnapshot(
 	return snap, nil
 }
 
-// Total sums counters for identity over ingressIDs in file order (PLAN_v1 §7.3, FIX_v1 §5.8).
+// Total sums counters for identity over ingressIDs in file order (PLAN_v1 section 7.3, FIX_v1 section 5.8).
 func Total(
 	ctx context.Context,
 	cs store.CounterStore,

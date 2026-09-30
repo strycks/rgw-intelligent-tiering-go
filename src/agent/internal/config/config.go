@@ -1,5 +1,5 @@
 // Purpose: Agent configuration parsing, validation, and ingress IDs file parsing.
-// Spec reference: PLAN_v1.md §5.4, §7.2, §14.1.
+// Spec reference: PLAN_v1.md section 5.4, section 7.2, section 14.1.
 // Key Invariant: Unknown fields, invalid bounds, non-canonical numbers, or missing files are rejected.
 // Boundary: Pure configuration logic; does not establish RADOS or transition RPC connections.
 
@@ -136,7 +136,7 @@ func checkNoNulls(v any, path string) error {
 }
 
 func decodeStrict(data []byte) (*Config, error) {
-	// 1. Decode the whole file into any with json.Decoder + UseNumber; the first value must be an object.
+	// 1. Decode whole file into any via json.Decoder + UseNumber; first value must be an object.
 	var firstVal any
 	dec1 := json.NewDecoder(bytes.NewReader(data))
 	dec1.UseNumber()
@@ -147,18 +147,18 @@ func decodeStrict(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("%w: top-level JSON must be an object", ErrConfigValidation)
 	}
 
-	// 2. Call Decode once more: only io.EOF is accepted; any other token/value/error -> error
+	// 2. Call Decode again: only io.EOF is accepted; any other token/value/error -> error
 	var extra any
 	if err := dec1.Decode(&extra); err != io.EOF {
 		return nil, fmt.Errorf("%w: trailing data after JSON", ErrConfigValidation)
 	}
 
-	// 3. Walk the tree: JSON null at any position (top-level, in policy, in tiers) -> error with the field path.
+	// 3. Walk tree: JSON null anywhere (top-level, in policy, in tiers) -> error with field path.
 	if err := checkNoNulls(firstVal, ""); err != nil {
 		return nil, err
 	}
 
-	// 4. Strict decode into the struct (DisallowUnknownFields) as today.
+	// 4. Strict decode into struct (DisallowUnknownFields).
 	var raw Config
 	dec2 := json.NewDecoder(bytes.NewReader(data))
 	dec2.DisallowUnknownFields()
@@ -166,7 +166,7 @@ func decodeStrict(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("%w: strict JSON decode failed: %v", ErrConfigValidation, err)
 	}
 
-	// 5. String fields with a default (ceph_cluster, base_namespace) become *string: absent → default; present → must satisfy the constraints
+	// 5. String fields with defaults (ceph_cluster, base_namespace) use *string: absent -> default; present -> validate constraints
 	if raw.CephCluster != nil && *raw.CephCluster == "" {
 		return nil, fmt.Errorf("%w: ceph_cluster must not be empty", ErrConfigValidation)
 	}
@@ -254,7 +254,7 @@ func LoadFile(path string) (*ResolvedConfig, error) {
 	return Load(f)
 }
 
-// LoadFileForMode reads config from a file path and validates only fields needed for mode commands (PLAN_v1 §5.1).
+// LoadFileForMode reads config from a file path and validates only fields needed for mode commands (PLAN_v1 section 5.1).
 func LoadFileForMode(path string) (*ResolvedConfig, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -303,7 +303,7 @@ func LoadFileForMode(path string) (*ResolvedConfig, error) {
 	return res, nil
 }
 
-// ValidateForMode performs minimal validation required for mode subcommands (PLAN_v1 §5.1).
+// ValidateForMode performs minimal validation required for mode subcommands (PLAN_v1 section 5.1).
 func (c *ResolvedConfig) ValidateForMode() error {
 	if c.CephCluster == "" {
 		return fmt.Errorf("%w: ceph_cluster must not be empty", ErrConfigValidation)
@@ -448,7 +448,7 @@ func (c *ResolvedConfig) ValidateStatic() error {
 	return nil
 }
 
-// ValidateWithDS performs validation that depends on day_seconds (PLAN_v1 §5.4).
+// ValidateWithDS performs validation that depends on day_seconds (PLAN_v1 section 5.4).
 func (c *ResolvedConfig) ValidateWithDS(ds int64) error {
 	if ds < 1 || ds > 86400 {
 		return fmt.Errorf("%w: invalid day_seconds: %d", ErrConfigValidation, ds)
@@ -472,7 +472,7 @@ func (c *ResolvedConfig) ValidateWithDS(ds int64) error {
 	return nil
 }
 
-// ParseIngressIDsFile parses the ingress IDs file (PLAN_v1 §7.2).
+// ParseIngressIDsFile parses the ingress IDs file (PLAN_v1 section 7.2).
 // Lines with comments or empty lines are skipped.
 // Valid IDs are canonical decimal integers in 1..4294967295.
 // Duplicate IDs, malformed lines, or 0 IDs return an error.

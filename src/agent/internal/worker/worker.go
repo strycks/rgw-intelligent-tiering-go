@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Worker execution engine (evaluation, transitions, CAS, and retry).
-// Spec reference: docs/PLANS/agent/FIX_v1.md §5.3–§5.7, §5.9, PLAN_v1.md §11, §8.4, §15.1.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1.
 // Key Invariant: All state mutations execute via CAS; transitions are fenced with leased PENDING state; clock read post-I/O.
 // Boundary: Consumes jobs from JobQueue or direct eval; interacts with stores, Transitioner, and Logger.
 
@@ -153,6 +153,7 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 		return jlog
 	}
 
+	// Invariant: I8: the worker never reads or writes state/counters of a DELETED or PURGED bucket.
 	if ctl.ReshardStatus == protocol.ControlStatusDeleted || ctl.ReshardStatus == protocol.ControlStatusPurged {
 		return w.bucketDeletedEntry(ctx, j, &jlog, &deleteKeyErr)
 	}
@@ -197,7 +198,7 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 	}
 
 	// 3. Counter aggregation via countersum.TakeSnapshot (no clock read)
-	// Invariant: I3: snapshot counter is taken before any Discover RPC of this job.
+	// Invariant: I3: the counter snapshot is taken before any Discover of this job; gcCollect cmp-deletes exactly the raw bytes read here.
 	snap, err := countersum.TakeSnapshot(ctx, w.counterStore, w.ingressIDs, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard, j.Key)
 	if err != nil {
 		if errors.Is(err, store.ErrCounterOverflow) {
@@ -209,7 +210,7 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 	}
 	tot := snap.Total
 
-	// 4. Time checks (FIX_v1 §5.6 step 2)
+	// 4. Time checks (FIX_v1 section 5.6 step 2)
 	now := w.clk.Now()
 	nowSec := now.Unix()
 	nowMs := uint64(now.UnixMilli())
@@ -220,7 +221,7 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 	}
 	jlog.Today = today
 
-	// 5. if !stPresent && tot == 0 -> noData() (§10.2)
+	// 5. if !stPresent && tot == 0 -> noData() (section 10.2)
 	if !stPresent && tot == 0 {
 		return w.noData(ctx, j, &jlog, &deleteKeyErr)
 	}
@@ -236,7 +237,7 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 		return w.resume(ctx, j, ctl, oidState, raw, st, tot, today, &jlog, &deleteKeyErr)
 	}
 
-	// 7. if stPresent && st.Deleted -> deleted() (§10.3)
+	// 7. if stPresent && st.Deleted -> deleted() (section 10.3)
 	if stPresent && st.Deleted {
 		return w.deleted(ctx, j, ctl, oidState, raw, st, snap, today, &jlog, &deleteKeyErr)
 	}
@@ -396,6 +397,7 @@ func (w *Worker) gcWait(
 		return *jlog
 	}
 	jlog.NextEvalDay = &day
+	// Invariant: I6: the current entry is deleted only after the next entry was inserted successfully.
 	w.deleteEntryIfClosed(ctx, j, jlog, deleteKeyErr)
 	jlog.Result = "committed"
 	return *jlog
@@ -467,8 +469,10 @@ func (w *Worker) gcCollect(
 		return *jlog
 	}
 
+	// Invariant: I5: no path reaches the state CAS-delete before every counter present in the snapshot has been deleted or confirmed absent; every early return above keeps the state and the entry.
 	testhooks.TriggerKey(testhooks.PointGCAfterCounters, j.Key)
 
+	// Invariant: I4: GC deletes counters first and the state only afterwards.
 	err := w.stateStore.CASDelete(ctx, oidState, j.Key, rawState)
 	if err != nil {
 		if errors.Is(err, store.ErrCASConflict) || errors.Is(err, store.ErrObjectNotFound) {
@@ -525,13 +529,14 @@ func (w *Worker) deleted(
 	if tot > st.LastCnt {
 		return w.evaluate(ctx, j, ctl, oidState, raw, true, st, tot, today, jlog, deleteKeyErr)
 	}
+	// Invariant: I7: a manual eval (Day < 0) never deletes counters or state.
 	if j.Day < 0 || today < st.NextEvalDay {
 		return w.gcWait(ctx, j, st.NextEvalDay, jlog, deleteKeyErr)
 	}
 	if tot == st.LastCnt {
 		return w.gcCollect(ctx, j, oidState, raw, snap, jlog, deleteKeyErr)
 	}
-	// tot < st.LastCnt (GC before a crash, counter reset, ingress ID removed from the file)
+	// tot < st.LastCnt (prior GC crashed, counter reset, or ingress ID removed from config)
 	resp, ok := w.discover(ctx, j, ctl, jlog)
 	if !ok {
 		return *jlog
@@ -555,6 +560,7 @@ func (w *Worker) deleted(
 	return *jlog
 }
 
+// Invariant: I8: the worker never reads or writes state/counters of a DELETED or PURGED bucket.
 func (w *Worker) markBucketDeleted(
 	ctx context.Context,
 	j job.Job,
@@ -812,7 +818,7 @@ func (w *Worker) evaluateDiscovered(
 	jlog.Target = targetClass
 	jid := job.NewJobID()
 
-	// Read clock right before encoding PENDING per FIX_v1 §5.6 step 3
+	// Read clock right before encoding PENDING per FIX_v1 section 5.6 step 3
 	nowLeaseMs := uint64(w.clk.Now().UnixMilli())
 	new1 := state.State{
 		Generation:  gen0 + 1,
@@ -1201,6 +1207,7 @@ func (w *Worker) tombstone(
 		return *jlog
 	}
 
+	// Invariant: I10: a tombstone always has next_eval_day > last_eval_day (its GC due day).
 	err = w.stateStore.CAS(ctx, oidState, j.Key, curRaw, newRaw)
 	if err != nil {
 		if errors.Is(err, store.ErrCASConflict) || errors.Is(err, store.ErrObjectNotFound) {
@@ -1234,6 +1241,7 @@ func (w *Worker) tombstone(
 		return *jlog
 	}
 
+	// Invariant: I6: the current entry is deleted only after the next entry was inserted successfully.
 	w.deleteEntryIfClosed(ctx, j, jlog, deleteKeyErr)
 	jlog.Result = "committed"
 	return *jlog

@@ -1,5 +1,5 @@
 // Purpose: Store interfaces and error classifications for tiering agent RADOS access.
-// Spec reference: PLAN_v1.md §4.1, §8.1.
+// Spec reference: PLAN_v1.md section 4.1, section 8.1.
 // Key Invariant: Interfaces hide backend specifics; error classification distinguishes CAS conflicts from transient/permanent failures.
 // Boundary: Data access contracts; implementations reside in fake_store.go and store_librados.go.
 

@@ -1,3 +1,8 @@
+// Purpose: Unit tests for the GC due day (U-GCD-01..03).
+// Spec reference: docs/PLANS/gc/PLAN_v1.md section 8.3, section 15.3.
+// Key Invariant: Golden InflightKey/FNV-1a vectors and spread bounds are asserted exactly.
+// Boundary: Pure unit tests; no RADOS I/O.
+
 package gc
 
 import (
@@ -10,7 +15,7 @@ import (
 	"github.com/strycks/rgw-tiering-agent/internal/job"
 )
 
-// U-GCD-01 tests the two golden jobs from PLAN_v1 §8.3.
+// U-GCD-01 tests the two golden jobs from PLAN_v1 section 8.3.
 func TestU_GCD_01(t *testing.T) {
 	cases := []struct {
 		j                    job.Job
@@ -81,7 +86,7 @@ func TestU_GCD_01(t *testing.T) {
 	}
 }
 
-// U-GCD-02 tests 70000 keys distribution across [1003, 1009] per PLAN_v1 §15.3.
+// U-GCD-02 tests 70000 keys distribution across [1003, 1009] per PLAN_v1 section 15.3.
 func TestU_GCD_02(t *testing.T) {
 	counts := make(map[int64]int)
 	const totalKeys = 70000
@@ -120,7 +125,7 @@ func TestU_GCD_02(t *testing.T) {
 	}
 }
 
-// U-GCD-03 tests today = math.MaxInt64 - 1, after 1, spread 7 -> error, no panic, no wrap per PLAN_v1 §15.3.
+// U-GCD-03 tests today = math.MaxInt64 - 1, after 1, spread 7 -> error, no panic, no wrap per PLAN_v1 section 15.3.
 func TestU_GCD_03(t *testing.T) {
 	j := job.Job{
 		Tenant:         "",

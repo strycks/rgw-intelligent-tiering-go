@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Purpose: Ingress integration test cases (sender filter, operations, multipart, versioning).
-# Spec reference: docs/PLANS/agent/FIX_v1.md §8.4 (I-ING-01..04, O-01).
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.4 (I-ING-01..04, O-01).
 # Key Invariant: Counts only successful data access (GET 200/206, PUT 200); ignores HEAD, LIST, multipart, copy.
 # Boundary: Interacts with RGW via S3 API and verifies counters via itlib cnt_total.
 

@@ -1,5 +1,5 @@
 // Purpose: Unit tests for observability log format and metrics (U-OBS-01).
-// Spec reference: PLAN_v1.md §15.1, §15.2, §21.1 (U-OBS-01).
+// Spec reference: PLAN_v1.md section 15.1, section 15.2, section 21.1 (U-OBS-01).
 // Key Invariant: JSON keys match exact specified ordering; key_hex correctly encodes raw bytes including 0xFF.
 // Boundary: In-memory serialization tests.
 
@@ -175,7 +175,7 @@ func TestMetricsSnapshot(t *testing.T) {
 }
 
 func TestU_OBS_02(t *testing.T) {
-	// Table-driven test for §5.9(f) level calculation and serialization order
+	// Table-driven test for section 5.9(f) level calculation and serialization order
 	cases := []struct {
 		name       string
 		job        JobLog
@@ -336,8 +336,8 @@ func TestU_OBS_03(t *testing.T) {
 }
 
 // U-OBS-04: Marshal JobLog and MetricsSnapshot
-// Assert: JobLog key order has state_deleted, counters_deleted right after entry_deleted;
-// snapshot has the 8 new keys of §10.8 with the right names, in the right order at the end
+// Assert: JobLog key ordering places state_deleted, counters_deleted right after entry_deleted;
+// snapshot has 8 new keys from section 10.8 with exact names in exact trailing order
 func TestU_OBS_04(t *testing.T) {
 	// 1. JobLog keys ordering
 	job := JobLog{

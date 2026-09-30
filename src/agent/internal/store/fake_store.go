@@ -1,5 +1,5 @@
 // Purpose: In-memory fake RADOS store implementations for agent unit testing.
-// Spec reference: PLAN_v1.md §4.1, §8.1, §8.3, §21.1 (U-CAS-F).
+// Spec reference: PLAN_v1.md section 4.1, section 8.1, section 8.3, section 21.1 (U-CAS-F).
 // Key Invariant: Replicates Ceph OMAP semantics and strict CAS comparison (E6-E8).
 // Boundary: In-memory only; no network or librados cgo dependencies.
 
@@ -25,7 +25,7 @@ type FakeStateStore struct {
 	casDeleteCalls int
 	removeOIDCalls int
 
-	// Fault injection hooks for unit tests per FIX_v1 §6.2
+	// Fault injection hooks for unit tests per FIX_v1 section 6.2
 	NextCASError       error
 	NextReadError      error
 	NextCASDeleteError error

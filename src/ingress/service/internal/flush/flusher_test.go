@@ -945,7 +945,7 @@ func TestFlusherCancellationSemantics(t *testing.T) {
 	}
 }
 
-// TestU_ICAS_02 tests CASHook deleting key on attempt 1 (simulating GC), retrying from scratch per PLAN_v1 §15.1.
+// TestU_ICAS_02 tests CASHook deleting key on attempt 1 (simulating GC), retrying from scratch per PLAN_v1 section 15.1.
 func TestU_ICAS_02(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
@@ -1009,7 +1009,7 @@ func TestU_ICAS_02(t *testing.T) {
 	}
 }
 
-// TestU_ICAS_03 tests counter_cas_conflict_max_attempts=3 exhausting retries per PLAN_v1 §15.1.
+// TestU_ICAS_03 tests counter_cas_conflict_max_attempts=3 exhausting retries per PLAN_v1 section 15.1.
 func TestU_ICAS_03(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
@@ -1070,7 +1070,7 @@ func TestU_ICAS_03(t *testing.T) {
 	}
 }
 
-// TestU_ICAS_04 tests CASResults=[CASUnknownApplied], key 10, delta 2 per PLAN_v1 §15.1.
+// TestU_ICAS_04 tests CASResults=[CASUnknownApplied], key 10, delta 2 per PLAN_v1 section 15.1.
 func TestU_ICAS_04(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
@@ -1129,7 +1129,7 @@ func TestU_ICAS_04(t *testing.T) {
 	}
 }
 
-// TestU_ICAS_05 tests CASResults=[CASUnknownNotApplied, CASApply], key 10, delta 2 per PLAN_v1 §15.1.
+// TestU_ICAS_05 tests CASResults=[CASUnknownNotApplied, CASApply], key 10, delta 2 per PLAN_v1 section 15.1.
 func TestU_ICAS_05(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
@@ -1186,7 +1186,7 @@ func TestU_ICAS_05(t *testing.T) {
 	}
 }
 
-// TestU_ICAS_06 tests ghost commit: CASResults=[CASUnknownNotApplied], CASHook #2 sets key=12 before cmp per PLAN_v1 §15.1.
+// TestU_ICAS_06 tests ghost commit: CASResults=[CASUnknownNotApplied], CASHook #2 sets key=12 before cmp per PLAN_v1 section 15.1.
 func TestU_ICAS_06(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
@@ -1246,7 +1246,7 @@ func TestU_ICAS_06(t *testing.T) {
 	}
 }
 
-// TestU_ICAS_07 tests CASUnknownApplied then GC deletes key before readback per PLAN_v1 §15.1.
+// TestU_ICAS_07 tests CASUnknownApplied then GC deletes key before readback per PLAN_v1 section 15.1.
 func TestU_ICAS_07(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
@@ -1301,7 +1301,7 @@ func TestU_ICAS_07(t *testing.T) {
 	}
 }
 
-// TestU_ICAS_08 tests CASUnknownNotApplied with transient read error exhausting read budget -> parks worker per PLAN_v1 §15.1.
+// TestU_ICAS_08 tests CASUnknownNotApplied with transient read error exhausting read budget -> parks worker per PLAN_v1 section 15.1.
 func TestU_ICAS_08(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
@@ -1356,7 +1356,7 @@ func TestU_ICAS_08(t *testing.T) {
 	}
 }
 
-// TestU_ICAS_10 tests invalid raw counter "007" being reset to delta 3 with CAS expect "007" per PLAN_v1 §15.1.
+// TestU_ICAS_10 tests invalid raw counter "007" being reset to delta 3 with CAS expect "007" per PLAN_v1 section 15.1.
 func TestU_ICAS_10(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
@@ -1402,7 +1402,7 @@ func TestU_ICAS_10(t *testing.T) {
 	}
 }
 
-// TestU_ICTL_02 tests batch with 2 buckets: A DELETED (delta 4), B ACTIVE (delta 1) per PLAN_v1 §15.1.
+// TestU_ICTL_02 tests batch with 2 buckets: A DELETED (delta 4), B ACTIVE (delta 1) per PLAN_v1 section 15.1.
 func TestU_ICTL_02(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
@@ -1462,7 +1462,7 @@ func TestU_ICTL_02(t *testing.T) {
 	}
 }
 
-// TestU_ICAS_11 tests that overflowing key is dropped from CAS while valid key is committed without parking worker per FIX_v1 §5.1, §6.2.
+// TestU_ICAS_11 tests that overflowing key is dropped from CAS while valid key is committed without parking worker per FIX_v1 section 5.1, section 6.2.
 func TestU_ICAS_11(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.DefaultConfig()
