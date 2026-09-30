@@ -1176,6 +1176,14 @@ func TestU_ICAS_05(t *testing.T) {
 	if snap.SetUnknownNotApplied != 1 {
 		t.Fatalf("set_unknown_not_applied = %d; want 1", snap.SetUnknownNotApplied)
 	}
+	if len(st.ExpectHistory) != 2 {
+		t.Fatalf("len(ExpectHistory) = %d; want 2", len(st.ExpectHistory))
+	}
+	for i, h := range st.ExpectHistory {
+		if len(h) != 1 || h[k1] != "10" {
+			t.Fatalf("ExpectHistory[%d] = %v; want map{%q: \"10\"}", i, h, k1)
+		}
+	}
 }
 
 // TestU_ICAS_06 tests ghost commit: CASResults=[CASUnknownNotApplied], CASHook #2 sets key=12 before cmp per PLAN_v1 §15.1.
@@ -1451,5 +1459,99 @@ func TestU_ICTL_02(t *testing.T) {
 	}
 	if snap.ReadyState != 1 {
 		t.Fatalf("ready_state = %d; want 1", snap.ReadyState)
+	}
+}
+
+// TestU_ICAS_11 tests that overflowing key is dropped from CAS while valid key is committed without parking worker per FIX_v1 §5.1, §6.2.
+func TestU_ICAS_11(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.DefaultConfig()
+	cfg.IngressID = 1
+	cfg.FlushIntervalMs = 15
+	st := store.NewFakeStore()
+	col := observability.NewCollector()
+	col.SetReadyState(true)
+
+	b1 := protocol.BucketID{Tenant: "t1", Instance: "b1"}
+	st.Controls[b1.String()] = &store.BucketControl{
+		BucketName:      "b1",
+		ShardVersion:    0,
+		NumShards:       1,
+		ReshardStatus:   protocol.ControlStatusActive,
+		TargetNumShards: 1,
+	}
+
+	kA, err := protocol.BuildStorageKey("big.bin", 'u', "")
+	if err != nil {
+		t.Fatalf("BuildStorageKey kA failed: %v", err)
+	}
+	kB, err := protocol.BuildStorageKey("small.bin", 'u', "")
+	if err != nil {
+		t.Fatalf("BuildStorageKey kB failed: %v", err)
+	}
+
+	ctrlOID := protocol.CounterOID("t1", "b1", 0, cfg.IngressID, 0)
+	st.Counters[ctrlOID] = map[string]int64{
+		kA: math.MaxInt64,
+		kB: 5,
+	}
+
+	cache := store.NewBucketControlCache(st, col)
+	fl := NewFlusher(0, &cfg, st, cache, col)
+
+	batch := DeltaBatch{
+		protocol.ObjectID{Bucket: b1, Key: kA}: &DeltaEntry{BucketName: "b1", Count: 1},
+		protocol.ObjectID{Bucket: b1, Key: kB}: &DeltaEntry{BucketName: "b1", Count: 1},
+	}
+
+	err = fl.FlushBatch(ctx, batch)
+	if err != nil {
+		t.Fatalf("FlushBatch failed: %v", err)
+	}
+
+	snap := col.Snapshot()
+	if st.GetCounter(ctrlOID, kA) != math.MaxInt64 {
+		t.Fatalf("kA counter = %d; want %d", st.GetCounter(ctrlOID, kA), int64(math.MaxInt64))
+	}
+	if st.GetCounter(ctrlOID, kB) != 6 {
+		t.Fatalf("kB counter = %d; want 6", st.GetCounter(ctrlOID, kB))
+	}
+	if st.CASCalls != 1 {
+		t.Fatalf("expected 1 CAS call, got %d", st.CASCalls)
+	}
+	if len(st.ExpectHistory) != 1 {
+		t.Fatalf("len(ExpectHistory) = %d; want 1", len(st.ExpectHistory))
+	}
+	if len(st.ExpectHistory[0]) != 1 || st.ExpectHistory[0][kB] != "5" {
+		t.Fatalf("ExpectHistory[0] = %v; want map{%q: \"5\"}", st.ExpectHistory[0], kB)
+	}
+	if _, hasKA := st.ExpectHistory[0][kA]; hasKA {
+		t.Fatalf("ExpectHistory[0] unexpectedly contains kA: %v", st.ExpectHistory[0])
+	}
+	if snap.InvalidCounterDeltaDropped != 1 {
+		t.Fatalf("invalid_counter_delta_dropped = %d; want 1", snap.InvalidCounterDeltaDropped)
+	}
+	if snap.CommittedCounterDelta != 1 {
+		t.Fatalf("committed_counter_delta = %d; want 1", snap.CommittedCounterDelta)
+	}
+	if snap.ReadyState != 1 {
+		t.Fatalf("ready_state = %d; want 1", snap.ReadyState)
+	}
+	if snap.PendingPreparedChunks != 0 {
+		t.Fatalf("pending_prepared_chunks = %d; want 0", snap.PendingPreparedChunks)
+	}
+	if len(st.Schedules) != 1 {
+		t.Fatalf("expected 1 schedule OID upserted, got %d", len(st.Schedules))
+	}
+	for schedOID, keys := range st.Schedules {
+		if keys[kB] != "1" {
+			t.Fatalf("schedule %s missing key %s", schedOID, kB)
+		}
+		if _, hasKA := keys[kA]; hasKA {
+			t.Fatalf("schedule %s unexpectedly contains key %s", schedOID, kA)
+		}
+	}
+	if len(batch) != 0 {
+		t.Fatalf("batch not empty after flush, len=%d", len(batch))
 	}
 }

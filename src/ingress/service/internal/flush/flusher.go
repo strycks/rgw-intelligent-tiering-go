@@ -267,7 +267,7 @@ func (f *Flusher) processChunk(
 	var expect map[string][]byte
 
 ROUND:
-	// Phase 1 READ — keep the budget unchanged, drop, park as today
+	// Phase 1 READ: retain read budget, drop and park semantics
 	var existingTotals map[string]store.CounterValue
 	readBudget := retry.NewRetryBudget(f.cfg.CounterReadMaxAttempts, f.cfg.CounterReadMaxElapsed(), f.cfg.RetryBase(), f.cfg.RetryMax())
 
@@ -323,7 +323,7 @@ ROUND:
 	}
 
 	// Phase 1b GHOST CHECK (Invariant I2)
-	// Invariant: A counter value equal to prepared[k] can only have been produced by an op of this very chunk (ingress is the only incrementing writer of the key in its counter OID, GC only deletes)
+	// Invariant: I2: a counter value equal to prepared[k] can only have been produced by an op of this chunk (ingress is the only incrementing writer of its counter OID; GC only deletes).
 	if lastPrepared != nil {
 		ghostMatch := false
 		for k, prepVal := range lastPrepared {
@@ -340,7 +340,7 @@ ROUND:
 		}
 	}
 
-	// PREPARE — keep the prepared/oldTotal/invalid reset/overflow calculation unchanged
+	// PREPARE: compute prepared/oldTotal/invalid reset/overflow
 	prepared = make(map[string]int64, len(chunkKeys))
 	expect = make(map[string][]byte, len(chunkKeys))
 	validChunkKeys = make([]string, 0, len(chunkKeys))
@@ -354,32 +354,36 @@ ROUND:
 		}
 
 		var oldTotal int64
+		var expectVal []byte
 		if cv, present := existingTotals[k]; present {
 			switch cv.Status {
 			case store.CounterAbsent:
 				oldTotal = 0
-				expect[k] = []byte{}
+				expectVal = []byte{}
 			case store.CounterValid:
 				oldTotal = cv.Value
-				expect[k] = []byte(cv.Raw)
+				expectVal = []byte(cv.Raw)
 			case store.CounterInvalid:
-				// Invalid persisted counter: baseline 0, write accumulated delta (section 25.2)
+				// Invalid persisted counter: baseline 0, write accumulated delta (ingress PLAN_v3 §25.2).
 				f.collector.IncInvalidCounterResets()
 				oldTotal = 0
-				expect[k] = []byte(cv.Raw)
+				expectVal = []byte(cv.Raw)
 			}
 		} else {
 			oldTotal = 0
-			expect[k] = []byte{}
+			expectVal = []byte{}
 		}
 
-		// Checked addition against integer overflow (section 25.2, 28.2 item 4)
+		// Checked addition against integer overflow (ingress PLAN_v3 §25.2, §28.2 item 4).
 		if entry.Count > math.MaxInt64-oldTotal {
 			f.collector.AddInvalidCounterDeltaDropped(uint64(entry.Count))
-			delete(batch, objID) // Mark terminal immediately so it won't be recounted on shutdown!
+			delete(batch, objID) // terminal: never recounted on shutdown
 			continue
 		}
 
+		// Invariant: I1: every ingress counter write is a CAS against the value just read (or "must be absent"
+		// when it was read as absent); only keys that are written get an expect entry, so keys(expect) == keys(prepared).
+		expect[k] = expectVal
 		newTotal := oldTotal + entry.Count
 		prepared[k] = newTotal
 		validChunkKeys = append(validChunkKeys, k)
@@ -424,7 +428,7 @@ ROUND:
 		lastValidKeys = validChunkKeys
 		lastChunkDelta = chunkCommittedDelta
 
-		// Invariant: Every ingress counter write is a CAS against the value just read (or "must be absent" if it was read as absent)
+		// Invariant: I1: every ingress counter write is a CAS against the value just read (or "must be absent" when it was read as absent).
 		err := f.store.CASCounters(ctx, g.CounterOID, expect, prepared)
 		if err == nil {
 			goto COMMITTED
@@ -472,7 +476,7 @@ ROUND:
 			continue
 		}
 
-		// ErrUnknownOutcome or an unclassified error:
+		// ErrUnknownOutcome or unclassified error:
 		f.collector.IncSetUnknown()
 		r := f.resolveUnknown(ctx, g.CounterOID, validChunkKeys, expect, prepared)
 		switch r {
@@ -510,7 +514,7 @@ ROUND:
 			for _, k := range validChunkKeys {
 				delete(batch, protocol.ObjectID{Bucket: bucketID, Key: k})
 			}
-			// Keep preparedHeld, park worker
+			// Retain preparedHeld, park worker
 			return store.WithPhase("counter_set", err)
 		}
 	}
@@ -528,9 +532,9 @@ CONFLICT:
 		for _, k := range validChunkKeys {
 			delete(batch, protocol.ObjectID{Bucket: bucketID, Key: k})
 		}
-		return nil // no park, ready_state unchanged
+		return nil // do not park; ready_state remains unchanged
 	}
-	goto ROUND // re-read, recompute from the new value
+	goto ROUND // read again, recompute from fresh value
 
 COMMITTED:
 	f.collector.AddCommittedCounterDelta(chunkCommittedDelta)
@@ -612,11 +616,11 @@ COMMITTED:
 
 // resolveUnknown reads back counters with read budget to classify an unknown outcome.
 //
-// Invariant: A counter value equal to prepared[k] can only have been produced by an op of this very chunk (ingress is the only incrementing writer of the key in its counter OID, GC only deletes)
+// Invariant: I2: a counter value equal to prepared[k] can only have been produced by an op of this chunk (ingress is the only incrementing writer of its counter OID; GC only deletes).
 //
-// Required note in the comment: the case where the op was applied and then GC deleted every key of the chunk cannot be
-// told apart from "not applied and then GC deleted"; the spec chooses conflict -> the delta is added again to the
-// new lifetime of the key. GC only deletes keys of tombstoned objects, so this deviation only affects deleted objects.
+// Mandatory note: if an op was applied and GC then deleted all keys in the chunk, this is indistinguishable
+// from "not applied and then GC deleted"; the spec selects conflict so delta is added into the key's new lifecycle.
+// Because GC only deletes keys of tombstoned objects, this discrepancy only affects deleted objects.
 func (f *Flusher) resolveUnknown(
 	ctx context.Context,
 	oid string,
@@ -657,14 +661,14 @@ func (f *Flusher) resolveUnknown(
 		}
 	}
 
-	// 1. applied if ∃k: cur[k].Status == CounterValid && cur[k].Value == prepared[k].
+	// 1. applied if any key k matches prepared[k] and is CounterValid.
 	for _, k := range keys {
 		if cv, ok := cur[k]; ok && cv.Status == store.CounterValid && cv.Value == prepared[k] {
 			return resolveApplied
 		}
 	}
 
-	// 2. notApplied if ∀k: (expect[k] empty and cur[k].Status == CounterAbsent) or (expect[k] not empty, cur[k].Status != CounterAbsent and cur[k].Raw == string(expect[k])).
+	// 2. notApplied if all keys match expect[k] (or are absent if expect was empty).
 	allNotApplied := true
 	for _, k := range keys {
 		exp := expect[k]

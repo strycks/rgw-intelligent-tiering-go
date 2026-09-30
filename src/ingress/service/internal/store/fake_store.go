@@ -45,6 +45,9 @@ type FakeStore struct {
 	// History of absolute totals passed to SetCounters
 	SetHistory []map[string]int64
 
+	// History of expect map passed to CASCounters (FIX_v1 §6.2)
+	ExpectHistory []map[string]string
+
 	CASCalls int
 
 	// Fault injection controls
@@ -88,6 +91,7 @@ func NewFakeStore() *FakeStore {
 		RawCounters:             make(map[string]map[string]string),
 		Schedules:               make(map[string]map[string]string),
 		SetHistory:              make([]map[string]int64, 0),
+		ExpectHistory:           make([]map[string]string, 0),
 		ControlReadErrorToReturn: ErrTransient,
 		ReadErrorToReturn:       ErrTransient,
 		SetErrorToReturn:        ErrTransient,
@@ -290,6 +294,11 @@ func (f *FakeStore) CASCounters(ctx context.Context, oid string, expect map[stri
 	f.CASCalls++
 	f.SetCalls++
 	n := f.CASCalls
+	expectCopy := make(map[string]string, len(expect))
+	for k, v := range expect {
+		expectCopy[k] = string(v)
+	}
+	f.ExpectHistory = append(f.ExpectHistory, expectCopy)
 	if f.OnSetCounters != nil {
 		f.OnSetCounters()
 	}

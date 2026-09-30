@@ -486,7 +486,7 @@ func (s *LibradosStore) CASCounters(ctx context.Context, oid string, expect map[
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	// Invariant: Every ingress counter write is a CAS against the value just read (or "must be absent" if it was read as absent)
+	// Invariant: I1: every ingress counter write is a CAS against the value just read (or "must be absent" when it was read as absent).
 	err := radosop.Operate(w.counterIoctx, oid, radosop.CmpSet{
 		CreateIdempotent: true,
 		CmpEq:            cmpEq,
