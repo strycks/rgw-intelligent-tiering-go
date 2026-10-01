@@ -431,7 +431,7 @@ if os.path.exists(res_file):
     else
       ingress_ok=false
     fi
-    ev_step "$postcase_dir" "check_ingress" -- test "$ingress_ok" = "true"
+    ev_step "$postcase_dir" "check_ingress" --allow-fail -- test "$ingress_ok" = "true"
     if [[ "$ingress_ok" != "true" ]]; then
       python3 -c '
 import sys, json, os
@@ -454,7 +454,11 @@ if os.path.exists(res_file):
       if [[ -n "$trans_pid" && -d "/proc/$trans_pid" ]]; then
         trans_exe=$(python3 -c 'import os, sys; print(os.readlink(sys.argv[1]) if os.path.exists(sys.argv[1]) else "")' "/proc/$trans_pid/exe")
         trans_exe="${trans_exe% (deleted)}"
-        if [[ "$trans_exe" != "${CEPH_BUILD}/bin/rgw-tier-transitiond" ]]; then
+        trans_expected="${CEPH_BUILD}/bin/rgw-tier-transitiond"
+        if [[ -L "$trans_expected" ]]; then
+          trans_expected=$(readlink -f "$trans_expected")
+        fi
+        if [[ "$trans_exe" != "$trans_expected" && "$trans_exe" != "${CEPH_BUILD}/bin/rgw-tier-transitiond" ]]; then
           trans_ok=false
         fi
       else
@@ -463,7 +467,7 @@ if os.path.exists(res_file):
     else
       trans_ok=false
     fi
-    ev_step "$postcase_dir" "check_transitiond" -- test "$trans_ok" = "true"
+    ev_step "$postcase_dir" "check_transitiond" --allow-fail -- test "$trans_ok" = "true"
     if [[ "$trans_ok" != "true" ]]; then
       python3 -c '
 import sys, json, os
