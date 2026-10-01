@@ -1,10 +1,22 @@
 #!/usr/bin/env bash
 # Purpose: Ingress integration test cases (sender filter, operations, multipart, versioning).
-# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.4 (I-ING-01..04, O-01).
-# Key Invariant: Counts only successful data access (GET 200/206, PUT 200); ignores HEAD, LIST, multipart, copy.
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.4 (I-ING-01..04, O-01); docs/PLANS/ingress/PLAN_v4.md §7.
+# Key Invariant: Counts only successful GET 200/206, PUT 200, CopyObject destination and CompleteMultipartUpload; ignores every other operation.
 # Boundary: Interacts with RGW via S3 API and verifies counters via itlib cnt_total.
 
 set -euo pipefail
+
+# ing_cnt <bucket> <key> <version-id or ""> <field: total|present_any>
+ing_cnt() {
+  local k_hex
+  k_hex=$(key_hex "$2" "$3")
+  cnt_total "tiering-v1-d60" "$1" "$k_hex" | jq -r ".$4"
+}
+
+# ing_out <step-name>: path of the stdout file of the most recent run_cmd step with that name
+ing_out() {
+  echo "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-$1.out"
+}
 
 I_ING_01() {
   local id="I-ING-01"
@@ -96,67 +108,6 @@ I_ING_02() {
   write_result "$id" "$CURRENT_STATUS"
 }
 
-I_ING_03() {
-  local id="I-ING-03"
-  local kA="case-${id}-A-${RANDOM}"
-  local kB="case-${id}-B-${RANDOM}"
-  local kA_hex
-  kA_hex=$(key_hex "$kA")
-  local kB_hex
-  kB_hex=$(key_hex "$kB")
-
-  local part_file="${CURRENT_CASE_DIR}/part.dat"
-  dd if=/dev/urandom of="$part_file" bs=5M count=1 status=none
-
-  # Create multipart upload
-  run_cmd "create_mp" -- aws --endpoint-url "$endpoint" s3api create-multipart-upload --bucket it-unver --key "$kA"
-  local upload_id
-  upload_id=$(jq -r .UploadId "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-create_mp.out")
-
-  # Upload 2 parts
-  run_cmd "upload_part1" -- aws --endpoint-url "$endpoint" s3api upload-part --bucket it-unver --key "$kA" --part-number 1 --upload-id "$upload_id" --body "$part_file"
-  local etag1
-  etag1=$(jq -r .ETag "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-upload_part1.out")
-
-  run_cmd "upload_part2" -- aws --endpoint-url "$endpoint" s3api upload-part --bucket it-unver --key "$kA" --part-number 2 --upload-id "$upload_id" --body "$part_file"
-  local etag2
-  etag2=$(jq -r .ETag "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-upload_part2.out")
-
-  # Complete multipart upload
-  local parts_json="{\"Parts\": [{\"PartNumber\": 1, \"ETag\": $etag1}, {\"PartNumber\": 2, \"ETag\": $etag2}]}"
-  run_cmd "complete_mp" -- aws --endpoint-url "$endpoint" s3api complete-multipart-upload --bucket it-unver --key "$kA" --upload-id "$upload_id" --multipart-upload "$parts_json"
-
-  # Head A exists
-  run_cmd "head_A" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$kA"
-
-  # Copy object to kB
-  run_cmd "copy_to_B" -- aws --endpoint-url "$endpoint" s3api copy-object --bucket it-unver --key "$kB" --copy-source "it-unver/$kA"
-
-  # Head B exists
-  run_cmd "head_B" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$kB"
-
-  wait_flush
-
-  local resA resB
-  resA=$(cnt_total "tiering-v1-d60" "it-unver" "$kA_hex")
-  resB=$(cnt_total "tiering-v1-d60" "it-unver" "$kB_hex")
-
-  local presA presB
-  presA=$(echo "$resA" | jq -r .present_any)
-  presB=$(echo "$resB" | jq -r .present_any)
-
-  local ok_presA=$([[ "$presA" == "false" ]] && echo "true" || echo "false")
-  local ok_presB=$([[ "$presB" == "false" ]] && echo "true" || echo "false")
-
-  record_assertion "multipart_A_present_any_false" "false" "$presA" "$ok_presA"
-  record_assertion "copy_B_present_any_false" "false" "$presB" "$ok_presB"
-
-  run_cmd "cleanup_A" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kA"
-  run_cmd "cleanup_B" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kB"
-  rm -f "$part_file"
-  write_result "$id" "$CURRENT_STATUS"
-}
-
 I_ING_04() {
   local id="I-ING-04"
   local k="case-${id}-${RANDOM}"
@@ -227,4 +178,303 @@ O_01() {
 
   run_cmd "cleanup_ver_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$k" --version-id="$ver_id"
   write_result "$id" "OBSERVED"
+}
+
+I_ING_05() {
+  local id="I-ING-05"
+  local kA="case-${id}-A-${RANDOM}"
+  local part_file="${CURRENT_CASE_DIR}/part.dat"
+  dd if=/dev/urandom of="$part_file" bs=5M count=1 status=none
+
+  # 1. create_mp
+  run_cmd "create_mp" -- aws --endpoint-url "$endpoint" s3api create-multipart-upload --bucket it-unver --key "$kA"
+  local U
+  U=$(jq -r .UploadId "$(ing_out create_mp)")
+
+  # 2. upload_part1, upload_part2
+  run_cmd "upload_part1" -- aws --endpoint-url "$endpoint" s3api upload-part --bucket it-unver --key "$kA" --part-number 1 --upload-id "$U" --body "$part_file"
+  local etag1
+  etag1=$(jq -r .ETag "$(ing_out upload_part1)")
+
+  run_cmd "upload_part2" -- aws --endpoint-url "$endpoint" s3api upload-part --bucket it-unver --key "$kA" --part-number 2 --upload-id "$U" --body "$part_file"
+  local etag2
+  etag2=$(jq -r .ETag "$(ing_out upload_part2)")
+
+  # 3. list_parts
+  run_cmd "list_parts" -- aws --endpoint-url "$endpoint" s3api list-parts --bucket it-unver --key "$kA" --upload-id "$U"
+
+  # 4. wait_flush and verify parts not counted
+  wait_flush
+  assert_eq "parts_not_counted" "false" "$(ing_cnt it-unver "$kA" "" present_any)"
+
+  # 5. complete_mp
+  local parts_json="{\"Parts\":[{\"PartNumber\":1,\"ETag\":$etag1},{\"PartNumber\":2,\"ETag\":$etag2}]}"
+  run_cmd "complete_mp" -- aws --endpoint-url "$endpoint" s3api complete-multipart-upload --bucket it-unver --key "$kA" --upload-id "$U" --multipart-upload "$parts_json"
+
+  # 6. wait_flush and verify complete counted once
+  wait_flush
+  assert_eq "complete_counted_once" "1" "$(ing_cnt it-unver "$kA" "" total)"
+
+  # 7. schedule hint present
+  local kA_hex
+  kA_hex=$(key_hex "$kA")
+  local nowSec today
+  nowSec=$(date +%s)
+  today=$(( nowSec / 60 ))
+
+  local has_sched=false
+  local used_day="$today"
+  if schedule_has "tiering-v1-d60" "$today" "it-unver" "$kA_hex"; then
+    has_sched=true
+    used_day="$today"
+  elif schedule_has "tiering-v1-d60" "$((today - 1))" "it-unver" "$kA_hex"; then
+    has_sched=true
+    used_day="$((today - 1))"
+  fi
+  record_assertion "schedule_hint_present" "true (day $used_day)" "$has_sched" "$has_sched"
+
+  # 8. cleanup
+  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kA"
+  rm -f "$part_file"
+  write_result "$id" "$CURRENT_STATUS"
+}
+
+I_ING_06() {
+  local id="I-ING-06"
+  local kS="case-${id}-S-${RANDOM}"
+  local kD="case-${id}-D-${RANDOM}"
+
+  # 1. put_src
+  run_cmd "put_src" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$kS" --body /etc/issue
+  wait_flush
+  assert_eq "src_put_counted" "1" "$(ing_cnt it-unver "$kS" "" total)"
+
+  # 2. copy_1
+  run_cmd "copy_1" -- aws --endpoint-url "$endpoint" s3api copy-object --bucket it-unver --key "$kD" --copy-source "it-unver/$kS"
+  wait_flush
+  assert_eq "dst_copy_counted" "1" "$(ing_cnt it-unver "$kD" "" total)"
+  assert_eq "src_not_counted_by_copy" "1" "$(ing_cnt it-unver "$kS" "" total)"
+
+  # 3. copy_2 (overwrite D)
+  run_cmd "copy_2" -- aws --endpoint-url "$endpoint" s3api copy-object --bucket it-unver --key "$kD" --copy-source "it-unver/$kS"
+  wait_flush
+  assert_eq "dst_overwrite_accumulates" "2" "$(ing_cnt it-unver "$kD" "" total)"
+  assert_eq "src_not_counted_by_second_copy" "1" "$(ing_cnt it-unver "$kS" "" total)"
+
+  # 4. cleanup
+  run_cmd "cleanup_src" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kS"
+  run_cmd "cleanup_dst" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kD"
+  write_result "$id" "$CURRENT_STATUS"
+}
+
+I_ING_07() {
+  local id="I-ING-07"
+  local kM="case-${id}-M-${RANDOM}"
+  local kS="case-${id}-S-${RANDOM}"
+  local kD="case-${id}-D-${RANDOM}"
+  local part_file="${CURRENT_CASE_DIR}/part.dat"
+  dd if=/dev/urandom of="$part_file" bs=5M count=1 status=none
+
+  # 1. create_mp, upload_part1, complete_mp
+  run_cmd "create_mp" -- aws --endpoint-url "$endpoint" s3api create-multipart-upload --bucket it-ver --key "$kM"
+  local U
+  U=$(jq -r .UploadId "$(ing_out create_mp)")
+
+  run_cmd "upload_part1" -- aws --endpoint-url "$endpoint" s3api upload-part --bucket it-ver --key "$kM" --part-number 1 --upload-id "$U" --body "$part_file"
+  local etag1
+  etag1=$(jq -r .ETag "$(ing_out upload_part1)")
+
+  local parts_json="{\"Parts\":[{\"PartNumber\":1,\"ETag\":$etag1}]}"
+  run_cmd "complete_mp" -- aws --endpoint-url "$endpoint" s3api complete-multipart-upload --bucket it-ver --key "$kM" --upload-id "$U" --multipart-upload "$parts_json"
+  local VM
+  VM=$(jq -r '.VersionId // empty' "$(ing_out complete_mp)")
+  local b_vm="false"
+  [[ -n "$VM" && "$VM" != "null" ]] && b_vm="true"
+  record_assertion "complete_has_version_id" "true" "$b_vm" "$b_vm"
+
+  # 2. head_m
+  run_cmd "head_m" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-ver --key "$kM"
+  local HV
+  HV=$(jq -r '.VersionId // empty' "$(ing_out head_m)")
+  assert_eq "head_version_matches_complete" "$VM" "$HV"
+
+  # 3. put_src
+  run_cmd "put_src" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-ver --key "$kS" --body /etc/issue
+  local VS
+  VS=$(jq -r '.VersionId // empty' "$(ing_out put_src)")
+
+  # 4. copy_1, head_d
+  run_cmd "copy_1" -- aws --endpoint-url "$endpoint" s3api copy-object --bucket it-ver --key "$kD" --copy-source "it-ver/$kS"
+  run_cmd "head_d" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-ver --key "$kD"
+  local VD
+  VD=$(jq -r '.VersionId // empty' "$(ing_out head_d)")
+  local b_vd="false"
+  [[ -n "$VD" && "$VD" != "null" ]] && b_vd="true"
+  record_assertion "copy_has_version_id" "true" "$b_vd" "$b_vd"
+
+  # 5. wait_flush
+  wait_flush
+  assert_eq "complete_version_counted" "1" "$(ing_cnt it-ver "$kM" "$VM" total)"
+  assert_eq "complete_null_key_absent" "false" "$(ing_cnt it-ver "$kM" "" present_any)"
+  assert_eq "copy_version_counted" "1" "$(ing_cnt it-ver "$kD" "$VD" total)"
+  assert_eq "copy_null_key_absent" "false" "$(ing_cnt it-ver "$kD" "" present_any)"
+  assert_eq "src_version_only_put" "1" "$(ing_cnt it-ver "$kS" "$VS" total)"
+
+  # 6. cleanup
+  run_cmd "cleanup_m" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kM" --version-id="$VM"
+  run_cmd "cleanup_s" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kS" --version-id="$VS"
+  run_cmd "cleanup_d" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kD" --version-id="$VD"
+  rm -f "$part_file"
+  write_result "$id" "$CURRENT_STATUS"
+}
+
+I_ING_08() {
+  local id="I-ING-08"
+  local kK="case-${id}-K-${RANDOM}"
+  local kX="case-${id}-X-${RANDOM}"
+  local kP="case-${id}-P-${RANDOM}"
+  local kV="case-${id}-V-${RANDOM}"
+
+  # 1. put_k, put_x, put_v
+  run_cmd "put_k" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$kK" --body /etc/issue
+  run_cmd "put_x" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$kX" --body /etc/issue
+  run_cmd "put_v" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-ver --key "$kV" --body /etc/issue
+  local VID
+  VID=$(jq -r '.VersionId // empty' "$(ing_out put_v)")
+  wait_flush
+  assert_eq "base_k" "1" "$(ing_cnt it-unver "$kK" "" total)"
+  assert_eq "base_x" "1" "$(ing_cnt it-unver "$kX" "" total)"
+  assert_eq "base_v" "1" "$(ing_cnt it-ver "$kV" "$VID" total)"
+
+  # 2. metadata ops on K
+  run_cmd "head_k" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$kK"
+  run_cmd "get_tagging_k" -- aws --endpoint-url "$endpoint" s3api get-object-tagging --bucket it-unver --key "$kK"
+  run_cmd "put_tagging_k" -- aws --endpoint-url "$endpoint" s3api put-object-tagging --bucket it-unver --key "$kK" --tagging 'TagSet=[{Key=t,Value=v}]'
+  run_cmd "get_acl_k" -- aws --endpoint-url "$endpoint" s3api get-object-acl --bucket it-unver --key "$kK"
+  run_cmd "list_v2" -- aws --endpoint-url "$endpoint" s3api list-objects-v2 --bucket it-unver --prefix "$kK"
+  run_cmd "list_versions" -- aws --endpoint-url "$endpoint" s3api list-object-versions --bucket it-unver --prefix "$kK"
+
+  # 3. multipart ops on P
+  run_cmd "create_mp_p" -- aws --endpoint-url "$endpoint" s3api create-multipart-upload --bucket it-unver --key "$kP"
+  local U
+  U=$(jq -r .UploadId "$(ing_out create_mp_p)")
+  run_cmd "upload_part_copy_p" -- aws --endpoint-url "$endpoint" s3api upload-part-copy --bucket it-unver --key "$kP" --part-number 1 --upload-id "$U" --copy-source "it-unver/$kK"
+  run_cmd "list_parts_p" -- aws --endpoint-url "$endpoint" s3api list-parts --bucket it-unver --key "$kP" --upload-id "$U"
+  run_cmd "list_uploads" -- aws --endpoint-url "$endpoint" s3api list-multipart-uploads --bucket it-unver
+  run_cmd "abort_mp_p" -- aws --endpoint-url "$endpoint" s3api abort-multipart-upload --bucket it-unver --key "$kP" --upload-id "$U"
+
+  # 4. wait_flush and verify metadata and upload_part_copy not counted
+  wait_flush
+  assert_eq "metadata_ops_not_counted" "1" "$(ing_cnt it-unver "$kK" "" total)"
+  assert_eq "upload_part_copy_dest_not_counted" "false" "$(ing_cnt it-unver "$kP" "" present_any)"
+
+  # 5. delete_k, delete_objects_x
+  run_cmd "delete_k" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kK"
+  local del_json="{\"Objects\":[{\"Key\":\"$kX\"}]}"
+  run_cmd "delete_objects_x" -- aws --endpoint-url "$endpoint" s3api delete-objects --bucket it-unver --delete "$del_json"
+
+  # 6. delete_v (delete marker)
+  run_cmd "delete_v" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kV"
+  local MID DM
+  MID=$(jq -r '.VersionId // empty' "$(ing_out delete_v)")
+  DM=$(jq -r '.DeleteMarker // false' "$(ing_out delete_v)")
+  assert_eq "delete_marker_created" "true" "$DM"
+
+  # 7. get_v_after_marker (allowed to fail)
+  local rc_get=0
+  run_cmd_allow_fail "get_v_after_marker" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-ver --key "$kV" "${CURRENT_CASE_DIR}/v.tmp" || rc_get=$?
+  local err_v_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-get_v_after_marker.err"
+  local m_match="no"
+  if grep -qiE '404|NoSuchKey' "$err_v_file"; then
+    m_match="yes"
+  fi
+  local b_get="false"
+  [[ "$rc_get" -ne 0 && "$m_match" == "yes" ]] && b_get="true"
+  record_assertion "get_after_marker_fails" "rc!=0 and 404/NoSuchKey" "${rc_get}:${m_match}" "$b_get"
+
+  # 8. wait_flush
+  wait_flush
+  assert_eq "delete_not_counted" "1" "$(ing_cnt it-unver "$kK" "" total)"
+  assert_eq "delete_objects_not_counted" "1" "$(ing_cnt it-unver "$kX" "" total)"
+  assert_eq "version_unchanged_by_marker" "1" "$(ing_cnt it-ver "$kV" "$VID" total)"
+  assert_eq "marker_key_absent" "false" "$(ing_cnt it-ver "$kV" "$MID" present_any)"
+  assert_eq "null_key_absent" "false" "$(ing_cnt it-ver "$kV" "" present_any)"
+
+  # 9. cleanup
+  run_cmd "cleanup_marker" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kV" --version-id="$MID"
+  run_cmd "cleanup_v" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kV" --version-id="$VID"
+  write_result "$id" "$CURRENT_STATUS"
+}
+
+I_ING_09() {
+  local id="I-ING-09"
+  local kF="case-${id}-F-${RANDOM}"
+  local kC="case-${id}-C-${RANDOM}"
+  local kG="case-${id}-G-${RANDOM}"
+  local part_file="${CURRENT_CASE_DIR}/part.dat"
+  dd if=/dev/urandom of="$part_file" bs=5M count=1 status=none
+
+  # 1. create_mp_f, upload_part1_f
+  run_cmd "create_mp_f" -- aws --endpoint-url "$endpoint" s3api create-multipart-upload --bucket it-unver --key "$kF"
+  local U
+  U=$(jq -r .UploadId "$(ing_out create_mp_f)")
+  run_cmd "upload_part1_f" -- aws --endpoint-url "$endpoint" s3api upload-part --bucket it-unver --key "$kF" --part-number 1 --upload-id "$U" --body "$part_file"
+
+  # 2. complete_bad_etag (allowed to fail)
+  local rc_bad=0
+  run_cmd_allow_fail "complete_bad_etag" -- aws --endpoint-url "$endpoint" s3api complete-multipart-upload --bucket it-unver --key "$kF" --upload-id "$U" --multipart-upload '{"Parts":[{"PartNumber":1,"ETag":"\"00000000000000000000000000000000\""}]}' || rc_bad=$?
+  local err_bad_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-complete_bad_etag.err"
+  local m_bad="no"
+  if grep -qi 'InvalidPart' "$err_bad_file"; then
+    m_bad="yes"
+  fi
+  local b_bad="false"
+  [[ "$rc_bad" -ne 0 && "$m_bad" == "yes" ]] && b_bad="true"
+  record_assertion "complete_bad_etag_fails" "rc!=0 and InvalidPart" "${rc_bad}:${m_bad}" "$b_bad"
+
+  # 3. abort_mp_f
+  run_cmd "abort_mp_f" -- aws --endpoint-url "$endpoint" s3api abort-multipart-upload --bucket it-unver --key "$kF" --upload-id "$U"
+  rm -f "$part_file"
+
+  # 4. copy_missing_src (allowed to fail)
+  local rc_copy=0
+  local missing_src="it-unver/case-I-ING-09-missing-${RANDOM}"
+  run_cmd_allow_fail "copy_missing_src" -- aws --endpoint-url "$endpoint" s3api copy-object --bucket it-unver --key "$kC" --copy-source "$missing_src" || rc_copy=$?
+  local err_copy_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-copy_missing_src.err"
+  local m_copy="no"
+  if grep -qiE '404|NoSuchKey' "$err_copy_file"; then
+    m_copy="yes"
+  fi
+  local b_copy="false"
+  [[ "$rc_copy" -ne 0 && "$m_copy" == "yes" ]] && b_copy="true"
+  record_assertion "copy_missing_source_fails" "rc!=0 and 404/NoSuchKey" "${rc_copy}:${m_copy}" "$b_copy"
+
+  # 5. put_g
+  run_cmd "put_g" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$kG" --body /etc/issue
+  local ETAG
+  ETAG=$(jq -r .ETag "$(ing_out put_g)")
+  wait_flush
+  assert_eq "base_g" "1" "$(ing_cnt it-unver "$kG" "" total)"
+
+  # 6. get_g_not_modified (allowed to fail)
+  local rc_get=0
+  run_cmd_allow_fail "get_g_not_modified" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$kG" --if-none-match "$ETAG" "${CURRENT_CASE_DIR}/g.tmp" || rc_get=$?
+  local err_get_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-get_g_not_modified.err"
+  local m_get="no"
+  if grep -qiE '304|Not Modified' "$err_get_file"; then
+    m_get="yes"
+  fi
+  local b_get="false"
+  [[ "$rc_get" -ne 0 && "$m_get" == "yes" ]] && b_get="true"
+  record_assertion "conditional_get_304" "rc!=0 and 304/Not Modified" "${rc_get}:${m_get}" "$b_get"
+
+  # 7. wait_flush
+  wait_flush
+  assert_eq "failed_complete_not_counted" "false" "$(ing_cnt it-unver "$kF" "" present_any)"
+  assert_eq "failed_copy_not_counted" "false" "$(ing_cnt it-unver "$kC" "" present_any)"
+  assert_eq "not_modified_not_counted" "1" "$(ing_cnt it-unver "$kG" "" total)"
+
+  # 8. cleanup
+  run_cmd "cleanup_g" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kG"
+  write_result "$id" "$CURRENT_STATUS"
 }

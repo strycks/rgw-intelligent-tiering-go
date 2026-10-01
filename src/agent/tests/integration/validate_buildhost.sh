@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Purpose: Build-VM validation workflow driver for prepare, build, unit, selftest, integration, and finalize phases.
-# Spec reference: docs/PLANS/gc/FIX_v2.md §6.3; docs/PLANS/ingress/PLAN_v4.md §5.5.
+# Spec reference: docs/PLANS/gc/FIX_v2.md §6.3; docs/PLANS/ingress/PLAN_v4.md §5.5; docs/PLANS/ingress/PLAN_v4.md §8.2.
 # Key Invariant: Full transcript recording via evlib; exact build tags and step sequencing; atomic status tracking.
 # Boundary: Executed on build-host under $WS/src/agent.
 
@@ -321,8 +321,13 @@ case "$PHASE" in
       fi
     fi
 
+    if [[ -z "${REPORT_TITLE:-}" || -z "${REPORT_SPEC:-}" ]]; then
+      echo "REPORT_TITLE and REPORT_SPEC are required for finalize" >&2
+      exit 2
+    fi
+
     ev_step "$S" manifest --cwd "${WS}/src/agent" -- python3 tests/integration/make_manifest.py
-    ev_step "$S" report --cwd "${WS}/src/agent" --stdout "${WS}/evidence/report.md" -- python3 tests/integration/report.py --ws "$WS" --run-id "$RUN_ID" --title "VALIDATION_v2 — GC" --spec docs/PLANS/gc/FIX_v2.md
+    ev_step "$S" report --cwd "${WS}/src/agent" --stdout "${WS}/evidence/report.md" -- python3 tests/integration/report.py --ws "$WS" --run-id "$RUN_ID" --title "$REPORT_TITLE" --spec "$REPORT_SPEC"
     ev_step "$S" stop-cluster --cwd "$CEPH_BUILD" --allow-fail -- "${CEPH_SOURCE}/src/stop.sh"
 
     stop_procs_script='

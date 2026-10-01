@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Purpose: Shared step recording and environment logging library for build-host and host validation.
-# Spec reference: docs/PLANS/gc/FIX_v2.md §6.1.
+# Spec reference: docs/PLANS/gc/FIX_v2.md §6.1; docs/PLANS/ingress/PLAN_v4.md §8.2.
 # Key Invariant: Exact command transcription without eval; subshell cwd isolation; strict timestamps and rc recording.
 # Boundary: Sourced by host scripts, validate_buildhost.sh, and test harnesses.
 
@@ -102,6 +102,7 @@ ev_env() {
     LUA_VERSION GOFLAGS CGO_CFLAGS CGO_LDFLAGS LD_LIBRARY_PATH
     GOCACHE GOMODCACHE GOPATH TMPDIR PYTHONDONTWRITEBYTECODE
     PATH HOST_GIT_HEAD HOST_GIT_DIRTY HOST_GIT_DIFF_SHA256
+    REPORT_TITLE REPORT_SPEC
   )
   : > "$file"
   for var in "${vars[@]}"; do
