@@ -66,49 +66,74 @@ def tail_lines(text, n=20):
     lines = text.strip().splitlines()
     return "\n".join(lines[-n:])
 
-def parse_unit_events(json_paths):
-    """
-    Parses Go test -json files and maps (pkg, test_name) -> list of Action ('pass', 'fail', 'skip').
-    """
-    events = {}
-    for p in json_paths:
-        if not os.path.exists(p):
-            continue
-        try:
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except Exception:
-                        continue
-                    test_name = ev.get("Test")
-                    action = ev.get("Action")
-                    pkg = ev.get("Package", "")
-                    if not test_name or not action:
-                        continue
-                    # Ignore subtests (containing /)
-                    if "/" in test_name:
-                        continue
-                    if action in ("pass", "fail", "skip"):
-                        key = (pkg, test_name)
-                        events.setdefault(key, []).append(action.upper())
-        except Exception:
-            pass
-    return events
+MODULE_PATH = {
+    "agent": "github.com/strycks/rgw-tiering-agent",
+    "agent-librados": "github.com/strycks/rgw-tiering-agent",
+    "ingress": "github.com/strycks/rgw-tiering-ingress",
+    "transition": "github.com/strycks/rgw-tiering-transition",
+}
 
-def resolve_unit_status(events_map, pkg_suffix, test_name):
-    matched_actions = []
-    for (pkg, tname), actions in events_map.items():
-        if tname == test_name and (pkg.endswith(pkg_suffix) or pkg_suffix in pkg):
-            matched_actions.extend(actions)
-    if len(matched_actions) == 0:
+def load_unit_events_file(path):
+    filename = os.path.basename(path)
+    if not os.path.exists(path):
+        return {
+            "status": "missing",
+            "filename": filename,
+            "events": {},
+            "non_json_count": 0,
+        }
+    try:
+        events = {}
+        non_json_count = 0
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    non_json_count += 1
+                    continue
+                test_name = ev.get("Test")
+                action = ev.get("Action")
+                pkg = ev.get("Package", "")
+                if not test_name or not action:
+                    continue
+                if "/" in test_name:
+                    continue
+                if action in ("pass", "fail", "skip"):
+                    key = (pkg, test_name)
+                    events.setdefault(key, []).append(action.upper())
+        return {
+            "status": "ok",
+            "filename": filename,
+            "events": events,
+            "non_json_count": non_json_count,
+        }
+    except Exception:
+        return {
+            "status": "unreadable",
+            "filename": filename,
+            "events": {},
+            "non_json_count": 0,
+        }
+
+def resolve_unit_status(file_info, module, package, test_name):
+    if module not in MODULE_PATH:
+        return "ERROR (unknown module)"
+    if file_info["status"] == "missing":
+        return f"NOT_RUN (missing {file_info['filename']})"
+    if file_info["status"] == "unreadable":
+        return f"ERROR (unreadable {file_info['filename']})"
+
+    expected_pkg = f"{MODULE_PATH[module]}/{package}"
+    actions = file_info["events"].get((expected_pkg, test_name), [])
+    if len(actions) == 0:
         return "NOT_RUN (no test event)"
-    if len(matched_actions) > 1:
+    if len(actions) > 1:
         return "ERROR"
-    return matched_actions[0]
+    return actions[0]
 
 def main():
     parser = argparse.ArgumentParser(description="Generate Markdown validation report from test artifacts.")
@@ -184,51 +209,55 @@ def main():
                     })
 
     # Unit event files
-    events_agent = parse_unit_events([os.path.join(ws, "evidence/unit/agent.json")])
-    events_agent_race = parse_unit_events([os.path.join(ws, "evidence/unit/agent-race.json")])
-    events_testhooks = parse_unit_events([os.path.join(ws, "evidence/unit/agent-testhooks.json")])
-    events_ingress = parse_unit_events([os.path.join(ws, "evidence/unit/ingress.json")])
-    events_ingress_race = parse_unit_events([os.path.join(ws, "evidence/unit/ingress-race.json")])
-    events_sender = parse_unit_events([os.path.join(ws, "evidence/unit/sender-capture.json")])
-    events_transition = parse_unit_events([os.path.join(ws, "evidence/unit/transition-client.json")])
-    events_transition_race = parse_unit_events([os.path.join(ws, "evidence/unit/transition-client-race.json")])
+    unit_dir = os.path.join(ws, "evidence/unit")
+    loaded_unit_files = {
+        "agent.json": load_unit_events_file(os.path.join(unit_dir, "agent.json")),
+        "agent-race.json": load_unit_events_file(os.path.join(unit_dir, "agent-race.json")),
+        "agent-testhooks.json": load_unit_events_file(os.path.join(unit_dir, "agent-testhooks.json")),
+        "agent-testhooks-race.json": load_unit_events_file(os.path.join(unit_dir, "agent-testhooks-race.json")),
+        "agent-librados.json": load_unit_events_file(os.path.join(unit_dir, "agent-librados.json")),
+        "agent-librados-race.json": load_unit_events_file(os.path.join(unit_dir, "agent-librados-race.json")),
+        "ingress.json": load_unit_events_file(os.path.join(unit_dir, "ingress.json")),
+        "ingress-race.json": load_unit_events_file(os.path.join(unit_dir, "ingress-race.json")),
+        "sender-capture.json": load_unit_events_file(os.path.join(unit_dir, "sender-capture.json")),
+        "sender-capture-race.json": load_unit_events_file(os.path.join(unit_dir, "sender-capture-race.json")),
+        "transition-client.json": load_unit_events_file(os.path.join(unit_dir, "transition-client.json")),
+        "transition-client-race.json": load_unit_events_file(os.path.join(unit_dir, "transition-client-race.json")),
+    }
+
+    def get_unit_filenames(u):
+        uid = u["id"]
+        mod = u.get("module")
+        if uid.startswith("U-HOOK-"):
+            return "agent-testhooks.json", "agent-testhooks-race.json"
+        elif uid.startswith("U-LUA-"):
+            return "sender-capture.json", "sender-capture-race.json"
+        elif mod == "agent-librados":
+            return "agent-librados.json", "agent-librados-race.json"
+        elif mod == "ingress":
+            return "ingress.json", "ingress-race.json"
+        elif mod == "transition":
+            return "transition-client.json", "transition-client-race.json"
+        elif mod == "agent":
+            return "agent.json", "agent-race.json"
+        else:
+            return "agent.json", "agent-race.json"
 
     unit_table = []
     unit_all_pass = True
-    unit_status_counts = {"PASS": 0, "FAIL": 0, "SKIP": 0, "NOT_RUN": 0, "ERROR": 0}
 
     for u in unit_entries:
         uid = u["id"]
         pkg = u["package"]
         tname = u["test_name"]
+        mod = u.get("module")
 
-        if uid.startswith("U-HOOK-"):
-            st_norm = resolve_unit_status(events_testhooks, pkg, tname)
-            st_race = resolve_unit_status(events_agent_race, pkg, tname)
-        elif uid.startswith("U-LUA-"):
-            st_norm = resolve_unit_status(events_sender, pkg, tname)
-            st_race = "NOT_RUN (no test event)"
-        elif u.get("module") == "ingress":
-            st_norm = resolve_unit_status(events_ingress, pkg, tname)
-            st_race = resolve_unit_status(events_ingress_race, pkg, tname)
-        elif u.get("module") == "transition":
-            st_norm = resolve_unit_status(events_transition, pkg, tname)
-            st_race = resolve_unit_status(events_transition_race, pkg, tname)
-        else:
-            st_norm = resolve_unit_status(events_agent, pkg, tname)
-            st_race = resolve_unit_status(events_agent_race, pkg, tname)
+        fn_norm, fn_race = get_unit_filenames(u)
+        st_norm = resolve_unit_status(loaded_unit_files.get(fn_norm, {"status": "missing", "filename": fn_norm, "events": {}}), mod, pkg, tname)
+        st_race = resolve_unit_status(loaded_unit_files.get(fn_race, {"status": "missing", "filename": fn_race, "events": {}}), mod, pkg, tname)
 
-        # For unit_all_pass: both normal and race must be PASS (or PASS for normal if not in race suite)
-        if st_norm != "PASS" or (st_race != "PASS" and not uid.startswith("U-HOOK-") and not uid.startswith("U-LUA-")):
+        if st_norm != "PASS" or st_race != "PASS":
             unit_all_pass = False
-
-        c_status = st_norm
-        if "NOT_RUN" in c_status:
-            unit_status_counts["NOT_RUN"] += 1
-        elif c_status in unit_status_counts:
-            unit_status_counts[c_status] += 1
-        else:
-            unit_status_counts["ERROR"] += 1
 
         unit_table.append({
             "id": uid,
@@ -241,6 +270,25 @@ def main():
 
     if not unit_entries:
         unit_all_pass = False
+
+    c_norm = {"PASS": 0, "FAIL": 0, "SKIP": 0, "NOT_RUN": 0, "ERROR": 0}
+    c_race = {"PASS": 0, "FAIL": 0, "SKIP": 0, "NOT_RUN": 0, "ERROR": 0}
+
+    def tally(counts, st):
+        if st.startswith("NOT_RUN"):
+            counts["NOT_RUN"] += 1
+        elif st.startswith("ERROR"):
+            counts["ERROR"] += 1
+        elif st in counts:
+            counts[st] += 1
+        else:
+            counts["ERROR"] += 1
+
+    for u in unit_table:
+        tally(c_norm, u["status_norm"])
+        tally(c_race, u["status_race"])
+
+    check_race_has_result = "yes" if (len(unit_entries) > 0 and all(not u["status_race"].startswith("NOT_RUN") for u in unit_table)) else "no"
 
     # Lua and Native C outputs
     lua_rc = read_file_safe(os.path.join(ws, "evidence/unit/lua.rc"))
@@ -353,7 +401,13 @@ def main():
     print()
 
     print("## 3. Unit Test Results")
-    print(f"**Total Summary:** PASS: {unit_status_counts['PASS']}, FAIL: {unit_status_counts['FAIL']}, SKIP: {unit_status_counts['SKIP']}, NOT_RUN: {unit_status_counts['NOT_RUN']}, ERROR: {unit_status_counts['ERROR']}")
+    print(f"**Total Summary:** PASS: {c_norm['PASS']}, FAIL: {c_norm['FAIL']}, SKIP: {c_norm['SKIP']}, NOT_RUN: {c_norm['NOT_RUN']}, ERROR: {c_norm['ERROR']}")
+    print()
+    print("| Status | Normal | -race |")
+    print("|---|:---:|:---:|")
+    for s in ["pass", "fail", "skip", "not_run", "error"]:
+        print(f"| {s} | {c_norm[s.upper()]} | {c_race[s.upper()]} |")
+    print(f"| total | {len(unit_entries)} | {len(unit_entries)} |")
     print()
     print("| Unit Test ID | Package | Function | Normal | -race | Description |")
     print("|---|---|---|:---:|:---:|---|")
@@ -399,6 +453,32 @@ def main():
         print(f"| {it['id']} | {it['status']} | {assert_summary} | {detail} | {ev_str or '-'} |")
     print()
 
+    print("### Integration assertions")
+    for it in int_table:
+        print(f"#### {it['id']} — {it['status']}")
+        if it["reason"]:
+            print(f"- **Reason:** {it['reason']}")
+        assertions = it["assertions"]
+        if assertions:
+            print("| name | expected | actual | ok |")
+            print("|---|---|---|:---:|")
+            for a in assertions:
+                aname = str(a.get("name", "")).replace("|", "\\|").replace("\n", " ")
+                exp = str(a.get("expected", "")).replace("|", "\\|").replace("\n", " ")
+                act = str(a.get("actual", "")).replace("|", "\\|").replace("\n", " ")
+                ok_val = "true" if a.get("ok") is True else "false"
+                print(f"| {aname} | {exp} | {act} | {ok_val} |")
+        else:
+            print("(no assertions)")
+        print()
+        print("**Evidence:**")
+        if it["evidence"]:
+            for ev in it["evidence"]:
+                print(f"- `{ev}`")
+        else:
+            print("(no evidence files)")
+        print()
+
     print("## 5. Specific Verification Observations (U1..U4)")
     print("### U1 (I-CAS-03: OID creation under atomic CAS)")
     if u1_entry:
@@ -443,6 +523,7 @@ def main():
 
     print("## 7. Automated Consistency Checks")
     print(f"- All unit tests PASS (normal and race): **{check_unit_pass}**")
+    print(f"- Every unit ID has a race result: **{check_race_has_result}**")
     print(f"- All integration tests PASS or OBSERVED: **{check_int_pass}**")
     print(f"- Runner exit code is 0: **{check_runner_exit}**")
     print(f"- Ceph commit MATCH: **{check_ceph_match}**")

@@ -157,7 +157,132 @@ if ! grep -q -- "- \*\*Spec:\*\* \`/path/to/spec.md\`" "$out_custom"; then
   echo "FAIL: expected spec path in report environment" >&2
   exit 1
 fi
-echo "  OK: title and spec options rendered correctly"
+# 7a. U-LUA-PUT-01 normal pass, no race file -> NOT_RUN in race, race check no, all pass no
+echo "Testing U-LUA-PUT-01 without race file..."
+ws_7a="${TMP_WS}/ws_7a"
+mkdir -p "${ws_7a}/evidence/unit"
+cat <<EOF > "${ws_7a}/evidence/unit/sender-capture.json"
+{"Time":"2026-09-27T00:00:00Z","Action":"pass","Package":"github.com/strycks/rgw-tiering-ingress/protocol","Test":"TestU_LUA_PUT_01"}
+EOF
+out_7a="${ws_7a}/out_7a.md"
+python3 "$REPORT_PY" --ws "$ws_7a" --run-id "run7a" > "$out_7a"
+if ! grep -q "NOT_RUN (missing sender-capture-race.json)" "$out_7a"; then
+  echo "FAIL 7a: expected NOT_RUN (missing sender-capture-race.json)" >&2
+  exit 1
+fi
+if ! grep -q -- "- Every unit ID has a race result: \*\*no\*\*" "$out_7a"; then
+  echo "FAIL 7a: expected 'Every unit ID has a race result: no'" >&2
+  exit 1
+fi
+if ! grep -q -- "- All unit tests PASS (normal and race): \*\*no\*\*" "$out_7a"; then
+  echo "FAIL 7a: expected 'All unit tests PASS (normal and race): no'" >&2
+  exit 1
+fi
+echo "  OK: 7a missing race file handled correctly"
+
+# 7b. Race fail -> All unit tests PASS no
+echo "Testing unit race fail..."
+cp "${ws_7a}/evidence/unit/sender-capture.json" "${ws_7a}/evidence/unit/sender-capture-race.json"
+sed -i 's/"Action":"pass"/"Action":"fail"/' "${ws_7a}/evidence/unit/sender-capture-race.json"
+out_7b="${ws_7a}/out_7b.md"
+python3 "$REPORT_PY" --ws "$ws_7a" --run-id "run7b" > "$out_7b"
+if ! grep -q "| U-LUA-PUT-01 | \`protocol\` | \`TestU_LUA_PUT_01\` | PASS | FAIL |" "$out_7b"; then
+  echo "FAIL 7b: expected U-LUA-PUT-01 to have PASS for normal and FAIL for race" >&2
+  exit 1
+fi
+if ! grep -q -- "- All unit tests PASS (normal and race): \*\*no\*\*" "$out_7b"; then
+  echo "FAIL 7b: expected 'All unit tests PASS: no' on race fail" >&2
+  exit 1
+fi
+echo "  OK: 7b unit race fail handled correctly"
+
+# 7c. Same test name in ingress/protocol and transition/protocol
+echo "Testing same test name across ingress and transition modules..."
+ws_7c="${TMP_WS}/ws_7c"
+mkdir -p "${ws_7c}/src/agent/tests" "${ws_7c}/evidence/unit"
+cat <<EOF > "${ws_7c}/src/agent/tests/unit_registry.tsv"
+U-TEST-ING	ingress	protocol	TestSameName	Ingress test
+U-TEST-TRANS	transition	protocol	TestSameName	Transition test
+EOF
+cat <<EOF > "${ws_7c}/evidence/unit/ingress.json"
+{"Time":"2026-09-27T00:00:00Z","Action":"pass","Package":"github.com/strycks/rgw-tiering-ingress/protocol","Test":"TestSameName"}
+EOF
+cp "${ws_7c}/evidence/unit/ingress.json" "${ws_7c}/evidence/unit/ingress-race.json"
+cat <<EOF > "${ws_7c}/evidence/unit/transition-client.json"
+{"Time":"2026-09-27T00:00:00Z","Action":"pass","Package":"github.com/strycks/rgw-tiering-transition/protocol","Test":"TestSameName"}
+EOF
+cp "${ws_7c}/evidence/unit/transition-client.json" "${ws_7c}/evidence/unit/transition-client-race.json"
+out_7c="${ws_7c}/out_7c.md"
+python3 "$REPORT_PY" --ws "$ws_7c" --run-id "run7c" > "$out_7c"
+if ! grep -q "| U-TEST-ING | \`protocol\` | \`TestSameName\` | PASS | PASS |" "$out_7c" || \
+   ! grep -q "| U-TEST-TRANS | \`protocol\` | \`TestSameName\` | PASS | PASS |" "$out_7c"; then
+  echo "FAIL 7c: expected both U-TEST-ING and U-TEST-TRANS to resolve PASS" >&2
+  cat "$out_7c" >&2
+  exit 1
+fi
+echo "  OK: 7c module package disambiguation verified"
+
+# 7d. Case with 6 assertions and 9 evidence files
+echo "Testing case with 6 assertions and 9 evidence files..."
+ws_7d="${TMP_WS}/ws_7d"
+mkdir -p "${ws_7d}/it/run7d/results"
+cat <<EOF > "${ws_7d}/it/run7d/results/I-CAS-01.json"
+{
+  "id": "I-CAS-01",
+  "status": "PASS",
+  "assertions": [
+    {"name": "assert_1", "expected": "e1", "actual": "e1", "ok": true},
+    {"name": "assert_2", "expected": "e2", "actual": "e2", "ok": true},
+    {"name": "assert_3", "expected": "e3", "actual": "e3", "ok": true},
+    {"name": "assert_4", "expected": "e4", "actual": "e4", "ok": true},
+    {"name": "assert_5", "expected": "e5", "actual": "e5", "ok": true},
+    {"name": "assert_6", "expected": "e6", "actual": "e6", "ok": true}
+  ],
+  "evidence": [
+    "results/I-CAS-01/01-ev1.txt",
+    "results/I-CAS-01/02-ev2.txt",
+    "results/I-CAS-01/03-ev3.txt",
+    "results/I-CAS-01/04-ev4.txt",
+    "results/I-CAS-01/05-ev5.txt",
+    "results/I-CAS-01/06-ev6.txt",
+    "results/I-CAS-01/07-ev7.txt",
+    "results/I-CAS-01/08-ev8.txt",
+    "results/I-CAS-01/09-ev9.txt"
+  ]
+}
+EOF
+out_7d="${ws_7d}/out_7d.md"
+python3 "$REPORT_PY" --ws "$ws_7d" --run-id "run7d" > "$out_7d"
+for i in {1..6}; do
+  if ! grep -q "| assert_${i} | e${i} | e${i} | true |" "$out_7d"; then
+    echo "FAIL 7d: missing assertion assert_${i} in report output" >&2
+    exit 1
+  fi
+done
+for i in {1..9}; do
+  if ! grep -q -- "- \`results/I-CAS-01/0${i}-ev${i}.txt\`" "$out_7d"; then
+    echo "FAIL 7d: missing evidence file 0${i}-ev${i}.txt in report output" >&2
+    exit 1
+  fi
+done
+echo "  OK: 7d full assertions and evidence rendered"
+
+# 7e. Unknown module in registry -> ERROR (unknown module)
+echo "Testing unknown module in registry..."
+ws_7e="${TMP_WS}/ws_7e"
+mkdir -p "${ws_7e}/src/agent/tests" "${ws_7e}/evidence/unit"
+cat <<EOF > "${ws_7e}/src/agent/tests/unit_registry.tsv"
+U-TEST-UNK	unknown_module	pkg	TestFunc	Desc
+EOF
+touch "${ws_7e}/evidence/unit/agent.json" "${ws_7e}/evidence/unit/agent-race.json"
+out_7e="${ws_7e}/out_7e.md"
+python3 "$REPORT_PY" --ws "$ws_7e" --run-id "run7e" > "$out_7e"
+if ! grep -q "ERROR (unknown module)" "$out_7e"; then
+  echo "FAIL 7e: expected ERROR (unknown module) in report" >&2
+  cat "$out_7e" >&2
+  exit 1
+fi
+echo "  OK: 7e unknown module detected"
 
 echo "=== All report_selftest tests passed successfully! ==="
 exit 0

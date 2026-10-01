@@ -105,6 +105,8 @@ def main():
         "os_version": os_version,
         "go_version": go_ver,
         "cmake_version": cmake_ver,
+        "sender_so_build": sha256_file(os.path.join(ws, "build/sender/rgw_tiering_sender.so")) if os.path.exists(os.path.join(ws, "build/sender/rgw_tiering_sender.so")) else "missing",
+        "sender_so_deployed": sha256_file(os.path.join(ws, "lua/rgw_tiering_sender.so")) if os.path.exists(os.path.join(ws, "lua/rgw_tiering_sender.so")) else "missing",
         "binary_checksums": bin_checksums,
         "harness_checksums": harness_checksums,
     }

@@ -26,36 +26,40 @@ SECRET_PATTERNS = [
 COMPILED_SECRET_PATTERNS = [re.compile(p, re.IGNORECASE) for p in SECRET_PATTERNS]
 
 def is_binary_file(filepath):
-    try:
-        with open(filepath, "rb") as f:
-            chunk = f.read(8192)
-            return b"\0" in chunk
-    except Exception:
-        return True
+    with open(filepath, "rb") as f:
+        chunk = f.read(8192)
+        return b"\0" in chunk
 
 def cmd_scan(paths):
     matches = 0
     read_error = False
 
+    def walk_error_handler(err):
+        nonlocal read_error
+        sys.stderr.write(f"{err.filename}:read-error:{type(err).__name__}\n")
+        read_error = True
+
     for root_path in paths:
         if not os.path.exists(root_path):
+            sys.stderr.write(f"{root_path}:missing-root\n")
+            read_error = True
             continue
         if os.path.isfile(root_path):
             file_list = [root_path]
         else:
             file_list = []
-            for root, _, files in os.walk(root_path):
+            for root, _, files in os.walk(root_path, onerror=walk_error_handler):
                 for f in sorted(files):
                     file_list.append(os.path.join(root, f))
 
         for filepath in file_list:
-            if is_binary_file(filepath):
-                continue
             try:
+                if is_binary_file(filepath):
+                    continue
                 with open(filepath, "r", encoding="utf-8", errors="replace") as f:
                     lines = f.readlines()
             except Exception as e:
-                sys.stderr.write(f"Error reading {filepath}: {e}\n")
+                sys.stderr.write(f"{filepath}:read-error:{type(e).__name__}\n")
                 read_error = True
                 continue
 
@@ -72,6 +76,12 @@ def cmd_scan(paths):
 
 def cmd_redact(paths):
     total_redacted = 0
+    rw_error = False
+
+    def walk_error_handler(err):
+        nonlocal rw_error
+        sys.stderr.write(f"{err.filename}:read-error:{type(err).__name__}\n")
+        rw_error = True
 
     def make_replacer():
         def repl(match):
@@ -85,22 +95,26 @@ def cmd_redact(paths):
 
     for root_path in paths:
         if not os.path.exists(root_path):
+            sys.stderr.write(f"{root_path}:missing-root\n")
+            rw_error = True
             continue
         if os.path.isfile(root_path):
             file_list = [root_path]
         else:
             file_list = []
-            for root, _, files in os.walk(root_path):
+            for root, _, files in os.walk(root_path, onerror=walk_error_handler):
                 for f in sorted(files):
                     file_list.append(os.path.join(root, f))
 
         for filepath in file_list:
-            if is_binary_file(filepath):
-                continue
             try:
+                if is_binary_file(filepath):
+                    continue
                 with open(filepath, "r", encoding="utf-8", errors="replace") as f:
                     content = f.read()
-            except Exception:
+            except Exception as e:
+                sys.stderr.write(f"{filepath}:read-error:{type(e).__name__}\n")
+                rw_error = True
                 continue
 
             file_redactions = 0
@@ -116,9 +130,12 @@ def cmd_redact(paths):
                     print(f"{filepath}: {file_redactions}")
                     total_redacted += file_redactions
                 except Exception as e:
-                    sys.stderr.write(f"Error writing {filepath}: {e}\n")
+                    sys.stderr.write(f"{filepath}:write-error:{type(e).__name__}\n")
+                    rw_error = True
 
     print(f"redacted={total_redacted}")
+    if rw_error:
+        sys.exit(2)
     sys.exit(0)
 
 def cmd_progress(ws, run_id):
@@ -208,6 +225,7 @@ def cmd_render(ws, run_id):
         "Integration run is tests/integration/run.sh without arguments": False,
         "Final RUN_ID has one result per registry ID": False,
         "Final RUN_ID has no FAIL, ERROR or NOT_RUN": False,
+        "Phases prepare, build, unit, selftest and integration completed with rc 0": False,
         "boot_id unchanged": False,
         "CEPH_SOURCE HEAD and status unchanged": False,
         "/work top-level listing unchanged": False,
@@ -236,20 +254,25 @@ def cmd_render(ws, run_id):
     # P2. Steps
     print("## P2. Steps\n")
 
-    # Step group ordering: host, prepare, build, unit, selftest, integration-<RUN_ID>, finalize, finalize-scan
+    REQUIRED_STEP_EXTS = [".cmd", ".cwd", ".rc", ".start", ".end"]
+
     def collect_steps_from_dir(dir_path):
         steps = {}
         if not os.path.exists(dir_path) or not os.path.isdir(dir_path):
             return steps
+        step_names = set()
         for f in os.listdir(dir_path):
-            if f.endswith(".cmd"):
-                name = f[:-4]
-                cmd = read_file_or_default(os.path.join(dir_path, f"{name}.cmd"))
-                cwd = read_file_or_default(os.path.join(dir_path, f"{name}.cwd"))
-                rc = read_file_or_default(os.path.join(dir_path, f"{name}.rc"))
-                start = read_file_or_default(os.path.join(dir_path, f"{name}.start"))
-                end = read_file_or_default(os.path.join(dir_path, f"{name}.end"))
-                steps[name] = {"cwd": cwd, "rc": rc, "start": start, "end": end, "cmd": cmd}
+            for ext in REQUIRED_STEP_EXTS:
+                if f.endswith(ext):
+                    step_names.add(f[:-len(ext)])
+                    break
+        for name in step_names:
+            cmd = read_file_or_default(os.path.join(dir_path, f"{name}.cmd"))
+            cwd = read_file_or_default(os.path.join(dir_path, f"{name}.cwd"))
+            rc = read_file_or_default(os.path.join(dir_path, f"{name}.rc"))
+            start = read_file_or_default(os.path.join(dir_path, f"{name}.start"))
+            end = read_file_or_default(os.path.join(dir_path, f"{name}.end"))
+            steps[name] = {"cwd": cwd, "rc": rc, "start": start, "end": end, "cmd": cmd}
         return steps
 
     step_groups = []
@@ -265,19 +288,23 @@ def cmd_render(ws, run_id):
     step_groups.append(("build", build_steps))
     # 4. unit
     step_groups.append(("unit", collect_steps_from_dir(os.path.join(ws, "evidence/unit"))))
-    # 5. selftest (.cmd directly in evidence/)
+    # 5. selftest (in evidence/)
     selftest_steps = {}
     ev_dir = os.path.join(ws, "evidence")
-    if os.path.exists(ev_dir):
+    if os.path.exists(ev_dir) and os.path.isdir(ev_dir):
+        st_names = set()
         for f in os.listdir(ev_dir):
-            if f.endswith(".cmd"):
-                name = f[:-4]
-                cmd = read_file_or_default(os.path.join(ev_dir, f"{name}.cmd"))
-                cwd = read_file_or_default(os.path.join(ev_dir, f"{name}.cwd"))
-                rc = read_file_or_default(os.path.join(ev_dir, f"{name}.rc"))
-                start = read_file_or_default(os.path.join(ev_dir, f"{name}.start"))
-                end = read_file_or_default(os.path.join(ev_dir, f"{name}.end"))
-                selftest_steps[name] = {"cwd": cwd, "rc": rc, "start": start, "end": end, "cmd": cmd}
+            for ext in REQUIRED_STEP_EXTS:
+                if f.endswith(ext):
+                    st_names.add(f[:-len(ext)])
+                    break
+        for name in st_names:
+            cmd = read_file_or_default(os.path.join(ev_dir, f"{name}.cmd"))
+            cwd = read_file_or_default(os.path.join(ev_dir, f"{name}.cwd"))
+            rc = read_file_or_default(os.path.join(ev_dir, f"{name}.rc"))
+            start = read_file_or_default(os.path.join(ev_dir, f"{name}.start"))
+            end = read_file_or_default(os.path.join(ev_dir, f"{name}.end"))
+            selftest_steps[name] = {"cwd": cwd, "rc": rc, "start": start, "end": end, "cmd": cmd}
     step_groups.append(("selftest", selftest_steps))
     # 6. integration-<RUN_ID>
     integration_dirs = [d for d in sorted(glob.glob(os.path.join(ws, "evidence/steps/integration-*"))) if os.path.isdir(d)]
@@ -300,10 +327,7 @@ def cmd_render(ws, run_id):
         sorted_steps = sorted(steps.items(), key=lambda x: (x[1]["start"], x[0]))
         for sname, sdata in sorted_steps:
             all_recorded_steps_count += 1
-            is_inflight = (gname == "finalize" and sname == "provenance" and sdata["rc"] == "not evidenced")
             for k in ["cmd", "cwd", "rc", "start", "end"]:
-                if is_inflight and k in ("rc", "end"):
-                    continue
                 if sdata[k] == "not evidenced" or sdata[k] == "":
                     checks["Every recorded step has cmd, cwd, rc, start and end"] = False
             print(f"| {sname} | `{sdata['cwd']}` | {sdata['rc']} | {sdata['start']} | {sdata['end']} |")
@@ -369,13 +393,27 @@ def cmd_render(ws, run_id):
     print(f"- `runner_exit.txt`:")
     print(f"```text\n{runner_exit}\n```\n")
 
+    int_run_ok = False
     if run_cmd != "not evidenced":
         try:
             tokens = shlex.split(run_cmd)
             if tokens and tokens[-1].endswith("tests/integration/run.sh"):
-                checks["Integration run is tests/integration/run.sh without arguments"] = True
+                int_run_ok = True
         except Exception:
             pass
+
+    run_out_file = os.path.join(int_step_dir, "run.out")
+    if os.path.exists(run_out_file):
+        try:
+            with open(run_out_file, "r", encoding="utf-8", errors="replace") as f:
+                first_line = f.readline().strip()
+                if first_line != "runner_config require_daemons=1 case_timeout=1800":
+                    int_run_ok = False
+        except Exception:
+            int_run_ok = False
+    else:
+        int_run_ok = False
+    checks["Integration run is tests/integration/run.sh without arguments"] = int_run_ok
 
     # P5. Integration result counts
     print("## P5. Integration result counts\n")
@@ -523,17 +561,37 @@ def cmd_render(ws, run_id):
     reboot_log = os.path.exists(os.path.join(ws, "evidence/env/reboot.log"))
     reboot_str = "yes" if reboot_log else "no"
 
+    leftover_procs_out = read_file_or_default(os.path.join(ws, "evidence/steps/prepare/leftover-procs.out"))
+    leftover_procs_rc = read_file_or_default(os.path.join(ws, "evidence/steps/prepare/leftover-procs.rc"))
+
     stop_cluster_rc = read_file_or_default(os.path.join(ws, "evidence/steps/finalize/stop-cluster.rc"))
     stop_procs_out = read_file_or_default(os.path.join(ws, "evidence/steps/finalize/stop-procs.out"))
     stop_procs_rc = read_file_or_default(os.path.join(ws, "evidence/steps/finalize/stop-procs.rc"))
 
-    postcheck_procs_out = read_file_or_default(os.path.join(ws, "evidence/steps/finalize/postcheck-procs.out"))
+    postcheck_out_file = os.path.join(ws, "evidence/steps/finalize/postcheck-procs.out")
+    postcheck_procs_out = read_file_or_default(postcheck_out_file)
     postcheck_procs_rc = read_file_or_default(os.path.join(ws, "evidence/steps/finalize/postcheck-procs.rc"))
-    if postcheck_procs_rc == "0":
-        checks["No listed test process after shutdown"] = True
+
+    test_procs_list = [
+        "ceph-mon",
+        "ceph-mgr",
+        "ceph-osd",
+        "ceph-mds",
+        "radosgw",
+        "rgw-tier-transitiond",
+        "rgw-tiering-ingress",
+        "rgw-tiering-agent",
+        "rgw-tiering-agent-testhooks",
+    ]
+    postcheck_clean = False
+    if postcheck_procs_rc == "0" and os.path.exists(postcheck_out_file):
+        lines = [l.strip() for l in postcheck_procs_out.splitlines() if l.strip()]
+        expected_lines = [f"{p}: none" for p in test_procs_list]
+        if sorted(lines) == sorted(expected_lines) and len(lines) == len(test_procs_list):
+            postcheck_clean = True
+    checks["No listed test process after shutdown"] = postcheck_clean
 
     # Scan steps: scan-1, forbidden-files, redact, scan-2
-    # Look in steps/finalize-scan or scan/
     scan_dir = os.path.join(ws, "evidence/steps/finalize-scan")
     if not os.path.exists(scan_dir):
         scan_dir = os.path.join(ws, "scan")
@@ -541,7 +599,8 @@ def cmd_render(ws, run_id):
     scan1_out = read_file_or_default(os.path.join(scan_dir, "scan-1.out"))
     scan1_rc = read_file_or_default(os.path.join(scan_dir, "scan-1.rc"))
 
-    forbidden_out = read_file_or_default(os.path.join(scan_dir, "forbidden-files.out"))
+    forbidden_out_file = os.path.join(scan_dir, "forbidden-files.out")
+    forbidden_out = read_file_or_default(forbidden_out_file)
     forbidden_rc = read_file_or_default(os.path.join(scan_dir, "forbidden-files.rc"))
 
     redact_ran = os.path.exists(os.path.join(scan_dir, "redact.rc"))
@@ -552,17 +611,52 @@ def cmd_render(ws, run_id):
         redact_out = "not run"
         redact_rc = "not run"
 
-    scan2_out = read_file_or_default(os.path.join(scan_dir, "scan-2.out"))
+    scan2_out_file = os.path.join(scan_dir, "scan-2.out")
+    scan2_out = read_file_or_default(scan2_out_file)
     scan2_rc = read_file_or_default(os.path.join(scan_dir, "scan-2.rc"))
 
+    def has_full_step_transcript(d, sname):
+        for ext in REQUIRED_STEP_EXTS:
+            p = os.path.join(d, f"{sname}{ext}")
+            if not os.path.exists(p) or read_file_or_default(p, "") == "":
+                return False
+        return True
+
     scan_clean = False
-    if forbidden_out == "" or forbidden_out == "not evidenced":
-        if forbidden_rc == "0":
-            if scan2_rc == "0":
-                scan_clean = True
-            elif not redact_ran and scan1_rc == "0":
-                scan_clean = True
+    if (has_full_step_transcript(scan_dir, "forbidden-files") and
+        has_full_step_transcript(scan_dir, "scan-2") and
+        forbidden_rc == "0" and
+        os.path.exists(forbidden_out_file) and
+        os.path.getsize(forbidden_out_file) == 0 and
+        scan2_rc == "0" and
+        os.path.exists(scan2_out_file)):
+        scan2_lines = [l.strip() for l in scan2_out.splitlines() if l.strip()]
+        if scan2_lines and scan2_lines[-1] == "matches=0":
+            scan_clean = True
     checks["Final secret scan clean and no forbidden files"] = scan_clean
+
+    # Check phases completed with rc 0
+    phase_files = [
+        os.path.join(ws, "evidence/steps/prepare.done"),
+        os.path.join(ws, "evidence/steps/build.done"),
+        os.path.join(ws, "evidence/steps/unit.done"),
+        os.path.join(ws, "evidence/steps/selftest.done"),
+        os.path.join(ws, f"evidence/steps/integration-{run_id}.done"),
+    ]
+    phases_ok = True
+    for pf in phase_files:
+        if not os.path.exists(pf):
+            phases_ok = False
+            break
+        try:
+            with open(pf, "r", encoding="utf-8") as f:
+                if f.read().strip() != "0":
+                    phases_ok = False
+                    break
+        except Exception:
+            phases_ok = False
+            break
+    checks["Phases prepare, build, unit, selftest and integration completed with rc 0"] = phases_ok
 
     print(f"- `boot-id`:")
     print(f"  - before: `{boot_before}`")
@@ -581,6 +675,8 @@ def cmd_render(ws, run_id):
     print(f"  - after:\n```text\n{home_after}\n```")
     print(f"  - equal: {home_eq}")
     print(f"- `reboot.log` exists: {reboot_str}")
+    print(f"- `leftover-procs` rc: {leftover_procs_rc}")
+    print(f"```text\n{leftover_procs_out}\n```")
     print(f"- `stop-cluster` rc: {stop_cluster_rc}")
     print(f"- `stop-procs` rc: {stop_procs_rc}")
     print(f"```text\n{stop_procs_out}\n```")
@@ -603,6 +699,7 @@ def cmd_render(ws, run_id):
         "Integration run is tests/integration/run.sh without arguments",
         "Final RUN_ID has one result per registry ID",
         "Final RUN_ID has no FAIL, ERROR or NOT_RUN",
+        "Phases prepare, build, unit, selftest and integration completed with rc 0",
         "boot_id unchanged",
         "CEPH_SOURCE HEAD and status unchanged",
         "/work top-level listing unchanged",

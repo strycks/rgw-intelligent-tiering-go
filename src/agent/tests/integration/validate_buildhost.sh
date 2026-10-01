@@ -54,7 +54,7 @@ cmd_status() {
       done
       ;;
     finalize)
-      step_dirs=("${WS}/evidence/steps/finalize" "${WS}/scan" "${WS}/package")
+      step_dirs=("${WS}/evidence/steps/finalize" "${WS}/scan" "${WS}/receipts" "${WS}/package")
       ;;
     *)
       step_dirs=("${WS}/evidence/steps/${target_phase}")
@@ -95,6 +95,8 @@ cmd_status() {
     for d in "${WS}/evidence/steps"/integration-*.done; do
       if [[ -f "$d" ]]; then done_file="$d"; fi
     done
+  elif [[ "$target_phase" == "finalize" ]]; then
+    done_file="${WS}/receipts/finalize.done"
   fi
 
   local done_val="running"
@@ -185,11 +187,84 @@ fi
 
 mkdir -p "$S"
 phase_exit_code=1
-trap 'echo "$phase_exit_code" > "${S}.done"' EXIT
+if [[ "$PHASE" == "finalize" ]]; then
+  mkdir -p "${WS}/receipts"
+  trap 'echo "$phase_exit_code" > "${WS}/receipts/finalize.done"' EXIT
+else
+  trap 'echo "$phase_exit_code" > "${S}.done"' EXIT
+fi
 ev_env "${S}/00-env.env"
 
 case "$PHASE" in
   prepare)
+    leftover_procs_script='
+source "$1"
+procs=(ceph-mon ceph-mgr ceph-osd ceph-mds radosgw rgw-tier-transitiond rgw-tiering-ingress rgw-tiering-agent rgw-tiering-agent-testhooks)
+for p in "${procs[@]}"; do
+  pids=($(ev_pids_by_exe_name "$p"))
+  if [ ${#pids[@]} -eq 0 ]; then
+    echo "$p: none"
+  else
+    details=()
+    for pid in "${pids[@]}"; do
+      exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || echo "unknown")"
+      args="$(tr "\0" " " < "/proc/$pid/cmdline" 2>/dev/null || echo "")"
+      details+=("${pid}=${exe} ${args}")
+    done
+    echo "$p: ${details[*]}"
+  fi
+done
+exit 0
+'
+    ev_step "$S" leftover-procs --cwd "$WS" --allow-fail --merge -- bash -c "$leftover_procs_script" _ "${SCRIPT_DIR}/evlib.sh"
+
+    if grep -q -v ': none$' "${S}/leftover-procs.out"; then
+      leftover_stop_script='
+source "$1"
+procs=(ceph-mon ceph-mgr ceph-osd ceph-mds radosgw rgw-tier-transitiond rgw-tiering-ingress rgw-tiering-agent rgw-tiering-agent-testhooks)
+all_pids=()
+for p in "${procs[@]}"; do
+  pids=($(ev_pids_by_exe_name "$p"))
+  if [ ${#pids[@]} -gt 0 ]; then
+    echo "Stopping $p: ${pids[*]}"
+    all_pids+=("${pids[@]}")
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+  fi
+done
+if [ ${#all_pids[@]} -gt 0 ]; then
+  for i in {1..10}; do
+    still=""
+    for p in "${procs[@]}"; do
+      pids=($(ev_pids_by_exe_name "$p"))
+      if [ ${#pids[@]} -gt 0 ]; then
+        still="yes"
+        break
+      fi
+    done
+    [ -z "$still" ] && break
+    sleep 1
+  done
+  for p in "${procs[@]}"; do
+    pids=($(ev_pids_by_exe_name "$p"))
+    if [ ${#pids[@]} -gt 0 ]; then
+      echo "Killing $p: ${pids[*]}"
+      kill -KILL "${pids[@]}" 2>/dev/null || true
+    fi
+  done
+fi
+rc=0
+for p in "${procs[@]}"; do
+  pids=($(ev_pids_by_exe_name "$p"))
+  if [ ${#pids[@]} -gt 0 ]; then
+    echo "Still running: $p ${pids[*]}"
+    rc=1
+  fi
+done
+exit $rc
+'
+      ev_step "$S" leftover-stop --cwd "$WS" --merge -- bash -c "$leftover_stop_script" _ "${SCRIPT_DIR}/evlib.sh"
+    fi
+
     ev_step "$S" boot-id --cwd "${WS}/src/agent" -- cat /proc/sys/kernel/random/boot_id
     ev_step "$S" ceph-source-head --cwd "${WS}/src/agent" -- git -C "$CEPH_SOURCE" rev-parse HEAD
     ev_step "$S" ceph-source-status --cwd "${WS}/src/agent" -- git -C "$CEPH_SOURCE" status --porcelain
@@ -252,12 +327,17 @@ case "$PHASE" in
     ev_step "$U_DIR" agent --cwd "${WS}/src/agent" --stdout "${U_DIR}/agent.json" --allow-fail -- go test -json ./... || unit_rc=1
     ev_step "$U_DIR" agent-race --cwd "${WS}/src/agent" --stdout "${U_DIR}/agent-race.json" --allow-fail -- go test -race -json ./... || unit_rc=1
     ev_step "$U_DIR" agent-testhooks --cwd "${WS}/src/agent" --stdout "${U_DIR}/agent-testhooks.json" --allow-fail -- go test -tags testhooks -json ./internal/testhooks || unit_rc=1
+    ev_step "$U_DIR" agent-testhooks-race --cwd "${WS}/src/agent" --stdout "${U_DIR}/agent-testhooks-race.json" --allow-fail -- go test -race -tags testhooks -json ./internal/testhooks || unit_rc=1
+    ev_step "$U_DIR" agent-librados --cwd "${WS}/src/agent" --stdout "${U_DIR}/agent-librados.json" --allow-fail -- go test -tags librados -json ./internal/store -run '^TestU_ERR_03$' || unit_rc=1
+    ev_step "$U_DIR" agent-librados-race --cwd "${WS}/src/agent" --stdout "${U_DIR}/agent-librados-race.json" --allow-fail -- go test -race -tags librados -json ./internal/store -run '^TestU_ERR_03$' || unit_rc=1
+
     ev_step "$U_DIR" ingress --cwd "${WS}/src/ingress/service" --stdout "${U_DIR}/ingress.json" --allow-fail -- go test -json ./... || unit_rc=1
     ev_step "$U_DIR" ingress-race --cwd "${WS}/src/ingress/service" --stdout "${U_DIR}/ingress-race.json" --allow-fail -- go test -race -json ./... || unit_rc=1
     ev_step "$U_DIR" transition-client --cwd "${WS}/src/transition/client" --stdout "${U_DIR}/transition-client.json" --allow-fail -- go test -json ./... || unit_rc=1
     ev_step "$U_DIR" transition-client-race --cwd "${WS}/src/transition/client" --stdout "${U_DIR}/transition-client-race.json" --allow-fail -- go test -race -json ./... || unit_rc=1
 
     ev_step "$U_DIR" sender-capture --cwd "${WS}/src/ingress/service" --stdout "${U_DIR}/sender-capture.json" --allow-fail -- env "RGW_TIERING_SENDER_SO=${WS}/build/sender/rgw_tiering_sender.so" "LUA_BIN=${LUA_BIN}" go test -tags sendercapture -json ./protocol -run '^TestU_LUA_' || unit_rc=1
+    ev_step "$U_DIR" sender-capture-race --cwd "${WS}/src/ingress/service" --stdout "${U_DIR}/sender-capture-race.json" --allow-fail -- env "RGW_TIERING_SENDER_SO=${WS}/build/sender/rgw_tiering_sender.so" "LUA_BIN=${LUA_BIN}" go test -race -tags sendercapture -json ./protocol -run '^TestU_LUA_' || unit_rc=1
     ev_step "$U_DIR" lua --cwd "$WS" --stdout "${U_DIR}/lua.txt" --merge --allow-fail -- "lua${LUA_VERSION}" "${WS}/src/ingress/lua/tests/run.lua" "${WS}/build/sender/rgw_tiering_sender.so" || unit_rc=1
     ev_step "$U_DIR" native-c --cwd "$WS" --stdout "${U_DIR}/native-c.txt" --merge --allow-fail -- ctest --test-dir "${WS}/build/sender" --output-on-failure || unit_rc=1
 
@@ -280,11 +360,12 @@ case "$PHASE" in
     mkdir -p "$E_DIR"
 
     selftest_rc=0
+    ev_step "$E_DIR" setup_selftest --cwd "${WS}/src/agent" --stdout "${E_DIR}/setup_selftest.txt" --merge --allow-fail -- bash tests/integration/setup_selftest.sh || selftest_rc=1
     ev_step "$E_DIR" selftest --cwd "${WS}/src/agent" --stdout "${E_DIR}/selftest.txt" --merge --allow-fail -- bash tests/integration/selftest.sh || selftest_rc=1
     ev_step "$E_DIR" report_selftest --cwd "${WS}/src/agent" --stdout "${E_DIR}/report_selftest.txt" --merge --allow-fail -- bash tests/integration/report_selftest.sh || selftest_rc=1
     ev_step "$E_DIR" provenance_selftest --cwd "${WS}/src/agent" --stdout "${E_DIR}/provenance_selftest.txt" --merge --allow-fail -- bash tests/integration/provenance_selftest.sh || selftest_rc=1
 
-    for st_name in selftest report_selftest provenance_selftest; do
+    for st_name in setup_selftest selftest report_selftest provenance_selftest; do
       rc_f="${E_DIR}/${st_name}.rc"
       if [[ -f "$rc_f" && "$(cat "$rc_f")" != "0" ]]; then
         selftest_rc=1
@@ -331,52 +412,65 @@ case "$PHASE" in
     ev_step "$S" stop-cluster --cwd "$CEPH_BUILD" --allow-fail -- "${CEPH_SOURCE}/src/stop.sh"
 
     stop_procs_script='
+source "$1"
 procs=(ceph-mon ceph-mgr ceph-osd ceph-mds radosgw rgw-tier-transitiond rgw-tiering-ingress rgw-tiering-agent rgw-tiering-agent-testhooks)
+all_pids=()
 for p in "${procs[@]}"; do
-  pids=$(pgrep -x "$p" || true)
-  if [ -n "$pids" ]; then
-    echo "$p: $pids"
-    kill -TERM $pids 2>/dev/null || true
+  pids=($(ev_pids_by_exe_name "$p"))
+  if [ ${#pids[@]} -gt 0 ]; then
+    echo "$p: ${pids[*]}"
+    all_pids+=("${pids[@]}")
+    kill -TERM "${pids[@]}" 2>/dev/null || true
   else
     echo "$p: none"
   fi
 done
-for i in {1..10}; do
-  still=""
+if [ ${#all_pids[@]} -gt 0 ]; then
+  for i in {1..10}; do
+    still=""
+    for p in "${procs[@]}"; do
+      pids=($(ev_pids_by_exe_name "$p"))
+      if [ ${#pids[@]} -gt 0 ]; then
+        still="yes"
+        break
+      fi
+    done
+    [ -z "$still" ] && break
+    sleep 1
+  done
   for p in "${procs[@]}"; do
-    pids=$(pgrep -x "$p" || true)
-    if [ -n "$pids" ]; then
-      still="yes"
+    pids=($(ev_pids_by_exe_name "$p"))
+    if [ ${#pids[@]} -gt 0 ]; then
+      echo "$p: KILL ${pids[*]}"
+      kill -KILL "${pids[@]}" 2>/dev/null || true
     fi
   done
-  [ -z "$still" ] && break
-  sleep 1
-done
-for p in "${procs[@]}"; do
-  pids=$(pgrep -x "$p" || true)
-  if [ -n "$pids" ]; then
-    echo "$p: KILL $pids"
-    kill -KILL $pids 2>/dev/null || true
-  fi
-done
+fi
 '
-    ev_step "$S" stop-procs --cwd "$WS" --allow-fail --merge -- bash -c "$stop_procs_script"
+    ev_step "$S" stop-procs --cwd "$WS" --allow-fail --merge -- bash -c "$stop_procs_script" _ "${SCRIPT_DIR}/evlib.sh"
 
     postcheck_procs_script='
+source "$1"
 procs=(ceph-mon ceph-mgr ceph-osd ceph-mds radosgw rgw-tier-transitiond rgw-tiering-ingress rgw-tiering-agent rgw-tiering-agent-testhooks)
 rc=0
 for p in "${procs[@]}"; do
-  out=$(pgrep -x -a "$p" || true)
-  if [ -z "$out" ]; then
+  pids=($(ev_pids_by_exe_name "$p"))
+  if [ ${#pids[@]} -eq 0 ]; then
     echo "$p: none"
   else
-    echo "$p: $out"
     rc=1
+    details=()
+    for pid in "${pids[@]}"; do
+      exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || echo "unknown")"
+      args="$(tr "\0" " " < "/proc/$pid/cmdline" 2>/dev/null || echo "")"
+      details+=("${pid}=${exe} ${args}")
+    done
+    echo "$p: ${details[*]}"
   fi
 done
 exit $rc
 '
-    ev_step "$S" postcheck-procs --cwd "$WS" --allow-fail --merge -- bash -c "$postcheck_procs_script"
+    ev_step "$S" postcheck-procs --cwd "$WS" --allow-fail --merge -- bash -c "$postcheck_procs_script" _ "${SCRIPT_DIR}/evlib.sh"
 
     ev_step "$S" boot-id-after --cwd "${WS}/src/agent" -- cat /proc/sys/kernel/random/boot_id
     ev_step "$S" ceph-source-head-after --cwd "${WS}/src/agent" -- git -C "$CEPH_SOURCE" rev-parse HEAD
@@ -387,6 +481,10 @@ exit $rc
     mkdir -p "$SCAN_DIR"
     ev_step "$SCAN_DIR" scan-1 --cwd "$WS" --allow-fail -- python3 "${WS}/src/agent/tests/integration/provenance.py" scan "${WS}/evidence" "${WS}/it"
     scan1_rc="$(cat "${SCAN_DIR}/scan-1.rc")"
+    if [[ "$scan1_rc" == "2" ]]; then
+      echo "scan-1 failed with error rc=2" >&2
+      exit 2
+    fi
 
     ev_step "$SCAN_DIR" forbidden-files --cwd "$WS" --allow-fail -- bash -c 'find "$1" "$2" \( -name ceph.conf -o -name "*keyring*" \) -print' _ "${WS}/evidence" "${WS}/it"
     if [[ -s "${SCAN_DIR}/forbidden-files.out" ]]; then
@@ -398,7 +496,7 @@ exit $rc
       ev_step "$SCAN_DIR" redact --cwd "$WS" -- python3 "${WS}/src/agent/tests/integration/provenance.py" redact "${WS}/evidence" "${WS}/it"
     fi
 
-    ev_step "$SCAN_DIR" scan-2 --cwd "$WS" -- python3 "${WS}/src/agent/tests/integration/provenance.py" scan "${WS}/evidence" "${WS}/it"
+    ev_step "$SCAN_DIR" scan-2 --cwd "$WS" --allow-fail -- python3 "${WS}/src/agent/tests/integration/provenance.py" scan "${WS}/evidence" "${WS}/it"
     scan2_rc="$(cat "${SCAN_DIR}/scan-2.rc")"
     if [[ "$scan2_rc" != "0" ]]; then
       echo "scan-2 failed with rc=$scan2_rc" >&2
@@ -408,7 +506,16 @@ exit $rc
     mkdir -p "${WS}/evidence/steps/finalize-scan"
     cp -a "${SCAN_DIR}/." "${WS}/evidence/steps/finalize-scan/"
 
-    ev_step "$S" provenance --cwd "${WS}/src/agent" --stdout "${WS}/evidence/provenance.md" -- python3 tests/integration/provenance.py render --ws "$WS" --run-id "$RUN_ID"
+    RECEIPTS_DIR="${WS}/receipts"
+    mkdir -p "$RECEIPTS_DIR"
+    ev_step "$RECEIPTS_DIR" provenance --cwd "${WS}/src/agent" --stdout "${WS}/evidence/provenance.md" -- python3 tests/integration/provenance.py render --ws "$WS" --run-id "$RUN_ID"
+
+    ev_step "$RECEIPTS_DIR" scan-provenance --cwd "$WS" --allow-fail -- python3 "${WS}/src/agent/tests/integration/provenance.py" scan "${WS}/evidence/provenance.md"
+    scan_prov_rc="$(cat "${RECEIPTS_DIR}/scan-provenance.rc")"
+    if [[ "$scan_prov_rc" != "0" ]]; then
+      echo "scan-provenance failed with rc=$scan_prov_rc" >&2
+      exit 2
+    fi
 
     PKG_DIR="${WS}/package"
     mkdir -p "$PKG_DIR"
