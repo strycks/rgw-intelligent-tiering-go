@@ -402,7 +402,7 @@ I_GC_05() {
   local KH
   KH=$(key_hex "$K" "$V")
 
-  run_cmd get_obj -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-ver --key "$K" --version-id "$V" "${CURRENT_CASE_DIR}/get.tmp"
+  run_cmd get_obj -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-ver --key "$K" --version-id="$V" "${CURRENT_CASE_DIR}/get.tmp"
   wait_flush
 
   # P3-P4 on it-ver
@@ -417,7 +417,7 @@ I_GC_05() {
 
   wait_day_closed "$D_INIT"
 
-  run_cmd delete_ver -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$K" --version-id "$V"
+  run_cmd delete_ver -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$K" --version-id="$V"
 
   # P6-P7
   agent_json eval2 -- eval --tenant "" --bucket-instance "$B" --key-hex "$KH"
