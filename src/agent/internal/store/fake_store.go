@@ -324,6 +324,12 @@ func (s *FakeScheduleStore) RemoveOIDCalls() int {
 	return s.removeOIDCalls
 }
 
+func (s *FakeScheduleStore) HasKeyCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hasKeyCalls
+}
+
 func (s *FakeScheduleStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -522,19 +528,22 @@ func (s *FakeScheduleStore) HasKey(ctx context.Context, oid, key string) (bool, 
 // FakeCounterStore implements CounterStore in-memory.
 type FakeCounterStore struct {
 	mu        sync.Mutex
-	data      map[string]map[string]string // oid -> key -> string (decimal)
+	data           map[string]map[string]string // oid -> key -> string (decimal)
 	readCalls      int
 	readRawCalls   int
+	readPageCalls  int
 	cmpDeleteCalls int
 	removeOIDCalls int
 
 	ReadHook      func(n int, oid, key string) error
 	ReadRawHook   func(n int, oid, key string) error
+	ReadPageHook  func(n int, oid, startAfter string, max int) error
 	CmpDeleteHook func(n int, oid, key string, expected []byte) error
 	RemoveOIDHook func(n int, oid string) error
 
 	NextReadError      error
 	NextReadRawError   error
+	NextReadPageError  error
 	NextCmpDeleteError error
 	NextRemoveOIDError error
 }
@@ -555,6 +564,12 @@ func (s *FakeCounterStore) ReadRawCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.readRawCalls
+}
+
+func (s *FakeCounterStore) ReadPageCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readPageCalls
 }
 
 func (s *FakeCounterStore) CmpDeleteCalls() int {
@@ -671,6 +686,23 @@ func (s *FakeCounterStore) ReadPage(ctx context.Context, oid, startAfter string,
 	}
 
 	s.mu.Lock()
+	s.readPageCalls++
+	n := s.readPageCalls
+	hook := s.ReadPageHook
+	nextErr := s.NextReadPageError
+	s.NextReadPageError = nil
+
+	if hook != nil {
+		s.mu.Unlock()
+		if err := hook(n, oid, startAfter, max); err != nil {
+			return nil, false, err
+		}
+		s.mu.Lock()
+	}
+	if nextErr != nil {
+		s.mu.Unlock()
+		return nil, false, nextErr
+	}
 	defer s.mu.Unlock()
 
 	omap, ok := s.data[oid]

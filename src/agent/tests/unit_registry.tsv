@@ -154,3 +154,6 @@ U-RC-10	agent	internal/reconcile	TestU_RC_10	As U-RC-08 with dry-run
 U-RC-11	agent	internal/reconcile	TestU_RC_11	Bucket PURGED deleted_day=1
 U-RC-12	agent	internal/reconcile	TestU_RC_12	Spy limiter; U-RC-08 with 2500 schedule OIDs (of another bucket, not matching)
 U-RC-13	agent	internal/reconcile	TestU_RC_13	As U-RC-08; MarkPurged transient error / unknown-but-applied; errors count in errors of the reconcile_purge line
+U-RC-14	agent	internal/reconcile	TestU_RC_14	Cancel at the last store call of every boundary returns a context error, no further op afterwards
+U-RC-15	agent	internal/reconcile	TestU_RC_15	A control read error other than context is counted in errors and skips only that bucket
+U-RC-16	agent	internal/reconcile	TestU_RC_16	Token bucket returns immediately when the context is canceled while waiting

@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Reconciler service (discovering lost hints and repairing schedule entries).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.11, section 5.8, PLAN_v1.md section 16.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.11, section 5.8, PLAN_v1.md section 16; docs/PLANS/agent/FIX_v2.md §5.3.
 // Key Invariant: Inserts hints only for un-evaluated or un-indexed delta; rate-limited token budget on all RADOS boundaries.
 // Boundary: Subcommand reconcile logic; accesses ControlStore, CounterStore, StateStore, ScheduleStore.
 
@@ -14,6 +14,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/strycks/rgw-tiering-agent/internal/clock"
@@ -26,6 +27,10 @@ import (
 	"github.com/strycks/rgw-tiering-agent/internal/store"
 	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
+
+func isCtxErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
 
 type Summary struct {
 	Event           string `json:"event"`
@@ -73,6 +78,7 @@ type Limiter interface {
 }
 
 type tokenBucket struct {
+	mu         sync.Mutex
 	rate       float64
 	capacity   float64
 	tokens     float64
@@ -93,12 +99,7 @@ func newTokenBucket(opsPerSec int) *tokenBucket {
 
 func (tb *tokenBucket) Wait(ctx context.Context) error {
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
+		tb.mu.Lock()
 		now := time.Now()
 		elapsed := now.Sub(tb.lastUpdate).Seconds()
 		tb.lastUpdate = now
@@ -109,11 +110,20 @@ func (tb *tokenBucket) Wait(ctx context.Context) error {
 
 		if tb.tokens >= 1.0 {
 			tb.tokens -= 1.0
+			tb.mu.Unlock()
 			return nil
 		}
 
 		sleepSec := (1.0 - tb.tokens) / tb.rate
-		time.Sleep(time.Duration(sleepSec * float64(time.Second)))
+		tb.mu.Unlock()
+
+		timer := time.NewTimer(time.Duration(sleepSec * float64(time.Second)))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 
@@ -249,7 +259,17 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 			return err
 		}
 		ctl, err := r.ctlStore.Read(ctx, t, b)
-		if err == nil && ctl != nil {
+		if isCtxErr(err) {
+			return err
+		}
+		if err != nil {
+			if errors.Is(err, store.ErrObjectNotFound) || errors.Is(err, protocol.ErrControlCorrupt) {
+				return nil
+			}
+			summary.Errors++
+			return nil
+		}
+		if ctl != nil {
 			key := t + "\x00" + b
 			controls[key] = &controlEntry{
 				tenant:         t,
@@ -260,6 +280,9 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		return nil
 	})
 	if listStateErr != nil {
+		if isCtxErr(listStateErr) {
+			return summary, listStateErr
+		}
 		return summary, fmt.Errorf("error listing state oids: %w", listStateErr)
 	}
 	summary.Controls = len(controls)
@@ -411,6 +434,9 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 			}
 			kvs, more, err := r.counterStore.ReadPage(ctx, cntInfo.oid, startAfter, pageSize)
 			if err != nil {
+				if isCtxErr(err) {
+					return summary, err
+				}
 				summary.Errors++
 				break
 			}
@@ -432,7 +458,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 				// Aggregate total counter across all ingress IDs via countersum.Total (charges 1 token per Read)
 				tot, err := countersum.Total(ctx, rateLimitedCS, r.ingressIDs, cntInfo.tenant, cntInfo.bucketInstance, cntInfo.shardVersion, cntInfo.shardNumber, kv.Key)
 				if err != nil {
-					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					if isCtxErr(err) {
 						return summary, err
 					}
 					summary.Errors++
@@ -451,6 +477,9 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 				}
 				raw, err := r.stateStore.Read(ctx, oidState, kv.Key)
 				if err != nil {
+					if isCtxErr(err) {
+						return summary, err
+					}
 					summary.Errors++
 					continue
 				}
@@ -473,12 +502,19 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 					summary.Hints++
 					inserted := false
 					if !dryRun {
-						todayOID, _ := protocol.ScheduleOID(today, cntInfo.tenant, cntInfo.bucketInstance, cntInfo.shardVersion, cntInfo.shardNumber)
+						todayOID, err := protocol.ScheduleOID(today, cntInfo.tenant, cntInfo.bucketInstance, cntInfo.shardVersion, cntInfo.shardNumber)
+						if err != nil {
+							summary.Errors++
+							continue
+						}
 						// 1 token for Insert
 						if err := r.limiter.Wait(ctx); err != nil {
 							return summary, err
 						}
 						if err := r.schedStore.Insert(ctx, todayOID, kv.Key); err != nil {
+							if isCtxErr(err) {
+								return summary, err
+							}
 							summary.Errors++
 						} else {
 							inserted = true
@@ -551,6 +587,9 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 			return nil
 		})
 		if listStateErr2 != nil {
+			if isCtxErr(listStateErr2) {
+				return summary, listStateErr2
+			}
 			return summary, fmt.Errorf("error listing state oids for purge: %w", listStateErr2)
 		}
 
@@ -582,6 +621,9 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 			return nil
 		})
 		if listSchedErr != nil {
+			if isCtxErr(listSchedErr) {
+				return summary, listSchedErr
+			}
 			return summary, fmt.Errorf("error listing schedule oids for purge: %w", listSchedErr)
 		}
 
@@ -609,6 +651,9 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 						return summary, err
 					}
 					if err := r.schedStore.RemoveOID(ctx, oid); err != nil {
+						if isCtxErr(err) {
+							return summary, err
+						}
 						summary.Errors++
 						bucketErrors++
 					} else {
@@ -621,6 +666,9 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 						return summary, err
 					}
 					if err := r.counterStore.RemoveOID(ctx, oid); err != nil {
+						if isCtxErr(err) {
+							return summary, err
+						}
 						summary.Errors++
 						bucketErrors++
 					} else {
@@ -633,6 +681,9 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 						return summary, err
 					}
 					if err := r.stateStore.RemoveOID(ctx, oid); err != nil {
+						if isCtxErr(err) {
+							return summary, err
+						}
 						summary.Errors++
 						bucketErrors++
 					} else {
@@ -646,6 +697,9 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 						return summary, err
 					}
 					if err := r.ctlStore.MarkPurged(ctx, db.tenant, db.bucketInstance); err != nil {
+						if isCtxErr(err) {
+							return summary, err
+						}
 						summary.Errors++
 						bucketErrors++ // the failed PURGED mark is an error of this bucket's purge
 					} else {
@@ -676,6 +730,9 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return summary, err
+	}
 	data, err := json.Marshal(summary)
 	if err == nil {
 		fmt.Fprintf(out, "%s\n", data)

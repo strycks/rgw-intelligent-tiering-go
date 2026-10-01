@@ -1204,3 +1204,395 @@ func TestU_RC_13(t *testing.T) {
 		}
 	})
 }
+
+type countNonBlockingLimiter struct {
+	count int
+}
+
+func (l *countNonBlockingLimiter) Wait(ctx context.Context) error {
+	l.count++
+	return ctx.Err()
+}
+
+// U-RC-14: Cancel at the last store call of every boundary returns a context error, no further op afterwards
+func TestU_RC_14(t *testing.T) {
+	boundaries := []string{
+		"control_read",
+		"read_page",
+		"counter_read",
+		"state_read",
+		"insert",
+		"remove_schedule",
+		"remove_counter",
+		"remove_state",
+		"mark_purged",
+	}
+
+	for _, bName := range boundaries {
+		t.Run(bName, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			nowSec := int64(100 * 60)
+			clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+			cfg := &config.ResolvedConfig{
+				SchedulePageSize:   10,
+				ReconcileOpsPerSec: 100000,
+				GCAfterDays:        1,
+			}
+
+			stateStore := store.NewFakeStateStore()
+			counterStore := store.NewFakeCounterStore()
+			schedStore := store.NewFakeScheduleStore()
+			ctlStore := store.NewFakeControlStore()
+
+			totalStoreCalls := func() int {
+				return ctlStore.ReadCalls() + ctlStore.MarkDeletedCalls() + ctlStore.MarkPurgedCalls() + ctlStore.ListStateOIDsCalls() +
+					counterStore.ReadCalls() + counterStore.ReadRawCalls() + counterStore.ReadPageCalls() + counterStore.CmpDeleteCalls() + counterStore.RemoveOIDCalls() +
+					stateStore.ReadCalls() + stateStore.CASCalls() + stateStore.CASDeleteCalls() + stateStore.RemoveOIDCalls() +
+					schedStore.ListCalls() + schedStore.InsertCalls() + schedStore.DeleteKeyCalls() + schedStore.RemoveOIDCalls() + schedStore.HasKeyCalls()
+			}
+
+			var callsAtHook int
+			hookTriggered := false
+
+			recordAndCancel := func() {
+				hookTriggered = true
+				callsAtHook = totalStoreCalls()
+				cancel()
+			}
+
+			switch bName {
+			case "control_read":
+				ctl := &protocol.BucketControl{
+					BucketName:    "b1",
+					NumShards:     1,
+					ShardVersion:  0,
+					ReshardStatus: "ACTIVE",
+				}
+				ctlStore.Set("", "b1", ctl)
+				ctlStore.SetStateOIDs([]string{".b1"})
+				ctlStore.ReadHook = func(n int, tenant, bucketInstance string) error {
+					recordAndCancel()
+					return context.Canceled
+				}
+
+			case "read_page":
+				ctl := &protocol.BucketControl{
+					BucketName:    "b1",
+					NumShards:     1,
+					ShardVersion:  0,
+					ReshardStatus: "ACTIVE",
+				}
+				ctlStore.Set("", "b1", ctl)
+				ctlStore.SetStateOIDs([]string{".b1"})
+				counterStore.Set(".b1.0.1.0", "k1", 5)
+				counterStore.ReadPageHook = func(n int, oid, startAfter string, max int) error {
+					recordAndCancel()
+					return context.Canceled
+				}
+
+			case "counter_read":
+				ctl := &protocol.BucketControl{
+					BucketName:    "b1",
+					NumShards:     1,
+					ShardVersion:  0,
+					ReshardStatus: "ACTIVE",
+				}
+				ctlStore.Set("", "b1", ctl)
+				ctlStore.SetStateOIDs([]string{".b1"})
+				counterStore.Set(".b1.0.1.0", "k1", 5)
+				counterStore.ReadHook = func(n int, oid, key string) error {
+					recordAndCancel()
+					return context.Canceled
+				}
+
+			case "state_read":
+				ctl := &protocol.BucketControl{
+					BucketName:    "b1",
+					NumShards:     1,
+					ShardVersion:  0,
+					ReshardStatus: "ACTIVE",
+				}
+				ctlStore.Set("", "b1", ctl)
+				ctlStore.SetStateOIDs([]string{".b1"})
+				counterStore.Set(".b1.0.1.0", "k1", 5)
+				stateStore.ReadHook = func(n int, oid, key string) error {
+					recordAndCancel()
+					return context.Canceled
+				}
+
+			case "insert":
+				ctl := &protocol.BucketControl{
+					BucketName:    "b1",
+					NumShards:     1,
+					ShardVersion:  0,
+					ReshardStatus: "ACTIVE",
+				}
+				ctlStore.Set("", "b1", ctl)
+				ctlStore.SetStateOIDs([]string{".b1"})
+				counterStore.Set(".b1.0.1.0", "k1", 5)
+				schedStore.InsertHook = func(n int, oid, key string) error {
+					recordAndCancel()
+					return context.Canceled
+				}
+
+			case "remove_schedule":
+				ctl := &protocol.BucketControl{
+					BucketName:    "b1",
+					NumShards:     1,
+					ShardVersion:  0,
+					ReshardStatus: protocol.ControlStatusDeleted,
+					DeletedDay:    98,
+				}
+				ctlStore.Set("", "b1", ctl)
+				ctlStore.SetStateOIDs([]string{".b1", ".b1.0.0"})
+				counterStore.Set(".b1.0.1.0", "k1", 5)
+				err := schedStore.Insert(ctx, "98..b1.0.0", "k1")
+				if err != nil {
+					t.Fatalf("setup Insert failed: %v", err)
+				}
+				schedStore.RemoveOIDHook = func(n int, oid string) error {
+					recordAndCancel()
+					return context.Canceled
+				}
+
+			case "remove_counter":
+				ctl := &protocol.BucketControl{
+					BucketName:    "b1",
+					NumShards:     1,
+					ShardVersion:  0,
+					ReshardStatus: protocol.ControlStatusDeleted,
+					DeletedDay:    98,
+				}
+				ctlStore.Set("", "b1", ctl)
+				ctlStore.SetStateOIDs([]string{".b1", ".b1.0.0"})
+				counterStore.Set(".b1.0.1.0", "k1", 5)
+				err := schedStore.Insert(ctx, "98..b1.0.0", "k1")
+				if err != nil {
+					t.Fatalf("setup Insert failed: %v", err)
+				}
+				counterStore.RemoveOIDHook = func(n int, oid string) error {
+					recordAndCancel()
+					return context.Canceled
+				}
+
+			case "remove_state":
+				ctl := &protocol.BucketControl{
+					BucketName:    "b1",
+					NumShards:     1,
+					ShardVersion:  0,
+					ReshardStatus: protocol.ControlStatusDeleted,
+					DeletedDay:    98,
+				}
+				ctlStore.Set("", "b1", ctl)
+				ctlStore.SetStateOIDs([]string{".b1", ".b1.0.0"})
+				counterStore.Set(".b1.0.1.0", "k1", 5)
+				err := schedStore.Insert(ctx, "98..b1.0.0", "k1")
+				if err != nil {
+					t.Fatalf("setup Insert failed: %v", err)
+				}
+				stateStore.RemoveOIDHook = func(n int, oid string) error {
+					recordAndCancel()
+					return context.Canceled
+				}
+
+			case "mark_purged":
+				ctl := &protocol.BucketControl{
+					BucketName:    "b1",
+					NumShards:     1,
+					ShardVersion:  0,
+					ReshardStatus: protocol.ControlStatusDeleted,
+					DeletedDay:    98,
+				}
+				ctlStore.Set("", "b1", ctl)
+				ctlStore.SetStateOIDs([]string{".b1", ".b1.0.0"})
+				counterStore.Set(".b1.0.1.0", "k1", 5)
+				err := schedStore.Insert(ctx, "98..b1.0.0", "k1")
+				if err != nil {
+					t.Fatalf("setup Insert failed: %v", err)
+				}
+				ctlStore.MarkPurgedHook = func(n int, tenant, bucketInstance string) error {
+					recordAndCancel()
+					return context.Canceled
+				}
+			}
+
+			rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+			lim := &countNonBlockingLimiter{}
+			rec.SetLimiter(lim)
+
+			var out bytes.Buffer
+			summary, err := rec.Run(ctx, false, &out)
+
+			if !hookTriggered {
+				t.Fatal("hook was not triggered")
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+			if summary == nil {
+				t.Fatal("expected summary != nil")
+			}
+			callsAfterRun := totalStoreCalls()
+			if callsAfterRun != callsAtHook {
+				t.Fatalf("expected 0 store calls after hook, got %d (before=%d, after=%d)", callsAfterRun-callsAtHook, callsAtHook, callsAfterRun)
+			}
+			if bName == "insert" {
+				if bytes.Contains(out.Bytes(), []byte(`"inserted":true`)) {
+					t.Fatal("expected no reconcile_hint inserted=true on cancel")
+				}
+			}
+			if bName == "mark_purged" {
+				if summary.PurgedBuckets != 0 {
+					t.Fatalf("expected summary.PurgedBuckets == 0, got %d", summary.PurgedBuckets)
+				}
+			}
+		})
+	}
+}
+
+// U-RC-15: A control read error other than context is counted in errors and skips only that bucket
+func TestU_RC_15(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	// b1 and b2 ACTIVE
+	ctl1 := &protocol.BucketControl{
+		BucketName:    "b1",
+		NumShards:     1,
+		ShardVersion:  0,
+		ReshardStatus: "ACTIVE",
+	}
+	ctl2 := &protocol.BucketControl{
+		BucketName:    "b2",
+		NumShards:     1,
+		ShardVersion:  0,
+		ReshardStatus: "ACTIVE",
+	}
+	ctlStore.Set("", "b1", ctl1)
+	ctlStore.Set("", "b2", ctl2)
+	ctlStore.SetStateOIDs([]string{".b1", ".b2"})
+
+	// Counter and State for b1: tot=5 > last_cnt=2
+	counterStore.Set(".b1.0.1.0", "k1", 5)
+	st1 := state.State{Generation: 1, Score: 1.0, LastEvalDay: 90, NextEvalDay: 92, LastCnt: 2}
+	st1Raw, err := state.Encode(st1)
+	if err != nil {
+		t.Fatalf("state.Encode failed: %v", err)
+	}
+	err = stateStore.CAS(ctx, ".b1.0.0", "k1", nil, st1Raw)
+	if err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
+
+	// Counter and State for b2: tot=5 > last_cnt=2
+	counterStore.Set(".b2.0.1.0", "k2", 5)
+	st2 := state.State{Generation: 1, Score: 1.0, LastEvalDay: 90, NextEvalDay: 92, LastCnt: 2}
+	st2Raw, err := state.Encode(st2)
+	if err != nil {
+		t.Fatalf("state.Encode failed: %v", err)
+	}
+	err = stateStore.CAS(ctx, ".b2.0.0", "k2", nil, st2Raw)
+	if err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
+
+	// ctlStore returns wrapped ErrTransient for b1
+	ctlStore.ReadHook = func(n int, tenant, bucketInstance string) error {
+		if bucketInstance == "b1" {
+			return fmt.Errorf("%w: simulated rados transient read error", store.ErrTransient)
+		}
+		return nil
+	}
+
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+
+	var out bytes.Buffer
+	summary, err := rec.Run(ctx, false, &out)
+	if err != nil {
+		t.Fatalf("Reconciler.Run unexpected error: %v", err)
+	}
+	if summary.Errors != 1 {
+		t.Fatalf("expected summary.Errors == 1, got %d", summary.Errors)
+	}
+
+	// Parse output lines
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	var hintLines []string
+	for _, l := range lines {
+		if strings.Contains(l, `"reconcile_hint"`) {
+			hintLines = append(hintLines, l)
+		}
+	}
+	if len(hintLines) != 1 {
+		t.Fatalf("expected exactly 1 reconcile_hint line, got %d: %v", len(hintLines), hintLines)
+	}
+	if !strings.Contains(hintLines[0], `"b2"`) || !strings.Contains(hintLines[0], `"6b32"`) {
+		t.Fatalf("expected hint line to be for b2/k2, got: %s", hintLines[0])
+	}
+
+	// 0 Insert into OID of b1
+	todayOID1, err := protocol.ScheduleOID(100, "", "b1", 0, 0)
+	if err != nil {
+		t.Fatalf("protocol.ScheduleOID failed: %v", err)
+	}
+	hasKey, err := schedStore.HasKey(ctx, todayOID1, "k1")
+	if err != nil {
+		t.Fatalf("schedStore.HasKey failed: %v", err)
+	}
+	if hasKey {
+		t.Fatal("expected 0 Insert into OID of b1")
+	}
+
+	// Check b2 was inserted
+	todayOID2, err := protocol.ScheduleOID(100, "", "b2", 0, 0)
+	if err != nil {
+		t.Fatalf("protocol.ScheduleOID failed: %v", err)
+	}
+	hasKey2, err := schedStore.HasKey(ctx, todayOID2, "k2")
+	if err != nil {
+		t.Fatalf("schedStore.HasKey failed: %v", err)
+	}
+	if !hasKey2 {
+		t.Fatal("expected b2/k2 to be inserted into schedule")
+	}
+}
+
+// U-RC-16: Token bucket returns immediately when the context is canceled while waiting
+func TestU_RC_16(t *testing.T) {
+	tb := newTokenBucket(1)
+	// First Wait acquires the initial token immediately
+	err := tb.Wait(context.Background())
+	if err != nil {
+		t.Fatalf("first Wait failed: %v", err)
+	}
+
+	// Second Wait: bucket is empty (rate = 1 token/sec). Needs to wait 1 second.
+	// Cancel context after 20ms.
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+
+	start := time.Now()
+	err = tb.Wait(ctx)
+	dur := time.Since(start)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if dur >= 200*time.Millisecond {
+		t.Fatalf("expected Wait to return in < 200ms, took %v", dur)
+	}
+}
