@@ -39,26 +39,25 @@ I_MODE_01() {
   write_result "$id" "$CURRENT_STATUS"
 }
 
+restore_mode_60() {
+  "${WS}/bin/rgw-tiering-agent" mode set --day-seconds 60 --config "${WS}/agent.json"
+  restart_ingress "cleanup"
+}
+
 restart_ingress() {
   local log_name="$1"
   local old_pid=""
   if [[ -f "${WS}/run/ingress.pid" ]]; then
     read -r old_pid < "${WS}/run/ingress.pid"
-    if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
-      kill -TERM "$old_pid" 2>/dev/null || true
-      for _ in {1..20}; do
-        if ! kill -0 "$old_pid" 2>/dev/null; then break; fi
-        sleep 0.5
-      done
-      if kill -0 "$old_pid" 2>/dev/null; then
-        kill -KILL "$old_pid" 2>/dev/null || true
-      fi
+    if [[ -n "$old_pid" ]]; then
+      stop_pid "$old_pid" "${WS}/bin/rgw-tiering-ingress"
     fi
   fi
 
   rm -f "${WS}/run/access.sock" "${WS}/run/ingress.lock"
-  nohup "${WS}/bin/rgw-tiering-ingress" --config "${WS}/ingress.json" > "${CURRENT_CASE_DIR}/${log_name}.log" 2>&1 &
-  echo $! > "${WS}/run/ingress.pid"
+  local new_pid
+  start_bg "ingress_${log_name}" new_pid --keep -- "${WS}/bin/rgw-tiering-ingress" --config "${WS}/ingress.json"
+  echo "$new_pid" > "${WS}/run/ingress.pid"
 
   for _ in {1..30}; do
     if [[ -S "${WS}/run/access.sock" ]]; then
@@ -79,11 +78,12 @@ I_MODE_02() {
 
   # Put object first under mode 60
   run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_cleanup cleanup_obj -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   wait_flush
 
   # 1. Snapshot A: dump all 3 pools on tiering-v1-d60
   local snapA="${CURRENT_CASE_DIR}/snapA.txt"
-  rm -f "$snapA"
+  : > "$snapA"
   for p in "tiering-state" "tiering-cnt" "tiering-schedule"; do
     run_cmd "dump_d60_snapA_${p}" -- "$IT_OMAP_BIN" dump --pool "$p" --ns "tiering-v1-d60" --conf "$conf"
     cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-dump_d60_snapA_${p}.out" >> "$snapA"
@@ -98,9 +98,10 @@ I_MODE_02() {
 
   # 3. mode set 86400
   agent_json "mode_set_86400" -- mode set --day-seconds 86400
+  register_cleanup restore_mode -- restore_mode_60
 
   # 4. Restart ingress
-  restart_ingress "ingress_86400"
+  restart_ingress "86400"
 
   # 5. GET only under mode 86400
   run_cmd "get_obj" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get.tmp"
@@ -115,7 +116,7 @@ I_MODE_02() {
 
   # 7. Snapshot B: dump all 3 pools on tiering-v1-d60
   local snapB="${CURRENT_CASE_DIR}/snapB.txt"
-  rm -f "$snapB"
+  : > "$snapB"
   for p in "tiering-state" "tiering-cnt" "tiering-schedule"; do
     run_cmd "dump_d60_snapB_${p}" -- "$IT_OMAP_BIN" dump --pool "$p" --ns "tiering-v1-d60" --conf "$conf"
     cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-dump_d60_snapB_${p}.out" >> "$snapB"
@@ -123,7 +124,8 @@ I_MODE_02() {
 
   # 8. Restore mode to 60 and restart ingress
   agent_json "mode_set_60" -- mode set --day-seconds 60
-  restart_ingress "ingress_60_restored"
+  restart_ingress "60_restored"
+  unregister_cleanup restore_mode
 
   # Assertions
   local ok_snap="false"
@@ -136,5 +138,6 @@ I_MODE_02() {
   record_assertion "cnt_total_d86400_incremented_by_1" "1" "$delta" "$ok_delta"
 
   run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
+  unregister_cleanup cleanup_obj
   write_result "$id" "$CURRENT_STATUS"
 }

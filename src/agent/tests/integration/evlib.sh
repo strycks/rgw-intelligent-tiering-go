@@ -74,9 +74,9 @@ ev_step() {
   local rc=0
   if [[ $merge -eq 1 ]]; then
     : > "$err_path"
-    ( cd "$target_cwd" && exec "$@" ) > "$out_path" 2>&1 || rc=$?
+    ( cd "$target_cwd" && "$@" ) > "$out_path" 2>&1 || rc=$?
   else
-    ( cd "$target_cwd" && exec "$@" ) > "$out_path" 2> "$err_path" || rc=$?
+    ( cd "$target_cwd" && "$@" ) > "$out_path" 2> "$err_path" || rc=$?
   fi
 
   date -u +%Y-%m-%dT%H:%M:%SZ > "${dir}/${name}.end"
@@ -112,4 +112,27 @@ ev_env() {
       printf '%s=<unset>\n' "$var" >> "$file"
     fi
   done
+}
+
+# ev_pids_by_exe_name <name>: prints PIDs (one per line, ascending) whose /proc/<pid>/exe basename equals <name>
+# exactly, after stripping a trailing " (deleted)". Unreadable /proc entries are skipped. Never uses comm.
+ev_pids_by_exe_name() {
+  local target_name="$1"
+  local pids=()
+  local pdir
+  for pdir in /proc/[0-9]*; do
+    [[ -d "$pdir" ]] || continue
+    local pid="${pdir##*/}"
+    local exe=""
+    exe=$(readlink "$pdir/exe" 2>/dev/null) || true
+    [[ -n "$exe" ]] || continue
+    exe="${exe% (deleted)}"
+    local bname="${exe##*/}"
+    if [[ "$bname" == "$target_name" ]]; then
+      pids+=("$pid")
+    fi
+  done
+  if [[ ${#pids[@]} -gt 0 ]]; then
+    printf '%s\n' "${pids[@]}" | sort -n
+  fi
 }

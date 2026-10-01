@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Purpose: Environment setup for rgw-tiering-agent integration tests on build-host/vstart.
-# Spec reference: docs/PLANS/agent/FIX_v1.md §8.1.
+# Spec reference: docs/PLANS/agent/FIX_v1.md §8.1; docs/PLANS/agent/FIX_v2.md §8.1.
 # Key Invariant: Strict sequential execution; logs every step to evidence/setup/NN-name.{cmd,out,err,rc}; aborts on failure.
 # Boundary: Bootstraps fresh Ceph vstart, RGW placements, Lua sender, transitiond, and ingress services.
 
@@ -13,13 +13,20 @@ export WS CEPH_BUILD CEPH_SOURCE
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "${WS}/evidence/setup" "${WS}/run" "${WS}/lua" "${WS}/bin"
+source "${SCRIPT_DIR}/evlib.sh"
 
 conf="${CEPH_BUILD}/ceph.conf"
 ceph_bin="${CEPH_BUILD}/bin/ceph"
 rgw_admin="${CEPH_BUILD}/bin/radosgw-admin"
 rados_bin="${CEPH_BUILD}/bin/rados"
+export conf ceph_bin rgw_admin rados_bin
 
 run_step() {
+  local allow_fail=0
+  if [[ "${1:-}" == "--allow-fail" ]]; then
+    allow_fail=1
+    shift
+  fi
   local num="$1"
   local name="$2"
   shift 2
@@ -44,12 +51,7 @@ run_step() {
   set -e
   echo "$rc" > "$rc_file"
 
-  # Step 01 (check old cluster) is allowed to fail
-  if [[ "$num" == "01" ]]; then
-    return 0
-  fi
-
-  if [[ $rc -ne 0 ]]; then
+  if [[ $rc -ne 0 && $allow_fail -eq 0 ]]; then
     echo "Setup step ${num} (${name}) failed with exit code ${rc}" >&2
     cat "$err_file" >&2
     exit 1
@@ -57,12 +59,11 @@ run_step() {
   return 0
 }
 
-# Step 0: Cleanup previous cluster and processes strictly by exact name
-step0_cleanup() {
-  if [[ -f "${CEPH_SOURCE}/src/stop.sh" && -f "${conf}" ]]; then
-    (cd "${CEPH_BUILD}" && "${CEPH_SOURCE}/src/stop.sh" || true)
-  fi
+# Step 00: Cleanup previous cluster and processes strictly by exact name
+run_step --allow-fail 00 "stop-cluster" -- bash -c 'cd "$1" && exec "$2/src/stop.sh"' _ "$CEPH_BUILD" "$CEPH_SOURCE"
 
+step0_stop_procs() {
+  set -euo pipefail
   local procs=(
     "ceph-mon"
     "ceph-mgr"
@@ -75,32 +76,29 @@ step0_cleanup() {
     "rgw-tiering-agent-testhooks"
   )
 
-  get_pids() {
-    local name="$1"
-    local pids=()
-    for p in $(pidof "$name" 2>/dev/null || true); do
-      pids+=("$p")
-    done
-    for p in $(pgrep -x "$name" 2>/dev/null || true); do
-      pids+=("$p")
-    done
-    printf "%s\n" "${pids[@]}" | sort -u | grep -v '^$' || true
-  }
-
   for p in "${procs[@]}"; do
-    local pids
-    pids=$(get_pids "$p")
-    if [[ -n "$pids" ]]; then
-      kill -TERM $pids 2>/dev/null || true
+    local pids=()
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && pids+=("$line")
+    done < <(ev_pids_by_exe_name "$p")
+
+    if [[ ${#pids[@]} -eq 0 ]]; then
+      echo "${p}: none"
+    else
+      echo "${p}: ${pids[*]}"
+      kill -TERM "${pids[@]}"
     fi
   done
 
-  for _ in {1..10}; do
+  # Wait <= 10s for processes to exit
+  for _ in {1..50}; do
     local any=false
     for p in "${procs[@]}"; do
-      local pids
-      pids=$(get_pids "$p")
-      if [[ -n "$pids" ]]; then
+      local cur_pids=()
+      while IFS= read -r line; do
+        [[ -n "$line" ]] && cur_pids+=("$line")
+      done < <(ev_pids_by_exe_name "$p")
+      if [[ ${#cur_pids[@]} -gt 0 ]]; then
         any=true
         break
       fi
@@ -108,69 +106,107 @@ step0_cleanup() {
     if [[ "$any" == "false" ]]; then
       break
     fi
-    sleep 1
+    sleep 0.2
   done
 
+  # Send KILL to remaining processes
   for p in "${procs[@]}"; do
-    local pids
-    pids=$(get_pids "$p")
-    if [[ -n "$pids" ]]; then
-      kill -KILL $pids 2>/dev/null || true
+    local rem_pids=()
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && rem_pids+=("$line")
+    done < <(ev_pids_by_exe_name "$p")
+    if [[ ${#rem_pids[@]} -gt 0 ]]; then
+      kill -KILL "${rem_pids[@]}"
+      echo "${p}: KILL ${rem_pids[*]}"
     fi
   done
-  sleep 1
-
-  for p in "${procs[@]}"; do
-    local pids
-    pids=$(get_pids "$p")
-    if [[ -n "$pids" ]]; then
-      echo "Error: process $p (PIDs: $pids) still running after kill" >&2
-      return 1
-    fi
-  done
-  return 0
 }
-export -f step0_cleanup
-run_step 00 "cleanup" -- bash -c "step0_cleanup"
+export -f step0_stop_procs
+run_step 00 "stop-procs" -- bash -c "step0_stop_procs"
+
+step0_postcheck_procs() {
+  set -euo pipefail
+  local procs=(
+    "ceph-mon"
+    "ceph-mgr"
+    "ceph-osd"
+    "ceph-mds"
+    "radosgw"
+    "rgw-tier-transitiond"
+    "rgw-tiering-ingress"
+    "rgw-tiering-agent"
+    "rgw-tiering-agent-testhooks"
+  )
+  local any_alive=0
+  for p in "${procs[@]}"; do
+    local pids=()
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && pids+=("$line")
+    done < <(ev_pids_by_exe_name "$p")
+    if [[ ${#pids[@]} -eq 0 ]]; then
+      echo "${p}: none"
+    else
+      any_alive=1
+      for pid in "${pids[@]}"; do
+        local exe=""
+        if [[ -r "/proc/$pid/exe" ]]; then
+          exe=$(readlink "/proc/$pid/exe")
+        fi
+        echo "${p}: ${pid} ${exe}"
+      done
+    fi
+  done
+  if [[ $any_alive -ne 0 ]]; then
+    exit 1
+  fi
+}
+export -f step0_postcheck_procs
+run_step 00 "postcheck-procs" -- bash -c "step0_postcheck_procs"
 
 # Step 1: Check old cluster status
-run_step 01 "check-old-cluster" -- "${ceph_bin}" -c "${conf}" -s
+run_step --allow-fail 01 "check-old-cluster" -- "${ceph_bin}" -c "${conf}" -s
 
 # Step 2: Start new cluster
 step2_start_cluster() {
+  set -euo pipefail
   local start_cluster_script="${WS}/scripts/rgw-tier-helper/tools/start-vstart-test-cluster.sh"
   if [[ ! -f "$start_cluster_script" ]]; then
     start_cluster_script="/work/rgw-tier-helper/tools/start-vstart-test-cluster.sh"
   fi
-  rm -f "${WS}/scripts/rgw-tier-helper/runtime/vstart-test.env" "/work/rgw-tier-helper/runtime/vstart-test.env" "${WS}/run/vstart-test.env"
+  local epoch
+  epoch=$(date +%s)
+  echo "$epoch" > "${WS}/run/step02.start-epoch"
   PROJECT_DIR="/work/rgw-tier-helper" "$start_cluster_script" --yes
+  local env_file="${VSTART_ENV_FILE:-/work/rgw-tier-helper/runtime/vstart-test.env}"
+  if [[ ! -f "$env_file" ]]; then
+    echo "vstart-test.env not found!" >&2
+    exit 1
+  fi
+  local mtime
+  mtime=$(stat -c %Y "$env_file")
+  if [[ "$mtime" -lt "$epoch" ]]; then
+    echo "vstart-test.env was not rewritten" >&2
+    exit 1
+  fi
 }
 export -f step2_start_cluster
 run_step 02 "start-cluster" -- bash -c "step2_start_cluster"
 
 # Source generated test env
-env_file=""
-for cand in "/work/rgw-tier-helper/runtime/vstart-test.env" \
-            "${WS}/scripts/rgw-tier-helper/runtime/vstart-test.env" \
-            "/run/user/$(id -u)/rgw-tier-helper/vstart-test.env" \
-            "/tmp/rgw-tier-helper-$(id -u)/vstart-test.env"; do
-  if [[ -f "$cand" ]]; then
-    env_file="$cand"
-    break
-  fi
-done
-if [[ -z "$env_file" ]]; then
+env_file="${VSTART_ENV_FILE:-/work/rgw-tier-helper/runtime/vstart-test.env}"
+if [[ ! -f "$env_file" ]]; then
   echo "vstart-test.env not found!" >&2
   exit 1
 fi
 cp -f "$env_file" "${WS}/run/vstart-test.env"
-# shellcheck source=/dev/null
+# shellcheck disable=SC1091
 source "${WS}/run/vstart-test.env"
 endpoint="${RGW_ENDPOINT:-http://127.0.0.1:8000}"
 export RGW_ENDPOINT="$endpoint"
 
 # Step 3: Create pools
 step3_create_pools() {
+  set -euo pipefail
   local pools=("tiering-state" "tiering-cnt" "tiering-schedule" "it.standard" "it.cold" "it.glacier")
   for p in "${pools[@]}"; do
     "${CEPH_BUILD}/bin/ceph" -c "${CEPH_BUILD}/ceph.conf" osd pool create "$p" 8 8
@@ -187,6 +223,7 @@ run_step 03 "create-pools" -- bash -c "step3_create_pools"
 
 # Step 4: Configure placement intelligent-tiering and verify with jq -e
 step4_configure_placement() {
+  set -euo pipefail
   local zg z idx_pool extra_pool
   zg=$("${CEPH_BUILD}/bin/radosgw-admin" zonegroup get -c "${CEPH_BUILD}/ceph.conf" | jq -r .name)
   z=$("${CEPH_BUILD}/bin/radosgw-admin" zone get -c "${CEPH_BUILD}/ceph.conf" | jq -r .name)
@@ -211,7 +248,7 @@ step4_configure_placement() {
       (.storage_classes | index("STANDARD") != null) and
       (.storage_classes | index("COLD") != null) and
       (.storage_classes | index("GLACIER") != null)
-    ' >/dev/null
+    '
 
   # Verify zone placement data pools
   "${CEPH_BUILD}/bin/radosgw-admin" zone placement get --rgw-zone "$z" --placement-id intelligent-tiering -c "${CEPH_BUILD}/ceph.conf" | \
@@ -221,26 +258,34 @@ step4_configure_placement() {
       ((.storage_classes.STANDARD.data_pool // .standard.data_pool) == "it.standard") and
       (.storage_classes.COLD.data_pool == "it.cold") and
       (.storage_classes.GLACIER.data_pool == "it.glacier")
-    ' >/dev/null
+    '
 }
 export -f step4_configure_placement
 run_step 04 "configure-placement" -- bash -c "step4_configure_placement"
 
 # Step 5: Restart RGW and wait up to 60s
 step5_restart_rgw() {
+  set -euo pipefail
   local port="8000"
   local pid_file="${CEPH_BUILD}/out/radosgw.${port}.pid"
   if [[ -f "$pid_file" ]]; then
     local rgw_pid
     read -r rgw_pid < "$pid_file"
-    if kill -0 "$rgw_pid" 2>/dev/null; then
-      kill -TERM "$rgw_pid" 2>/dev/null || true
+    if [[ -d "/proc/$rgw_pid" ]]; then
+      local exe
+      exe=$(readlink "/proc/$rgw_pid/exe")
+      exe="${exe% (deleted)}"
+      if [[ "$exe" != "${CEPH_BUILD}/bin/radosgw" ]]; then
+        echo "Error: radosgw pid $rgw_pid exe '$exe' != expected '${CEPH_BUILD}/bin/radosgw'" >&2
+        exit 1
+      fi
+      kill -TERM "$rgw_pid"
       for _ in {1..30}; do
-        if ! kill -0 "$rgw_pid" 2>/dev/null; then break; fi
+        if [[ ! -d "/proc/$rgw_pid" ]]; then break; fi
         sleep 1
       done
-      if kill -0 "$rgw_pid" 2>/dev/null; then
-        kill -KILL "$rgw_pid" 2>/dev/null || true
+      if [[ -d "/proc/$rgw_pid" ]]; then
+        kill -KILL "$rgw_pid"
         sleep 1
       fi
     fi
@@ -260,7 +305,7 @@ step5_restart_rgw() {
   # Wait for endpoint up to 60s
   local ready=false
   for _ in {1..60}; do
-    if curl -sf --connect-timeout 2 --max-time 3 "${RGW_ENDPOINT}" >/dev/null 2>&1; then
+    if curl -sf --connect-timeout 2 --max-time 3 "${RGW_ENDPOINT}" -o "${WS}/evidence/setup/05-curl.tmp"; then
       ready=true
       break
     fi
@@ -278,6 +323,7 @@ run_step 05 "restart-rgw" -- bash -c "step5_restart_rgw"
 
 # Step 6: Create buckets and verify placement
 step6_create_buckets() {
+  set -euo pipefail
   aws --endpoint-url "${RGW_ENDPOINT}" s3api create-bucket --bucket it-unver \
     --create-bucket-configuration LocationConstraint=:intelligent-tiering
   aws --endpoint-url "${RGW_ENDPOINT}" s3api create-bucket --bucket it-ver \
@@ -286,27 +332,33 @@ step6_create_buckets() {
     --bucket it-ver --versioning-configuration Status=Enabled
 
   "${CEPH_BUILD}/bin/radosgw-admin" bucket stats --bucket it-unver -c "${CEPH_BUILD}/ceph.conf" | \
-    jq -e '.placement_rule == "intelligent-tiering"' >/dev/null
+    jq -e '.placement_rule == "intelligent-tiering"'
 
   "${CEPH_BUILD}/bin/radosgw-admin" bucket stats --bucket it-ver -c "${CEPH_BUILD}/ceph.conf" | \
-    jq -e '.placement_rule == "intelligent-tiering"' >/dev/null
+    jq -e '.placement_rule == "intelligent-tiering"'
 }
 export -f step6_create_buckets
 run_step 06 "create-buckets" -- bash -c "step6_create_buckets"
 
 # Step 7: Configure Lua
 step7_configure_lua() {
-  local lua_lib
-  lua_lib=$(ldd "${CEPH_BUILD}/bin/radosgw" | grep -i lua || true)
-  local lua_include="/usr/include/lua5.3"
-  if echo "$lua_lib" | grep -q "lua5.4"; then
-    lua_include="/usr/include/lua5.4"
+  set -euo pipefail
+  local src_so="${WS}/build/sender/rgw_tiering_sender.so"
+  if [[ ! -f "$src_so" ]]; then
+    echo "Missing sender shared library: $src_so" >&2
+    exit 1
   fi
+  local dst_so="${WS}/lua/rgw_tiering_sender.so"
+  install -m 0644 "$src_so" "$dst_so"
 
-  gcc -shared -fPIC -O2 -I"$lua_include" -I"${WS}/src/ingress/lua/native" \
-    -o "${WS}/lua/rgw_tiering_sender.so" \
-    "${WS}/src/ingress/lua/native/rgw_tiering_sender.c" \
-    "${WS}/src/ingress/lua/native/access_wire.c"
+  sha256sum "$src_so" "$dst_so"
+  local h1 h2
+  h1=$(sha256sum "$src_so" | awk '{print $1}')
+  h2=$(sha256sum "$dst_so" | awk '{print $1}')
+  if [[ "$h1" != "$h2" ]]; then
+    echo "Hash mismatch between $src_so and $dst_so" >&2
+    exit 1
+  fi
 
   cp "${WS}/src/ingress/lua/postrequest.lua" "${WS}/lua/postrequest.lua"
 
@@ -326,6 +378,7 @@ run_step 07 "configure-lua" -- bash -c "step7_configure_lua"
 
 # Step 8: Configure mode and agent config
 step8_configure_mode() {
+  set -euo pipefail
   echo "1" > "${WS}/ingress-ids"
 
   python3 -c '
@@ -343,6 +396,7 @@ run_step 08 "configure-mode" -- bash -c "step8_configure_mode"
 
 # Step 9: Start transitiond
 step9_start_transitiond() {
+  set -euo pipefail
   cat <<EOF > "${WS}/transitiond.json"
 {
   "socket_path": "${WS}/run/transition.sock",
@@ -401,6 +455,7 @@ run_step 09 "start-transitiond" -- bash -c "step9_start_transitiond"
 
 # Step 10: Start ingress
 step10_start_ingress() {
+  set -euo pipefail
   python3 -c '
 import sys, json
 cfg = json.load(open(sys.argv[1]))
@@ -443,6 +498,7 @@ run_step 10 "start-ingress" -- bash -c "step10_start_ingress"
 
 # Step 11: Configure agent shortlease
 step11_configure_agent() {
+  set -euo pipefail
   python3 -c '
 import sys, json
 cfg = json.load(open(sys.argv[1]))
@@ -457,21 +513,33 @@ run_step 11 "configure-agent" -- bash -c "step11_configure_agent"
 
 # Step 12: Smoke test using it-omap
 step12_smoke_test() {
+  set -euo pipefail
   local smoke_k="smoke-${RANDOM}"
   aws --endpoint-url "${RGW_ENDPOINT}" s3api put-object --bucket it-unver --key "$smoke_k" --body /etc/issue
   aws --endpoint-url "${RGW_ENDPOINT}" s3api get-object --bucket it-unver --key "$smoke_k" "${WS}/smoke.tmp"
   sleep 5
 
   local it_omap="${WS}/bin/it-omap"
+  local extra_args=()
+  if [[ -n "${CEPH_ID:-}" ]]; then
+    extra_args+=(--id "$CEPH_ID")
+  fi
+  if [[ -n "${CEPH_KEYRING:-}" ]]; then
+    extra_args+=(--keyring "$CEPH_KEYRING")
+  fi
   local ls_out
-  ls_out=$("$it_omap" ls --pool tiering-cnt --ns tiering-v1-d60 --conf "${CEPH_BUILD}/ceph.conf")
+  ls_out=$("$it_omap" ls --pool tiering-cnt --ns tiering-v1-d60 --conf "${CEPH_BUILD}/ceph.conf" "${extra_args[@]}")
   echo "it-omap ls tiering-cnt: $ls_out"
 
   local oids_count
   oids_count=$(echo "$ls_out" | jq '.oids | length')
   if [[ "$oids_count" -eq 0 ]]; then
     echo "ERROR: no OID in tiering-cnt after smoke PUT/GET!" >&2
-    grep -i lua "${CEPH_BUILD}"/out/radosgw*.log || true
+    for lf in "${CEPH_BUILD}"/out/radosgw*.log; do
+      if [[ -f "$lf" ]]; then
+        grep -i lua "$lf" >&2 || test $? -eq 1
+      fi
+    done
     return 1
   fi
 

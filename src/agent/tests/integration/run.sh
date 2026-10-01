@@ -6,8 +6,14 @@
 
 set -euo pipefail
 
+IT_REQUIRE_DAEMONS="${IT_REQUIRE_DAEMONS:-1}"
+IT_CASE_TIMEOUT="${IT_CASE_TIMEOUT:-1800}"
+printf 'runner_config require_daemons=%s case_timeout=%s\n' "$IT_REQUIRE_DAEMONS" "$IT_CASE_TIMEOUT"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${WS:?WS environment variable must be set}"
+source "${SCRIPT_DIR}/evlib.sh"
+source "${SCRIPT_DIR}/lib.sh"
 
 DEFAULT_REGISTRY=(
   "I-CAS-01"
@@ -104,7 +110,14 @@ check_dependency() {
       return 1
     fi
     local dep_status
-    dep_status=$(jq -r '.status // empty' "$dep_file" 2>/dev/null || echo "ERROR")
+    dep_status=$(python3 -c '
+import sys, json
+try:
+    with open(sys.argv[1]) as f:
+        print(json.load(f).get("status", "ERROR"))
+except Exception:
+    print("ERROR")
+' "$dep_file")
     if [[ "$dep_status" != "PASS" ]]; then
       echo "dependency ${dep} did not PASS (status: ${dep_status})"
       return 1
@@ -250,10 +263,11 @@ with open(res_file, "w") as f:
 
   fn_name=$(dispatch_name "$cid")
 
-  # Subshell execution with timeout 1800
+  # Subshell execution with timeout
   set +e
-  timeout 1800 bash -c "
+  timeout --signal=TERM --kill-after=60 "$IT_CASE_TIMEOUT" bash -c "
     set -euo pipefail
+    source '${SCRIPT_DIR}/evlib.sh'
     source '${SCRIPT_DIR}/lib.sh'
     for c in '${CASES_DIR}'/*.sh; do
       if [[ -f \"\$c\" ]]; then
@@ -261,8 +275,8 @@ with open(res_file, "w") as f:
       fi
     done
     init_case '${cid}'
-    case_cleanup() { :; }
-    trap case_cleanup EXIT
+    trap 'exit 143' TERM
+    trap 'case_cleanup' EXIT
     ${fn_name}
   "
   subshell_rc=$?
@@ -273,17 +287,17 @@ with open(res_file, "w") as f:
   if [[ $subshell_rc -eq 124 ]]; then
     python3 -c '
 import os, sys, json
-cid, res_file = sys.argv[1], sys.argv[2]
+cid, timeout_s, res_file = sys.argv[1], sys.argv[2], sys.argv[3]
 data = {
     "id": cid,
     "status": "ERROR",
-    "error_reason": "timeout (1800s exceeded)",
+    "error_reason": f"timeout ({timeout_s}s exceeded)",
     "assertions": [],
     "evidence": []
 }
 with open(res_file, "w") as f:
     json.dump(data, f, indent=2)
-' "$cid" "$res_file"
+' "$cid" "$IT_CASE_TIMEOUT" "$res_file"
   elif [[ $subshell_rc -gt 128 ]]; then
     sig=$((subshell_rc - 128))
     python3 -c '
@@ -299,6 +313,26 @@ data = {
 with open(res_file, "w") as f:
     json.dump(data, f, indent=2)
 ' "$cid" "$sig" "$res_file"
+  elif [[ $subshell_rc -eq 99 ]]; then
+    python3 -c '
+import os, sys, json
+cid, res_file = sys.argv[1], sys.argv[2]
+raw = {}
+if os.path.exists(res_file):
+    try:
+        raw = json.load(open(res_file))
+    except Exception:
+        pass
+data = {
+    "id": cid,
+    "status": "ERROR",
+    "error_reason": "cleanup failed",
+    "assertions": raw.get("assertions", []) if isinstance(raw, dict) else [],
+    "evidence": raw.get("evidence", []) if isinstance(raw, dict) else []
+}
+with open(res_file, "w") as f:
+    json.dump(data, f, indent=2)
+' "$cid" "$res_file"
   elif [[ $subshell_rc -ne 0 ]]; then
     python3 -c '
 import os, sys, json
@@ -319,6 +353,159 @@ data = {
 with open(res_file, "w") as f:
     json.dump(data, f, indent=2)
 ' "$cid" "$subshell_rc" "$res_file"
+  else
+    if [[ -f "${RESULTS_DIR}/${cid}/cleanup.rc" ]]; then
+      cl_rc=""
+      read -r cl_rc < "${RESULTS_DIR}/${cid}/cleanup.rc"
+      if [[ "$cl_rc" -ne 0 ]]; then
+        python3 -c '
+import os, sys, json
+cid, res_file = sys.argv[1], sys.argv[2]
+raw = {}
+if os.path.exists(res_file):
+    try:
+        raw = json.load(open(res_file))
+    except Exception:
+        pass
+data = {
+    "id": cid,
+    "status": "ERROR",
+    "error_reason": "cleanup failed",
+    "assertions": raw.get("assertions", []) if isinstance(raw, dict) else [],
+    "evidence": raw.get("evidence", []) if isinstance(raw, dict) else []
+}
+with open(res_file, "w") as f:
+    json.dump(data, f, indent=2)
+' "$cid" "$res_file"
+      fi
+    fi
+  fi
+
+  # Post-case leak checks
+  postcase_dir="${RESULTS_DIR}/${cid}.postcase"
+  mkdir -p "$postcase_dir"
+  leak_file="${RESULTS_DIR}/${cid}.leak.txt"
+
+  # 1. Check agent and agent-testhooks
+  for proc_name in "rgw-tiering-agent" "rgw-tiering-agent-testhooks"; do
+    pids=()
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && pids+=("$line")
+    done < <(ev_pids_by_exe_name "$proc_name")
+    if [[ ${#pids[@]} -gt 0 ]]; then
+      echo "leaked process: $proc_name ${pids[*]}" >> "$leak_file"
+      for p in "${pids[@]}"; do
+        ev_step "$postcase_dir" "stop_leak_${proc_name}_${p}" -- stop_pid "$p" "${WS}/bin/${proc_name}"
+      done
+      python3 -c '
+import sys, json, os
+cid, res_file, reason = sys.argv[1], sys.argv[2], sys.argv[3]
+if os.path.exists(res_file):
+    try:
+        data = json.load(open(res_file))
+        if data.get("status") in ("PASS", "FAIL", "OBSERVED"):
+            data["status"] = "ERROR"
+            data["error_reason"] = reason
+            json.dump(data, open(res_file, "w"), indent=2)
+    except Exception:
+        pass
+' "$cid" "$res_file" "leaked process: $proc_name ${pids[*]}"
+    fi
+  done
+
+  # 2 & 3. Check daemons if required
+  if [[ "$IT_REQUIRE_DAEMONS" -eq 1 ]]; then
+    ingress_ok=true
+    ing_pid=""
+    if [[ -f "${WS}/run/ingress.pid" ]]; then
+      read -r ing_pid < "${WS}/run/ingress.pid"
+      if [[ -n "$ing_pid" && -d "/proc/$ing_pid" ]]; then
+        ing_exe=$(python3 -c 'import os, sys; print(os.readlink(sys.argv[1]) if os.path.exists(sys.argv[1]) else "")' "/proc/$ing_pid/exe")
+        ing_exe="${ing_exe% (deleted)}"
+        if [[ "$ing_exe" != "${WS}/bin/rgw-tiering-ingress" ]]; then
+          ingress_ok=false
+        fi
+      else
+        ingress_ok=false
+      fi
+    else
+      ingress_ok=false
+    fi
+    ev_step "$postcase_dir" "check_ingress" -- test "$ingress_ok" = "true"
+    if [[ "$ingress_ok" != "true" ]]; then
+      python3 -c '
+import sys, json, os
+cid, res_file = sys.argv[1], sys.argv[2]
+if os.path.exists(res_file):
+    try:
+        data = json.load(open(res_file))
+        data["status"] = "ERROR"
+        data["error_reason"] = "ingress not running after case"
+        json.dump(data, open(res_file, "w"), indent=2)
+    except Exception:
+        pass
+' "$cid" "$res_file"
+    fi
+
+    trans_ok=true
+    trans_pid=""
+    if [[ -f "${WS}/run/transitiond.pid" ]]; then
+      read -r trans_pid < "${WS}/run/transitiond.pid"
+      if [[ -n "$trans_pid" && -d "/proc/$trans_pid" ]]; then
+        trans_exe=$(python3 -c 'import os, sys; print(os.readlink(sys.argv[1]) if os.path.exists(sys.argv[1]) else "")' "/proc/$trans_pid/exe")
+        trans_exe="${trans_exe% (deleted)}"
+        if [[ "$trans_exe" != "${CEPH_BUILD}/bin/rgw-tier-transitiond" ]]; then
+          trans_ok=false
+        fi
+      else
+        trans_ok=false
+      fi
+    else
+      trans_ok=false
+    fi
+    ev_step "$postcase_dir" "check_transitiond" -- test "$trans_ok" = "true"
+    if [[ "$trans_ok" != "true" ]]; then
+      python3 -c '
+import sys, json, os
+cid, res_file = sys.argv[1], sys.argv[2]
+if os.path.exists(res_file):
+    try:
+        data = json.load(open(res_file))
+        data["status"] = "ERROR"
+        data["error_reason"] = "transitiond not running after case"
+        json.dump(data, open(res_file, "w"), indent=2)
+    except Exception:
+        pass
+' "$cid" "$res_file"
+    fi
+  fi
+
+  # 4. Check hook files
+  hook_files=()
+  for hf in "${WS}"/p5*; do
+    if [[ -e "$hf" ]]; then
+      hook_files+=("$hf")
+    fi
+  done
+  if [[ ${#hook_files[@]} -gt 0 ]]; then
+    echo "leaked files: ${hook_files[*]}" >> "$leak_file"
+    for hf in "${hook_files[@]}"; do
+      hf_base=$(basename "$hf")
+      ev_step "$postcase_dir" "rm_leak_${hf_base}" -- rm -f "$hf"
+    done
+    python3 -c '
+import sys, json, os
+cid, res_file, reason = sys.argv[1], sys.argv[2], sys.argv[3]
+if os.path.exists(res_file):
+    try:
+        data = json.load(open(res_file))
+        if data.get("status") in ("PASS", "FAIL", "OBSERVED"):
+            data["status"] = "ERROR"
+            data["error_reason"] = reason
+            json.dump(data, open(res_file, "w"), indent=2)
+    except Exception:
+        pass
+' "$cid" "$res_file" "leaked file: ${hook_files[*]}"
   fi
 
   # Validate result JSON

@@ -23,19 +23,21 @@ I_WK_03() {
   bucket_id b_id it-unver
 
   # Run two eval in parallel
-  local out1="${CURRENT_CASE_DIR}/eval1.out"
-  local out2="${CURRENT_CASE_DIR}/eval2.out"
+  local pid1 pid2
+  start_bg eval_1 pid1 -- "${WS}/bin/rgw-tiering-agent" eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex" --config "${WS}/agent.json"
+  start_bg eval_2 pid2 -- "${WS}/bin/rgw-tiering-agent" eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex" --config "${WS}/agent.json"
 
-  "${WS}/bin/rgw-tiering-agent" eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex" --config "${WS}/agent.json" > "$out1" 2>&1 &
-  local pid1=$!
-  "${WS}/bin/rgw-tiering-agent" eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex" --config "${WS}/agent.json" > "$out2" 2>&1 &
-  local pid2=$!
+  local rc1=0 rc2=0
+  wait_bg eval_1 "$pid1" rc1
+  wait_bg eval_2 "$pid2" rc2
 
-  wait "$pid1" || true
-  wait "$pid2" || true
+  local ok_rc1=$([[ "$rc1" -eq 0 ]] && echo "true" || echo "false")
+  local ok_rc2=$([[ "$rc2" -eq 0 ]] && echo "true" || echo "false")
+  record_assertion "eval_1_rc" "0" "$rc1" "$ok_rc1"
+  record_assertion "eval_2_rc" "0" "$rc2" "$ok_rc2"
 
-  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/eval1.out")
-  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/eval2.out")
+  local out1="${CURRENT_CASE_DIR}/eval_1.out"
+  local out2="${CURRENT_CASE_DIR}/eval_2.out"
 
   local log1 log2
   log1=$(cat "$out1")
@@ -149,42 +151,86 @@ I_WK_05() {
   bucket_id b_id it-unver
 
   run_cmd "put_initial" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_cleanup cleanup_obj -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   wait_flush
 
   local pause_file="${WS}/p5"
   rm -f "$pause_file" "${pause_file}.reached"
   touch "$pause_file"
+  register_cleanup rm_pause -- rm -f "$pause_file" "${pause_file}.reached"
 
-  local eval_out="${CURRENT_CASE_DIR}/eval_paused.out"
-  RGW_TIERING_AGENT_TEST_HOOK="after_cas1:pause:${pause_file}" "${WS}/bin/rgw-tiering-agent-testhooks" eval \
+  local eval_pid
+  RGW_TIERING_AGENT_TEST_HOOK="after_cas1:pause:${pause_file}" start_bg eval_paused eval_pid -- \
+    "${WS}/bin/rgw-tiering-agent-testhooks" eval \
     --config "${WS}/agent.json" \
-    --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex" > "$eval_out" 2>&1 &
-  local eval_pid=$!
+    --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
 
   # Wait up to 60s for p5.reached
   local reached=false
-  for _ in {1..600}; do
+  local poll_count=0
+  local detect_time=""
+  for (( i = 1; i <= 600; i++ )); do
     if [[ -f "${pause_file}.reached" ]]; then
       reached=true
+      poll_count=$i
+      detect_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
       break
     fi
     sleep 0.1
   done
 
+  # Record wait trace into p5.wait.json
+  jq -n --arg reached "$reached" --argjson polls "$poll_count" --arg ts "$detect_time" \
+    '{reached: ($reached == "true"), polls: $polls, detected_at: $ts}' > "${CURRENT_CASE_DIR}/p5.wait.json"
+  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/p5.wait.json")
+
+  local observed_pre=false
+  if [[ "$reached" == "true" ]]; then
+    run_cmd "observe_p5_reached" -- stat -c '%n %Y %s' "${pause_file}.reached"
+    observed_pre=true
+  fi
+  record_assertion "p5_reached_observed_before_put" "true" "$observed_pre" "$observed_pre"
   record_assertion "reached_hook_before_overwrite" "true" "$reached" "$reached"
 
   # Overwrite object while paused
   run_cmd "put_overwrite" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/hosts
 
+  # Observe still paused after PUT
+  run_cmd "observe_p5_still_paused" -- test -e "${pause_file}.reached"
+
   # Release pause
   rm -f "$pause_file"
-  wait "$eval_pid" || true
 
-  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/eval_paused.out")
+  local eval_paused_rc=0
+  wait_bg eval_paused "$eval_pid" eval_paused_rc 60
+  local ok_eval_rc=$([[ "$eval_paused_rc" -eq 0 ]] && echo "true" || echo "false")
+  record_assertion "eval_paused_rc" "0" "$eval_paused_rc" "$ok_eval_rc"
 
+  local eval_out="${CURRENT_CASE_DIR}/eval_paused.out"
   local outcome today
-  outcome=$(grep '"transition_outcome":' "$eval_out" | jq -r .transition_outcome || echo "")
-  today=$(grep '"today":' "$eval_out" | jq -r .today || echo "0")
+  outcome=$(python3 -c '
+import sys, json
+for line in open(sys.argv[1]):
+    try:
+        obj = json.loads(line)
+        if "transition_outcome" in obj:
+            print(obj["transition_outcome"])
+            break
+    except Exception:
+        pass
+' "$eval_out")
+  today=$(python3 -c '
+import sys, json
+for line in open(sys.argv[1]):
+    try:
+        obj = json.loads(line)
+        if "today" in obj:
+            print(obj["today"])
+            break
+    except Exception:
+        pass
+' "$eval_out")
+
   local ok_stale=$([[ "$outcome" == "STALE" ]] && echo "true" || echo "false")
   record_assertion "transition_outcome_stale" "STALE" "$outcome" "$ok_stale"
 
@@ -200,7 +246,9 @@ I_WK_05() {
   record_assertion "next_eval_is_today_plus_1" "$(( today + 1 ))" "$next_eval" "$ok_next"
 
   rm -f "${pause_file}.reached"
+  unregister_cleanup rm_pause
   run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
+  unregister_cleanup cleanup_obj
   write_result "$id" "$CURRENT_STATUS"
 }
 

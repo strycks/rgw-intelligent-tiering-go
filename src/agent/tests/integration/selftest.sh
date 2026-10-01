@@ -45,8 +45,11 @@ TMP_WS=$(mktemp -d /tmp/agent-selftest.XXXXXX)
 trap 'rm -rf "$TMP_WS"' EXIT
 
 export WS="$TMP_WS"
+export RUN_ID="selftest-$(date +%s)"
 export CEPH_BUILD="/mock/ceph-build"
 export RGW_ENDPOINT="http://127.0.0.1:8000"
+source "${SCRIPT_DIR}/evlib.sh"
+source "${SCRIPT_DIR}/lib.sh"
 
 mkdir -p "${WS}/bin" "${WS}/run"
 # Create mock it-omap binary in WS/bin if needed
@@ -90,6 +93,7 @@ chmod +x "${WS}/bin/mock-it-omap"
   export IT_OMAP_BIN="${WS}/bin/mock-it-omap"
   export ITLIB_PY="${SCRIPT_DIR}/itlib.py"
   source "${SCRIPT_DIR}/lib.sh"
+  init_case "SELFTEST"
 
   echo "--- Testing failure matrix F1..F8 ---"
   run_f() {
@@ -106,29 +110,31 @@ chmod +x "${WS}/bin/mock-it-omap"
     echo "  OK: $label rc=$rc"
   }
 
-  ( export MOCK_FAIL="get:tiering-state:data"; run_f "F1 state_raw_inst data fail" state_raw_inst ns b_inst 6b31 )
-  ( export MOCK_FAIL="get:tiering-cnt"; run_f "F2 cnt_raw_inst cnt fail" cnt_raw_inst ns b_inst 6b31 1 )
-  ( export MOCK_FAIL="get:tiering-schedule"; run_f "F3 schedule_has_inst sched fail" schedule_has_inst ns 5 b_inst 6b31 )
-  ( export MOCK_FAIL="get:tiering-state:control"; run_f "F4 schedule_has_inst ctrl fail" schedule_has_inst ns 5 b_inst 6b31 )
-  ( export MOCK_FAIL="ls:tiering-schedule"; run_f "F5 schedule_days_inst ls fail" schedule_days_inst ns b_inst 6b31 )
-  ( export MOCK_SCHED_OIDS='["5..b_inst.0.0"]' MOCK_FAIL="get:tiering-schedule"; run_f "F6 schedule_days_inst get fail" schedule_days_inst ns b_inst 6b31 )
-  ( export MOCK_FAIL="get:tiering-state:control"; run_f "F7 control_fields_inst ctrl fail" control_fields_inst ns b_inst )
-  ( export MOCK_FAIL="ls:tiering-cnt"; run_f "F8 bucket_oids_inst ls fail" bucket_oids_inst tiering-cnt ns b_inst )
+  dummy_var=""
+  ( export MOCK_FAIL="get:tiering-state:data"; run_f "F1 state_raw_inst data fail" state_raw_inst dummy_var ns b_inst 6b31 )
+  ( export MOCK_FAIL="get:tiering-cnt"; run_f "F2 cnt_raw_inst cnt fail" cnt_raw_inst dummy_var ns b_inst 6b31 1 )
+  ( export MOCK_FAIL="get:tiering-schedule"; run_f "F3 schedule_has_inst sched fail" schedule_has_inst dummy_var ns 5 b_inst 6b31 )
+  ( export MOCK_FAIL="get:tiering-state:control"; run_f "F4 schedule_has_inst ctrl fail" schedule_has_inst dummy_var ns 5 b_inst 6b31 )
+  ( export MOCK_FAIL="ls:tiering-schedule"; run_f "F5 schedule_days_inst ls fail" schedule_days_inst dummy_var ns b_inst 6b31 )
+  ( export MOCK_SCHED_OIDS='["5..b_inst.0.0"]' MOCK_FAIL="get:tiering-schedule"; run_f "F6 schedule_days_inst get fail" schedule_days_inst dummy_var ns b_inst 6b31 )
+  ( export MOCK_FAIL="get:tiering-state:control"; run_f "F7 control_fields_inst ctrl fail" control_fields_inst dummy_var ns b_inst )
+  ( export MOCK_FAIL="ls:tiering-cnt"; run_f "F8 bucket_oids_inst ls fail" bucket_oids_inst dummy_var tiering-cnt ns b_inst )
 
   echo "--- Testing success paths G1..G4 ---"
-  out=$(schedule_has_inst ns 5 b_inst 6b31)
+  out=""
+  schedule_has_inst out ns 5 b_inst 6b31
   jq -e '.key_present == false and .oid == "5..b_inst.0.0"' <<< "$out" >/dev/null
   echo "  OK: G1 schedule_has_inst absent"
 
-  out=$(MOCK_SCHED_KEY_HEX="6b31" schedule_has_inst ns 5 b_inst 6b31)
+  MOCK_SCHED_KEY_HEX="6b31" schedule_has_inst out ns 5 b_inst 6b31
   jq -e '.key_present == true' <<< "$out" >/dev/null
   echo "  OK: G2 schedule_has_inst present"
 
-  out=$(MOCK_SCHED_OIDS='["5..b_inst.0.0"]' MOCK_SCHED_KEY_HEX="6b31" schedule_days_inst ns b_inst 6b31)
+  MOCK_SCHED_OIDS='["5..b_inst.0.0"]' MOCK_SCHED_KEY_HEX="6b31" schedule_days_inst out ns b_inst 6b31
   jq -e '. == [5]' <<< "$out" >/dev/null
   echo "  OK: G3 schedule_days_inst [5]"
 
-  out=$(cnt_raw_inst ns b_inst 6b31 1)
+  cnt_raw_inst out ns b_inst 6b31 1
   jq -e '.key_present == false' <<< "$out" >/dev/null
   echo "  OK: G4 cnt_raw_inst absent"
 
@@ -197,7 +203,7 @@ EOF
   local actual_exit=0
 
   set +e
-  RUN_ID="$run_id" IT_CASES_DIR="$MOCK_CASES_DIR" bash "${SCRIPT_DIR}/run.sh" "$run_arg" > "$out_file" 2>&1
+  RUN_ID="$run_id" IT_REQUIRE_DAEMONS=0 IT_CASES_DIR="$MOCK_CASES_DIR" bash "${SCRIPT_DIR}/run.sh" "$run_arg" > "$out_file" 2>&1
   actual_exit=$?
   set -e
 
@@ -287,7 +293,8 @@ export ITLIB_PY="${SCRIPT_DIR}/itlib.py"
 export MOCK_FAIL="get:tiering-schedule"
 run_scenario "helper schedule error" "I-GC-01" '
   init_case I-GC-01
-  s=$(schedule_has_inst ns 5 b_inst 6b31)
+  local s
+  schedule_has_inst s ns 5 b_inst 6b31
   assert_eq x false "$(jq -r .key_present <<< "$s")"
   write_result I-GC-01 "$CURRENT_STATUS"
 ' "ERROR" 2
@@ -334,7 +341,7 @@ I_E2E_02() {
 EOF
 out_dep="${WS}/dep.out"
 set +e
-RUN_ID="$run_id" IT_CASES_DIR="$MOCK_CASES_DIR" bash "${SCRIPT_DIR}/run.sh" "I-E2E-01" "I-E2E-02" > "$out_dep" 2>&1
+RUN_ID="$run_id" IT_REQUIRE_DAEMONS=0 IT_CASES_DIR="$MOCK_CASES_DIR" bash "${SCRIPT_DIR}/run.sh" "I-E2E-01" "I-E2E-02" > "$out_dep" 2>&1
 dep_exit=$?
 set -e
 if ! grep -q -- "--- NOT_RUN I-E2E-02" "$out_dep"; then
@@ -344,5 +351,135 @@ if ! grep -q -- "--- NOT_RUN I-E2E-02" "$out_dep"; then
 fi
 echo "  OK: dependency not PASS (status=NOT_RUN)"
 
-echo "=== All ${SCENARIOS_RUN} selftest scenarios passed successfully! ==="
+echo "=== Step 3: Running new M6 selftest scenarios (§8.8) ==="
+
+# S1. cleanup-runs-on-error
+TMP_T="${WS}/cleanup_test_dir"
+mkdir -p "$TMP_T"
+run_scenario "cleanup-runs-on-error" "I-CAS-01" "
+  register_cleanup c1 -- touch '${TMP_T}/c1'
+  false
+  write_result I-CAS-01 PASS
+" "ERROR" 2
+
+if [[ -f "${TMP_T}/c1" ]]; then
+  cl_rc=$(<"${WS}/it/${LAST_RUN_ID}/results/I-CAS-01/cleanup/01-c1.rc")
+  if [[ "$cl_rc" -eq 0 ]]; then
+    echo "OK: cleanup-runs-on-error"
+  else
+    echo "FAIL: cleanup-runs-on-error: 01-c1.rc=$cl_rc != 0" >&2
+    exit 1
+  fi
+else
+  echo "FAIL: cleanup-runs-on-error: ${TMP_T}/c1 does not exist" >&2
+  exit 1
+fi
+
+# S2. cleanup-failure-is-error
+run_scenario "cleanup-failure-is-error" "I-CAS-01" "
+  register_cleanup c1 -- false
+  record_assertion a 1 1 true
+  write_result I-CAS-01 PASS
+" "ERROR" 2
+
+err_reason=$(jq -r '.error_reason // empty' "${WS}/it/${LAST_RUN_ID}/results/I-CAS-01.json")
+if [[ "$err_reason" == "cleanup failed" ]]; then
+  echo "OK: cleanup-failure-is-error"
+else
+  echo "FAIL: cleanup-failure-is-error: error_reason='$err_reason' (expected 'cleanup failed')" >&2
+  exit 1
+fi
+
+# S3. bg-leak-detected
+cp /bin/sleep "${WS}/bin/rgw-tiering-agent"
+chmod +x "${WS}/bin/rgw-tiering-agent"
+run_scenario "bg-leak-detected" "I-CAS-01" "
+  local bg_p
+  start_bg agent_leak bg_p --keep -- '${WS}/bin/rgw-tiering-agent' 300
+  record_assertion a 1 1 true
+  write_result I-CAS-01 PASS
+" "ERROR" 2
+
+err_reason=$(jq -r '.error_reason // empty' "${WS}/it/${LAST_RUN_ID}/results/I-CAS-01.json")
+rem_pids=($(ev_pids_by_exe_name "rgw-tiering-agent"))
+if [[ "$err_reason" == "leaked process"* && ${#rem_pids[@]} -eq 0 ]]; then
+  echo "OK: bg-leak-detected"
+else
+  echo "FAIL: bg-leak-detected: error_reason='$err_reason', rem_pids='${rem_pids[*]}'" >&2
+  exit 1
+fi
+
+# S4. timeout-runs-cleanup
+TMP_TIMEOUT_CLEAN="${TMP_T}/timeout_cleaned"
+rm -f "$TMP_TIMEOUT_CLEAN"
+run_id="run-timeout-$(date -u +%s%N)"
+cat <<EOF > "${MOCK_CASES_DIR}/mock.sh"
+#!/usr/bin/env bash
+I_CAS_01() {
+  register_cleanup c_timeout -- touch '${TMP_TIMEOUT_CLEAN}'
+  sleep 30
+  record_assertion a 1 1 true
+  write_result I-CAS-01 PASS
+}
+EOF
+out_timeout="${WS}/timeout.out"
+set +e
+RUN_ID="$run_id" IT_REQUIRE_DAEMONS=0 IT_CASE_TIMEOUT=2 IT_CASES_DIR="$MOCK_CASES_DIR" bash "${SCRIPT_DIR}/run.sh" "I-CAS-01" > "$out_timeout" 2>&1
+timeout_exit=$?
+set -e
+
+if grep -q -- "--- ERROR I-CAS-01" "$out_timeout" && [[ -f "$TMP_TIMEOUT_CLEAN" ]]; then
+  echo "OK: timeout-runs-cleanup"
+else
+  echo "FAIL: timeout-runs-cleanup: timeout_cleaned file missing or not ERROR" >&2
+  cat "$out_timeout" >&2
+  exit 1
+fi
+
+# S5. pids-by-exe-long-name
+cp /bin/sleep "${WS}/bin/rgw-tier-transitiond"
+chmod +x "${WS}/bin/rgw-tier-transitiond"
+"${WS}/bin/rgw-tier-transitiond" 30 &
+trans_pid=$!
+sleep 0.2
+
+found_pids=($(ev_pids_by_exe_name "rgw-tier-transitiond"))
+trunc_pids=($(ev_pids_by_exe_name "rgw-tier-transi"))
+stop_pid "$trans_pid" "${WS}/bin/rgw-tier-transitiond"
+
+if [[ "${found_pids[*]}" == *"$trans_pid"* && ${#trunc_pids[@]} -eq 0 ]]; then
+  echo "OK: pids-by-exe-long-name"
+else
+  echo "FAIL: pids-by-exe-long-name: found='${found_pids[*]}', trunc='${trunc_pids[*]}'" >&2
+  exit 1
+fi
+
+# S6. capture-evidence
+(
+  source "${SCRIPT_DIR}/lib.sh"
+  init_case "I-CAS-01"
+  v=""
+  capture v c1 -- echo hi
+  if [[ "$v" == "hi" && -f "${CURRENT_CASE_DIR}/01-c1.cmd" && -f "${CURRENT_CASE_DIR}/01-c1.out" && -f "${CURRENT_CASE_DIR}/01-c1.err" && -f "${CURRENT_CASE_DIR}/01-c1.rc" && ${#CURRENT_EVIDENCE[@]} -eq 4 ]]; then
+    echo "OK: capture-evidence"
+  else
+    echo "FAIL: capture-evidence: v='$v', evidence count=${#CURRENT_EVIDENCE[@]}" >&2
+    exit 1
+  fi
+)
+
+# S7. no-helper-substitution
+sub_matches=$(grep -nE '\$\((bucket_id|identity|cnt_total|schedule_has|schedule_days|bucket_oids|ing_cnt|state_raw_inst|cnt_raw_inst|schedule_has_inst|schedule_days_inst|control_fields_inst|bucket_oids_inst)\b' "${SCRIPT_DIR}"/cases/*.sh "${SCRIPT_DIR}"/lib.sh || true)
+forbidden_matches=$(grep -nE '\|\| true|/dev/null|pgrep|pidof|pkill' "${SCRIPT_DIR}"/cases/*.sh "${SCRIPT_DIR}"/run.sh "${SCRIPT_DIR}"/setup.sh || true)
+
+if [[ -z "$sub_matches" && -z "$forbidden_matches" ]]; then
+  echo "OK: no-helper-substitution"
+else
+  echo "FAIL: no-helper-substitution:" >&2
+  [[ -n "$sub_matches" ]] && echo "  substitutions: $sub_matches" >&2
+  [[ -n "$forbidden_matches" ]] && echo "  forbidden: $forbidden_matches" >&2
+  exit 1
+fi
+
+echo "=== All selftest scenarios passed successfully! ==="
 exit 0

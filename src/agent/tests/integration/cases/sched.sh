@@ -132,8 +132,8 @@ I_SCH_02() {
 
   # Exactly 1 path=recalc (at D1) and 2 path=k0
   local recalc_cnt k0_cnt
-  recalc_cnt=$(echo "$job_paths" | grep -c '^recalc$' || true)
-  k0_cnt=$(echo "$job_paths" | grep -c '^k0$' || true)
+  recalc_cnt=$(awk '/^recalc$/ {c++} END {print c+0}' <<< "$job_paths")
+  k0_cnt=$(awk '/^k0$/ {c++} END {print c+0}' <<< "$job_paths")
 
   local ok_recalc=$([[ "$recalc_cnt" -eq 1 ]] && echo "true" || echo "false")
   local ok_k0=$([[ "$k0_cnt" -eq 2 ]] && echo "true" || echo "false")
@@ -197,10 +197,14 @@ I_SCH_03() {
   local ok_stale=$([[ "$stale_count" -eq 0 ]] && echo "true" || echo "false")
   record_assertion "no_stale_schedule_oids_for_bucket" "0" "$stale_count" "$ok_stale"
 
-  local k
-  k=$(cat "${WS}/it/${RUN_ID}/last_sch_key" 2>/dev/null || echo "")
-  if [[ -n "$k" ]]; then
-    run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k" || true
+  local k=""
+  if [[ -f "${WS}/it/${RUN_ID}/last_sch_key" ]]; then
+    read -r k < "${WS}/it/${RUN_ID}/last_sch_key"
+    if [[ -n "$k" ]]; then
+      register_cleanup cleanup_obj -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
+      run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
+      unregister_cleanup cleanup_obj
+    fi
   fi
 
   write_result "$id" "$CURRENT_STATUS"
@@ -209,15 +213,14 @@ I_SCH_03() {
 I_SCH_04() {
   local id="I-SCH-04"
 
-  # Run agent in background
+  local grace_ms
+  capture grace_ms get_grace -- jq -er '.shutdown_grace_ms // 30000' "${WS}/agent.json"
+
+  local agent_pid
+  start_bg agent_run agent_pid -- "${WS}/bin/rgw-tiering-agent" run --config "${WS}/agent.json"
+
   local daemon_out="${CURRENT_CASE_DIR}/agent_run.out"
   local daemon_err="${CURRENT_CASE_DIR}/agent_run.err"
-
-  "${WS}/bin/rgw-tiering-agent" run --config "${WS}/agent.json" > "$daemon_out" 2> "$daemon_err" &
-  local agent_pid=$!
-
-  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/agent_run.out")
-  CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/agent_run.err")
 
   # 3 objects GET every 30s over 180s (6 iterations)
   local k1="case-${id}-1-${RANDOM}"
@@ -225,8 +228,13 @@ I_SCH_04() {
   local k3="case-${id}-3-${RANDOM}"
 
   run_cmd "put_obj1" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k1" --body /etc/issue
+  register_cleanup cleanup_obj1 -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k1"
+
   run_cmd "put_obj2" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k2" --body /etc/issue
+  register_cleanup cleanup_obj2 -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k2"
+
   run_cmd "put_obj3" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k3" --body /etc/issue
+  register_cleanup cleanup_obj3 -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k3"
 
   for i in {1..6}; do
     sleep 30
@@ -235,12 +243,19 @@ I_SCH_04() {
     run_cmd "get_iter_${i}_3" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k3" "${CURRENT_CASE_DIR}/tmp3.dat"
   done
 
-  # Send SIGTERM
-  kill -TERM "$agent_pid" 2>/dev/null || true
-
-  # Wait up to 90s for exit
+  # Send SIGTERM and record timing
+  run_cmd sigterm -- kill -TERM "$agent_pid"
+  local t0 t1
+  t0=$(date +%s%3N)
   local code=0
-  wait "$agent_pid" || code=$?
+  local wait_timeout=$(( grace_ms / 1000 + 30 ))
+  wait_bg agent_run "$agent_pid" code "$wait_timeout"
+  t1=$(date +%s%3N)
+
+  local elapsed=$(( t1 - t0 ))
+  local max_deadline=$(( grace_ms + 30000 ))
+  local ok_deadline=$([[ "$elapsed" -le "$max_deadline" ]] && echo "true" || echo "false")
+  record_assertion "shutdown_within_deadline" "<= ${max_deadline}" "$elapsed" "$ok_deadline"
 
   local ok_code=$([[ "$code" -eq 0 ]] && echo "true" || echo "false")
   record_assertion "agent_exit_zero" "0" "$code" "$ok_code"
@@ -254,15 +269,15 @@ I_SCH_04() {
 
   # Has >= 1 metrics
   local metrics_count
-  metrics_count=$(grep -c '"event":"metrics"' "$daemon_out" || true)
+  metrics_count=$(awk '/"event":"metrics"/ {c++} END {print c+0}' "$daemon_out")
   local ok_metrics=$([[ "$metrics_count" -ge 1 ]] && echo "true" || echo "false")
   record_assertion "has_metrics_events" ">=1" "$metrics_count" "$ok_metrics"
 
   # Last line is shutdown
   local last_line
-  last_line=$(tail -n 1 "$daemon_out" || echo "")
+  last_line=$(tail -n 1 "$daemon_out")
   local is_shutdown=false
-  if echo "$last_line" | grep -q '"event":"shutdown"'; then
+  if grep -q '"event":"shutdown"' <<< "$last_line"; then
     is_shutdown=true
   fi
   record_assertion "last_line_is_shutdown" "true" "$is_shutdown" "$is_shutdown"
@@ -275,31 +290,41 @@ I_SCH_04() {
   local no_panic=$([[ "$has_panic" == "false" ]] && echo "true" || echo "false")
   record_assertion "no_panic_on_stderr" "true" "$no_panic" "$no_panic"
 
-  # No dropped jobs with reason other than discover_*
-  local dropped_other
-  dropped_other=$(python3 -c '
+  # Check stdout lines JSON and dropped jobs
+  local parsed_stats bad_json_lines dropped_other
+  parsed_stats=$(python3 -c '
 import sys, json
-count = 0
+bad_json = 0
+dropped_cnt = 0
 for line in open(sys.argv[1]):
     line = line.strip()
-    if not line: continue
+    if not line:
+        continue
     try:
         obj = json.loads(line)
         if obj.get("result") == "dropped":
             r = str(obj.get("drop_reason", ""))
             if not r.startswith("discover_"):
-                count += 1
+                dropped_cnt += 1
     except Exception:
-        pass
-print(count)
+        bad_json += 1
+print(f"{bad_json} {dropped_cnt}")
 ' "$daemon_out")
+  bad_json_lines=$(awk '{print $1}' <<< "$parsed_stats")
+  dropped_other=$(awk '{print $2}' <<< "$parsed_stats")
+
+  local ok_json=$([[ "$bad_json_lines" -eq 0 ]] && echo "true" || echo "false")
+  record_assertion "all_stdout_lines_json" "0" "$bad_json_lines" "$ok_json"
 
   local ok_dropped=$([[ "$dropped_other" -eq 0 ]] && echo "true" || echo "false")
   record_assertion "no_non_discover_dropped_jobs" "0" "$dropped_other" "$ok_dropped"
 
   run_cmd "cleanup_obj1" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k1"
+  unregister_cleanup cleanup_obj1
   run_cmd "cleanup_obj2" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k2"
+  unregister_cleanup cleanup_obj2
   run_cmd "cleanup_obj3" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k3"
+  unregister_cleanup cleanup_obj3
 
   write_result "$id" "$CURRENT_STATUS"
 }

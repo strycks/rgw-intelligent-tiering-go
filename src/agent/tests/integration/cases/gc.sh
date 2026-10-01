@@ -588,7 +588,7 @@ I_GC_06() {
   bucket_oids_inst oids_sched tiering-schedule "$NS" "$B"
 
   local st_only_ctrl
-  st_only_ctrl=$(jq -e --arg ctl ".$B" '. == [$ctl]' <<< "$oids_state" >/dev/null && echo true || echo false)
+  st_only_ctrl=$(jq -r --arg ctl ".$B" 'if . == [$ctl] then "true" else "false" end' <<< "$oids_state")
   assert_eq rec_b_state_pool_only_control_oid true "$st_only_ctrl"
 
   local cnt_len

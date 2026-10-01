@@ -10,6 +10,7 @@ set -euo pipefail
 : "${CEPH_BUILD:=/work/rgw-tier-helper/ceph-build}"
 
 LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${LIB_DIR}/evlib.sh"
 export ITLIB_PY="${LIB_DIR}/itlib.py"
 export IT_OMAP_BIN="${IT_OMAP_BIN:-${WS}/bin/it-omap}"
 
@@ -35,7 +36,179 @@ CMD_STEP_SEQ=0
 CMD_STEP_SEQ_STR="00"
 declare -a CURRENT_ASSERTIONS=()
 declare -a CURRENT_EVIDENCE=()
+declare -a CLEANUP=()
 CURRENT_STATUS="PASS"
+
+register_cleanup() {
+  local name="$1"
+  shift
+  [[ "${1:-}" == "--" ]] && shift
+  local encoded
+  encoded=$(printf '%q ' "$@")
+  CLEANUP+=("${name}:::${encoded}")
+}
+
+unregister_cleanup() {
+  local name="$1"
+  local new_cleanup=()
+  for item in "${CLEANUP[@]}"; do
+    if [[ "$item" != "${name}:::"* ]]; then
+      new_cleanup+=("$item")
+    fi
+  done
+  CLEANUP=("${new_cleanup[@]}")
+}
+
+case_cleanup() {
+  local orig_rc=$?
+  local cleanup_rc=0
+  local total=${#CLEANUP[@]}
+  if [[ $total -gt 0 && -n "${CURRENT_CASE_DIR:-}" ]]; then
+    local cleanup_dir="${CURRENT_CASE_DIR}/cleanup"
+    mkdir -p "$cleanup_dir"
+    local seq=1
+    for (( i = total - 1; i >= 0; i-- )); do
+      local item="${CLEANUP[i]}"
+      local name="${item%%:::*}"
+      local cmd_str="${item#*:::}"
+      local step_name
+      printf -v step_name '%02d-%s' "$seq" "$name"
+      seq=$(( seq + 1 ))
+      local -a cmd_arr=()
+      eval "cmd_arr=($cmd_str)"
+      local item_rc=0
+      ev_step "$cleanup_dir" "$step_name" --allow-fail -- "${cmd_arr[@]}" || item_rc=$?
+      if [[ -f "${cleanup_dir}/${step_name}.rc" ]]; then
+        local recorded_rc
+        recorded_rc=$(<"${cleanup_dir}/${step_name}.rc")
+        if [[ "$recorded_rc" -ne 0 ]]; then
+          cleanup_rc=1
+        fi
+      elif [[ $item_rc -ne 0 ]]; then
+        cleanup_rc=1
+      fi
+    done
+  fi
+  if [[ -n "${CURRENT_CASE_DIR:-}" ]]; then
+    echo "$cleanup_rc" > "${CURRENT_CASE_DIR}/cleanup.rc"
+  fi
+  if [[ $cleanup_rc -ne 0 ]]; then
+    if [[ $orig_rc -eq 0 ]]; then
+      exit 99
+    fi
+    return 1
+  fi
+  return 0
+}
+
+stop_pid() {
+  local pid="$1" expected_exe="$2"
+  if [[ ! -d "/proc/$pid" ]]; then
+    return 0
+  fi
+  local exe=""
+  exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || true
+  if [[ -z "$exe" ]]; then
+    return 0
+  fi
+  exe="${exe% (deleted)}"
+  if [[ "$exe" != "$expected_exe" ]]; then
+    echo "stop_pid: pid $pid exe '$exe' != expected '$expected_exe'" >&2
+    return 1
+  fi
+
+  echo "stop_pid: terminating pid $pid ($expected_exe) with SIGTERM" >&2
+  kill -TERM "$pid" 2>/dev/null || true
+
+  local count=0
+  while [[ -d "/proc/$pid" ]] && (( count < 50 )); do
+    sleep 0.2
+    count=$(( count + 1 ))
+  done
+
+  if [[ -d "/proc/$pid" ]]; then
+    echo "stop_pid: killing pid $pid ($expected_exe) with SIGKILL" >&2
+    kill -KILL "$pid" 2>/dev/null || true
+    sleep 0.5
+  fi
+  return 0
+}
+
+start_bg() {
+  local name="$1"; shift
+  local pidvar="$1"; shift
+  local keep=0
+  if [[ "$pidvar" == "--keep" ]]; then
+    keep=1
+    pidvar="$1"; shift
+  fi
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --keep)
+        keep=1
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  [[ "${1:-}" == "--" ]] && shift
+
+  mkdir -p "$CURRENT_CASE_DIR"
+  printf '%q ' "$@" > "${CURRENT_CASE_DIR}/${name}.cmd"
+  printf '\n' >> "${CURRENT_CASE_DIR}/${name}.cmd"
+
+  "$@" > "${CURRENT_CASE_DIR}/${name}.out" 2> "${CURRENT_CASE_DIR}/${name}.err" &
+  local bg_pid=$!
+  printf -v "$pidvar" '%s' "$bg_pid"
+  echo "$bg_pid" > "${CURRENT_CASE_DIR}/${name}.pid"
+
+  if [[ $keep -eq 0 ]]; then
+    local exe="$1"
+    local idx=1
+    while [[ "$exe" == "env" || "$exe" == *"="* ]]; do
+      idx=$(( idx + 1 ))
+      exe="${!idx}"
+    done
+    if [[ "$exe" != /* ]]; then
+      exe="$(type -P "$exe" 2>/dev/null || echo "$exe")"
+    fi
+    register_cleanup "stop_${name}" -- stop_pid "$bg_pid" "$exe"
+  fi
+}
+
+wait_bg() {
+  local name="$1" pid="$2" rcvar="$3"
+  local timeout_s="${4:-600}"
+  local iters=$(( timeout_s * 5 ))
+  local count=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( count >= iters )); then
+      echo "wait_bg: timed out waiting for pid $pid ($name) after ${timeout_s}s" >&2
+      return 124
+    fi
+    sleep 0.2
+    count=$(( count + 1 ))
+  done
+  local rc=0
+  wait "$pid" 2>/dev/null || rc=$?
+  printf '%s\n' "$rc" > "${CURRENT_CASE_DIR}/${name}.rc"
+  printf -v "$rcvar" '%s' "$rc"
+  unregister_cleanup "stop_${name}"
+  CURRENT_EVIDENCE+=(
+    "results/${CURRENT_CASE_ID}/${name}.cmd"
+    "results/${CURRENT_CASE_ID}/${name}.out"
+    "results/${CURRENT_CASE_ID}/${name}.err"
+    "results/${CURRENT_CASE_ID}/${name}.rc"
+    "results/${CURRENT_CASE_ID}/${name}.pid"
+  )
+  return 0
+}
 
 init_case() {
   local id="$1"
@@ -46,6 +219,7 @@ init_case() {
   CMD_STEP_SEQ_STR="00"
   CURRENT_ASSERTIONS=()
   CURRENT_EVIDENCE=()
+  CLEANUP=()
   CURRENT_STATUS="PASS"
 }
 
@@ -120,10 +294,12 @@ run_cmd() {
   CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${seq}-${name}.rc")
 
   local rc=0
+  local errexit_set=0
+  [[ $- == *e* ]] && errexit_set=1
   set +e
   "$@" > "$out_file" 2> "$err_file"
   rc=$?
-  set -e
+  [[ $errexit_set -eq 1 ]] && set -e
   echo "$rc" > "$rc_file"
 
   if [[ $rc -ne 0 ]]; then
@@ -158,10 +334,12 @@ run_cmd_allow_fail() {
   CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${seq}-${name}.rc")
 
   local rc=0
+  local errexit_set=0
+  [[ $- == *e* ]] && errexit_set=1
   set +e
   "$@" > "$out_file" 2> "$err_file"
   rc=$?
-  set -e
+  [[ $errexit_set -eq 1 ]] && set -e
   echo "$rc" > "$rc_file"
 
   return $rc
