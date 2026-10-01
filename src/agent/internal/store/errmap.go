@@ -1,5 +1,5 @@
 // Purpose: Pure errno mapping for store read/write operations without librados cgo.
-// Spec reference: docs/PLANS/agent/FIX_v1.md §5.9(a), (b), PLAN_v1.md §8.1.
+// Spec reference: docs/PLANS/agent/FIX_v1.md §5.9(a), (b), PLAN_v1.md §8.1; docs/PLANS/agent/FIX_v2.md §5.1.
 // Key Invariant: Wraps category sentinel and underlying error using fmt.Errorf with %w: %w.
 // Boundary: Pure error mapping; no cgo dependencies.
 
@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"syscall"
+
+	"github.com/strycks/rgw-tiering-ingress/radosop"
 )
 
 // MapReadError maps read error for op on oid.
@@ -16,17 +18,27 @@ func MapReadError(op, oid string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, syscall.ENOENT) {
-		return fmt.Errorf("%s %s: %w: %w", op, oid, ErrObjectNotFound, err)
-	}
-	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ENOMEM) || errors.Is(err, syscall.ETIMEDOUT) {
-		return fmt.Errorf("%s %s: %w: %w", op, oid, ErrTransient, err)
-	}
-	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) ||
-		errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.E2BIG) || errors.Is(err, syscall.EOPNOTSUPP) {
+	e, ok := radosop.Errno(err)
+	if !ok {
 		return fmt.Errorf("%s %s: %w: %w", op, oid, ErrPermanent, err)
 	}
-	return fmt.Errorf("%s %s: %w: %w", op, oid, ErrPermanent, err)
+
+	var category error
+	switch e {
+	case syscall.ENOENT:
+		category = ErrObjectNotFound
+	case syscall.EAGAIN, syscall.EBUSY, syscall.ENOMEM, syscall.ETIMEDOUT:
+		category = ErrTransient
+	case syscall.EPERM, syscall.EACCES, syscall.EINVAL, syscall.E2BIG, syscall.EOPNOTSUPP:
+		category = ErrPermanent
+	default:
+		category = ErrPermanent
+	}
+
+	if errors.Is(err, e) {
+		return fmt.Errorf("%s %s: %w: %w", op, oid, category, err)
+	}
+	return fmt.Errorf("%s %s: %w: %w: %w", op, oid, category, err, e)
 }
 
 // MapWriteError maps write error for op without compare on oid.
@@ -35,18 +47,29 @@ func MapWriteError(op, oid string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, syscall.ENOENT) {
-		return fmt.Errorf("%s %s: %w: %w", op, oid, ErrObjectNotFound, err)
-	}
-	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ENOMEM) {
-		return fmt.Errorf("%s %s: %w: %w", op, oid, ErrTransient, err)
-	}
-	if errors.Is(err, syscall.ETIMEDOUT) {
+	e, ok := radosop.Errno(err)
+	if !ok {
 		return fmt.Errorf("%s %s: %w: %w", op, oid, ErrUnknownOutcome, err)
 	}
-	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) ||
-		errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.E2BIG) || errors.Is(err, syscall.EOPNOTSUPP) {
-		return fmt.Errorf("%s %s: %w: %w", op, oid, ErrPermanent, err)
+
+	var category error
+	switch e {
+	case syscall.ENOENT:
+		category = ErrObjectNotFound
+	case syscall.EAGAIN, syscall.EBUSY, syscall.ENOMEM:
+		category = ErrTransient
+	case syscall.ETIMEDOUT:
+		category = ErrUnknownOutcome
+	case syscall.EPERM, syscall.EACCES, syscall.EINVAL, syscall.E2BIG, syscall.EOPNOTSUPP:
+		category = ErrPermanent
+	case syscall.ECANCELED:
+		category = ErrUnknownOutcome
+	default:
+		category = ErrUnknownOutcome
 	}
-	return fmt.Errorf("%s %s: %w: %w", op, oid, ErrUnknownOutcome, err)
+
+	if errors.Is(err, e) {
+		return fmt.Errorf("%s %s: %w: %w", op, oid, category, err)
+	}
+	return fmt.Errorf("%s %s: %w: %w: %w", op, oid, category, err, e)
 }

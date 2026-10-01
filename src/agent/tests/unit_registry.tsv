@@ -74,7 +74,9 @@ U-WK-41	agent	internal/worker	TestU_WK_41
 U-WK-42	agent	internal/worker	TestU_WK_42
 U-CS-01	agent	internal/countersum	TestU_CS_01
 U-INS-01	agent	cmd/rgw-tiering-agent	TestU_INS_01
-U-ERR-01	agent	internal/store	TestU_ERR_01
+U-ERR-01	agent	internal/store	TestU_ERR_01	read/write mapping for ENOENT, EAGAIN, ETIMEDOUT (read/write), EACCES, ECANCELED (with/without compare), unknown errno; category matches the table in PLAN_v1 §8.1 + §5.9(b); errors.Is matches both category and errno
+U-ERR-02	agent	internal/store	TestU_ERR_02	The read/write mapper classifies go-ceph style errors correctly (bare, wrapped, multi-branch) and keeps errors.Is with the category, the original error, syscall.Errno
+U-ERR-03	agent-librados	internal/store	TestU_ERR_03	Real go-ceph errors (ErrPermissionDenied, ErrNotFound, ErrNotConnected) are classified correctly and keep errno (build tag librados)
 U-CFG-02	agent	internal/config	TestU_CFG_02
 U-OBS-02	agent	internal/observability	TestU_OBS_02
 U-OBS-03	agent	internal/observability	TestU_OBS_03
@@ -87,6 +89,8 @@ U-RC-05	agent	internal/reconcile	TestU_RC_05
 U-LUA-PUT-01	ingress	protocol	TestU_LUA_PUT_01
 U-LUA-OPS-01	ingress	protocol	TestU_LUA_OPS_01	Matrix of 29 requests through the real sender: only GET 200/206, PUT 200 without uploadId, copy_obj PUT 200 (destination), complete_multipart POST 200 are sent, in the right order and with the right kind; post_obj, delete, other multipart, HEAD, select, tagging, ACL, error, other placements are skipped
 U-ING-ERR-01	ingress	internal/store	TestU_ING_ERR_01
+U-RADOS-ERRNO-01	ingress	radosop	TestU_RADOS_ERRNO_01	Errno gets the positive errno from syscall.Errno, go-ceph style errors (negative ErrorCode), %w wrapped errors and multi-branch Unwrap() []error
+U-ING-ERR-02	ingress	internal/store	TestU_ING_ERR_02	the ingress MapStoreError classifies go-ceph style errors correctly for reads and writes
 U-PCTL-01	ingress	protocol	TestU_PCTL_01	ParseBucketControl: (a) ACTIVE without deleted_day; (b) DELETED deleted_day="20000"; (c) DELETED missing deleted_day; (d) DELETED deleted_day in {"-1","01","x"}; (e) PURGED "5"; (f) ACTIVE with deleted_day="3"
 U-TPB-01	transition	protocol	TestU_TPB_01	IsBucketNotFound for (NOT_FOUND, -2002), (NOT_FOUND, -2), (DISCOVERED, -2002), (UNKNOWN, -2002)
 U-ICAS-01	ingress	internal/store	TestU_ICAS_01	FakeStore CASCounters 3 key: (a) every expect matches (1 absent, 1 valid, 1 invalid raw "007"); (b) 1 wrong key

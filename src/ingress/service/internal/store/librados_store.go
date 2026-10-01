@@ -60,35 +60,7 @@ type LibradosStore struct {
 
 // mapError translates go-ceph / librados errors to canonical domain errors (section 29.5)
 func (s *LibradosStore) mapError(err error, op string, isWrite bool) error {
-	if err == nil {
-		return nil
-	}
-
-	if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
-		return fmt.Errorf("%w: %s: %w", ErrObjectNotFound, op, err)
-	}
-	if errors.Is(err, rados.ErrObjectExists) || errors.Is(err, syscall.EEXIST) {
-		return fmt.Errorf("%w: %s: %w", ErrAlreadyExists, op, err)
-	}
-	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ENOMEM) {
-		return fmt.Errorf("%w: %s: %w", ErrTransient, op, err)
-	}
-	if errors.Is(err, syscall.ETIMEDOUT) {
-		if isWrite {
-			return fmt.Errorf("%w: %s: %w", ErrUnknownOutcome, op, err)
-		}
-		return fmt.Errorf("%w: %s: %w", ErrTransient, op, err)
-	}
-	if errors.Is(err, rados.ErrPermissionDenied) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) ||
-		errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.E2BIG) || errors.Is(err, syscall.EOPNOTSUPP) {
-		return fmt.Errorf("%w: %s: %w", ErrPermanent, op, err)
-	}
-
-	// Conservative fallback (section 29.5): unproven write outcomes are unknown, reads are permanent
-	if isWrite {
-		return fmt.Errorf("%w: %s: %w", ErrUnknownOutcome, op, err)
-	}
-	return fmt.Errorf("%w: %s: %w", ErrPermanent, op, err)
+	return MapStoreError(err, op, isWrite)
 }
 
 // ReadModeDaySeconds reads day_seconds from tiering.mode in state pool without namespace per PLAN_v1 section 5.1
