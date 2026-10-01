@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Purpose: Ingress integration test cases (sender filter, operations, multipart, versioning).
-# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.4 (I-ING-01..04, O-01); docs/PLANS/ingress/PLAN_v4.md §7.
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.4 (I-ING-01..04, O-01); docs/PLANS/ingress/PLAN_v4.md §7; docs/PLANS/agent/FIX_v2.md §8.3.
 # Key Invariant: Counts only successful GET 200/206, PUT 200, CopyObject destination and CompleteMultipartUpload; ignores every other operation.
 # Boundary: Interacts with RGW via S3 API and verifies counters via itlib cnt_total.
 
@@ -12,7 +12,7 @@ ing_cnt() {
   local __k_hex __cnt_json
   __k_hex=$(key_hex "$__key" "$__ver")
   cnt_total __cnt_json "tiering-v1-d60" "$__bucket" "$__k_hex"
-  capture "$__var" "ing_cnt_${__field}" -- jq -er ".${__field}" <<<"$__cnt_json"
+  capture "$__var" "ing_cnt_${__field}" -- jq -r --arg f "$__field" 'if has($f) then .[$f] else error("missing field: " + $f) end' <<<"$__cnt_json"
 }
 
 # ing_out <step-name>: path of the stdout file of the most recent run_cmd step with that name
