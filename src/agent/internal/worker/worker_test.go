@@ -1687,6 +1687,119 @@ func TestU_WK_42(t *testing.T) {
 	}
 }
 
+// U-WK-43: retry TRANSITION only if backoff plus one RPC timeout ends before lease_until
+func TestU_WK_43(t *testing.T) {
+	subtests := []struct {
+		name                string
+		delta               int64
+		wantTransitionCalls int
+		wantResult          string
+		wantOutcome         string
+		wantCAS2            bool
+	}{
+		{"fits", 1000, 2, "committed", "COMPLETED", true},
+		{"boundary", 21, 2, "committed", "COMPLETED", true},
+		{"insufficient", 10, 1, "deferred", "RETRYABLE", false},
+	}
+
+	for _, tc := range subtests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(100*60 + 20) // today = 100
+			env.cfg.LeaseMs = 20000
+			env.cfg.TransitionRpcTimeoutMs = 15000
+			env.cfg.RetryBaseMs = 20
+			env.cfg.RetryMaxMs = 20
+			env.cfg.TransitionMaxAttempts = 3
+
+			j := defaultJob(99)
+			oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+			schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+			if err := env.schedStore.Insert(context.Background(), schedOID99, j.Key); err != nil {
+				t.Fatalf("failed to insert schedule: %v", err)
+			}
+
+			initialSt := state.State{
+				Generation:  5,
+				Score:       2.0,
+				LastEvalDay: 98,
+				NextEvalDay: 100,
+				LastCnt:     4,
+			}
+			initRaw, err := state.Encode(initialSt)
+			if err != nil {
+				t.Fatalf("failed to encode initial state: %v", err)
+			}
+			if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, initRaw); err != nil {
+				t.Fatalf("failed to CAS initial state: %v", err)
+			}
+
+			cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+			env.counterStore.Set(cntOID, j.Key, 4)
+
+			callCount := 0
+			var stateAfterCAS1 []byte
+			env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+				callCount++
+				if callCount == 1 {
+					raw, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+					if err != nil {
+						t.Fatalf("failed to read state in TransitionFunc: %v", err)
+					}
+					stateAfterCAS1 = raw
+					st, err := state.Decode(raw)
+					if err != nil {
+						t.Fatalf("failed to decode state in TransitionFunc: %v", err)
+					}
+					if st.Pending == nil {
+						t.Fatalf("expected pending state in TransitionFunc, got nil")
+					}
+					L := st.Pending.LeaseUntilUnixMs
+					D := L - 15000
+					env.clk.Set(time.UnixMilli(int64(D - uint64(tc.delta))))
+
+					resp := env.trans.DefaultTransitionResp
+					resp.JobID = req.JobID
+					resp.Outcome = tp.OutcomeRetryable
+					return resp, nil
+				}
+				resp := env.trans.DefaultTransitionResp
+				resp.JobID = req.JobID
+				resp.Outcome = tp.OutcomeCompleted
+				return resp, nil
+			}
+
+			log := env.worker.Process(context.Background(), j)
+
+			if env.trans.TransitionCalls != tc.wantTransitionCalls {
+				t.Fatalf("transition calls = %d, want %d", env.trans.TransitionCalls, tc.wantTransitionCalls)
+			}
+			if log.Result != tc.wantResult {
+				t.Fatalf("result = %s, want %s", log.Result, tc.wantResult)
+			}
+			if log.TransitionOutcome != tc.wantOutcome {
+				t.Fatalf("transition outcome = %s, want %s", log.TransitionOutcome, tc.wantOutcome)
+			}
+
+			if !tc.wantCAS2 {
+				rawFinal, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+				if err != nil {
+					t.Fatalf("failed to read final state: %v", err)
+				}
+				if !bytes.Equal(rawFinal, stateAfterCAS1) {
+					t.Fatalf("expected state bytes unchanged after CAS1, got %x, want %x", rawFinal, stateAfterCAS1)
+				}
+				hasEntry, err := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+				if err != nil || !hasEntry {
+					t.Fatalf("expected entry 99 to remain, err=%v, has=%v", err, hasEntry)
+				}
+				if env.stateStore.CASCalls() != 2 {
+					t.Fatalf("expected 2 CAS calls total (init + CAS1, no CAS2), got %d", env.stateStore.CASCalls())
+				}
+			}
+		})
+	}
+}
+
 // U-GC-01: State absent, no counter, entry 99 -> path no_data, result committed, entry 99 deleted, 0 Discover, 0 CAS
 func TestU_GC_01(t *testing.T) {
 	env := newTestEnv(100*60 + 20)

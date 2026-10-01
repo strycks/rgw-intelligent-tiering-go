@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Worker execution engine (evaluation, transitions, CAS, and retry).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2.
 // Key Invariant: All state mutations execute via CAS; transitions are fenced with leased PENDING state; clock read post-I/O.
 // Boundary: Consumes jobs from JobQueue or direct eval; interacts with stores, Transitioner, and Logger.
 
@@ -877,7 +877,11 @@ func (w *Worker) transitionWithRetry(
 	p *state.Pending,
 	mtimeNs uint64,
 ) tp.Outcome {
-	deadlineMs := p.LeaseUntilUnixMs
+	// Invariant: a retry starts only if backoff plus one full RPC timeout still ends before lease_until (PLAN_v1 §11.8).
+	deadlineMs := uint64(0)
+	if p.LeaseUntilUnixMs > uint64(w.cfg.TransitionRpcTimeoutMs) {
+		deadlineMs = p.LeaseUntilUnixMs - uint64(w.cfg.TransitionRpcTimeoutMs)
+	}
 	req := tp.Request{
 		JobID:              p.JobID,
 		Tenant:             j.Tenant,

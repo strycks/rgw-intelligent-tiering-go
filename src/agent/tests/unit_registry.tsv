@@ -72,6 +72,7 @@ U-WK-39	agent	internal/worker	TestU_WK_39
 U-WK-40	agent	internal/worker	TestU_WK_40
 U-WK-41	agent	internal/worker	TestU_WK_41
 U-WK-42	agent	internal/worker	TestU_WK_42
+U-WK-43	agent	internal/worker	TestU_WK_43	TRANSITION is retried only if backoff plus one RPC timeout still ends before lease_until: just enough, right at the boundary, too little
 U-CS-01	agent	internal/countersum	TestU_CS_01
 U-INS-01	agent	cmd/rgw-tiering-agent	TestU_INS_01
 U-ERR-01	agent	internal/store	TestU_ERR_01	read/write mapping for ENOENT, EAGAIN, ETIMEDOUT (read/write), EACCES, ECANCELED (with/without compare), unknown errno; category matches the table in PLAN_v1 §8.1 + §5.9(b); errors.Is matches both category and errno
