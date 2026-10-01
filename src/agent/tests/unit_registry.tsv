@@ -85,6 +85,7 @@ U-RC-03	agent	internal/reconcile	TestU_RC_03
 U-RC-04	agent	internal/reconcile	TestU_RC_04
 U-RC-05	agent	internal/reconcile	TestU_RC_05
 U-LUA-PUT-01	ingress	protocol	TestU_LUA_PUT_01
+U-LUA-OPS-01	ingress	protocol	TestU_LUA_OPS_01	Matrix of 29 requests through the real sender: only GET 200/206, PUT 200 without uploadId, copy_obj PUT 200 (destination), complete_multipart POST 200 are sent, in the right order and with the right kind; post_obj, delete, other multipart, HEAD, select, tagging, ACL, error, other placements are skipped
 U-ING-ERR-01	ingress	internal/store	TestU_ING_ERR_01
 U-PCTL-01	ingress	protocol	TestU_PCTL_01	ParseBucketControl: (a) ACTIVE without deleted_day; (b) DELETED deleted_day="20000"; (c) DELETED missing deleted_day; (d) DELETED deleted_day in {"-1","01","x"}; (e) PURGED "5"; (f) ACTIVE with deleted_day="3"
 U-TPB-01	transition	protocol	TestU_TPB_01	IsBucketNotFound for (NOT_FOUND, -2002), (NOT_FOUND, -2), (DISCOVERED, -2002), (UNKNOWN, -2002)

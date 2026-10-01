@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Purpose: Generate Markdown validation report from JSON artifacts (FIX_v1 section 9.2).
-# Spec reference: docs/PLANS/agent/FIX_v1.md section 9.2.
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 9.2; docs/PLANS/ingress/PLAN_v4.md §5.5.
 # Key Invariant: All outputs derived strictly from files; zero canned conclusions or hardcoded PASS.
 # Boundary: Reads manifest.json, build rc files, unit test JSON logs, and integration results.
 
@@ -201,7 +201,7 @@ def main():
         if uid.startswith("U-HOOK-"):
             st_norm = resolve_unit_status(events_testhooks, pkg, tname)
             st_race = resolve_unit_status(events_agent_race, pkg, tname)
-        elif uid == "U-LUA-PUT-01":
+        elif uid.startswith("U-LUA-"):
             st_norm = resolve_unit_status(events_sender, pkg, tname)
             st_race = "NOT_RUN (no test event)"
         elif u.get("module") == "ingress":
@@ -215,7 +215,7 @@ def main():
             st_race = resolve_unit_status(events_agent_race, pkg, tname)
 
         # For unit_all_pass: both normal and race must be PASS (or PASS for normal if not in race suite)
-        if st_norm != "PASS" or (st_race != "PASS" and not uid.startswith("U-HOOK-") and uid != "U-LUA-PUT-01"):
+        if st_norm != "PASS" or (st_race != "PASS" and not uid.startswith("U-HOOK-") and not uid.startswith("U-LUA-")):
             unit_all_pass = False
 
         c_status = st_norm

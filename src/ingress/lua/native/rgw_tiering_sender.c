@@ -44,6 +44,38 @@ static int push_result(lua_State *L, bool ok, const char *code, int err_num) {
     return 3;
 }
 
+/* Operations that produce an access event (docs/PLANS/ingress/PLAN_v4.md §3). */
+enum tracked_op {
+    OP_NONE = 0,
+    OP_GET_OBJ,            /* get_obj: GET 200/206 */
+    OP_PUT_OBJ,            /* put_obj: PUT 200 without uploadId */
+    OP_COPY_OBJ,           /* copy_obj: PUT 200, destination object */
+    OP_COMPLETE_MULTIPART  /* complete_multipart: POST 200 */
+};
+
+static bool bytes_equal(const char *s, size_t len, const char *lit) {
+    size_t lit_len = strlen(lit);
+    return s && len == lit_len && memcmp(s, lit, lit_len) == 0;
+}
+
+static enum tracked_op classify_op(const char *rgw_op, size_t rgw_op_len) {
+    if (bytes_equal(rgw_op, rgw_op_len, "get_obj")) return OP_GET_OBJ;
+    if (bytes_equal(rgw_op, rgw_op_len, "put_obj")) return OP_PUT_OBJ;
+    if (bytes_equal(rgw_op, rgw_op_len, "copy_obj")) return OP_COPY_OBJ;
+    if (bytes_equal(rgw_op, rgw_op_len, "complete_multipart")) return OP_COMPLETE_MULTIPART;
+    return OP_NONE;
+}
+
+static const char *expected_method(enum tracked_op op) {
+    switch (op) {
+    case OP_GET_OBJ: return "GET";
+    case OP_PUT_OBJ: return "PUT";
+    case OP_COPY_OBJ: return "PUT";
+    case OP_COMPLETE_MULTIPART: return "POST";
+    default: return NULL;
+    }
+}
+
 /*
  * record_access(Request, cfg)
  *
@@ -51,9 +83,12 @@ static int push_result(lua_State *L, bool ok, const char *code, int err_num) {
  * Filter sequence according to AGENTS_PLAN v3 (section 4.1):
  * 1. PLACEMENT TARGET GATE FIRST: Request.Bucket.PlacementRule.Name == "intelligent-tiering"
  *    If mismatch or missing, short-circuit immediately without reading HTTP or Object fields!
- * 2. Successful data operation filters:
- *    - For get_obj: HTTP.Method == "GET", Response.HTTPStatusCode in {200, 206}
- *    - For put_obj: HTTP.Method == "PUT", Response.HTTPStatusCode == 200, Request.HTTP.Parameters["uploadId"] is nil
+ * 2. Successful access operation filters (docs/PLANS/ingress/PLAN_v4.md §3):
+ *    - get_obj: HTTP.Method == "GET", Response.HTTPStatusCode in {200, 206}
+ *    - put_obj: HTTP.Method == "PUT", Response.HTTPStatusCode == 200, Request.HTTP.Parameters["uploadId"] is nil
+ *    - copy_obj: HTTP.Method == "PUT", Response.HTTPStatusCode == 200 (destination object)
+ *    - complete_multipart: HTTP.Method == "POST", Response.HTTPStatusCode == 200
+ *    - everything else is skipped, including post_obj, delete_obj and multi_object_delete
  * 3. Extract and validate identity fields:
  *    - Tenant: string or nil -> ""
  *    - Bucket ID: Request.Bucket.Id (or fallback Marker)
@@ -63,7 +98,7 @@ static int push_result(lua_State *L, bool ok, const char *code, int err_num) {
  * 4. Universal null/version normalization (section 4.4):
  *    - Instance == "" or "null" -> kind 'u', instance = ""
  *    - Non-empty != "null" -> kind 'v', instance = raw instance
- * 5. Format AccessEventV2 packet and transmit via non-blocking AF_UNIX datagram socket.
+ * 5. Format AccessEventV1 packet and transmit via non-blocking AF_UNIX datagram socket.
  *
  * Return values to Lua:
  *   true,  "sent", 0
@@ -112,10 +147,12 @@ static int l_record_access(lua_State *L) {
     lua_pop(L, 2); /* pop Name, PlacementRule. Keep Bucket at stack index 3 */
 
     /*
-     * 2. Filter successful data operations:
-     *    get_obj: GET, status 200 or 206
-     *    put_obj: PUT, status 200, parameters["uploadId"] is nil
-     *    all others: skipped
+     * 2. Filter successful access operations (docs/PLANS/ingress/PLAN_v4.md §3):
+     *    get_obj            GET  200 or 206
+     *    put_obj            PUT  200, Parameters["uploadId"] is nil (upload part otherwise)
+     *    copy_obj           PUT  200 (Request.Object is the destination object)
+     *    complete_multipart POST 200
+     *    all other operations are skipped (HEAD, select, post_obj, deletes, multipart steps, ...)
      */
     lua_getfield(L, 1, "RGWOp");
     if (lua_type(L, -1) != LUA_TSTRING) {
@@ -124,13 +161,12 @@ static int l_record_access(lua_State *L) {
     }
     size_t rgw_op_len = 0;
     const char *rgw_op = lua_tolstring(L, -1, &rgw_op_len);
-    bool is_get = (rgw_op && rgw_op_len == 7 && memcmp(rgw_op, "get_obj", 7) == 0);
-    bool is_put = (rgw_op && rgw_op_len == 7 && memcmp(rgw_op, "put_obj", 7) == 0);
-    if (!is_get && !is_put) {
-        lua_pop(L, 2); /* pop RGWOp, Bucket */
+    enum tracked_op op = classify_op(rgw_op, rgw_op_len);
+    lua_pop(L, 1); /* pop RGWOp */
+    if (op == OP_NONE) {
+        lua_pop(L, 1); /* pop Bucket */
         return push_result(L, false, "skipped", 0);
     }
-    lua_pop(L, 1); /* pop RGWOp */
 
     /* HTTP.Method */
     lua_getfield(L, 1, "HTTP");
@@ -145,22 +181,16 @@ static int l_record_access(lua_State *L) {
     }
     size_t method_len = 0;
     const char *method = lua_tolstring(L, -1, &method_len);
-    if (is_get) {
-        if (!method || !str_case_equals_ascii(method, method_len, "GET")) {
-            lua_pop(L, 3); /* pop Method, HTTP, Bucket */
-            return push_result(L, false, "skipped", 0);
-        }
-    } else { /* is_put */
-        if (!method || !str_case_equals_ascii(method, method_len, "PUT")) {
-            lua_pop(L, 3); /* pop Method, HTTP, Bucket */
-            return push_result(L, false, "skipped", 0);
-        }
-        /* Check Request.HTTP.Parameters["uploadId"] == nil */
+    if (!method || !str_case_equals_ascii(method, method_len, expected_method(op))) {
+        lua_pop(L, 3); /* pop Method, HTTP, Bucket */
+        return push_result(L, false, "skipped", 0);
+    }
+    if (op == OP_PUT_OBJ) {
+        /* Upload part and upload part copy carry an uploadId query parameter -> skip (A14) */
         lua_getfield(L, -2, "Parameters");
         if (lua_istable(L, -1)) {
             lua_getfield(L, -1, "uploadId");
             if (!lua_isnil(L, -1)) {
-                /* Multipart upload part has uploadId parameter -> skip (E13) */
                 lua_pop(L, 5); /* pop uploadId, Parameters, Method, HTTP, Bucket */
                 return push_result(L, false, "skipped", 0);
             }
@@ -170,7 +200,7 @@ static int l_record_access(lua_State *L) {
     }
     lua_pop(L, 2); /* pop Method, HTTP */
 
-    /* Response.HTTPStatusCode */
+    /* Response.HTTPStatusCode (Response.RGWCode is not read: it cannot detect late copy failures, A10) */
     lua_getfield(L, 1, "Response");
     if (!lua_istable(L, -1)) {
         lua_pop(L, 2); /* pop Response, Bucket */
@@ -179,16 +209,11 @@ static int l_record_access(lua_State *L) {
     lua_getfield(L, -1, "HTTPStatusCode");
     int status_is_num = 0;
     lua_Integer status_code = lua_tointegerx(L, -1, &status_is_num);
-    if (is_get) {
-        if (!status_is_num || (status_code != 200 && status_code != 206)) {
-            lua_pop(L, 3); /* pop HTTPStatusCode, Response, Bucket */
-            return push_result(L, false, "skipped", 0);
-        }
-    } else { /* is_put */
-        if (!status_is_num || status_code != 200) {
-            lua_pop(L, 3); /* pop HTTPStatusCode, Response, Bucket */
-            return push_result(L, false, "skipped", 0);
-        }
+    bool status_ok = status_is_num &&
+        (status_code == 200 || (op == OP_GET_OBJ && status_code == 206));
+    if (!status_ok) {
+        lua_pop(L, 3); /* pop HTTPStatusCode, Response, Bucket */
+        return push_result(L, false, "skipped", 0);
     }
     lua_pop(L, 2); /* pop HTTPStatusCode, Response */
 

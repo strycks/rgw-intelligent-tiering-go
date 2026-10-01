@@ -14,6 +14,7 @@ local function create_mock_request(opts)
     },
     Response = {
       HTTPStatusCode = opts.status_code or 200,
+      RGWCode = opts.rgw_code or 0,
     },
     Bucket = {
       Tenant = opts.tenant or "",
@@ -134,10 +135,54 @@ local function run_native_module_tests(so_path)
   local ok_put_403, code_put_403 = native.record_access(put_403_req, cfg)
   assert(ok_put_403 == false and code_put_403 == "skipped", "PUT 403 must be skipped")
 
-  -- Test Filter: copy_obj PUT should be skipped
+  -- Test Filter: copy_obj PUT 200 counts for the destination object (PLAN_v4 D3)
   local copy_req = create_mock_request({ method = "PUT", rgw_op = "copy_obj", status_code = 200 })
   local ok_copy, code_copy = native.record_access(copy_req, cfg)
-  assert(ok_copy == false and code_copy == "skipped", "copy_obj PUT must be skipped")
+  assert(code_copy ~= "skipped", "copy_obj PUT 200 must not be skipped")
+
+  local copy_404_req = create_mock_request({ method = "PUT", rgw_op = "copy_obj", status_code = 404 })
+  local ok_c404, code_c404 = native.record_access(copy_404_req, cfg)
+  assert(ok_c404 == false and code_c404 == "skipped", "copy_obj PUT 404 must be skipped")
+
+  local copy_post_req = create_mock_request({ method = "POST", rgw_op = "copy_obj", status_code = 200 })
+  local ok_cpost, code_cpost = native.record_access(copy_post_req, cfg)
+  assert(ok_cpost == false and code_cpost == "skipped", "copy_obj with method POST must be skipped")
+
+  local cmp_req = create_mock_request({ method = "POST", rgw_op = "complete_multipart", status_code = 200, parameters = { uploadId = "u1" } })
+  local ok_cmp, code_cmp = native.record_access(cmp_req, cfg)
+  assert(code_cmp ~= "skipped", "complete_multipart POST 200 must not be skipped")
+
+  local cmp_400_req = create_mock_request({ method = "POST", rgw_op = "complete_multipart", status_code = 400, parameters = { uploadId = "u1" } })
+  local ok_cmp400, code_cmp400 = native.record_access(cmp_400_req, cfg)
+  assert(ok_cmp400 == false and code_cmp400 == "skipped", "complete_multipart POST 400 must be skipped")
+
+  local cmp_put_req = create_mock_request({ method = "PUT", rgw_op = "complete_multipart", status_code = 200 })
+  local ok_cmpput, code_cmpput = native.record_access(cmp_put_req, cfg)
+  assert(ok_cmpput == false and code_cmpput == "skipped", "complete_multipart with method PUT must be skipped")
+
+  local post_obj_req = create_mock_request({ method = "POST", rgw_op = "post_obj", status_code = 204 })
+  local ok_postobj, code_postobj = native.record_access(post_obj_req, cfg)
+  assert(ok_postobj == false and code_postobj == "skipped", "post_obj must be skipped")
+
+  local init_mp_req = create_mock_request({ method = "POST", rgw_op = "init_multipart", status_code = 200, parameters = { uploads = "" } })
+  local ok_initmp, code_initmp = native.record_access(init_mp_req, cfg)
+  assert(ok_initmp == false and code_initmp == "skipped", "init_multipart must be skipped")
+
+  local del_obj_req = create_mock_request({ method = "DELETE", rgw_op = "delete_obj", status_code = 204 })
+  local ok_delobj, code_delobj = native.record_access(del_obj_req, cfg)
+  assert(ok_delobj == false and code_delobj == "skipped", "delete_obj must be skipped")
+
+  local multi_del_req = create_mock_request({ method = "POST", rgw_op = "multi_object_delete", status_code = 200 })
+  local ok_multidel, code_multidel = native.record_access(multi_del_req, cfg)
+  assert(ok_multidel == false and code_multidel == "skipped", "multi_object_delete must be skipped")
+
+  local get_post_req = create_mock_request({ method = "POST", rgw_op = "get_obj", status_code = 200 })
+  local ok_getpost, code_getpost = native.record_access(get_post_req, cfg)
+  assert(ok_getpost == false and code_getpost == "skipped", "get_obj with method POST (select) must be skipped")
+
+  local put_tags_req = create_mock_request({ method = "PUT", rgw_op = "put_obj_tags", status_code = 200 })
+  local ok_puttags, code_puttags = native.record_access(put_tags_req, cfg)
+  assert(ok_puttags == false and code_puttags == "skipped", "put_obj_tags must be skipped")
 
   -- Test Filter: PUT 200 with instance abc should NOT be skipped (kind 'v')
   local put_abc_req = create_mock_request({ method = "PUT", rgw_op = "put_obj", status_code = 200, instance = "abc" })

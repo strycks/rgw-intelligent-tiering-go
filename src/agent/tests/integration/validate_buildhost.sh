@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Purpose: Build-VM validation workflow driver for prepare, build, unit, selftest, integration, and finalize phases.
-# Spec reference: docs/PLANS/gc/FIX_v2.md §6.3.
+# Spec reference: docs/PLANS/gc/FIX_v2.md §6.3; docs/PLANS/ingress/PLAN_v4.md §5.5.
 # Key Invariant: Full transcript recording via evlib; exact build tags and step sequencing; atomic status tracking.
 # Boundary: Executed on build-host under $WS/src/agent.
 
@@ -257,7 +257,7 @@ case "$PHASE" in
     ev_step "$U_DIR" transition-client --cwd "${WS}/src/transition/client" --stdout "${U_DIR}/transition-client.json" --allow-fail -- go test -json ./... || unit_rc=1
     ev_step "$U_DIR" transition-client-race --cwd "${WS}/src/transition/client" --stdout "${U_DIR}/transition-client-race.json" --allow-fail -- go test -race -json ./... || unit_rc=1
 
-    ev_step "$U_DIR" sender-capture --cwd "${WS}/src/ingress/service" --stdout "${U_DIR}/sender-capture.json" --allow-fail -- env "RGW_TIERING_SENDER_SO=${WS}/build/sender/rgw_tiering_sender.so" "LUA_BIN=${LUA_BIN}" go test -tags sendercapture -json ./protocol -run TestU_LUA_PUT_01 || unit_rc=1
+    ev_step "$U_DIR" sender-capture --cwd "${WS}/src/ingress/service" --stdout "${U_DIR}/sender-capture.json" --allow-fail -- env "RGW_TIERING_SENDER_SO=${WS}/build/sender/rgw_tiering_sender.so" "LUA_BIN=${LUA_BIN}" go test -tags sendercapture -json ./protocol -run '^TestU_LUA_' || unit_rc=1
     ev_step "$U_DIR" lua --cwd "$WS" --stdout "${U_DIR}/lua.txt" --merge --allow-fail -- "lua${LUA_VERSION}" "${WS}/src/ingress/lua/tests/run.lua" "${WS}/build/sender/rgw_tiering_sender.so" || unit_rc=1
     ev_step "$U_DIR" native-c --cwd "$WS" --stdout "${U_DIR}/native-c.txt" --merge --allow-fail -- ctest --test-dir "${WS}/build/sender" --output-on-failure || unit_rc=1
 
