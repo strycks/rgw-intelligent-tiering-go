@@ -100,12 +100,20 @@ func TestU_SC_01(t *testing.T) {
 	oid3 := "3..b.0.0"
 
 	// Key "k1" is present in D=1 and D=2
-	_ = schedStore.Insert(ctx, oid1, "k1")
-	_ = schedStore.Insert(ctx, oid2, "k1")
+	if err := schedStore.Insert(ctx, oid1, "k1"); err != nil {
+		t.Fatalf("Insert oid1 failed: %v", err)
+	}
+	if err := schedStore.Insert(ctx, oid2, "k1"); err != nil {
+		t.Fatalf("Insert oid2 k1 failed: %v", err)
+	}
 	// Key "k2" is present in D=2
-	_ = schedStore.Insert(ctx, oid2, "k2")
+	if err := schedStore.Insert(ctx, oid2, "k2"); err != nil {
+		t.Fatalf("Insert oid2 k2 failed: %v", err)
+	}
 	// Key "k3" is present in D=3 (open)
-	_ = schedStore.Insert(ctx, oid3, "k3")
+	if err := schedStore.Insert(ctx, oid3, "k3"); err != nil {
+		t.Fatalf("Insert oid3 failed: %v", err)
+	}
 
 	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
@@ -121,12 +129,18 @@ func TestU_SC_01(t *testing.T) {
 		t.Fatalf("expected 2 jobs in queue, got %d", q.Len())
 	}
 
-	j1, _ := q.Pop(ctx)
+	j1, err := q.Pop(ctx)
+	if err != nil {
+		t.Fatalf("Pop j1 failed: %v", err)
+	}
 	if j1.Day != 1 || j1.Key != "k1" {
 		t.Fatalf("expected first job (D=1, k1), got %+v", j1)
 	}
 
-	j2, _ := q.Pop(ctx)
+	j2, err := q.Pop(ctx)
+	if err != nil {
+		t.Fatalf("Pop j2 failed: %v", err)
+	}
 	if j2.Day != 2 || j2.Key != "k2" {
 		t.Fatalf("expected second job (D=2, k2), got %+v", j2)
 	}
@@ -153,11 +167,19 @@ func TestU_SC_02(t *testing.T) {
 	oidOpenEmpty := "3..b.0.0"
 
 	// Create empty OIDs by inserting and then deleting key
-	_ = schedStore.Insert(ctx, oidClosedEmpty, "dummy")
-	_ = schedStore.DeleteKey(ctx, oidClosedEmpty, "dummy")
+	if err := schedStore.Insert(ctx, oidClosedEmpty, "dummy"); err != nil {
+		t.Fatalf("Insert oidClosedEmpty failed: %v", err)
+	}
+	if err := schedStore.DeleteKey(ctx, oidClosedEmpty, "dummy"); err != nil {
+		t.Fatalf("DeleteKey oidClosedEmpty failed: %v", err)
+	}
 
-	_ = schedStore.Insert(ctx, oidOpenEmpty, "dummy")
-	_ = schedStore.DeleteKey(ctx, oidOpenEmpty, "dummy")
+	if err := schedStore.Insert(ctx, oidOpenEmpty, "dummy"); err != nil {
+		t.Fatalf("Insert oidOpenEmpty failed: %v", err)
+	}
+	if err := schedStore.DeleteKey(ctx, oidOpenEmpty, "dummy"); err != nil {
+		t.Fatalf("DeleteKey oidOpenEmpty failed: %v", err)
+	}
 
 	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
@@ -169,10 +191,12 @@ func TestU_SC_02(t *testing.T) {
 
 	// Verify only oidClosedEmpty was removed
 	var remaining []string
-	_ = schedStore.ListOIDs(ctx, func(oid string) error {
+	if err := schedStore.ListOIDs(ctx, func(oid string) error {
 		remaining = append(remaining, oid)
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("ListOIDs failed: %v", err)
+	}
 
 	if len(remaining) != 1 || remaining[0] != oidOpenEmpty {
 		t.Fatalf("expected only open OID %q to remain, got %v", oidOpenEmpty, remaining)
@@ -197,7 +221,9 @@ func TestU_SC_03(t *testing.T) {
 
 	oid := "1..b.0.0"
 	for i := 1; i <= 5; i++ {
-		_ = schedStore.Insert(ctx, oid, fmt.Sprintf("key-%d", i))
+		if err := schedStore.Insert(ctx, oid, fmt.Sprintf("key-%d", i)); err != nil {
+			t.Fatalf("Insert key-%d failed: %v", i, err)
+		}
 	}
 
 	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
@@ -230,14 +256,20 @@ func TestU_SC_04(t *testing.T) {
 	}
 
 	oid := "1..b.0.0"
-	_ = schedStore.Insert(ctx, oid, "k1")
-	_ = schedStore.Insert(ctx, oid, "k2")
+	if err := schedStore.Insert(ctx, oid, "k1"); err != nil {
+		t.Fatalf("Insert k1 failed: %v", err)
+	}
+	if err := schedStore.Insert(ctx, oid, "k2"); err != nil {
+		t.Fatalf("Insert k2 failed: %v", err)
+	}
 
 	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
 	// Start scheduler in background
 	go func() {
-		_ = sch.Run(ctx)
+		if err := sch.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			panic(err)
+		}
 	}()
 
 	// Read job 1 slowly
@@ -273,8 +305,12 @@ func TestU_SC_05(t *testing.T) {
 	}
 
 	oidOpenEmpty := "3..b.0.0"
-	_ = schedStore.Insert(ctx, oidOpenEmpty, "dummy")
-	_ = schedStore.DeleteKey(ctx, oidOpenEmpty, "dummy")
+	if err := schedStore.Insert(ctx, oidOpenEmpty, "dummy"); err != nil {
+		t.Fatalf("Insert oidOpenEmpty failed: %v", err)
+	}
+	if err := schedStore.DeleteKey(ctx, oidOpenEmpty, "dummy"); err != nil {
+		t.Fatalf("DeleteKey oidOpenEmpty failed: %v", err)
+	}
 
 	sch := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
@@ -286,10 +322,12 @@ func TestU_SC_05(t *testing.T) {
 
 	// Open OID must NOT be removed
 	var remaining []string
-	_ = schedStore.ListOIDs(ctx, func(oid string) error {
+	if err := schedStore.ListOIDs(ctx, func(oid string) error {
 		remaining = append(remaining, oid)
 		return nil
-	})
+	}); err != nil {
+		t.Fatalf("ListOIDs failed: %v", err)
+	}
 
 	if len(remaining) != 1 || remaining[0] != oidOpenEmpty {
 		t.Fatalf("expected open OID %q to remain intact, got %v", oidOpenEmpty, remaining)
@@ -316,8 +354,12 @@ func TestU_SC_06(t *testing.T) {
 	}
 
 	oidClosedEmpty := "1..b.0.0"
-	_ = schedStore.Insert(ctx, oidClosedEmpty, "dummy")
-	_ = schedStore.DeleteKey(ctx, oidClosedEmpty, "dummy")
+	if err := schedStore.Insert(ctx, oidClosedEmpty, "dummy"); err != nil {
+		t.Fatalf("Insert oidClosedEmpty failed: %v", err)
+	}
+	if err := schedStore.DeleteKey(ctx, oidClosedEmpty, "dummy"); err != nil {
+		t.Fatalf("DeleteKey oidClosedEmpty failed: %v", err)
+	}
 
 	// Inject error into RemoveOID
 	schedStore.NextRemoveOIDError = errors.New("simulated remove error")

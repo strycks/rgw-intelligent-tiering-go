@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,8 +59,13 @@ func TestU_RC_01(t *testing.T) {
 	// Key 1: tot > last_cnt -> HINT
 	counterStore.Set(validCntOID, "k1", 5)
 	st1 := state.State{Generation: 1, Score: 1.0, LastEvalDay: 90, NextEvalDay: 92, LastCnt: 2}
-	st1Raw, _ := state.Encode(st1)
-	_ = stateStore.CAS(ctx, oidState, "k1", nil, st1Raw)
+	st1Raw, err := state.Encode(st1)
+	if err != nil {
+		t.Fatalf("Encode st1 failed: %v", err)
+	}
+	if err := stateStore.CAS(ctx, oidState, "k1", nil, st1Raw); err != nil {
+		t.Fatalf("CAS k1 failed: %v", err)
+	}
 
 	// Key 2: state absent -> HINT
 	counterStore.Set(validCntOID, "k2", 3)
@@ -67,14 +73,24 @@ func TestU_RC_01(t *testing.T) {
 	// Key 3: state sufficient (tot == last_cnt) -> NO HINT
 	counterStore.Set(validCntOID, "k3", 4)
 	st3 := state.State{Generation: 1, Score: 1.0, LastEvalDay: 90, NextEvalDay: 92, LastCnt: 4}
-	st3Raw, _ := state.Encode(st3)
-	_ = stateStore.CAS(ctx, oidState, "k3", nil, st3Raw)
+	st3Raw, err := state.Encode(st3)
+	if err != nil {
+		t.Fatalf("Encode st3 failed: %v", err)
+	}
+	if err := stateStore.CAS(ctx, oidState, "k3", nil, st3Raw); err != nil {
+		t.Fatalf("CAS k3 failed: %v", err)
+	}
 
 	// Key 4: tombstone tot == last_cnt -> NO HINT
 	counterStore.Set(validCntOID, "k4", 2)
 	st4 := state.State{Generation: 2, Deleted: true, Score: 0, LastEvalDay: 90, NextEvalDay: 91, LastCnt: 2}
-	st4Raw, _ := state.Encode(st4)
-	_ = stateStore.CAS(ctx, oidState, "k4", nil, st4Raw)
+	st4Raw, err := state.Encode(st4)
+	if err != nil {
+		t.Fatalf("Encode st4 failed: %v", err)
+	}
+	if err := stateStore.CAS(ctx, oidState, "k4", nil, st4Raw); err != nil {
+		t.Fatalf("CAS k4 failed: %v", err)
+	}
 
 	// Key 5: in invalid ingress ID OID -> NO HINT
 	counterStore.Set(invalidCntOID, "k5", 10)
@@ -104,20 +120,35 @@ func TestU_RC_01(t *testing.T) {
 	}
 
 	// Verify hint OID in schedStore for today (100)
-	todayOID, _ := protocol.ScheduleOID(100, "", "b1", 0, 0)
-	hasK1, _ := schedStore.HasKey(ctx, todayOID, "k1")
+	todayOID, err := protocol.ScheduleOID(100, "", "b1", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID failed: %v", err)
+	}
+	hasK1, err := schedStore.HasKey(ctx, todayOID, "k1")
+	if err != nil {
+		t.Fatalf("HasKey k1 failed: %v", err)
+	}
 	if !hasK1 {
 		t.Fatal("expected k1 hint in today schedule")
 	}
-	hasK2, _ := schedStore.HasKey(ctx, todayOID, "k2")
+	hasK2, err := schedStore.HasKey(ctx, todayOID, "k2")
+	if err != nil {
+		t.Fatalf("HasKey k2 failed: %v", err)
+	}
 	if !hasK2 {
 		t.Fatal("expected k2 hint in today schedule")
 	}
-	hasK3, _ := schedStore.HasKey(ctx, todayOID, "k3")
+	hasK3, err := schedStore.HasKey(ctx, todayOID, "k3")
+	if err != nil {
+		t.Fatalf("HasKey k3 failed: %v", err)
+	}
 	if hasK3 {
 		t.Fatal("k3 should not have a hint")
 	}
-	hasK4, _ := schedStore.HasKey(ctx, todayOID, "k4")
+	hasK4, err := schedStore.HasKey(ctx, todayOID, "k4")
+	if err != nil {
+		t.Fatalf("HasKey k4 failed: %v", err)
+	}
 	if hasK4 {
 		t.Fatal("k4 should not have a hint")
 	}
@@ -179,6 +210,17 @@ func (l *spyLimiter) Wait(ctx context.Context) error {
 	return nil
 }
 
+type eventLimiter struct {
+	tokens   int
+	addEvent func(e string)
+}
+
+func (l *eventLimiter) Wait(ctx context.Context) error {
+	l.tokens++
+	l.addEvent("token")
+	return nil
+}
+
 func TestU_RC_03(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -203,39 +245,101 @@ func TestU_RC_03(t *testing.T) {
 	ctlStore.Set("", "b1", ctl)
 	ctlStore.SetStateOIDs([]string{".b1"}) // 1 state OID
 
-	// 2500 counter OIDs
+	// 2500 counter OIDs with ingress ID 9999
 	for i := 0; i < 2500; i++ {
-		// Use invalid ingress ID 9999 so they don't match and don't do ReadPage
 		oid := fmt.Sprintf(".b1.0.9999.%d", i)
 		counterStore.Set(oid, "dummy", 1)
 	}
 
-	lim := &spyLimiter{}
+	// 1 counter OID ingress 1 of b1 with 1 key k1 having tot=5 > last_cnt=2
+	validCntOID := ".b1.0.1.0"
+	counterStore.Set(validCntOID, "k1", 5)
+
+	// State for k1 with last_cnt=2
+	st := state.State{Generation: 1, Score: 1.0, LastEvalDay: 90, NextEvalDay: 92, LastCnt: 2}
+	stRaw, err := state.Encode(st)
+	if err != nil {
+		t.Fatalf("Encode st failed: %v", err)
+	}
+	if err := stateStore.CAS(ctx, ".b1.0.0", "k1", nil, stRaw); err != nil {
+		t.Fatalf("CAS st failed: %v", err)
+	}
+
+	var mu sync.Mutex
+	var events []string
+	addEvent := func(e string) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, e)
+	}
+
+	lim := &eventLimiter{addEvent: addEvent}
+
+	ctlStore.ReadHook = func(n int, tenant, bucketInstance string) error {
+		addEvent("ctl_read")
+		return nil
+	}
+	counterStore.ReadPageHook = func(n int, oid, startAfter string, max int) error {
+		addEvent("read_page")
+		return nil
+	}
+	counterStore.ReadHook = func(n int, oid, key string) error {
+		addEvent("cnt_read")
+		return nil
+	}
+	stateStore.ReadHook = func(n int, oid, key string) error {
+		addEvent("state_read")
+		return nil
+	}
+	schedStore.InsertHook = func(n int, oid, key string) error {
+		addEvent("insert")
+		return nil
+	}
+
 	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
 	rec.SetLimiter(lim)
 
 	var out bytes.Buffer
-	_, err := rec.Run(ctx, false, &out)
+	summary, err := rec.Run(ctx, false, &out)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+	if summary.Errors != 0 {
+		t.Fatalf("expected 0 errors, got %d", summary.Errors)
+	}
 
-	// State listing: 1 (open iterator) + floor(1/1000) = 1 token
-	// ControlStore.Read: 1 token
-	// Counter listing: 1 (open iterator) + floor(2500/1000) = 1 + 2 = 3 tokens
-	// Total tokens should be 1 + 1 + 3 = 5
-	expectedCounterListingTokens := 1 + (2500 / 1000) // = 3
+	expectedCounterListingTokens := 1 + (2501 / 1000) // = 3
 	if expectedCounterListingTokens != 3 {
 		t.Fatalf("expected 3 tokens for counter listing, got %d", expectedCounterListingTokens)
 	}
-	if lim.tokens != 5 {
-		t.Fatalf("expected 5 total tokens (1 state list + 1 control read + 3 counter list), got %d", lim.tokens)
+
+	indexOf := func(target string) int {
+		for i, ev := range events {
+			if ev == target {
+				return i
+			}
+		}
+		return -1
+	}
+
+	for _, hookEv := range []string{"ctl_read", "read_page", "cnt_read", "state_read", "insert"} {
+		idx := indexOf(hookEv)
+		if idx <= 0 || events[idx-1] != "token" {
+			t.Fatalf("expected %s to be immediately preceded by a token, but events[%d-1] = %v (all events: %v)", hookEv, idx, events[idx-1], events)
+		}
+	}
+
+	expectedTotalTokens := 1 + 1 + 3 + 1 + 1 + 1 + 1
+	if lim.tokens != expectedTotalTokens {
+		t.Fatalf("expected %d total tokens, got %d (events: %v)", expectedTotalTokens, lim.tokens, events)
 	}
 }
 
 // U-RC-04: cancel ctx midway -> returns ctx.Err(); no store ops after cancel
 func TestU_RC_04(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	nowSec := int64(100 * 60)
 	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
 
@@ -257,23 +361,49 @@ func TestU_RC_04(t *testing.T) {
 	}
 	ctlStore.Set("", "b1", ctl)
 	ctlStore.SetStateOIDs([]string{".b1"})
-	counterStore.Set(".b1.0.1.0", "k1", 5)
 
-	// Cancel context
-	cancel()
+	// 1 bucket, 3 keys
+	counterStore.Set(".b1.0.1.0", "k1", 5)
+	counterStore.Set(".b1.0.1.0", "k2", 5)
+	counterStore.Set(".b1.0.1.0", "k3", 5)
+
+	totalStoreCalls := func() int {
+		return ctlStore.ReadCalls() + ctlStore.MarkDeletedCalls() + ctlStore.MarkPurgedCalls() + ctlStore.ListStateOIDsCalls() +
+			counterStore.ReadCalls() + counterStore.ReadRawCalls() + counterStore.ReadPageCalls() + counterStore.CmpDeleteCalls() + counterStore.RemoveOIDCalls() +
+			stateStore.ReadCalls() + stateStore.CASCalls() + stateStore.CASDeleteCalls() + stateStore.RemoveOIDCalls() +
+			schedStore.ListCalls() + schedStore.InsertCalls() + schedStore.DeleteKeyCalls() + schedStore.RemoveOIDCalls() + schedStore.HasKeyCalls()
+	}
+
+	var callsAtCancel int
+	counterStore.ReadHook = func(n int, oid, key string) error {
+		if n == 2 {
+			callsAtCancel = totalStoreCalls()
+			cancel()
+		}
+		return nil
+	}
 
 	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+	lim := &countNonBlockingLimiter{}
+	rec.SetLimiter(lim)
 
 	var out bytes.Buffer
-	_, err := rec.Run(ctx, false, &out)
+	summary, err := rec.Run(ctx, false, &out)
 	if err == nil {
 		t.Fatal("expected context error, got nil")
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
-	if schedStore.InsertCalls() != 0 {
-		t.Fatalf("expected 0 inserts after cancellation, got %d", schedStore.InsertCalls())
+	if summary == nil {
+		t.Fatal("expected summary != nil")
+	}
+	if schedStore.InsertCalls() > 1 {
+		t.Fatalf("expected <= 1 Insert calls (only key 1), got %d", schedStore.InsertCalls())
+	}
+	callsAfterRun := totalStoreCalls()
+	if callsAfterRun != callsAtCancel {
+		t.Fatalf("expected 0 store calls after cancel, got %d (before=%d, after=%d)", callsAfterRun-callsAtCancel, callsAtCancel, callsAfterRun)
 	}
 }
 
@@ -434,8 +564,12 @@ func TestU_RC_07(t *testing.T) {
 	ctlStore.SetStateOIDs([]string{".b1", ".b1.0.0"})
 
 	counterStore.Set(".b1.0.1.0", "k1", 5)
-	_ = stateStore.CAS(ctx, ".b1.0.0", "k1", nil, []byte("raw1"))
-	_ = schedStore.Insert(ctx, "100..b1.0.0", "k1")
+	if err := stateStore.CAS(ctx, ".b1.0.0", "k1", nil, []byte("raw1")); err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
+	if err := schedStore.Insert(ctx, "100..b1.0.0", "k1"); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
 
 	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
 
@@ -524,12 +658,20 @@ func TestU_RC_08(t *testing.T) {
 	counterStore.Set(".bk.0.9.3", "k1", 1) // ID 9 is not in ingressIDs
 
 	// Schedule OID
-	_ = schedStore.Insert(ctx, "99..bk.0.3", "k1")
+	if err := schedStore.Insert(ctx, "99..bk.0.3", "k1"); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
 
 	// State OIDs
-	_ = stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1"))
-	_ = stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2"))
-	_ = stateStore.CAS(ctx, ".bk.0.0.3", "k1", nil, []byte("raw3")) // bucket bk.0
+	if err := stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1")); err != nil {
+		t.Fatalf("stateStore.CAS 1 failed: %v", err)
+	}
+	if err := stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2")); err != nil {
+		t.Fatalf("stateStore.CAS 2 failed: %v", err)
+	}
+	if err := stateStore.CAS(ctx, ".bk.0.0.3", "k1", nil, []byte("raw3")); err != nil {
+		t.Fatalf("stateStore.CAS 3 failed: %v", err)
+	} // bucket bk.0
 
 	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
 
@@ -564,22 +706,22 @@ func TestU_RC_08(t *testing.T) {
 	}
 
 	// Verify bk.0 state is NOT removed
-	rawBk0, _ := stateStore.Read(ctx, ".bk.0.0.3", "k1")
-	if rawBk0 == nil {
-		t.Fatalf("state .bk.0.0.3 should not have been removed")
+	rawBk0, err := stateStore.Read(ctx, ".bk.0.0.3", "k1")
+	if err != nil || rawBk0 == nil {
+		t.Fatalf("state .bk.0.0.3 should not have been removed, err=%v", err)
 	}
 
 	// Verify MarkPurged called exactly once for bk
 	if ctlStore.MarkPurgedCalls() != 1 {
 		t.Fatalf("expected MarkPurged called 1 time, got %d", ctlStore.MarkPurgedCalls())
 	}
-	ctlBkAfter, _ := ctlStore.Read(ctx, "", "bk")
-	if ctlBkAfter.ReshardStatus != protocol.ControlStatusPurged {
-		t.Fatalf("expected bk status PURGED, got %s", ctlBkAfter.ReshardStatus)
+	ctlBkAfter, err := ctlStore.Read(ctx, "", "bk")
+	if err != nil || ctlBkAfter == nil || ctlBkAfter.ReshardStatus != protocol.ControlStatusPurged {
+		t.Fatalf("expected bk status PURGED, got %v (err=%v)", ctlBkAfter, err)
 	}
-	ctlBk0After, _ := ctlStore.Read(ctx, "", "bk.0")
-	if ctlBk0After.ReshardStatus != protocol.ControlStatusActive {
-		t.Fatalf("expected bk.0 status ACTIVE, got %s", ctlBk0After.ReshardStatus)
+	ctlBk0After, err := ctlStore.Read(ctx, "", "bk.0")
+	if err != nil || ctlBk0After == nil || ctlBk0After.ReshardStatus != protocol.ControlStatusActive {
+		t.Fatalf("expected bk.0 status ACTIVE, got %v (err=%v)", ctlBk0After, err)
 	}
 
 	// Verify reconcile_purge log line
@@ -660,9 +802,15 @@ func TestU_RC_09(t *testing.T) {
 	counterStore.Set(".bk.0.1.3", "k1", 1)
 	counterStore.Set(".bk.0.9.3", "k1", 1)
 
-	_ = schedStore.Insert(ctx, "99..bk.0.3", "k1")
-	_ = stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1"))
-	_ = stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2"))
+	if err := schedStore.Insert(ctx, "99..bk.0.3", "k1"); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+	if err := stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1")); err != nil {
+		t.Fatalf("stateStore.CAS 1 failed: %v", err)
+	}
+	if err := stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2")); err != nil {
+		t.Fatalf("stateStore.CAS 2 failed: %v", err)
+	}
 
 	// Inject transient error on 1 counter RemoveOID
 	counterStore.NextRemoveOIDError = errors.New("transient counter remove error")
@@ -684,9 +832,9 @@ func TestU_RC_09(t *testing.T) {
 	if ctlStore.MarkPurgedCalls() != 0 {
 		t.Fatalf("run 1: expected 0 MarkPurged calls, got %d", ctlStore.MarkPurgedCalls())
 	}
-	ctlBk1, _ := ctlStore.Read(ctx, "", "bk")
-	if ctlBk1.ReshardStatus != protocol.ControlStatusDeleted {
-		t.Fatalf("run 1: expected status DELETED, got %s", ctlBk1.ReshardStatus)
+	ctlBk1, err := ctlStore.Read(ctx, "", "bk")
+	if err != nil || ctlBk1 == nil || ctlBk1.ReshardStatus != protocol.ControlStatusDeleted {
+		t.Fatalf("run 1: expected status DELETED, got %v (err=%v)", ctlBk1, err)
 	}
 
 	// Verify run 1 log line has purged=false, errors=1
@@ -726,9 +874,9 @@ func TestU_RC_09(t *testing.T) {
 	if ctlStore.MarkPurgedCalls() != 1 {
 		t.Fatalf("run 2: expected 1 MarkPurged call, got %d", ctlStore.MarkPurgedCalls())
 	}
-	ctlBk2, _ := ctlStore.Read(ctx, "", "bk")
-	if ctlBk2.ReshardStatus != protocol.ControlStatusPurged {
-		t.Fatalf("run 2: expected status PURGED, got %s", ctlBk2.ReshardStatus)
+	ctlBk2, err := ctlStore.Read(ctx, "", "bk")
+	if err != nil || ctlBk2 == nil || ctlBk2.ReshardStatus != protocol.ControlStatusPurged {
+		t.Fatalf("run 2: expected status PURGED, got %v (err=%v)", ctlBk2, err)
 	}
 
 	dec2 := json.NewDecoder(&out2)
@@ -784,9 +932,15 @@ func TestU_RC_10(t *testing.T) {
 	counterStore.Set(".bk.0.1.3", "k1", 1)
 	counterStore.Set(".bk.0.9.3", "k1", 1)
 
-	_ = schedStore.Insert(ctx, "99..bk.0.3", "k1")
-	_ = stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1"))
-	_ = stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2"))
+	if err := schedStore.Insert(ctx, "99..bk.0.3", "k1"); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+	if err := stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1")); err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
+	if err := stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2")); err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
 
 	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
 
@@ -956,17 +1110,27 @@ func TestU_RC_12(t *testing.T) {
 	counterStore.Set(".bk.0.9.3", "k1", 1)
 
 	// Schedule OID for bk: 1 OID
-	_ = schedStore.Insert(ctx, "99..bk.0.3", "k1")
+	if err := schedStore.Insert(ctx, "99..bk.0.3", "k1"); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
 
 	// 2500 schedule OIDs for other buckets (do not match)
 	for i := 0; i < 2500; i++ {
-		_ = schedStore.Insert(ctx, fmt.Sprintf("99.other.bucket%d.0.0", i), "k")
+		if err := schedStore.Insert(ctx, fmt.Sprintf("99.other.bucket%d.0.0", i), "k"); err != nil {
+			t.Fatalf("schedStore.Insert[%d] failed: %v", i, err)
+		}
 	}
 
 	// State OIDs data
-	_ = stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1"))
-	_ = stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2"))
-	_ = stateStore.CAS(ctx, ".bk.0.0.3", "k1", nil, []byte("raw3"))
+	if err := stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1")); err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
+	if err := stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2")); err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
+	if err := stateStore.CAS(ctx, ".bk.0.0.3", "k1", nil, []byte("raw3")); err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
 
 	lim := &spyLimiter{}
 	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
@@ -1010,7 +1174,7 @@ func TestU_RC_13(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
 
-	setupFixture := func() (
+	setupFixture := func(t *testing.T) (
 		*config.ResolvedConfig,
 		*clock.FakeClock,
 		*store.FakeStateStore,
@@ -1050,10 +1214,18 @@ func TestU_RC_13(t *testing.T) {
 		ctlStore.SetStateOIDs([]string{".bk", ".bk.0", ".bk.0.3", ".bk.1.7", ".bk.0.0.3"})
 		counterStore.Set(".bk.0.1.3", "k1", 1)
 		counterStore.Set(".bk.0.9.3", "k1", 1)
-		_ = schedStore.Insert(ctx, "99..bk.0.3", "k1")
-		_ = stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1"))
-		_ = stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2"))
-		_ = stateStore.CAS(ctx, ".bk.0.0.3", "k1", nil, []byte("raw3"))
+		if err := schedStore.Insert(ctx, "99..bk.0.3", "k1"); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+		if err := stateStore.CAS(ctx, ".bk.0.3", "k1", nil, []byte("raw1")); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+		if err := stateStore.CAS(ctx, ".bk.1.7", "k1", nil, []byte("raw2")); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+		if err := stateStore.CAS(ctx, ".bk.0.0.3", "k1", nil, []byte("raw3")); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
 
 		return cfg, clk, stateStore, counterStore, schedStore, ctlStore
 	}
@@ -1074,7 +1246,7 @@ func TestU_RC_13(t *testing.T) {
 
 	// (a) Run 1: NextMarkPurgedError = transient; run 2 no error.
 	t.Run("TransientError", func(t *testing.T) {
-		cfg, clk, stateStore, counterStore, schedStore, ctlStore := setupFixture()
+		cfg, clk, stateStore, counterStore, schedStore, ctlStore := setupFixture(t)
 		rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
 
 		ctlStore.NextMarkPurgedError = fmt.Errorf("%w: injected transient", store.ErrTransient)
@@ -1144,7 +1316,7 @@ func TestU_RC_13(t *testing.T) {
 
 	// (b) New fixture: MarkPurgedHook on call n==1 calls ctlStore.Set to set bk PURGED (DeletedDay 98) then returns unknown; followed by run 2.
 	t.Run("UnknownApplied", func(t *testing.T) {
-		cfg, clk, stateStore, counterStore, schedStore, ctlStore := setupFixture()
+		cfg, clk, stateStore, counterStore, schedStore, ctlStore := setupFixture(t)
 		rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
 
 		ctlStore.MarkPurgedHook = func(n int, tenant, bucketInstance string) error {

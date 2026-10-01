@@ -8,6 +8,7 @@ package lifecycle
 import (
 	"bytes"
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -175,7 +176,10 @@ func TestU_LC_02(t *testing.T) {
 		NextEvalDay: 2,
 		LastCnt:     0,
 	}
-	initRaw, _ := state.Encode(initSt)
+	initRaw, err := state.Encode(initSt)
+	if err != nil {
+		t.Fatalf("Encode initSt failed: %v", err)
+	}
 	stateStore.Set(oidState, "k1", initRaw)
 
 	// Insert job into queue
@@ -187,7 +191,9 @@ func TestU_LC_02(t *testing.T) {
 		Shard:          0,
 		Key:            "k1",
 	}
-	_ = q.Push(context.Background(), j)
+	if err := q.Push(context.Background(), j); err != nil {
+		t.Fatalf("Push failed: %v", err)
+	}
 
 	runDone := make(chan error, 1)
 	go func() {
@@ -262,13 +268,23 @@ func TestU_LC_03(t *testing.T) {
 	inf := inflight.NewSet()
 
 	// 1. Entry 1: bucket "b_missing" -> control missing
-	oid1, _ := protocol.ScheduleOID(1, "", "b_missing", 0, 0)
-	_ = schedStore.Insert(context.Background(), oid1, "k_ctl_missing")
+	oid1, err := protocol.ScheduleOID(1, "", "b_missing", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID 1 failed: %v", err)
+	}
+	if err := schedStore.Insert(context.Background(), oid1, "k_ctl_missing"); err != nil {
+		t.Fatalf("Insert oid1 failed: %v", err)
+	}
 
 	// 2. Entry 2: bucket "b_pending" -> PENDING with active lease
 	ctlStore.Set("", "b_pending", &protocol.BucketControl{BucketName: "bp", ShardVersion: 0, NumShards: 1, ReshardStatus: "ACTIVE"})
-	oid2, _ := protocol.ScheduleOID(1, "", "b_pending", 0, 0)
-	_ = schedStore.Insert(context.Background(), oid2, "k_pending")
+	oid2, err := protocol.ScheduleOID(1, "", "b_pending", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID 2 failed: %v", err)
+	}
+	if err := schedStore.Insert(context.Background(), oid2, "k_pending"); err != nil {
+		t.Fatalf("Insert oid2 failed: %v", err)
+	}
 	oidState2 := protocol.StateOID("", "b_pending", 0, 0)
 	stPending := state.State{
 		Generation:  1,
@@ -281,13 +297,21 @@ func TestU_LC_03(t *testing.T) {
 			LeaseUntilUnixMs: uint64(nowSec*1000 + 3600000), // active lease
 		},
 	}
-	raw2, _ := state.Encode(stPending)
+	raw2, err := state.Encode(stPending)
+	if err != nil {
+		t.Fatalf("Encode stPending failed: %v", err)
+	}
 	stateStore.Set(oidState2, "k_pending", raw2)
 
 	// 3. Entry 3: day 2 (open day), bucket "b_open"
 	ctlStore.Set("", "b_open", &protocol.BucketControl{BucketName: "bo", ShardVersion: 0, NumShards: 1, ReshardStatus: "ACTIVE"})
-	oid3, _ := protocol.ScheduleOID(2, "", "b_open", 0, 0)
-	_ = schedStore.Insert(context.Background(), oid3, "k_open")
+	oid3, err := protocol.ScheduleOID(2, "", "b_open", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID 3 failed: %v", err)
+	}
+	if err := schedStore.Insert(context.Background(), oid3, "k_open"); err != nil {
+		t.Fatalf("Insert oid3 failed: %v", err)
+	}
 
 	w := worker.NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
 	sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics, nil)
@@ -320,9 +344,18 @@ func TestU_LC_03(t *testing.T) {
 		t.Fatalf("expected passes=1, got %d", metrics.Snapshot(0, 0).Passes)
 	}
 
-	has1, _ := schedStore.HasKey(context.Background(), oid1, "k_ctl_missing")
-	has2, _ := schedStore.HasKey(context.Background(), oid2, "k_pending")
-	has3, _ := schedStore.HasKey(context.Background(), oid3, "k_open")
+	has1, err := schedStore.HasKey(context.Background(), oid1, "k_ctl_missing")
+	if err != nil {
+		t.Fatalf("HasKey oid1 failed: %v", err)
+	}
+	has2, err := schedStore.HasKey(context.Background(), oid2, "k_pending")
+	if err != nil {
+		t.Fatalf("HasKey oid2 failed: %v", err)
+	}
+	has3, err := schedStore.HasKey(context.Background(), oid3, "k_open")
+	if err != nil {
+		t.Fatalf("HasKey oid3 failed: %v", err)
+	}
 
 	if !has1 || !has2 || !has3 {
 		t.Fatalf("expected all 3 entries to remain, got has1=%v, has2=%v, has3=%v", has1, has2, has3)
@@ -369,13 +402,54 @@ func TestU_LC_04(t *testing.T) {
 	q := queue.NewChannelQueue(10)
 	inf := inflight.NewSet()
 
-	oid1, _ := protocol.ScheduleOID(1, "", "b1", 0, 0)
-	oid2, _ := protocol.ScheduleOID(2, "", "b1", 0, 0)
-	oid3, _ := protocol.ScheduleOID(3, "", "b1", 0, 0)
+	var mu sync.Mutex
+	currentConcurrent := 0
+	maxConcurrent := 0
 
-	_ = schedStore.Insert(context.Background(), oid1, "k_same")
-	_ = schedStore.Insert(context.Background(), oid2, "k_same")
-	_ = schedStore.Insert(context.Background(), oid3, "k_same")
+	trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		mu.Lock()
+		currentConcurrent++
+		if currentConcurrent > maxConcurrent {
+			maxConcurrent = currentConcurrent
+		}
+		mu.Unlock()
+
+		time.Sleep(20 * time.Millisecond)
+
+		mu.Lock()
+		currentConcurrent--
+		mu.Unlock()
+
+		resp := trans.DefaultDiscoverResp
+		resp.JobID = req.JobID
+		return resp, nil
+	}
+
+	oid1, err := protocol.ScheduleOID(1, "", "b1", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID 1 failed: %v", err)
+	}
+	oid2, err := protocol.ScheduleOID(2, "", "b1", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID 2 failed: %v", err)
+	}
+	oid3, err := protocol.ScheduleOID(3, "", "b1", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID 3 failed: %v", err)
+	}
+
+	if err := schedStore.Insert(context.Background(), oid1, "k_same"); err != nil {
+		t.Fatalf("Insert oid1 failed: %v", err)
+	}
+	if err := schedStore.Insert(context.Background(), oid2, "k_same"); err != nil {
+		t.Fatalf("Insert oid2 failed: %v", err)
+	}
+	if err := schedStore.Insert(context.Background(), oid3, "k_same"); err != nil {
+		t.Fatalf("Insert oid3 failed: %v", err)
+	}
+
+	cntOID := protocol.CounterOID("", "b1", 0, 1, 0)
+	counterStore.Set(cntOID, "k_same", 5)
 
 	// 2 workers
 	w0 := worker.NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
@@ -399,12 +473,18 @@ func TestU_LC_04(t *testing.T) {
 		t.Fatalf("Once failed: %v", err)
 	}
 
+	if maxConcurrent != 1 {
+		t.Fatalf("expected maxConcurrent == 1, got %d", maxConcurrent)
+	}
 	if metrics.Snapshot(0, 0).Passes != 1 {
 		t.Fatalf("expected 1 pass, got %d", metrics.Snapshot(0, 0).Passes)
 	}
 
 	// At least entry D=1 was processed and removed
-	has1, _ := schedStore.HasKey(context.Background(), oid1, "k_same")
+	has1, err := schedStore.HasKey(context.Background(), oid1, "k_same")
+	if err != nil {
+		t.Fatalf("HasKey oid1 failed: %v", err)
+	}
 	if has1 {
 		t.Fatal("expected entry D=1 to be processed and removed")
 	}
