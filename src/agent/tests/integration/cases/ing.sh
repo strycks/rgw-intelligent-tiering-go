@@ -382,7 +382,7 @@ I_ING_08() {
 
   # 7. get_v_after_marker (allowed to fail)
   local rc_get=0
-  run_cmd_allow_fail "get_v_after_marker" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-ver --key "$kV" "${CURRENT_CASE_DIR}/v.tmp" || rc_get=$?
+  run_cmd_allow_fail "get_v_after_marker" -- aws --debug --endpoint-url "$endpoint" s3api get-object --bucket it-ver --key "$kV" "${CURRENT_CASE_DIR}/v.tmp" || rc_get=$?
   local err_v_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-get_v_after_marker.err"
   local m_match="no"
   if grep -qiE '404|NoSuchKey' "$err_v_file"; then
@@ -422,7 +422,7 @@ I_ING_09() {
 
   # 2. complete_bad_etag (allowed to fail)
   local rc_bad=0
-  run_cmd_allow_fail "complete_bad_etag" -- aws --endpoint-url "$endpoint" s3api complete-multipart-upload --bucket it-unver --key "$kF" --upload-id "$U" --multipart-upload '{"Parts":[{"PartNumber":1,"ETag":"\"00000000000000000000000000000000\""}]}' || rc_bad=$?
+  run_cmd_allow_fail "complete_bad_etag" -- aws --debug --endpoint-url "$endpoint" s3api complete-multipart-upload --bucket it-unver --key "$kF" --upload-id "$U" --multipart-upload '{"Parts":[{"PartNumber":1,"ETag":"\"00000000000000000000000000000000\""}]}' || rc_bad=$?
   local err_bad_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-complete_bad_etag.err"
   local m_bad="no"
   if grep -qi 'InvalidPart' "$err_bad_file"; then
@@ -439,7 +439,7 @@ I_ING_09() {
   # 4. copy_missing_src (allowed to fail)
   local rc_copy=0
   local missing_src="it-unver/case-I-ING-09-missing-${RANDOM}"
-  run_cmd_allow_fail "copy_missing_src" -- aws --endpoint-url "$endpoint" s3api copy-object --bucket it-unver --key "$kC" --copy-source "$missing_src" || rc_copy=$?
+  run_cmd_allow_fail "copy_missing_src" -- aws --debug --endpoint-url "$endpoint" s3api copy-object --bucket it-unver --key "$kC" --copy-source "$missing_src" || rc_copy=$?
   local err_copy_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-copy_missing_src.err"
   local m_copy="no"
   if grep -qiE '404|NoSuchKey' "$err_copy_file"; then
