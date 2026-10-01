@@ -270,7 +270,7 @@ Structured JSON logs are emitted on stdout:
   - `stale_shard_version`, `bad_shard`, `shard_mismatch`
   - `state_read`, `state_corrupt`, `state_write`
   - `counter`, `clock_regression`, `cas_unknown`, `cas_unknown_not_applied`, `overflow`, `score_invalid`
-  - `discover_not_found`, `discover_transient`, `discover_permanent`, `discover_unknown`, `discover_rpc`, `discover_no_snapshot`
+  - `discover_rpc`, `discover_no_snapshot`
   - `schedule_insert`, `rados_permanent`
   - `gc_counter_delete`, `gc_counter_unknown`, `control_write`, `bucket_mark_conflict`, `bucket_mark_unknown`
 
@@ -300,3 +300,4 @@ Per design specifications (PLAN_v1 §23 and GC PLAN_v1 §20 and ingress PLAN_v4 
 20. **Deletes are not access events**: DeleteObject, DeleteObjects and delete markers produce no event. Removed objects and versions are detected at their next evaluation, when `DISCOVER` returns `NOT_FOUND`, and are then garbage collected (§6.1). Objects removed by lifecycle expiration or `radosgw-admin` follow the same path; until then their state and counters remain.
 21. **Overwrites continue the existing state**: A PUT, CopyObject or CompleteMultipartUpload that overwrites the same key in an unversioned bucket, or the null version, adds to the existing counter and tiering state; the state is not reset. In versioning-enabled buckets each write creates a new version and therefore a new storage key.
 22. **Late CopyObject failures can be counted**: For large copies RGW may send the `200 OK` status before the copy finishes (`rgw_copy_obj_progress`). If the copy fails afterwards, the Lua postrequest still sees status 200 and one event is recorded for the destination key. If the destination does not exist, `DISCOVER` returns `NOT_FOUND` and the counter is garbage collected; otherwise one extra access is counted.
+23. **Process checks use /proc/<pid>/exe**: Process checks in the integration harness use the basename of /proc/<pid>/exe; pgrep -x cannot match names longer than 15 characters.

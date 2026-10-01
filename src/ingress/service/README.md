@@ -69,7 +69,7 @@ The daemon requires an exclusive local process lock on `lock_path` and reads a p
 
 ### 3.1. Namespace and Global Mode (`tiering.mode`)
 
-The configuration parameter `base_namespace` (default: `"tiering-v1"`, regex `^[A-Za-z0-9][A-Za-z0-9_.-]{0,250}$`) defines the namespace root.
+The configuration parameter `base_namespace` (default: `"tiering-v1"`, regex `^[a-z0-9][a-z0-9-]{0,62}$`) defines the namespace root.
 At startup, the ingress service reads the global record `tiering.mode` from the state pool (`tiering-state`) under namespace `""` (root) and key `"day_seconds"` **exactly once**:
 - The effective namespace used for all three RADOS pools (`tiering-state`, `tiering-cnt`, `tiering-schedule`) is derived as:
   `<base_namespace>-d<day_seconds>` (e.g. `tiering-v1-d60` or `tiering-v1-d86400`).
@@ -79,10 +79,10 @@ At startup, the ingress service reads the global record `tiering.mode` from the 
 
 | Error Condition | Behavior | Exit Code |
 |---|---|:---:|
-| `tiering.mode` object or `day_seconds` key absent (ENOENT) | Uses fallback `day_seconds = 86400` (production default) | 0 |
-| `day_seconds` parse error (not canonical integer 1..86400) | Aborts startup with corrupt mode error | 1 |
-| RADOS read error (transient, e.g. ETIMEDOUT, EAGAIN) | Retries with backoff up to startup timeout; exits on exhaustion | 1 |
-| RADOS permission/access error (EACCES, EPERM) | Aborts immediately without retry | 1 |
+| `tiering.mode` object absent (ENOENT) | Uses fallback `day_seconds = 86400` (production default) | 0 |
+| `tiering.mode` object present but `day_seconds` key absent | Aborts startup with corrupt mode error (`ErrModeCorrupt`) | 2 |
+| `day_seconds` value not a canonical integer in 1..86400 | Aborts startup with corrupt mode error (`ErrModeCorrupt`) | 2 |
+| Any other RADOS read error | Aborts startup immediately; there is no retry | 1 |
 
 ### 3.2. Deleted Buckets Handling and CAS Migration
 
@@ -170,6 +170,7 @@ Errors are classified contextually by operation phase rather than applying a bla
 - **Corrupt Control Schema**: Missing required fields or out-of-range shard numbers -> `ErrControlCorrupt` (wrapped `ErrPermanent`) -> marks unhealthy and parks worker.
 - **Unproven Write Fallback**: Timeouts or unconfirmed writes -> `ErrUnknownOutcome` -> worker parks retaining prepared gauge.
 - **Unclassified Errors**: Any non-nil, non-canceled, non-transient error from the backend fails closed immediately. Flush worker transitions to parked, marks `ready_state=0`, logs `worker parked: worker=%d phase=%s class=unclassified cause=%v action=await_shutdown_restart`, and awaits shutdown without silent loss or healthy continuation.
+- Errno values are extracted from go-ceph errors with radosop.Errno (ErrorCode() and syscall.Errno), so the classification applies to real librados errors.
 
 ### 7.4. Native Resource Lifecycle
 Fixed `rados.IOContext` handles are allocated at startup (dedicated counter and schedule handles per worker, plus dedicated bucket control handles). Operations are synchronous and respect context cancellation prior to submission. On graceful shutdown, all workers join cleanly before `Destroy()` on IOContext handles and `Shutdown()` on the cluster connection are invoked, followed by releasing the process flock.
