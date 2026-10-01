@@ -1,10 +1,11 @@
 -- RGW Lua postrequest access tracking adapter (v3)
 --
 -- This script executes in Ceph RGW Lua postrequest context.
--- It forwards valid data GET and PUT access events to the internal Ingress service
+-- It forwards successful access events (GET, PUT, CopyObject destination, CompleteMultipartUpload; see
+-- docs/PLANS/ingress/PLAN_v4.md §3) to the internal Ingress service
 -- via the native C module rgw_tiering_sender over an AF_UNIX datagram socket.
 --
--- Placement rule checking, HTTP GET/PUT filtering, binary packet encoding,
+-- Placement rule checking, operation filtering, binary packet encoding,
 -- and non-blocking datagram transmission are executed in C to minimize overhead.
 -- This Lua script serves as a robust fail-open boundary (pcall).
 

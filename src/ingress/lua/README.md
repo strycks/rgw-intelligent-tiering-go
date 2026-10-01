@@ -5,7 +5,7 @@ executing inside Ceph RGW (Ceph Reef v18.2.5).
 
 Key architectural decisions implemented in v3:
 - **Placement Gate First**: `Request.Bucket.PlacementRule.Name == "intelligent-tiering"` is evaluated first in C to short-circuit all subsequent parsing.
-- **Operation Filtering**: Filters successful data GET (`get_obj`, GET 200/206) and PUT (`put_obj`, PUT 200 without `uploadId` query parameter). Multipart upload parts (`uploadId`), `copy_obj`, `complete_multipart`, HEAD, and failed requests are skipped.
+- **Operation Filtering** (`docs/PLANS/ingress/PLAN_v4.md` §3): sends an event only for successful `get_obj` (GET 200/206), `put_obj` (PUT 200 without the `uploadId` query parameter), `copy_obj` (PUT 200, counted for the destination object) and `complete_multipart` (POST 200). Upload parts and upload part copies (`uploadId`), `init_multipart`, `abort_multipart`, `list_multipart`, `post_obj` (browser-form upload, not supported), `delete_obj`, `multi_object_delete`, HEAD, SelectObjectContent (`get_obj` with POST), tagging/ACL/metadata operations and failed requests are skipped. `Response.RGWCode` is not read.
 - **Universal Null/Version Normalization**: Empty instance string `""` or literal `"null"` is mapped to kind `'u'` across all bucket modes; no manual `bucket_modes` table required.
 - **AccessEventV1 Wire Datagram**: Carries user-facing `bucket_name` to support automatic Bucket Control bootstrap without Admin API overhead.
 - **Strict Input Validation**: Validates UTF-8 encoding on object names and forbids NUL bytes and raw `0xFF` delimiter bytes in raw text fields.

@@ -47,6 +47,22 @@ LP(x)  = u32be(byte_length(x)) || exact_bytes(x)
 - `kind`: Exactly 1 raw byte: ASCII `'u'` (`0x75`) for null/unversioned objects, or ASCII `'v'` (`0x76`) for versioned objects with a non-null ID.
 - `normalized_instance`: Served object version ID. For kind `'u'`, length must be 0. For kind `'v'`, must be non-empty and not literal `"null"`. Must contain no NUL or raw `0xFF` bytes.
 
+### 1.3. Eligible RGW Operations
+
+The sender emits a datagram only after the placement gate passes and the request matches one row below
+(`docs/PLANS/ingress/PLAN_v4.md` §3). `RGWOp` is compared byte-exactly; the method is compared ASCII
+case-insensitively. `Response.RGWCode` is not read.
+
+| `Request.RGWOp` | `HTTP.Method` | `Response.HTTPStatusCode` | Extra condition | Identity |
+|---|---|---|---|---|
+| `get_obj` | `GET` | 200, 206 | — | served object/version |
+| `put_obj` | `PUT` | 200 | no `uploadId` query parameter | written object/version |
+| `copy_obj` | `PUT` | 200 | — | destination object/version |
+| `complete_multipart` | `POST` | 200 | — | completed object/version |
+
+Every other request is skipped, including upload parts, upload part copies, `post_obj`, `delete_obj`,
+`multi_object_delete`, HEAD and SelectObjectContent. The wire format does not carry the operation type.
+
 ---
 
 ## 2. Storage Key K: The `0xFF` Delimiter Contract
