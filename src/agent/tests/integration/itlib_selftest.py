@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-# Purpose: Unit tests for itlib.py (FIX_v1 section 8.5).
-# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.5.
+# Purpose: Unit tests for itlib.py (FIX_v1 section 8.5, FIX_v2 section 8.2).
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.5, FIX_v2 section 8.2.
 # Key Invariant: Verifies decimal parsing, boundary checks, exact OID parsing, and golden hash vectors.
 # Boundary: Pure Python tests without requiring a running Ceph cluster.
 
+import io
+import json
 import os
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 # Ensure itlib can be imported from current directory or relative to this script
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -31,6 +33,7 @@ class TestItlib(unittest.TestCase):
             "+5",
             " 10",
             "10 ",
+            "10\n",
             "0x10",
             "1e5",
             "abc",
@@ -62,6 +65,16 @@ class TestItlib(unittest.TestCase):
             itlib.parse_canonical_uint64("18446744073709551616")
         with self.assertRaises(ValueError):
             itlib.parse_canonical_uint64("0", min_val=1)
+        with self.assertRaises(ValueError):
+            itlib.parse_canonical_uint64("10\n")
+
+    def test_canonical_trailing_newline(self):
+        for s in ["10\n", "10 ", " 10", "010", "+1"]:
+            with self.subTest(s=s):
+                with self.assertRaises(ValueError):
+                    itlib.parse_canonical_int64(s)
+                with self.assertRaises(ValueError):
+                    itlib.parse_canonical_uint64(s)
 
     def test_djb32_and_shard_golden_vectors(self):
         # Golden vector 1: "report"
@@ -121,7 +134,6 @@ class TestItlib(unittest.TestCase):
                 self.assertIsNone(itlib.parse_schedule_oid(oid))
 
     def test_bucket_matching_exact(self):
-        # Check that bucket 'abc' does not match 'abc.1' or 'xabc'
         all_schedule_oids = [
             "5..abc.0.7",
             "5..abc.1.0.7",
@@ -137,7 +149,6 @@ class TestItlib(unittest.TestCase):
 
     @patch("itlib.it_omap_get")
     def test_cnt_total_behavior(self, mock_get):
-        # Set up environment with dummy ingress-ids
         import tempfile
         with tempfile.TemporaryDirectory() as tmpdir:
             ids_file = os.path.join(tmpdir, "ingress-ids")
@@ -145,19 +156,17 @@ class TestItlib(unittest.TestCase):
                 f.write("1\n2\n")
 
             with patch.dict(os.environ, {"WS": tmpdir}):
-                # Mock read_control
                 with patch("itlib.read_control") as mock_ctrl:
-                    mock_ctrl.return_value = {
+                    mock_ctrl.return_value = ("ok", {
                         "tenant": "",
                         "bucket_instance": "b1",
                         "shard_version": 0,
                         "num_shards": 64,
-                    }
+                    })
 
                     # Case 1: Both absent -> total = 0, present_any = False
                     mock_get.return_value = ({"object_exists": False, "key_present": False}, None)
                     with patch("sys.stdout") as mock_stdout:
-                        import io
                         mock_stdout.write = lambda x: None
                         ret = itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
                         self.assertEqual(ret, 0)
@@ -178,6 +187,8 @@ class TestItlib(unittest.TestCase):
                         self.assertEqual(res["total"], 30)
                         self.assertEqual(res["per_ingress"], {"1": 10, "2": 20})
                         self.assertTrue(res["present_any"])
+                        self.assertEqual(res["control"], "present")
+                        self.assertEqual(len(res["oids"]), 2)
 
                     # Case 3: Non-canonical value -> exit 1
                     mock_get.side_effect = None
@@ -204,12 +215,12 @@ class TestItlib(unittest.TestCase):
 
     def test_cmd_state_raw(self):
         with patch("itlib.read_control") as mock_ctrl:
-            mock_ctrl.return_value = {
+            mock_ctrl.return_value = ("ok", {
                 "tenant": "",
                 "bucket_instance": "b1",
                 "shard_version": 0,
                 "num_shards": 64,
-            }
+            })
             with patch("itlib.it_omap_get") as mock_get:
                 # Present
                 mock_get.return_value = ({"object_exists": True, "key_present": True, "value_hex": "aabb"}, None)
@@ -238,12 +249,12 @@ class TestItlib(unittest.TestCase):
 
     def test_cmd_cnt_raw(self):
         with patch("itlib.read_control") as mock_ctrl:
-            mock_ctrl.return_value = {
+            mock_ctrl.return_value = ("ok", {
                 "tenant": "",
                 "bucket_instance": "b1",
                 "shard_version": 0,
                 "num_shards": 64,
-            }
+            })
             with patch("itlib.it_omap_get") as mock_get:
                 # Present
                 mock_get.return_value = ({"object_exists": True, "key_present": True, "value_hex": "35"}, None)
@@ -295,7 +306,6 @@ class TestItlib(unittest.TestCase):
                 itlib.cmd_control_fields("tiering-v1-d60", "b1")
             self.assertEqual(cm.exception.code, 1)
 
-
     @patch("itlib.it_omap_get")
     def test_read_control_active_ok(self, mock_get):
         def get_side_effect(pool, ns, oid, key_hex, flags=None):
@@ -311,7 +321,8 @@ class TestItlib(unittest.TestCase):
                 return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
             return {"object_exists": True, "key_present": False, "value_hex": ""}, None
         mock_get.side_effect = get_side_effect
-        res = itlib.read_control("ns", "b1")
+        status, res = itlib.read_control("ns", "b1")
+        self.assertEqual(status, "ok")
         self.assertIsNotNone(res)
         self.assertEqual(res["deleted_day"], -1)
         self.assertEqual(res["reshard_status"], "ACTIVE")
@@ -332,7 +343,8 @@ class TestItlib(unittest.TestCase):
                 return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
             return {"object_exists": True, "key_present": False, "value_hex": ""}, None
         mock_get.side_effect = get_side_effect
-        res = itlib.read_control("ns", "b1")
+        status, res = itlib.read_control("ns", "b1")
+        self.assertEqual(status, "ok")
         self.assertIsNotNone(res)
         self.assertEqual(res["deleted_day"], 7)
         self.assertEqual(res["reshard_status"], "DELETED")
@@ -352,8 +364,8 @@ class TestItlib(unittest.TestCase):
                 return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
             return {"object_exists": True, "key_present": False, "value_hex": ""}, None
         mock_get.side_effect = get_side_effect
-        res = itlib.read_control("ns", "b1")
-        self.assertIsNone(res)
+        with self.assertRaises(itlib.ControlError):
+            itlib.read_control("ns", "b1")
 
     @patch("itlib.it_omap_get")
     def test_read_control_deleted_bad_day(self, mock_get):
@@ -373,8 +385,8 @@ class TestItlib(unittest.TestCase):
                         return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
                     return {"object_exists": True, "key_present": False, "value_hex": ""}, None
                 mock_get.side_effect = get_side_effect
-                res = itlib.read_control("ns", "b1")
-                self.assertIsNone(res)
+                with self.assertRaises(itlib.ControlError):
+                    itlib.read_control("ns", "b1")
 
     @patch("itlib.it_omap_get")
     def test_read_control_active_with_day(self, mock_get):
@@ -392,8 +404,8 @@ class TestItlib(unittest.TestCase):
                 return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
             return {"object_exists": True, "key_present": False, "value_hex": ""}, None
         mock_get.side_effect = get_side_effect
-        res = itlib.read_control("ns", "b1")
-        self.assertIsNone(res)
+        with self.assertRaises(itlib.ControlError):
+            itlib.read_control("ns", "b1")
 
     @patch("itlib.it_omap_get")
     def test_read_control_backend_error(self, mock_get):
@@ -411,27 +423,128 @@ class TestItlib(unittest.TestCase):
                 return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
             return {"object_exists": True, "key_present": False, "value_hex": ""}, None
         mock_get.side_effect = get_side_effect
-        res = itlib.read_control("ns", "b1")
-        self.assertIsNone(res)
+        with self.assertRaises(itlib.ControlError):
+            itlib.read_control("ns", "b1")
+
+    @patch("itlib.it_omap_get")
+    def test_control_backend_error(self, mock_get):
+        mock_get.return_value = (None, "rados error")
+        with self.assertRaises(SystemExit) as cm:
+            itlib.cmd_cnt_total("ns", "b1", "6b31", allow_absent_control=False)
+        self.assertEqual(cm.exception.code, 1)
+
+        with self.assertRaises(SystemExit) as cm:
+            itlib.cmd_cnt_total("ns", "b1", "6b31", allow_absent_control=True)
+        self.assertEqual(cm.exception.code, 1)
+
+    @patch("itlib.it_omap_get")
+    def test_control_inconsistent(self, mock_get):
+        calls = 0
+        def side_effect(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ({"object_exists": False, "key_present": False}, None)
+            return ({"object_exists": True, "key_present": True, "value_hex": "b".encode().hex()}, None)
+        mock_get.side_effect = side_effect
+        with self.assertRaises(SystemExit) as cm:
+            itlib.cmd_cnt_total("ns", "b1", "6b31")
+        self.assertEqual(cm.exception.code, 1)
+
+    @patch("itlib.it_omap_get")
+    def test_control_absent_default(self, mock_get):
+        mock_get.return_value = ({"object_exists": False, "key_present": False}, None)
+        captured_err = io.StringIO()
+        with patch("sys.stderr", captured_err):
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_cnt_total("ns", "b1", "6b31")
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("control object .b1 absent", captured_err.getvalue())
+
+    @patch("itlib.it_omap_get")
+    def test_control_absent_allowed(self, mock_get):
+        mock_get.return_value = ({"object_exists": False, "key_present": False}, None)
+        captured_out = io.StringIO()
+        with patch("sys.stdout", captured_out):
+            ret = itlib.cmd_cnt_total("ns", "b1", "6b31", allow_absent_control=True)
+            self.assertEqual(ret, 0)
+            data = json.loads(captured_out.getvalue())
+            self.assertEqual(data["control"], "absent")
+            self.assertEqual(data["total"], 0)
+            self.assertEqual(data["oids"], [])
+            self.assertFalse(data["present_any"])
+
+    @patch("itlib.it_omap_get")
+    def test_control_corrupt(self, mock_get):
+        for bad_shards in ["0", "1\n"]:
+            with self.subTest(bad_shards=bad_shards):
+                def side_effect(pool, ns, oid, key_hex, flags=None):
+                    f = bytes.fromhex(key_hex).decode("utf-8")
+                    vals = {
+                        "bucket_name": "b",
+                        "shard_version": "0",
+                        "num_shards": bad_shards,
+                        "reshard_status": "ACTIVE",
+                        "target_num_shards": "1",
+                    }
+                    if f in vals:
+                        return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
+                    return {"object_exists": True, "key_present": False, "value_hex": ""}, None
+                mock_get.side_effect = side_effect
+                with self.assertRaises(SystemExit) as cm:
+                    itlib.cmd_cnt_total("ns", "b1", "6b31")
+                self.assertEqual(cm.exception.code, 1)
 
     @patch("itlib.read_control")
     @patch("itlib.it_omap_get")
-    def test_schedule_get_json(self, mock_get, mock_ctrl):
-        import json
-        mock_ctrl.return_value = {
+    def test_schedule_has_json(self, mock_get, mock_ctrl):
+        mock_ctrl.return_value = ("ok", {
             "tenant": "",
             "bucket_instance": "b1",
             "shard_version": 0,
             "num_shards": 64,
-        }
-        # Key absent -> exit 0, key_present is False
-        mock_get.return_value = ({"object_exists": True, "key_present": False}, None)
-        import io
+        })
+        # Key present -> stdout JSON key_present=True, rc=0
+        mock_get.return_value = ({"object_exists": True, "key_present": True}, None)
         captured = io.StringIO()
         with patch("sys.stdout", captured):
-            with self.assertRaises(SystemExit) as cm:
-                itlib.cmd_schedule_get("ns", "5", "b1", "6b31")
-            self.assertEqual(cm.exception.code, 0)
+            ret = itlib.cmd_schedule_has("ns", "5", "b1", "6b31")
+            self.assertEqual(ret, 0)
+            data = json.loads(captured.getvalue())
+            self.assertTrue(data["key_present"])
+            self.assertTrue(data["object_exists"])
+
+        # Key absent -> stdout JSON key_present=False, rc=0
+        mock_get.return_value = ({"object_exists": True, "key_present": False}, None)
+        captured = io.StringIO()
+        with patch("sys.stdout", captured):
+            ret = itlib.cmd_schedule_has("ns", "5", "b1", "6b31")
+            self.assertEqual(ret, 0)
+            data = json.loads(captured.getvalue())
+            self.assertFalse(data["key_present"])
+            self.assertTrue(data["object_exists"])
+
+        # Error -> exit 1
+        mock_get.return_value = (None, "rados error")
+        with self.assertRaises(SystemExit) as cm:
+            itlib.cmd_schedule_has("ns", "5", "b1", "6b31")
+        self.assertEqual(cm.exception.code, 1)
+
+    @patch("itlib.read_control")
+    @patch("itlib.it_omap_get")
+    def test_schedule_get_json(self, mock_get, mock_ctrl):
+        mock_ctrl.return_value = ("ok", {
+            "tenant": "",
+            "bucket_instance": "b1",
+            "shard_version": 0,
+            "num_shards": 64,
+        })
+        # Key absent -> exit 0, key_present is False
+        mock_get.return_value = ({"object_exists": True, "key_present": False}, None)
+        captured = io.StringIO()
+        with patch("sys.stdout", captured):
+            ret = itlib.cmd_schedule_get("ns", "5", "b1", "6b31")
+            self.assertEqual(ret, 0)
             out = json.loads(captured.getvalue())
             self.assertFalse(out["key_present"])
             self.assertTrue(out["object_exists"])
@@ -440,9 +553,8 @@ class TestItlib(unittest.TestCase):
         mock_get.return_value = ({"object_exists": True, "key_present": True}, None)
         captured = io.StringIO()
         with patch("sys.stdout", captured):
-            with self.assertRaises(SystemExit) as cm:
-                itlib.cmd_schedule_get("ns", "5", "b1", "6b31")
-            self.assertEqual(cm.exception.code, 0)
+            ret = itlib.cmd_schedule_get("ns", "5", "b1", "6b31")
+            self.assertEqual(ret, 0)
             out = json.loads(captured.getvalue())
             self.assertTrue(out["key_present"])
 
@@ -455,20 +567,69 @@ class TestItlib(unittest.TestCase):
     @patch("itlib.read_control")
     @patch("itlib.it_omap_ls")
     @patch("itlib.it_omap_get")
-    def test_schedule_days_strict_error(self, mock_get, mock_ls, mock_ctrl):
-        mock_ctrl.return_value = {
+    def test_schedule_days_get_error(self, mock_get, mock_ls, mock_ctrl):
+        mock_ctrl.return_value = ("ok", {
             "tenant": "",
             "bucket_instance": "b1",
             "shard_version": 0,
             "num_shards": 1,
-        }
-        # ls ok with 1 matching OID
+        })
         mock_ls.return_value = (["5..b1.0.0"], None)
-        # get returns error -> exit 1, does not print []
         mock_get.return_value = (None, "rados EIO")
         with self.assertRaises(SystemExit) as cm:
-            itlib.cmd_schedule_days_strict("ns", "b1", "6b31")
+            itlib.cmd_schedule_days("ns", "b1", "6b31")
         self.assertEqual(cm.exception.code, 1)
+
+    @patch("subprocess.run")
+    def test_bucket_id_errors(self, mock_run):
+        # 1. radosgw-admin rc 2
+        mock_proc = MagicMock()
+        mock_proc.returncode = 2
+        mock_proc.stdout = ""
+        mock_proc.stderr = "error: bucket not found\n"
+        mock_run.return_value = mock_proc
+
+        captured_out = io.StringIO()
+        captured_err = io.StringIO()
+        with patch("sys.stdout", captured_out), patch("sys.stderr", captured_err):
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_bucket_id("b1")
+            self.assertEqual(cm.exception.code, 1)
+            self.assertNotIn("b1", captured_out.getvalue())
+            self.assertIn("error: bucket not found", captured_err.getvalue())
+
+        # 2. JSON missing id
+        mock_proc.returncode = 0
+        mock_proc.stdout = '{"bucket": "b1"}'
+        mock_proc.stderr = ""
+        captured_out = io.StringIO()
+        with patch("sys.stdout", captured_out):
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_bucket_id("b1")
+            self.assertEqual(cm.exception.code, 1)
+            self.assertNotIn("b1", captured_out.getvalue())
+
+        # 3. id empty
+        mock_proc.returncode = 0
+        mock_proc.stdout = '{"id": ""}'
+        mock_proc.stderr = ""
+        captured_out = io.StringIO()
+        with patch("sys.stdout", captured_out):
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_bucket_id("b1")
+            self.assertEqual(cm.exception.code, 1)
+            self.assertNotIn("b1", captured_out.getvalue())
+
+    def test_agent_json_bad_override(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmpl = os.path.join(tmpdir, "tmpl.json")
+            out = os.path.join(tmpdir, "out.json")
+            with open(tmpl, "w") as f:
+                json.dump({"a": 1}, f)
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_agent_json(tmpl, out, "foo")
+            self.assertEqual(cm.exception.code, 1)
 
 
 if __name__ == "__main__":

@@ -22,13 +22,13 @@ I_REC_01() {
   today=$(( nowSec / 60 ))
 
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
 
   local id_info
-  id_info=$(identity "tiering-v1-d60" "it-unver" "$k_hex")
+  identity id_info "tiering-v1-d60" "it-unver" "$k_hex"
   local shard shard_ver
-  shard=$(echo "$id_info" | jq -r .shard)
-  shard_ver=$(echo "$id_info" | jq -r .shard_version)
+  shard=$(jq -r .shard <<<"$id_info")
+  shard_ver=$(jq -r .shard_version <<<"$id_info")
 
   local sched_oid="${today}..${b_id}.${shard_ver}.${shard}"
 
@@ -40,7 +40,9 @@ I_REC_01() {
   rm -f "$tmp_key"
 
   local has_before=false
-  if schedule_has "tiering-v1-d60" "$today" "it-unver" "$k_hex"; then
+  local sh_before
+  schedule_has sh_before "tiering-v1-d60" "$today" "it-unver" "$k_hex"
+  if [[ "$(jq -r .key_present <<<"$sh_before")" == "true" ]]; then
     has_before=true
   fi
   local ok_has_before=$([[ "$has_before" == "false" ]] && echo "true" || echo "false")
@@ -60,7 +62,9 @@ I_REC_01() {
 
   # Check hint present in today OID
   local has_after=false
-  if schedule_has "tiering-v1-d60" "$today" "it-unver" "$k_hex"; then
+  local sh_after
+  schedule_has sh_after "tiering-v1-d60" "$today" "it-unver" "$k_hex"
+  if [[ "$(jq -r .key_present <<<"$sh_after")" == "true" ]]; then
     has_after=true
   fi
   record_assertion "hint_present_in_today_oid" "true" "$has_after" "$has_after"

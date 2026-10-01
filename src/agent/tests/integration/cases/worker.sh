@@ -20,7 +20,7 @@ I_WK_03() {
   rm -f "$big_file"
 
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
 
   # Run two eval in parallel
   local out1="${CURRENT_CASE_DIR}/eval1.out"
@@ -88,7 +88,7 @@ I_WK_04() {
   local k_hex
   k_hex=$(key_hex "$k")
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
 
   run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
   wait_flush
@@ -146,7 +146,7 @@ I_WK_05() {
   local k_hex
   k_hex=$(key_hex "$k")
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
 
   run_cmd "put_initial" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
   wait_flush
@@ -210,7 +210,7 @@ I_WK_07() {
   local k_hex
   k_hex=$(key_hex "$k")
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
 
   wait_fresh_day
 
@@ -236,7 +236,9 @@ I_WK_07() {
   record_assertion "hint_moved_true" "true" "$moved" "$ok_moved"
 
   local has_sched=false
-  if schedule_has "tiering-v1-d60" "$today" "it-unver" "$k_hex"; then
+  local sh_today
+  schedule_has sh_today "tiering-v1-d60" "$today" "it-unver" "$k_hex"
+  if [[ "$(jq -r .key_present <<<"$sh_today")" == "true" ]]; then
     has_sched=true
   fi
   record_assertion "schedule_has_today" "true" "$has_sched" "$has_sched"
@@ -251,7 +253,7 @@ I_WK_08() {
   local k_hex
   k_hex=$(key_hex "$k")
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
 
   # Establish state first
   run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
@@ -290,13 +292,17 @@ I_WK_08() {
   next_eval=$(jq -r .state.next_eval_day "$insp_file")
 
   local next_has_k=false
-  if schedule_has "tiering-v1-d60" "$next_eval" "it-unver" "$k_hex"; then
+  local sh_next
+  schedule_has sh_next "tiering-v1-d60" "$next_eval" "it-unver" "$k_hex"
+  if [[ "$(jq -r .key_present <<<"$sh_next")" == "true" ]]; then
     next_has_k=true
   fi
   record_assertion "next_schedule_has_k" "true" "$next_has_k" "$next_has_k"
 
   local entry_d_deleted=false
-  if ! schedule_has "tiering-v1-d60" "$d" "it-unver" "$k_hex"; then
+  local sh_d
+  schedule_has sh_d "tiering-v1-d60" "$d" "it-unver" "$k_hex"
+  if [[ "$(jq -r .key_present <<<"$sh_d")" == "false" ]]; then
     entry_d_deleted=true
   fi
   record_assertion "entry_d_deleted" "true" "$entry_d_deleted" "$entry_d_deleted"

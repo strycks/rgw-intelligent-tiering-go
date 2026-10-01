@@ -185,6 +185,9 @@ func runDump(conn *rados.Conn, pool, ns string) error {
 	for iter.Next() {
 		oids = append(oids, iter.Value())
 	}
+	if err := iter.Err(); err != nil {
+		return fmt.Errorf("iter pool %q ns %q: %w", pool, ns, err)
+	}
 	sort.Strings(oids)
 
 	objects := make([]DumpObject, 0, len(oids))

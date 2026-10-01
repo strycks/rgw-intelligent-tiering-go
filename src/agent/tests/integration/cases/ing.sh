@@ -6,11 +6,13 @@
 
 set -euo pipefail
 
-# ing_cnt <bucket> <key> <version-id or ""> <field: total|present_any>
+# ing_cnt <var> <bucket> <key> <version-id or ""> <field: total|present_any>
 ing_cnt() {
-  local k_hex
-  k_hex=$(key_hex "$2" "$3")
-  cnt_total "tiering-v1-d60" "$1" "$k_hex" | jq -r ".$4"
+  local __var="$1" __bucket="$2" __key="$3" __ver="$4" __field="$5"
+  local __k_hex __cnt_json
+  __k_hex=$(key_hex "$__key" "$__ver")
+  cnt_total __cnt_json "tiering-v1-d60" "$__bucket" "$__k_hex"
+  capture "$__var" "ing_cnt_${__field}" -- jq -er ".${__field}" <<<"$__cnt_json"
 }
 
 # ing_out <step-name>: path of the stdout file of the most recent run_cmd step with that name
@@ -30,8 +32,8 @@ I_ING_01() {
 
   # 2. Check cnt_total == 1
   local res tot
-  res=$(cnt_total "tiering-v1-d60" "it-unver" "$k_hex")
-  tot=$(echo "$res" | jq -r .total)
+  cnt_total res "tiering-v1-d60" "it-unver" "$k_hex"
+  tot=$(jq -r .total <<<"$res")
   local ok_tot=$([[ "$tot" -eq 1 ]] && echo "true" || echo "false")
   record_assertion "counter_increment_equals_1" "1" "$tot" "$ok_tot"
 
@@ -42,12 +44,17 @@ I_ING_01() {
 
   local has_sched=false
   local used_day="$today"
-  if schedule_has "tiering-v1-d60" "$today" "it-unver" "$k_hex"; then
+  local sh
+  schedule_has sh "tiering-v1-d60" "$today" "it-unver" "$k_hex"
+  if [[ "$(jq -r .key_present <<<"$sh")" == "true" ]]; then
     has_sched=true
     used_day="$today"
-  elif schedule_has "tiering-v1-d60" "$((today - 1))" "it-unver" "$k_hex"; then
-    has_sched=true
-    used_day="$((today - 1))"
+  else
+    schedule_has sh "tiering-v1-d60" "$((today - 1))" "it-unver" "$k_hex"
+    if [[ "$(jq -r .key_present <<<"$sh")" == "true" ]]; then
+      has_sched=true
+      used_day="$((today - 1))"
+    fi
   fi
 
   record_assertion "schedule_hint_present" "true (day $used_day)" "$has_sched" "$has_sched"
@@ -67,8 +74,8 @@ I_ING_02() {
   wait_flush
 
   local res_before cnt_before
-  res_before=$(cnt_total "tiering-v1-d60" "it-unver" "$k_hex")
-  cnt_before=$(echo "$res_before" | jq -r .total)
+  cnt_total res_before "tiering-v1-d60" "it-unver" "$k_hex"
+  cnt_before=$(jq -r .total <<<"$res_before")
 
   # HEAD
   run_cmd "head_obj" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$k"
@@ -97,8 +104,8 @@ I_ING_02() {
 
   wait_flush
   local res_after cnt_after
-  res_after=$(cnt_total "tiering-v1-d60" "it-unver" "$k_hex")
-  cnt_after=$(echo "$res_after" | jq -r .total)
+  cnt_total res_after "tiering-v1-d60" "it-unver" "$k_hex"
+  cnt_after=$(jq -r .total <<<"$res_after")
 
   local delta=$(( cnt_after - cnt_before ))
   local ok_delta=$([[ "$delta" -eq 1 ]] && echo "true" || echo "false")
@@ -124,8 +131,8 @@ I_ING_04() {
   k_hex=$(key_hex "$k" "$ver_id")
 
   local res tot
-  res=$(cnt_total "tiering-v1-d60" "it-ver" "$k_hex")
-  tot=$(echo "$res" | jq -r .total)
+  cnt_total res "tiering-v1-d60" "it-ver" "$k_hex"
+  tot=$(jq -r .total <<<"$res")
 
   local ok_tot=$([[ "$tot" -eq 1 ]] && echo "true" || echo "false")
   record_assertion "versioned_counter_equals_1" "1" "$tot" "$ok_tot"
@@ -148,12 +155,12 @@ O_01() {
   k_unver_hex=$(key_hex "$k")
 
   local res_ver_before res_unver_before
-  res_ver_before=$(cnt_total "tiering-v1-d60" "it-ver" "$k_ver_hex")
-  res_unver_before=$(cnt_total "tiering-v1-d60" "it-ver" "$k_unver_hex")
+  cnt_total res_ver_before "tiering-v1-d60" "it-ver" "$k_ver_hex"
+  cnt_total res_unver_before "tiering-v1-d60" "it-ver" "$k_unver_hex"
 
   local cnt_ver_before cnt_unver_before
-  cnt_ver_before=$(echo "$res_ver_before" | jq -r .total)
-  cnt_unver_before=$(echo "$res_unver_before" | jq -r .total)
+  cnt_ver_before=$(jq -r .total <<<"$res_ver_before")
+  cnt_unver_before=$(jq -r .total <<<"$res_unver_before")
 
   # GET without versionId
   run_cmd "get_unversioned" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-ver --key "$k" "${CURRENT_CASE_DIR}/get.tmp"
@@ -161,12 +168,12 @@ O_01() {
   wait_flush
 
   local res_ver_after res_unver_after
-  res_ver_after=$(cnt_total "tiering-v1-d60" "it-ver" "$k_ver_hex")
-  res_unver_after=$(cnt_total "tiering-v1-d60" "it-ver" "$k_unver_hex")
+  cnt_total res_ver_after "tiering-v1-d60" "it-ver" "$k_ver_hex"
+  cnt_total res_unver_after "tiering-v1-d60" "it-ver" "$k_unver_hex"
 
   local cnt_ver_after cnt_unver_after
-  cnt_ver_after=$(echo "$res_ver_after" | jq -r .total)
-  cnt_unver_after=$(echo "$res_unver_after" | jq -r .total)
+  cnt_ver_after=$(jq -r .total <<<"$res_ver_after")
+  cnt_unver_after=$(jq -r .total <<<"$res_unver_after")
 
   local d_ver=$(( cnt_ver_after - cnt_ver_before ))
   local d_unver=$(( cnt_unver_after - cnt_unver_before ))
@@ -205,7 +212,9 @@ I_ING_05() {
 
   # 4. wait_flush and verify parts not counted
   wait_flush
-  assert_eq "parts_not_counted" "false" "$(ing_cnt it-unver "$kA" "" present_any)"
+  local parts_cnt
+  ing_cnt parts_cnt it-unver "$kA" "" present_any
+  assert_eq "parts_not_counted" "false" "$parts_cnt"
 
   # 5. complete_mp
   local parts_json="{\"Parts\":[{\"PartNumber\":1,\"ETag\":$etag1},{\"PartNumber\":2,\"ETag\":$etag2}]}"
@@ -213,7 +222,9 @@ I_ING_05() {
 
   # 6. wait_flush and verify complete counted once
   wait_flush
-  assert_eq "complete_counted_once" "1" "$(ing_cnt it-unver "$kA" "" total)"
+  local comp_cnt
+  ing_cnt comp_cnt it-unver "$kA" "" total
+  assert_eq "complete_counted_once" "1" "$comp_cnt"
 
   # 7. schedule hint present
   local kA_hex
@@ -224,12 +235,17 @@ I_ING_05() {
 
   local has_sched=false
   local used_day="$today"
-  if schedule_has "tiering-v1-d60" "$today" "it-unver" "$kA_hex"; then
+  local sh
+  schedule_has sh "tiering-v1-d60" "$today" "it-unver" "$kA_hex"
+  if [[ "$(jq -r .key_present <<<"$sh")" == "true" ]]; then
     has_sched=true
     used_day="$today"
-  elif schedule_has "tiering-v1-d60" "$((today - 1))" "it-unver" "$kA_hex"; then
-    has_sched=true
-    used_day="$((today - 1))"
+  else
+    schedule_has sh "tiering-v1-d60" "$((today - 1))" "it-unver" "$kA_hex"
+    if [[ "$(jq -r .key_present <<<"$sh")" == "true" ]]; then
+      has_sched=true
+      used_day="$((today - 1))"
+    fi
   fi
   record_assertion "schedule_hint_present" "true (day $used_day)" "$has_sched" "$has_sched"
 
@@ -247,19 +263,27 @@ I_ING_06() {
   # 1. put_src
   run_cmd "put_src" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$kS" --body /etc/issue
   wait_flush
-  assert_eq "src_put_counted" "1" "$(ing_cnt it-unver "$kS" "" total)"
+  local c_src
+  ing_cnt c_src it-unver "$kS" "" total
+  assert_eq "src_put_counted" "1" "$c_src"
 
   # 2. copy_1
   run_cmd "copy_1" -- aws --endpoint-url "$endpoint" s3api copy-object --bucket it-unver --key "$kD" --copy-source "it-unver/$kS"
   wait_flush
-  assert_eq "dst_copy_counted" "1" "$(ing_cnt it-unver "$kD" "" total)"
-  assert_eq "src_not_counted_by_copy" "1" "$(ing_cnt it-unver "$kS" "" total)"
+  local c_dst c_src2
+  ing_cnt c_dst it-unver "$kD" "" total
+  ing_cnt c_src2 it-unver "$kS" "" total
+  assert_eq "dst_copy_counted" "1" "$c_dst"
+  assert_eq "src_not_counted_by_copy" "1" "$c_src2"
 
   # 3. copy_2 (overwrite D)
   run_cmd "copy_2" -- aws --endpoint-url "$endpoint" s3api copy-object --bucket it-unver --key "$kD" --copy-source "it-unver/$kS"
   wait_flush
-  assert_eq "dst_overwrite_accumulates" "2" "$(ing_cnt it-unver "$kD" "" total)"
-  assert_eq "src_not_counted_by_second_copy" "1" "$(ing_cnt it-unver "$kS" "" total)"
+  local c_dst2 c_src3
+  ing_cnt c_dst2 it-unver "$kD" "" total
+  ing_cnt c_src3 it-unver "$kS" "" total
+  assert_eq "dst_overwrite_accumulates" "2" "$c_dst2"
+  assert_eq "src_not_counted_by_second_copy" "1" "$c_src3"
 
   # 4. cleanup
   run_cmd "cleanup_src" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kS"
@@ -314,11 +338,17 @@ I_ING_07() {
 
   # 5. wait_flush
   wait_flush
-  assert_eq "complete_version_counted" "1" "$(ing_cnt it-ver "$kM" "$VM" total)"
-  assert_eq "complete_null_key_absent" "false" "$(ing_cnt it-ver "$kM" "" present_any)"
-  assert_eq "copy_version_counted" "1" "$(ing_cnt it-ver "$kD" "$VD" total)"
-  assert_eq "copy_null_key_absent" "false" "$(ing_cnt it-ver "$kD" "" present_any)"
-  assert_eq "src_version_only_put" "1" "$(ing_cnt it-ver "$kS" "$VS" total)"
+  local c_vm c_mn c_vd c_dn c_vs
+  ing_cnt c_vm it-ver "$kM" "$VM" total
+  ing_cnt c_mn it-ver "$kM" "" present_any
+  ing_cnt c_vd it-ver "$kD" "$VD" total
+  ing_cnt c_dn it-ver "$kD" "" present_any
+  ing_cnt c_vs it-ver "$kS" "$VS" total
+  assert_eq "complete_version_counted" "1" "$c_vm"
+  assert_eq "complete_null_key_absent" "false" "$c_mn"
+  assert_eq "copy_version_counted" "1" "$c_vd"
+  assert_eq "copy_null_key_absent" "false" "$c_dn"
+  assert_eq "src_version_only_put" "1" "$c_vs"
 
   # 6. cleanup
   run_cmd "cleanup_m" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kM" --version-id="$VM"
@@ -342,9 +372,13 @@ I_ING_08() {
   local VID
   VID=$(jq -r '.VersionId // empty' "$(ing_out put_v)")
   wait_flush
-  assert_eq "base_k" "1" "$(ing_cnt it-unver "$kK" "" total)"
-  assert_eq "base_x" "1" "$(ing_cnt it-unver "$kX" "" total)"
-  assert_eq "base_v" "1" "$(ing_cnt it-ver "$kV" "$VID" total)"
+  local c_k c_x c_v
+  ing_cnt c_k it-unver "$kK" "" total
+  ing_cnt c_x it-unver "$kX" "" total
+  ing_cnt c_v it-ver "$kV" "$VID" total
+  assert_eq "base_k" "1" "$c_k"
+  assert_eq "base_x" "1" "$c_x"
+  assert_eq "base_v" "1" "$c_v"
 
   # 2. metadata ops on K
   run_cmd "head_k" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-unver --key "$kK"
@@ -365,8 +399,11 @@ I_ING_08() {
 
   # 4. wait_flush and verify metadata and upload_part_copy not counted
   wait_flush
-  assert_eq "metadata_ops_not_counted" "1" "$(ing_cnt it-unver "$kK" "" total)"
-  assert_eq "upload_part_copy_dest_not_counted" "false" "$(ing_cnt it-unver "$kP" "" present_any)"
+  local c_k_meta c_p_part
+  ing_cnt c_k_meta it-unver "$kK" "" total
+  ing_cnt c_p_part it-unver "$kP" "" present_any
+  assert_eq "metadata_ops_not_counted" "1" "$c_k_meta"
+  assert_eq "upload_part_copy_dest_not_counted" "false" "$c_p_part"
 
   # 5. delete_k, delete_objects_x
   run_cmd "delete_k" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kK"
@@ -394,11 +431,17 @@ I_ING_08() {
 
   # 8. wait_flush
   wait_flush
-  assert_eq "delete_not_counted" "1" "$(ing_cnt it-unver "$kK" "" total)"
-  assert_eq "delete_objects_not_counted" "1" "$(ing_cnt it-unver "$kX" "" total)"
-  assert_eq "version_unchanged_by_marker" "1" "$(ing_cnt it-ver "$kV" "$VID" total)"
-  assert_eq "marker_key_absent" "false" "$(ing_cnt it-ver "$kV" "$MID" present_any)"
-  assert_eq "null_key_absent" "false" "$(ing_cnt it-ver "$kV" "" present_any)"
+  local c_k_del c_x_del c_v_mark c_v_mid c_v_null
+  ing_cnt c_k_del it-unver "$kK" "" total
+  ing_cnt c_x_del it-unver "$kX" "" total
+  ing_cnt c_v_mark it-ver "$kV" "$VID" total
+  ing_cnt c_v_mid it-ver "$kV" "$MID" present_any
+  ing_cnt c_v_null it-ver "$kV" "" present_any
+  assert_eq "delete_not_counted" "1" "$c_k_del"
+  assert_eq "delete_objects_not_counted" "1" "$c_x_del"
+  assert_eq "version_unchanged_by_marker" "1" "$c_v_mark"
+  assert_eq "marker_key_absent" "false" "$c_v_mid"
+  assert_eq "null_key_absent" "false" "$c_v_null"
 
   # 9. cleanup
   run_cmd "cleanup_marker" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kV" --version-id="$MID"
@@ -454,7 +497,9 @@ I_ING_09() {
   local ETAG
   ETAG=$(jq -r .ETag "$(ing_out put_g)")
   wait_flush
-  assert_eq "base_g" "1" "$(ing_cnt it-unver "$kG" "" total)"
+  local c_g
+  ing_cnt c_g it-unver "$kG" "" total
+  assert_eq "base_g" "1" "$c_g"
 
   # 6. get_g_not_modified (allowed to fail)
   local rc_get=0
@@ -470,9 +515,13 @@ I_ING_09() {
 
   # 7. wait_flush
   wait_flush
-  assert_eq "failed_complete_not_counted" "false" "$(ing_cnt it-unver "$kF" "" present_any)"
-  assert_eq "failed_copy_not_counted" "false" "$(ing_cnt it-unver "$kC" "" present_any)"
-  assert_eq "not_modified_not_counted" "1" "$(ing_cnt it-unver "$kG" "" total)"
+  local c_f_fail c_c_fail c_g_notmod
+  ing_cnt c_f_fail it-unver "$kF" "" present_any
+  ing_cnt c_c_fail it-unver "$kC" "" present_any
+  ing_cnt c_g_notmod it-unver "$kG" "" total
+  assert_eq "failed_complete_not_counted" "false" "$c_f_fail"
+  assert_eq "failed_copy_not_counted" "false" "$c_c_fail"
+  assert_eq "not_modified_not_counted" "1" "$c_g_notmod"
 
   # 8. cleanup
   run_cmd "cleanup_g" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kG"

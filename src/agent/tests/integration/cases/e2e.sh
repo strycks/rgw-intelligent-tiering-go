@@ -29,7 +29,7 @@ I_E2E_01() {
 
   # 3. inspect
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
   agent_json "inspect" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
   local insp_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect.out"
 
@@ -52,13 +52,17 @@ I_E2E_01() {
 
   # 4. Entry D deleted, OID next has K
   local entry_d_deleted=false
-  if ! schedule_has "tiering-v1-d60" "$d" "it-unver" "$k_hex"; then
+  local sh_d
+  schedule_has sh_d "tiering-v1-d60" "$d" "it-unver" "$k_hex"
+  if [[ "$(jq -r .key_present <<<"$sh_d")" == "false" ]]; then
     entry_d_deleted=true
   fi
   record_assertion "entry_d_deleted" "true" "$entry_d_deleted" "$entry_d_deleted"
 
   local next_has_k=false
-  if schedule_has "tiering-v1-d60" "$next_eval" "it-unver" "$k_hex"; then
+  local sh_next
+  schedule_has sh_next "tiering-v1-d60" "$next_eval" "it-unver" "$k_hex"
+  if [[ "$(jq -r .key_present <<<"$sh_next")" == "true" ]]; then
     next_has_k=true
   fi
   record_assertion "next_has_k" "true" "$next_has_k" "$next_has_k"
@@ -112,7 +116,7 @@ I_E2E_02() {
 
   # Inspect
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
   agent_json "inspect" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
   local insp_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect.out"
 
@@ -208,7 +212,7 @@ I_E2E_04() {
   agent_json "once_pass1" -- once
 
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
   agent_json "inspect_pass1" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
   local next1
   next1=$(jq -r .state.next_eval_day "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_pass1.out")
@@ -247,8 +251,8 @@ I_E2E_04() {
 
   # 3. Assertions after overwrite evaluation
   local res tot
-  res=$(cnt_total "tiering-v1-d60" "it-unver" "$k_hex")
-  tot=$(echo "$res" | jq -r .total)
+  cnt_total res "tiering-v1-d60" "it-unver" "$k_hex"
+  tot=$(jq -r .total <<<"$res")
   local ok_cnt_tot=$([[ "$tot" -eq $(( cnt0 + 1 )) ]] && echo "true" || echo "false")
   record_assertion "cnt_total_equals_cnt0_plus_1" "$(( cnt0 + 1 ))" "$tot" "$ok_cnt_tot"
 
@@ -278,7 +282,7 @@ I_E2E_05() {
   wait_flush
 
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
   agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
 
   local nowSec_init d_init

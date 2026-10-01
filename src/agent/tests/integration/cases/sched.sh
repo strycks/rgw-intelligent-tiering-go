@@ -27,7 +27,7 @@ I_SCH_01() {
   agent_json "once" -- once
 
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
   agent_json "inspect" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
   local insp_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect.out"
   local st
@@ -36,7 +36,9 @@ I_SCH_01() {
   record_assertion "state_is_null" "null" "$st" "$ok_state"
 
   local has_entry=false
-  if schedule_has "tiering-v1-d60" "$today" "it-unver" "$k_hex"; then
+  local sh_today
+  schedule_has sh_today "tiering-v1-d60" "$today" "it-unver" "$k_hex"
+  if [[ "$(jq -r .key_present <<<"$sh_today")" == "true" ]]; then
     has_entry=true
   fi
   record_assertion "entry_today_remains" "true" "$has_entry" "$has_entry"
@@ -58,24 +60,24 @@ I_SCH_02() {
   run_cmd "get_d1" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get1.tmp"
   wait_flush
   local days1 d1
-  days1=$(schedule_days "tiering-v1-d60" "it-unver" "$k_hex")
-  d1=$(echo "$days1" | jq -r '.[-1]')
+  schedule_days days1 "tiering-v1-d60" "it-unver" "$k_hex"
+  d1=$(jq -r '.[-1]' <<<"$days1")
 
   # D2: wait_fresh_day, GET, wait_flush
   wait_fresh_day
   run_cmd "get_d2" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get2.tmp"
   wait_flush
   local days2 d2
-  days2=$(schedule_days "tiering-v1-d60" "it-unver" "$k_hex")
-  d2=$(echo "$days2" | jq -r '.[-1]')
+  schedule_days days2 "tiering-v1-d60" "it-unver" "$k_hex"
+  d2=$(jq -r '.[-1]' <<<"$days2")
 
   # D3: wait_fresh_day, GET, wait_flush
   wait_fresh_day
   run_cmd "get_d3" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get3.tmp"
   wait_flush
   local days3 d3
-  days3=$(schedule_days "tiering-v1-d60" "it-unver" "$k_hex")
-  d3=$(echo "$days3" | jq -r '.[-1]')
+  schedule_days days3 "tiering-v1-d60" "it-unver" "$k_hex"
+  d3=$(jq -r '.[-1]' <<<"$days3")
 
   local ok_consecutive=$([[ "$d2" -eq $(( d1 + 1 )) && "$d3" -eq $(( d2 + 1 )) ]] && echo "true" || echo "false")
   record_assertion "three_consecutive_days" "$d1,$((d1+1)),$((d1+2))" "$d1,$d2,$d3" "$ok_consecutive"
@@ -98,7 +100,7 @@ I_SCH_02() {
     cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-once_pass_${once_calls}.out" >> "$combined_once_log"
 
     local cur_days
-    cur_days=$(schedule_days "tiering-v1-d60" "it-unver" "$k_hex")
+    schedule_days cur_days "tiering-v1-d60" "it-unver" "$k_hex"
     local has_due=false
     for day_item in $(echo "$cur_days" | jq -r '.[]'); do
       if [[ "$day_item" -le "$closed_day" ]]; then
@@ -141,7 +143,9 @@ I_SCH_02() {
   # No remaining entries for D1, D2, D3
   local remaining=0
   for d in "$d1" "$d2" "$d3"; do
-    if schedule_has "tiering-v1-d60" "$d" "it-unver" "$k_hex"; then
+    local sh_rem
+    schedule_has sh_rem "tiering-v1-d60" "$d" "it-unver" "$k_hex"
+    if [[ "$(jq -r .key_present <<<"$sh_rem")" == "true" ]]; then
       remaining=$(( remaining + 1 ))
     fi
   done
@@ -150,7 +154,7 @@ I_SCH_02() {
 
   # last_cnt = tot
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
   agent_json "inspect" -- inspect --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
   local insp_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect.out"
   local tot last_cnt
@@ -172,14 +176,14 @@ I_SCH_03() {
   closed_day=$(cat "${WS}/it/${RUN_ID}/sch_closed_day")
 
   local b_id
-  b_id=$(bucket_id it-unver)
+  bucket_id b_id it-unver
 
   # Sweep pass to allow scheduler to RemoveOID for now-empty schedule OIDs
   agent_json "once_sweep" -- once
 
   # Check bucket_oids for tiering-schedule
   local oids_json
-  oids_json=$(bucket_oids "tiering-v1-d60" "tiering-schedule" "it-unver")
+  bucket_oids oids_json "tiering-v1-d60" "tiering-schedule" "it-unver"
 
   local stale_count=0
   for oid in $(echo "$oids_json" | jq -r '.[]'); do

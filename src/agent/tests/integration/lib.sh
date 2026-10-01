@@ -26,6 +26,7 @@ rgw_admin="${CEPH_BUILD}/bin/radosgw-admin"
 rados_bin="${CEPH_BUILD}/bin/rados"
 endpoint="${RGW_ENDPOINT:-http://127.0.0.1:8000}"
 export CEPH_CONF="$conf"
+export RGW_ADMIN="${RGW_ADMIN:-${CEPH_BUILD}/bin/radosgw-admin}"
 
 # Case-level tracking variables
 CURRENT_CASE_ID=""
@@ -208,15 +209,18 @@ jobs_where() {
   jq -c "select($filter)" "$file"
 }
 
+# capture <var> <name> -- cmd...: runs cmd through run_cmd (evidence NN-name.{cmd,out,err,rc}) in the current
+# shell, then assigns its stdout to <var>. A non-zero rc is returned unchanged (errexit makes the case ERROR).
+capture() {
+  local __var="$1" __name="$2"; shift 2
+  [[ "${1:-}" == "--" ]] && shift
+  run_cmd "$__name" -- "$@" || return $?
+  printf -v "$__var" '%s' "$(<"${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-${__name}.out")"
+}
+
 bucket_id() {
-  local bucket="$1"
-  local id
-  id=$("$rgw_admin" bucket stats --bucket "$bucket" -c "$conf" 2>/dev/null | jq -r '.id // empty' || true)
-  if [[ -n "$id" ]]; then
-    echo "$id"
-  else
-    echo "$bucket"
-  fi
+  local __var="$1" __bucket="$2"
+  capture "$__var" "bucket_id" -- python3 "$ITLIB_PY" bucket_id "$__bucket"
 }
 
 key_hex() {
@@ -233,98 +237,68 @@ print(k.hex())
 }
 
 identity() {
-  local ns="$1"
-  local bucket="$2"
-  local k_hex="$3"
-  local tenant="${4:-}"
-  local b_inst
-  b_inst=$(bucket_id "$bucket")
-  python3 "$ITLIB_PY" identity "$ns" "$b_inst" "$k_hex" "$tenant"
+  local __var="$1" __ns="$2" __bucket="$3" __k_hex="$4" __tenant="${5:-}"
+  local __b_inst
+  bucket_id __b_inst "$__bucket"
+  capture "$__var" "identity" -- python3 "$ITLIB_PY" identity "$__ns" "$__b_inst" "$__k_hex" "$__tenant"
 }
 
 cnt_total() {
-  local ns="$1"
-  local bucket="$2"
-  local k_hex="$3"
-  local tenant="${4:-}"
-  local b_inst
-  b_inst=$(bucket_id "$bucket")
-  python3 "$ITLIB_PY" cnt_total "$ns" "$b_inst" "$k_hex" "$tenant"
+  local __var="$1" __ns="$2" __bucket="$3" __k_hex="$4"; shift 4
+  local __b_inst
+  bucket_id __b_inst "$__bucket"
+  capture "$__var" "cnt_total" -- python3 "$ITLIB_PY" cnt_total "$__ns" "$__b_inst" "$__k_hex" "$@"
 }
 
 schedule_has() {
-  local ns="$1"
-  local d="$2"
-  local bucket="$3"
-  local k_hex="$4"
-  local tenant="${5:-}"
-  local b_inst
-  b_inst=$(bucket_id "$bucket")
-  python3 "$ITLIB_PY" schedule_has "$ns" "$d" "$b_inst" "$k_hex" "$tenant"
+  local __var="$1" __ns="$2" __d="$3" __bucket="$4" __k_hex="$5" __tenant="${6:-}"
+  local __b_inst
+  bucket_id __b_inst "$__bucket"
+  capture "$__var" "schedule_has" -- python3 "$ITLIB_PY" schedule_has "$__ns" "$__d" "$__b_inst" "$__k_hex" "$__tenant"
 }
 
 schedule_days() {
-  local ns="$1"
-  local bucket="$2"
-  local k_hex="$3"
-  local tenant="${4:-}"
-  local b_inst
-  b_inst=$(bucket_id "$bucket")
-  python3 "$ITLIB_PY" schedule_days "$ns" "$b_inst" "$k_hex" "$tenant"
+  local __var="$1" __ns="$2" __bucket="$3" __k_hex="$4" __tenant="${5:-}"
+  local __b_inst
+  bucket_id __b_inst "$__bucket"
+  capture "$__var" "schedule_days" -- python3 "$ITLIB_PY" schedule_days "$__ns" "$__b_inst" "$__k_hex" "$__tenant"
 }
 
 bucket_oids() {
-  local ns="$1"
-  local pool="$2"
-  local bucket="$3"
-  local tenant="${4:-}"
-  local b_inst
-  b_inst=$(bucket_id "$bucket")
-  python3 "$ITLIB_PY" bucket_oids "$pool" "$ns" "$b_inst" "$tenant"
+  local __var="$1" __ns="$2" __pool="$3" __bucket="$4" __tenant="${5:-}"
+  local __b_inst
+  bucket_id __b_inst "$__bucket"
+  capture "$__var" "bucket_oids" -- python3 "$ITLIB_PY" bucket_oids "$__pool" "$__ns" "$__b_inst" "$__tenant"
 }
 
 state_raw_inst() {
-  local ns="$1"
-  local b_inst="$2"
-  local k_hex="$3"
-  local tenant="${4:-}"
-  python3 "$ITLIB_PY" state_raw "$ns" "$b_inst" "$k_hex" "$tenant"
+  local __var="$1" __ns="$2" __b_inst="$3" __k_hex="$4" __tenant="${5:-}"
+  capture "$__var" "state_raw_inst" -- python3 "$ITLIB_PY" state_raw "$__ns" "$__b_inst" "$__k_hex" "$__tenant"
 }
 
 cnt_raw_inst() {
-  local ns="$1"
-  local b_inst="$2"
-  local k_hex="$3"
-  local ingress_id="$4"
-  local tenant="${5:-}"
-  python3 "$ITLIB_PY" cnt_raw "$ns" "$b_inst" "$k_hex" "$ingress_id" "$tenant"
+  local __var="$1" __ns="$2" __b_inst="$3" __k_hex="$4" __ingress_id="$5" __tenant="${6:-}"
+  capture "$__var" "cnt_raw_inst" -- python3 "$ITLIB_PY" cnt_raw "$__ns" "$__b_inst" "$__k_hex" "$__ingress_id" "$__tenant"
 }
 
 schedule_has_inst() {
-  # Prints {"oid","object_exists","key_present"}; rc != 0 means the read failed (never "absent").
-  local ns="$1" d="$2" b_inst="$3" k_hex="$4" tenant="${5:-}"
-  python3 "$ITLIB_PY" schedule_get "$ns" "$d" "$b_inst" "$k_hex" "$tenant"
+  local __var="$1" __ns="$2" __d="$3" __b_inst="$4" __k_hex="$5" __tenant="${6:-}"
+  capture "$__var" "schedule_has_inst" -- python3 "$ITLIB_PY" schedule_get "$__ns" "$__d" "$__b_inst" "$__k_hex" "$__tenant"
 }
 
 schedule_days_inst() {
-  # Prints a JSON array of days holding K; rc != 0 means a listing or read failed.
-  local ns="$1" b_inst="$2" k_hex="$3" tenant="${4:-}"
-  python3 "$ITLIB_PY" schedule_days_strict "$ns" "$b_inst" "$k_hex" "$tenant"
+  local __var="$1" __ns="$2" __b_inst="$3" __k_hex="$4" __tenant="${5:-}"
+  capture "$__var" "schedule_days_inst" -- python3 "$ITLIB_PY" schedule_days_strict "$__ns" "$__b_inst" "$__k_hex" "$__tenant"
 }
 
 control_fields_inst() {
-  local ns="$1"
-  local b_inst="$2"
-  local tenant="${3:-}"
-  python3 "$ITLIB_PY" control_fields "$ns" "$b_inst" "$tenant"
+  local __var="$1" __ns="$2" __b_inst="$3" __tenant="${4:-}"
+  capture "$__var" "control_fields_inst" -- python3 "$ITLIB_PY" control_fields "$__ns" "$__b_inst" "$__tenant"
 }
 
 bucket_oids_inst() {
-  local pool="$1"
-  local ns="$2"
-  local b_inst="$3"
-  local tenant="${4:-}"
-  python3 "$ITLIB_PY" bucket_oids "$pool" "$ns" "$b_inst" "$tenant"
+  local __var="$1" __pool="$2" __ns="$3" __b_inst="$4" __tenant="${5:-}"
+  capture "$__var" "bucket_oids_inst" -- python3 "$ITLIB_PY" bucket_oids "$__pool" "$__ns" "$__b_inst" "$__tenant"
 }
 
 wait_day_closed() {
@@ -447,7 +421,7 @@ gc_drain() {
   for (( i = 1; i <= max_passes; i++ )); do
     agent_json "${label}_pass_${i}" -- once
     cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-${label}_pass_${i}.out" >> "$combined"
-    days=$(schedule_days_inst "tiering-v1-d60" "$b_inst" "$k_hex")
+    schedule_days_inst days "tiering-v1-d60" "$b_inst" "$k_hex"
     remaining=$(jq --argjson L "$last_day" '[.[] | select(. <= $L)] | length' <<< "$days")
     jq -cn --argjson pass "$i" --argjson days "$days" --argjson remaining "$remaining"       '{pass: $pass, days_after: $days, closed_remaining: $remaining}' >> "$trace"
     DRAIN_PASSES=$i

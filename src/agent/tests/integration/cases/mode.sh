@@ -90,9 +90,11 @@ I_MODE_02() {
   done
 
   # 2. Check cnt_total on d86400 before
-  local res_before cnt_before
-  res_before=$(cnt_total "tiering-v1-d86400" "it-unver" "$k_hex")
-  cnt_before=$(echo "$res_before" | jq -r .total)
+  local res_before cnt_before ctrl_before
+  cnt_total res_before "tiering-v1-d86400" "it-unver" "$k_hex" --allow-absent-control
+  cnt_before=$(jq -r .total <<<"$res_before")
+  ctrl_before=$(jq -r .control <<<"$res_before")
+  record_assertion "baseline_control_state" "absent|present" "$ctrl_before" "true"
 
   # 3. mode set 86400
   agent_json "mode_set_86400" -- mode set --day-seconds 86400
@@ -106,8 +108,8 @@ I_MODE_02() {
 
   # 6. Check cnt_total on d86400 after
   local res_after cnt_after
-  res_after=$(cnt_total "tiering-v1-d86400" "it-unver" "$k_hex")
-  cnt_after=$(echo "$res_after" | jq -r .total)
+  cnt_total res_after "tiering-v1-d86400" "it-unver" "$k_hex"
+  cnt_after=$(jq -r .total <<<"$res_after")
 
   local delta=$(( cnt_after - cnt_before ))
 

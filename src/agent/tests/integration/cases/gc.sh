@@ -57,7 +57,7 @@ gc_prologue_unver() {
 
   # P7: schedule has entry at T+1
   local sched_res
-  sched_res=$(schedule_has_inst "$NS" $((T+1)) "$B" "$KH")
+  schedule_has_inst sched_res "$NS" $((T+1)) "$B" "$KH"
   local sched_pres
   sched_pres=$(jq -r '.key_present | tostring' <<< "$sched_res")
   assert_eq tomb_schedule_t_plus_1 true "$sched_pres"
@@ -94,13 +94,13 @@ gc_assert_set_a() {
   assert_eq other_key_jobs_not_no_data 0 "$other_cnt"
 
   local st_raw
-  st_raw=$(state_raw_inst "$NS" "$B" "$KH")
+  state_raw_inst st_raw "$NS" "$B" "$KH"
   local st_pres
   st_pres=$(jq -r '.key_present | tostring' <<< "$st_raw")
   assert_eq state_key_present_after false "$st_pres"
 
   local sched_raw
-  sched_raw=$(schedule_has_inst "$NS" "$last_day" "$B" "$KH")
+  schedule_has_inst sched_raw "$NS" "$last_day" "$B" "$KH"
   local sched_pres
   sched_pres=$(jq -r '.key_present | tostring' <<< "$sched_raw")
   assert_eq schedule_t_plus_1_present_after false "$sched_pres"
@@ -112,7 +112,7 @@ I_GC_01() {
 
   local NS="tiering-v1-d60"
   local B
-  B=$(bucket_id it-unver)
+  bucket_id B it-unver
   local K="case-I-GC-01-${RANDOM}"
   local KH
   KH=$(key_hex "$K")
@@ -138,7 +138,7 @@ I_GC_01() {
   assert_eq gc_job_discover_outcome none "$disc_out"
 
   local c_raw
-  c_raw=$(cnt_raw_inst "$NS" "$B" "$KH" 1)
+  cnt_raw_inst c_raw "$NS" "$B" "$KH" 1
   local cnt_pres
   cnt_pres=$(jq -r '.key_present | tostring' <<< "$c_raw")
   assert_eq cnt_key_present_after false "$cnt_pres"
@@ -152,7 +152,7 @@ I_GC_02() {
 
   local NS="tiering-v1-d60"
   local B
-  B=$(bucket_id it-unver)
+  bucket_id B it-unver
   local K="case-I-GC-02-${RANDOM}"
   local KH
   KH=$(key_hex "$K")
@@ -213,7 +213,7 @@ I_GC_02() {
   assert_eq drain2_gc_job_count 0 "$drain2_gc_cnt"
 
   local st_raw_final
-  st_raw_final=$(state_raw_inst "$NS" "$B" "$KH")
+  state_raw_inst st_raw_final "$NS" "$B" "$KH"
   local final_st_pres
   final_st_pres=$(jq -r '.key_present | tostring' <<< "$st_raw_final")
   assert_eq final_state_key_present true "$final_st_pres"
@@ -223,7 +223,7 @@ I_GC_02() {
   assert_eq final_state_deleted false "$final_st_del"
 
   local c_raw_final
-  c_raw_final=$(cnt_raw_inst "$NS" "$B" "$KH" 1)
+  cnt_raw_inst c_raw_final "$NS" "$B" "$KH" 1
   local final_c_pres
   final_c_pres=$(jq -r '.key_present | tostring' <<< "$c_raw_final")
   assert_eq final_cnt_key_present true "$final_c_pres"
@@ -237,7 +237,7 @@ I_GC_03() {
 
   local NS="tiering-v1-d60"
   local B
-  B=$(bucket_id it-unver)
+  bucket_id B it-unver
   local K="case-I-GC-03-${RANDOM}"
   local KH
   KH=$(key_hex "$K")
@@ -253,7 +253,7 @@ I_GC_03() {
   assert_eq hook_exit_code 86 "$hook_rc"
 
   local c_raw_hook
-  c_raw_hook=$(cnt_raw_inst "$NS" "$B" "$KH" 1)
+  cnt_raw_inst c_raw_hook "$NS" "$B" "$KH" 1
   local hook_c_pres
   hook_c_pres=$(jq -r '.key_present | tostring' <<< "$c_raw_hook")
   assert_eq hook_cnt_key_present false "$hook_c_pres"
@@ -274,7 +274,7 @@ I_GC_03() {
   assert_eq hook_state_next_eval_day "$((T+1))" "$hook_next"
 
   local sched_hook
-  sched_hook=$(schedule_has_inst "$NS" $((T+1)) "$B" "$KH")
+  schedule_has_inst sched_hook "$NS" $((T+1)) "$B" "$KH"
   local sched_hook_pres
   sched_hook_pres=$(jq -r '.key_present | tostring' <<< "$sched_hook")
   assert_eq hook_schedule_t_plus_1_present true "$sched_hook_pres"
@@ -304,7 +304,7 @@ I_GC_04() {
 
   local NS="tiering-v1-d60"
   local B
-  B=$(bucket_id it-unver)
+  bucket_id B it-unver
   local K="case-I-GC-04-${RANDOM}"
   local KH
   KH=$(key_hex "$K")
@@ -330,13 +330,13 @@ I_GC_04() {
   assert_eq pre_gc_job_result committed "$pre_gc_res"
 
   local st_pre
-  st_pre=$(state_raw_inst "$NS" "$B" "$KH")
+  state_raw_inst st_pre "$NS" "$B" "$KH"
   local st_pre_pres
   st_pre_pres=$(jq -r '.key_present | tostring' <<< "$st_pre")
   assert_eq pre_state_key_present false "$st_pre_pres"
 
   local c_pre
-  c_pre=$(cnt_raw_inst "$NS" "$B" "$KH" 1)
+  cnt_raw_inst c_pre "$NS" "$B" "$KH" 1
   local c_pre_pres
   c_pre_pres=$(jq -r '.key_present | tostring' <<< "$c_pre")
   assert_eq pre_cnt_key_present false "$c_pre_pres"
@@ -354,7 +354,7 @@ I_GC_04() {
 
   agent_json once_eval -- once
   local tot
-  tot=$(cnt_total "$NS" it-unver "$KH")
+  cnt_total tot "$NS" it-unver "$KH"
 
   agent_json inspect_new -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KH"
   local insp_new="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_new.out"
@@ -388,7 +388,7 @@ I_GC_05() {
 
   local NS="tiering-v1-d60"
   local B
-  B=$(bucket_id it-ver)
+  bucket_id B it-ver
   local K="case-I-GC-05-${RANDOM}"
 
   run_cmd put_obj -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-ver --key "$K" --body /etc/issue
@@ -438,7 +438,7 @@ I_GC_05() {
   assert_eq tomb_next_eval_day "$((T+1))" "$next_eval"
 
   local sched_res
-  sched_res=$(schedule_has_inst "$NS" $((T+1)) "$B" "$KH")
+  schedule_has_inst sched_res "$NS" $((T+1)) "$B" "$KH"
   local sched_pres
   sched_pres=$(jq -r '.key_present | tostring' <<< "$sched_res")
   assert_eq tomb_schedule_t_plus_1 true "$sched_pres"
@@ -461,7 +461,7 @@ I_GC_05() {
   assert_eq gc_job_discover_outcome none "$disc_out"
 
   local c_raw
-  c_raw=$(cnt_raw_inst "$NS" "$B" "$KH" 1)
+  cnt_raw_inst c_raw "$NS" "$B" "$KH" 1
   local cnt_pres
   cnt_pres=$(jq -r '.key_present | tostring' <<< "$c_raw")
   assert_eq cnt_key_present_after false "$cnt_pres"
@@ -477,7 +477,7 @@ I_GC_06() {
   local BK="it-gc-${RANDOM}"
   run_cmd create_bucket -- aws --endpoint-url "$endpoint" s3api create-bucket --bucket "$BK" --create-bucket-configuration LocationConstraint=":intelligent-tiering"
   local B
-  B=$(bucket_id "$BK")
+  bucket_id B "$BK"
 
   local K1="k1-${RANDOM}"
   local K2="k2-${RANDOM}"
@@ -521,7 +521,7 @@ I_GC_06() {
   assert_eq eval_del_bucket_deleted_jobs 1 "$bkt_del_jobs"
 
   local ctl
-  ctl=$(control_fields_inst "$NS" "$B")
+  control_fields_inst ctl "$NS" "$B"
   local ctl_status
   ctl_status=$(jq -r '.reshard_status' <<< "$ctl")
   assert_eq control_status_after_eval DELETED "$ctl_status"
@@ -539,7 +539,7 @@ I_GC_06() {
   assert_eq rec_a_purge_lines 0 "$rec_a_lines"
 
   local oids_a
-  oids_a=$(bucket_oids_inst tiering-state "$NS" "$B")
+  bucket_oids_inst oids_a tiering-state "$NS" "$B"
   local other_oids_a_ge_1="false"
   local oids_a_besides_ctrl
   oids_a_besides_ctrl=$(jq --arg ctl ".$B" '[.[] | select(. != $ctl)] | length' <<< "$oids_a")
@@ -581,11 +581,11 @@ I_GC_06() {
   assert_eq rec_b_removed_equals_found true "$rem_eq"
 
   local oids_state
-  oids_state=$(bucket_oids_inst tiering-state "$NS" "$B")
+  bucket_oids_inst oids_state tiering-state "$NS" "$B"
   local oids_cnt
-  oids_cnt=$(bucket_oids_inst tiering-cnt "$NS" "$B")
+  bucket_oids_inst oids_cnt tiering-cnt "$NS" "$B"
   local oids_sched
-  oids_sched=$(bucket_oids_inst tiering-schedule "$NS" "$B")
+  bucket_oids_inst oids_sched tiering-schedule "$NS" "$B"
 
   local st_only_ctrl
   st_only_ctrl=$(jq -e --arg ctl ".$B" '. == [$ctl]' <<< "$oids_state" >/dev/null && echo true || echo false)
@@ -600,7 +600,7 @@ I_GC_06() {
   assert_eq rec_b_sched_oids 0 "$sched_len"
 
   local ctl2
-  ctl2=$(control_fields_inst "$NS" "$B")
+  control_fields_inst ctl2 "$NS" "$B"
   local ctl2_status
   ctl2_status=$(jq -r '.reshard_status' <<< "$ctl2")
   assert_eq control_status_after_purge PURGED "$ctl2_status"
