@@ -19,6 +19,7 @@ set -euo pipefail
 gc_prologue_unver() {
   # P1: put object
   run_cmd put_obj -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$K" --body /etc/issue
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$K"
 
   # P2: get object & wait flush
   run_cmd get_obj -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$K" "${CURRENT_CASE_DIR}/get.tmp"
@@ -185,8 +186,6 @@ I_GC_02() {
 
   agent_json inspect_final -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KH"
   local insp_final="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_final.out"
-
-  run_cmd cleanup_obj -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$K"
 
   assert_eq reput_same_day_as_t "$T" "$put_day"
 
@@ -359,8 +358,6 @@ I_GC_04() {
   agent_json inspect_new -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KH"
   local insp_new="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_new.out"
 
-  run_cmd cleanup_obj -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$K"
-
   assert_eq reput_same_day "$put_day" "$get_day"
 
   local tot_val
@@ -392,6 +389,7 @@ I_GC_05() {
   local K="case-I-GC-05-${RANDOM}"
 
   run_cmd put_obj -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-ver --key "$K" --body /etc/issue
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-ver "$K"
   local put_out="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-put_obj.out"
   local V
   V=$(jq -r '.VersionId' "$put_out")
@@ -476,6 +474,7 @@ I_GC_06() {
   local NS="tiering-v1-d60"
   local BK="it-gc-${RANDOM}"
   run_cmd create_bucket -- aws --endpoint-url "$endpoint" s3api create-bucket --bucket "$BK" --create-bucket-configuration LocationConstraint=":intelligent-tiering"
+  register_cleanup purge_bucket -- python3 "$ITLIB_PY" s3_purge_bucket "$BK"
   local B
   bucket_id B "$BK"
 
@@ -487,8 +486,10 @@ I_GC_06() {
   KH2=$(key_hex "$K2")
 
   run_cmd put_k1 -- aws --endpoint-url "$endpoint" s3api put-object --bucket "$BK" --key "$K1" --body /etc/issue
+  register_cleanup purge_k1 -- python3 "$ITLIB_PY" s3_purge_key "$BK" "$K1"
   run_cmd get_k1 -- aws --endpoint-url "$endpoint" s3api get-object --bucket "$BK" --key "$K1" "${CURRENT_CASE_DIR}/get_k1.tmp"
   run_cmd put_k2 -- aws --endpoint-url "$endpoint" s3api put-object --bucket "$BK" --key "$K2" --body /etc/issue
+  register_cleanup purge_k2 -- python3 "$ITLIB_PY" s3_purge_key "$BK" "$K2"
   run_cmd get_k2 -- aws --endpoint-url "$endpoint" s3api get-object --bucket "$BK" --key "$K2" "${CURRENT_CASE_DIR}/get_k2.tmp"
   wait_flush
 
@@ -546,6 +547,12 @@ I_GC_06() {
   [[ "$oids_a_besides_ctrl" -ge 1 ]] && other_oids_a_ge_1="true"
   assert_eq rec_a_state_oids_besides_control_ge_1 true "$other_oids_a_ge_1"
 
+  local oids_a_ctrl
+  bucket_oids_inst oids_a_ctrl tiering-control "$NS" "$B"
+  local rec_a_ctrl_has_b
+  rec_a_ctrl_has_b=$(jq -r --arg ctl ".$B" 'if . == [$ctl] then "true" else "false" end' <<< "$oids_a_ctrl")
+  assert_eq rec_a_control_pool_has_control_oid true "$rec_a_ctrl_has_b"
+
   wait_day_closed "$d"
 
   agent_json rec_b -- reconcile
@@ -586,10 +593,16 @@ I_GC_06() {
   bucket_oids_inst oids_cnt tiering-cnt "$NS" "$B"
   local oids_sched
   bucket_oids_inst oids_sched tiering-schedule "$NS" "$B"
+  local oids_ctrl_b
+  bucket_oids_inst oids_ctrl_b tiering-control "$NS" "$B"
 
-  local st_only_ctrl
-  st_only_ctrl=$(jq -r --arg ctl ".$B" 'if . == [$ctl] then "true" else "false" end' <<< "$oids_state")
-  assert_eq rec_b_state_pool_only_control_oid true "$st_only_ctrl"
+  local st_len
+  st_len=$(jq 'length' <<< "$oids_state")
+  assert_eq rec_b_state_oids 0 "$st_len"
+
+  local ctrl_only
+  ctrl_only=$(jq -r --arg ctl ".$B" 'if . == [$ctl] then "true" else "false" end' <<< "$oids_ctrl_b")
+  assert_eq rec_b_control_pool_only_control_oid true "$ctrl_only"
 
   local cnt_len
   cnt_len=$(jq 'length' <<< "$oids_cnt")

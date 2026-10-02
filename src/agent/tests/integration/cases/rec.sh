@@ -14,6 +14,7 @@ I_REC_01() {
 
   # 1. PUT + GET object
   run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
   run_cmd "get_obj" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get.tmp"
   wait_flush
 
@@ -83,6 +84,5 @@ I_REC_01() {
   local ok_cnt=$([[ "$tot" -eq "$last_cnt" ]] && echo "true" || echo "false")
   record_assertion "last_cnt_equals_tot" "$tot" "$last_cnt" "$ok_cnt"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }

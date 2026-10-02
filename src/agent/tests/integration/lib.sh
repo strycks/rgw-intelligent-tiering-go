@@ -26,6 +26,7 @@ conf="${CEPH_BUILD}/ceph.conf"
 rgw_admin="${CEPH_BUILD}/bin/radosgw-admin"
 rados_bin="${CEPH_BUILD}/bin/rados"
 endpoint="${RGW_ENDPOINT:-http://127.0.0.1:8000}"
+export RGW_ENDPOINT="$endpoint"
 export CEPH_CONF="$conf"
 export RGW_ADMIN="${RGW_ADMIN:-${CEPH_BUILD}/bin/radosgw-admin}"
 
@@ -60,6 +61,11 @@ unregister_cleanup() {
     fi
   done
   CLEANUP=("${new_cleanup[@]}")
+}
+
+# register_run_cleanup <bucket> <key>: records a fixture shared across cases; run.sh purges it after the last case.
+register_run_cleanup() {
+  printf '%s\t%s\n' "$1" "$2" >> "${WS}/it/${RUN_ID}/run_cleanup.tsv" || return $?
 }
 
 case_cleanup() {

@@ -547,6 +547,161 @@ if os.path.exists(res_file):
 ' "$cid" "$res_file" "leaked file: ${hook_files[*]}"
   fi
 
+  # 5. Check object and bucket leaks
+  declare -a check_prefixes=()
+  case "$cid" in
+    I-ING-04|I-E2E-01|I-E2E-02|I-SCH-02)
+      check_prefixes=()
+      ;;
+    O-01)
+      check_prefixes=("case-O-01-" "case-I-ING-04-")
+      ;;
+    I-E2E-03)
+      check_prefixes=("case-I-E2E-01-" "case-I-E2E-02-" "case-I-E2E-03-")
+      ;;
+    I-SCH-03)
+      check_prefixes=("case-I-SCH-02-" "case-I-SCH-03-")
+      ;;
+    *)
+      check_prefixes=("case-${cid}-")
+      ;;
+  esac
+
+  leak_step_seq=0
+  leak_find_error=0
+
+  for bkt in "it-unver" "it-ver"; do
+    for pfx in "${check_prefixes[@]}"; do
+      leak_step_seq=$((leak_step_seq + 1))
+      printf -v lseq '%02d' "$leak_step_seq"
+      step_name="${lseq}-find_${bkt}_${pfx}"
+      raw_dir="${postcase_dir}/${step_name}.raw"
+      mkdir -p "$raw_dir"
+      find_rc=0
+      ev_step "$postcase_dir" "$step_name" --allow-fail -- env "ITLIB_RAW_DIR=${raw_dir}" python3 "${SCRIPT_DIR}/itlib.py" s3_find_prefix "$bkt" "$pfx" || find_rc=$?
+      if [[ $find_rc -ne 0 ]]; then
+        leak_find_error=1
+        continue
+      fi
+      find_out="${postcase_dir}/${step_name}.out"
+      if [[ -f "$find_out" ]]; then
+        python3 -c '
+import sys, json
+try:
+    data = json.load(open(sys.argv[1]))
+    bkt = data.get("bucket", "")
+    leak_file = sys.argv[2]
+    keys = set()
+    for o in data.get("objects", []):
+        k = o.get("key")
+        if k:
+            keys.add(k)
+    for u in data.get("uploads", []):
+        k = u.get("key")
+        if k:
+            keys.add(k)
+    with open(leak_file, "a") as f:
+        for k in sorted(keys):
+            f.write(f"leaked object: {bkt}/{k}\n")
+    for k in sorted(keys):
+        print(k)
+except Exception:
+    sys.exit(1)
+' "$find_out" "$leak_file" > "${postcase_dir}/${step_name}.keys" || leak_find_error=1
+
+        if [[ -f "${postcase_dir}/${step_name}.keys" ]]; then
+          while IFS= read -r k || [[ -n "$k" ]]; do
+            [[ -n "$k" ]] || continue
+            leak_step_seq=$((leak_step_seq + 1))
+            printf -v lseq '%02d' "$leak_step_seq"
+            purge_step="${lseq}-purge_${bkt}_${k}"
+            purge_raw="${postcase_dir}/${purge_step}.raw"
+            mkdir -p "$purge_raw"
+            ev_step "$postcase_dir" "$purge_step" --allow-fail -- env "ITLIB_RAW_DIR=${purge_raw}" python3 "${SCRIPT_DIR}/itlib.py" s3_purge_key "$bkt" "$k"
+          done < "${postcase_dir}/${step_name}.keys"
+        fi
+      fi
+    done
+  done
+
+  # I-GC-06: check s3_find_buckets it-gc-
+  if [[ "$cid" == "I-GC-06" ]]; then
+    leak_step_seq=$((leak_step_seq + 1))
+    printf -v lseq '%02d' "$leak_step_seq"
+    step_name="${lseq}-find_buckets_gc"
+    raw_dir="${postcase_dir}/${step_name}.raw"
+    mkdir -p "$raw_dir"
+    find_rc=0
+    ev_step "$postcase_dir" "$step_name" --allow-fail -- env "ITLIB_RAW_DIR=${raw_dir}" python3 "${SCRIPT_DIR}/itlib.py" s3_find_buckets "it-gc-" || find_rc=$?
+    if [[ $find_rc -ne 0 ]]; then
+      leak_find_error=1
+    else
+      find_out="${postcase_dir}/${step_name}.out"
+      if [[ -f "$find_out" ]]; then
+        python3 -c '
+import sys, json
+try:
+    buckets = json.load(open(sys.argv[1]))
+    leak_file = sys.argv[2]
+    with open(leak_file, "a") as f:
+        for b in sorted(buckets):
+            f.write(f"leaked bucket: {b}\n")
+    for b in sorted(buckets):
+        print(b)
+except Exception:
+    sys.exit(1)
+' "$find_out" "$leak_file" > "${postcase_dir}/${step_name}.bkts" || leak_find_error=1
+
+        if [[ -f "${postcase_dir}/${step_name}.bkts" ]]; then
+          while IFS= read -r b || [[ -n "$b" ]]; do
+            [[ -n "$b" ]] || continue
+            leak_step_seq=$((leak_step_seq + 1))
+            printf -v lseq '%02d' "$leak_step_seq"
+            purge_step="${lseq}-purge_bucket_${b}"
+            purge_raw="${postcase_dir}/${purge_step}.raw"
+            mkdir -p "$purge_raw"
+            ev_step "$postcase_dir" "$purge_step" --allow-fail -- env "ITLIB_RAW_DIR=${purge_raw}" python3 "${SCRIPT_DIR}/itlib.py" s3_purge_bucket "$b"
+          done < "${postcase_dir}/${step_name}.bkts"
+        fi
+      fi
+    fi
+  fi
+
+  if [[ $leak_find_error -ne 0 ]]; then
+    python3 -c '
+import sys, json, os
+cid, res_file = sys.argv[1], sys.argv[2]
+if os.path.exists(res_file):
+    try:
+        data = json.load(open(res_file))
+        data["status"] = "ERROR"
+        data["error_reason"] = "leak check failed"
+        json.dump(data, open(res_file, "w"), indent=2)
+    except Exception:
+        pass
+' "$cid" "$res_file"
+  elif [[ -f "$leak_file" ]]; then
+    python3 -c '
+import sys, json, os
+cid, res_file, leak_file = sys.argv[1], sys.argv[2], sys.argv[3]
+first_line = ""
+for line in open(leak_file):
+    line = line.strip()
+    if line.startswith("leaked object:") or line.startswith("leaked bucket:"):
+        first_line = line
+        break
+if first_line and os.path.exists(res_file):
+    try:
+        data = json.load(open(res_file))
+        if data.get("status") in ("PASS", "FAIL", "OBSERVED"):
+            data["status"] = "ERROR"
+            data["error_reason"] = first_line
+            json.dump(data, open(res_file, "w"), indent=2)
+    except Exception:
+        pass
+' "$cid" "$res_file" "$leak_file"
+  fi
+
   # Validate result JSON
   val_status=$(validate_result_json "$cid")
   printf -- '--- %s %s\n' "$val_status" "$cid"
@@ -560,8 +715,46 @@ if os.path.exists(res_file):
   esac
 done
 
+# Runner shared fixture cleanup
+run_cleanup_tsv="${WS}/it/${RUN_ID}/run_cleanup.tsv"
+run_cleanup_dir="${WS}/it/${RUN_ID}/run_cleanup"
+run_cleanup_failed=0
+if [[ -f "$run_cleanup_tsv" ]]; then
+  mkdir -p "$run_cleanup_dir"
+  declare -a unique_items=()
+  declare -A seen_items=()
+  while IFS=$'\t' read -r b k || [[ -n "$b" ]]; do
+    [[ -n "$b" && -n "$k" ]] || continue
+    item="${b}:::${k}"
+    if [[ -z "${seen_items[$item]:-}" ]]; then
+      seen_items[$item]=1
+      unique_items+=("$item")
+    fi
+  done < "$run_cleanup_tsv"
+
+  total_rc="${#unique_items[@]}"
+  seq_rc=0
+  for item in "${unique_items[@]}"; do
+    seq_rc=$((seq_rc + 1))
+    b="${item%%:::*}"
+    k="${item#*:::}"
+    printf -v s_str '%02d' "$seq_rc"
+    step_name="${s_str}-purge"
+    raw_dir="${run_cleanup_dir}/${step_name}.raw"
+    mkdir -p "$raw_dir"
+    rc=0
+    ev_step "$run_cleanup_dir" "$step_name" --allow-fail -- env "ITLIB_RAW_DIR=${raw_dir}" python3 "${SCRIPT_DIR}/itlib.py" s3_purge_key "$b" "$k" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+      run_cleanup_failed=$((run_cleanup_failed + 1))
+    fi
+  done
+  echo "run_cleanup total=${total_rc} failed=${run_cleanup_failed}"
+else
+  echo "run_cleanup total=0 failed=0"
+fi
+
 runner_exit=0
-if [[ $count_error -gt 0 ]]; then
+if [[ $count_error -gt 0 || $run_cleanup_failed -gt 0 ]]; then
   runner_exit=2
 elif [[ $count_fail -gt 0 ]]; then
   runner_exit=1

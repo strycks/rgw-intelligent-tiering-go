@@ -14,10 +14,13 @@ I_WK_03() {
 
   local big_file="${CURRENT_CASE_DIR}/big.dat"
   dd if=/dev/urandom of="$big_file" bs=16M count=16 status=none
+  register_cleanup rm_big -- rm -f "$big_file"
 
   run_cmd "put_big" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body "$big_file"
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
   wait_flush
-  rm -f "$big_file"
+  run_cmd rm_big -- rm -f "$big_file"
+  unregister_cleanup rm_big
 
   local b_id
   bucket_id b_id it-unver
@@ -80,7 +83,6 @@ I_WK_03() {
   local ok_pend=$([[ "$pending" == "null" ]] && echo "true" || echo "false")
   record_assertion "pending_is_null" "null" "$pending" "$ok_pend"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -93,6 +95,7 @@ I_WK_04() {
   bucket_id b_id it-unver
 
   run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
   wait_flush
 
   # Eval with after_cas1:exit using shortlease config
@@ -138,7 +141,6 @@ I_WK_04() {
   local ok_class=$([[ "$class" == "COLD" ]] && echo "true" || echo "false")
   record_assertion "storage_class_cold" "COLD" "$class" "$ok_class"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -151,7 +153,7 @@ I_WK_05() {
   bucket_id b_id it-unver
 
   run_cmd "put_initial" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
-  register_cleanup cleanup_obj -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
   wait_flush
 
   local pause_file="${WS}/p5"
@@ -247,8 +249,6 @@ for line in open(sys.argv[1]):
 
   rm -f "${pause_file}.reached"
   unregister_cleanup rm_pause
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
-  unregister_cleanup cleanup_obj
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -263,6 +263,7 @@ I_WK_07() {
   wait_fresh_day
 
   run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
   wait_flush
 
   agent_json "eval1" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
@@ -291,7 +292,6 @@ I_WK_07() {
   fi
   record_assertion "schedule_has_today" "true" "$has_sched" "$has_sched"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -305,6 +305,7 @@ I_WK_08() {
 
   # Establish state first
   run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
   wait_flush
   agent_json "eval_init" -- eval --tenant "" --bucket-instance "$b_id" --key-hex "$k_hex"
 
@@ -355,6 +356,5 @@ I_WK_08() {
   fi
   record_assertion "entry_d_deleted" "true" "$entry_d_deleted" "$entry_d_deleted"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }

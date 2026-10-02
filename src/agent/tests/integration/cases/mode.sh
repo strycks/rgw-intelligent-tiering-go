@@ -36,6 +36,16 @@ I_MODE_01() {
   done
 
   record_assertion "base_namespace_empty_all_three_pools" "true" "$all_empty" "$all_empty"
+
+  # 3. Check namespace tiering-v1 is empty in control pool
+  run_cmd "ls_pool_tiering_control" -- "$IT_OMAP_BIN" ls --pool "tiering-control" --ns "tiering-v1" --conf "$conf"
+  local ls_ctrl_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-ls_pool_tiering_control.out"
+  local cnt_ctrl_oids
+  cnt_ctrl_oids=$(jq '.oids | length' "$ls_ctrl_file")
+  local ctrl_empty="false"
+  [[ "$cnt_ctrl_oids" -eq 0 ]] && ctrl_empty="true"
+  record_assertion "base_namespace_empty_control_pool" "true" "$ctrl_empty" "$ctrl_empty"
+
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -48,13 +58,13 @@ I_MODE_02() {
 
   # Put object first under mode 60
   run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
-  register_cleanup cleanup_obj -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
   wait_flush
 
-  # 1. Snapshot A: dump all 3 pools on tiering-v1-d60
+  # 1. Snapshot A: dump all 4 pools on tiering-v1-d60
   local snapA="${CURRENT_CASE_DIR}/snapA.txt"
   : > "$snapA"
-  for p in "tiering-state" "tiering-cnt" "tiering-schedule"; do
+  for p in "tiering-state" "tiering-control" "tiering-cnt" "tiering-schedule"; do
     run_cmd "dump_d60_snapA_${p}" -- "$IT_OMAP_BIN" dump --pool "$p" --ns "tiering-v1-d60" --conf "$conf"
     cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-dump_d60_snapA_${p}.out" >> "$snapA"
   done
@@ -98,10 +108,10 @@ print("true" if ok else "false")
 
   local delta=$(( cnt_after - cnt_before ))
 
-  # 7. Snapshot B: dump all 3 pools on tiering-v1-d60
+  # 7. Snapshot B: dump all 4 pools on tiering-v1-d60
   local snapB="${CURRENT_CASE_DIR}/snapB.txt"
   : > "$snapB"
-  for p in "tiering-state" "tiering-cnt" "tiering-schedule"; do
+  for p in "tiering-state" "tiering-control" "tiering-cnt" "tiering-schedule"; do
     run_cmd "dump_d60_snapB_${p}" -- "$IT_OMAP_BIN" dump --pool "$p" --ns "tiering-v1-d60" --conf "$conf"
     cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-dump_d60_snapB_${p}.out" >> "$snapB"
   done
@@ -121,7 +131,5 @@ print("true" if ok else "false")
   local ok_delta=$([[ "$delta" -eq 1 ]] && echo "true" || echo "false")
   record_assertion "cnt_total_d86400_incremented_by_1" "1" "$delta" "$ok_delta"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
-  unregister_cleanup cleanup_obj
   write_result "$id" "$CURRENT_STATUS"
 }

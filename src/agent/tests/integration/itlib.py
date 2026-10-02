@@ -14,6 +14,7 @@ import sys
 MAX_INT64 = 9223372036854775807
 MAX_UINT64 = 18446744073709551615
 MAX_SHARD_COUNT = 1 << 32
+CONTROL_POOL = "tiering-control"
 
 class ControlError(Exception):
     pass
@@ -205,7 +206,7 @@ def read_control(ns, bucket_instance, tenant=""):
 
     for f in fields:
         f_hex = f.encode("utf-8").hex()
-        data, err = it_omap_get("tiering-state", ns, control_oid, f_hex, flags)
+        data, err = it_omap_get(CONTROL_POOL, ns, control_oid, f_hex, flags)
         if err:
             raise ControlError(f"backend error reading control field {f} on {control_oid}: {err}")
         exists = data["object_exists"]
@@ -468,17 +469,46 @@ def cmd_bucket_oids(pool, ns, bucket_instance, tenant=""):
         sys.exit(1)
 
     matched = []
-    if pool == "tiering-schedule":
+    prefix = f"{tenant}.{bucket_instance}."
+    exact = f"{tenant}.{bucket_instance}"
+
+    if pool == "tiering-control":
+        for oid in oids:
+            if oid == exact:
+                matched.append(oid)
+    elif pool == "tiering-state":
+        for oid in oids:
+            if oid.startswith(prefix):
+                rem = oid[len(prefix):]
+                tokens = rem.split(".")
+                if len(tokens) == 2:
+                    try:
+                        parse_canonical_uint64(tokens[0], 0, MAX_UINT64)
+                        parse_canonical_uint64(tokens[1], 0, MAX_UINT64)
+                        matched.append(oid)
+                    except Exception:
+                        pass
+    elif pool == "tiering-cnt":
+        for oid in oids:
+            if oid.startswith(prefix):
+                rem = oid[len(prefix):]
+                tokens = rem.split(".")
+                if len(tokens) == 3:
+                    try:
+                        parse_canonical_uint64(tokens[0], 0, MAX_UINT64)
+                        parse_canonical_uint64(tokens[1], 0, MAX_UINT64)
+                        parse_canonical_uint64(tokens[2], 0, MAX_UINT64)
+                        matched.append(oid)
+                    except Exception:
+                        pass
+    elif pool == "tiering-schedule":
         for oid in oids:
             info = parse_schedule_oid(oid)
             if info and info["tenant"] == tenant and info["bucket_instance"] == bucket_instance:
                 matched.append(oid)
     else:
-        prefix = f"{tenant}.{bucket_instance}."
-        exact = f"{tenant}.{bucket_instance}"
-        for oid in oids:
-            if oid == exact or oid.startswith(prefix):
-                matched.append(oid)
+        sys.stderr.write(f"Unknown or unsupported pool for bucket_oids: {pool}\n")
+        sys.exit(1)
 
     matched.sort()
     print(json.dumps(matched))
@@ -562,7 +592,7 @@ def cmd_control_fields(ns, bucket_instance, tenant=""):
 
     for field in possible_fields:
         field_hex = field.encode("utf-8").hex()
-        data, err = it_omap_get("tiering-state", ns, control_oid, field_hex, flags)
+        data, err = it_omap_get(CONTROL_POOL, ns, control_oid, field_hex, flags)
         if err:
             sys.stderr.write(f"Error reading control field {field} on {control_oid}: {err}\n")
             sys.exit(1)
@@ -655,9 +685,276 @@ def cmd_agent_json(template_path, output_path, *overrides):
         json.dump(cfg, f, indent=2)
     return 0
 
+def get_rgw_endpoint():
+    ep = os.environ.get("RGW_ENDPOINT")
+    if not ep:
+        sys.stderr.write("RGW_ENDPOINT must be set\n")
+        sys.exit(2)
+    return ep
+
+def run_aws_s3api(subcmd, args):
+    ep = get_rgw_endpoint()
+    cmd = ["aws", "--endpoint-url", ep, "--output", "json", "s3api", subcmd] + args
+    label = f"aws-{subcmd.replace('_', '-')}"
+    return run_recorded(label, cmd)
+
+def s3_purge_key(bucket: str, key: str):
+    rc, stdout, stderr = run_aws_s3api("get-bucket-versioning", ["--bucket", bucket])
+    if rc != 0:
+        sys.stderr.write(f"get-bucket-versioning failed: {stderr}\n")
+        sys.exit(1)
+
+    versioned = False
+    if stdout.strip():
+        try:
+            v_data = json.loads(stdout)
+            if v_data.get("Status") in ("Enabled", "Suspended"):
+                versioned = True
+        except Exception as e:
+            sys.stderr.write(f"failed to parse get-bucket-versioning output: {e}\n")
+            sys.exit(1)
+
+    deleted_count = 0
+    if versioned:
+        rc, stdout, stderr = run_aws_s3api("list-object-versions", ["--bucket", bucket, "--prefix", key])
+        if rc != 0:
+            sys.stderr.write(f"list-object-versions failed: {stderr}\n")
+            sys.exit(1)
+        v_data = json.loads(stdout) if stdout.strip() else {}
+        for v in (v_data.get("Versions") or []):
+            if v.get("Key") == key:
+                vid = v.get("VersionId")
+                del_args = ["--bucket", bucket, "--key", key]
+                if vid is not None:
+                    del_args.extend(["--version-id", vid])
+                rc_d, _, err_d = run_aws_s3api("delete-object", del_args)
+                if rc_d != 0:
+                    sys.stderr.write(f"delete-object failed: {err_d}\n")
+                    sys.exit(1)
+                deleted_count += 1
+        for m in (v_data.get("DeleteMarkers") or []):
+            if m.get("Key") == key:
+                vid = m.get("VersionId")
+                del_args = ["--bucket", bucket, "--key", key]
+                if vid is not None:
+                    del_args.extend(["--version-id", vid])
+                rc_d, _, err_d = run_aws_s3api("delete-object", del_args)
+                if rc_d != 0:
+                    sys.stderr.write(f"delete-object marker failed: {err_d}\n")
+                    sys.exit(1)
+                deleted_count += 1
+    else:
+        rc_d, _, err_d = run_aws_s3api("delete-object", ["--bucket", bucket, "--key", key])
+        if rc_d != 0:
+            sys.stderr.write(f"delete-object failed: {err_d}\n")
+            sys.exit(1)
+        deleted_count += 1
+
+    rc, stdout, stderr = run_aws_s3api("list-multipart-uploads", ["--bucket", bucket, "--prefix", key])
+    if rc != 0:
+        sys.stderr.write(f"list-multipart-uploads failed: {stderr}\n")
+        sys.exit(1)
+    mp_data = json.loads(stdout) if stdout.strip() else {}
+    aborted_count = 0
+    for u in (mp_data.get("Uploads") or []):
+        if u.get("Key") == key:
+            uid = u.get("UploadId")
+            rc_a, _, err_a = run_aws_s3api("abort-multipart-upload", ["--bucket", bucket, "--key", key, "--upload-id", uid])
+            if rc_a != 0:
+                sys.stderr.write(f"abort-multipart-upload failed: {err_a}\n")
+                sys.exit(1)
+            aborted_count += 1
+
+    # Verify key is gone
+    if versioned:
+        rc, stdout, stderr = run_aws_s3api("list-object-versions", ["--bucket", bucket, "--prefix", key])
+        if rc != 0:
+            sys.exit(1)
+        v_data = json.loads(stdout) if stdout.strip() else {}
+        for v in (v_data.get("Versions") or []):
+            if v.get("Key") == key:
+                sys.stderr.write(f"key still present in versions: {key}\n")
+                sys.exit(1)
+        for m in (v_data.get("DeleteMarkers") or []):
+            if m.get("Key") == key:
+                sys.stderr.write(f"key still present in delete markers: {key}\n")
+                sys.exit(1)
+    else:
+        rc, stdout, stderr = run_aws_s3api("list-objects-v2", ["--bucket", bucket, "--prefix", key])
+        if rc != 0:
+            sys.exit(1)
+        o_data = json.loads(stdout) if stdout.strip() else {}
+        for o in (o_data.get("Contents") or []):
+            if o.get("Key") == key:
+                sys.stderr.write(f"key still present in contents: {key}\n")
+                sys.exit(1)
+
+    rc, stdout, stderr = run_aws_s3api("list-multipart-uploads", ["--bucket", bucket, "--prefix", key])
+    if rc != 0:
+        sys.exit(1)
+    mp_data = json.loads(stdout) if stdout.strip() else {}
+    for u in (mp_data.get("Uploads") or []):
+        if u.get("Key") == key:
+            sys.stderr.write(f"upload still present for key: {key}\n")
+            sys.exit(1)
+
+    out = {
+        "bucket": bucket,
+        "key": key,
+        "versioned": versioned,
+        "deleted": deleted_count,
+        "aborted": aborted_count,
+    }
+    print(json.dumps(out))
+    return 0
+
+def s3_purge_bucket(bucket: str):
+    rc, stdout, stderr = run_aws_s3api("list-buckets", [])
+    if rc != 0:
+        sys.stderr.write(f"list-buckets failed: {stderr}\n")
+        sys.exit(1)
+    b_data = json.loads(stdout) if stdout.strip() else {}
+    buckets = [b["Name"] for b in b_data.get("Buckets", []) if "Name" in b]
+    if bucket not in buckets:
+        print(json.dumps({"bucket": bucket, "present": False}))
+        return 0
+
+    rc, stdout, stderr = run_aws_s3api("get-bucket-versioning", ["--bucket", bucket])
+    if rc != 0:
+        sys.exit(1)
+    versioned = False
+    if stdout.strip():
+        try:
+            v_data = json.loads(stdout)
+            if v_data.get("Status") in ("Enabled", "Suspended"):
+                versioned = True
+        except Exception:
+            pass
+
+    if versioned:
+        rc, stdout, stderr = run_aws_s3api("list-object-versions", ["--bucket", bucket])
+        if rc != 0:
+            sys.exit(1)
+        ov_data = json.loads(stdout) if stdout.strip() else {}
+        for v in (ov_data.get("Versions") or []):
+            del_args = ["--bucket", bucket, "--key", v["Key"]]
+            if "VersionId" in v:
+                del_args.extend(["--version-id", v["VersionId"]])
+            rc_d, _, _ = run_aws_s3api("delete-object", del_args)
+            if rc_d != 0:
+                sys.exit(1)
+        for m in (ov_data.get("DeleteMarkers") or []):
+            del_args = ["--bucket", bucket, "--key", m["Key"]]
+            if "VersionId" in m:
+                del_args.extend(["--version-id", m["VersionId"]])
+            rc_d, _, _ = run_aws_s3api("delete-object", del_args)
+            if rc_d != 0:
+                sys.exit(1)
+    else:
+        rc, stdout, stderr = run_aws_s3api("list-objects-v2", ["--bucket", bucket])
+        if rc != 0:
+            sys.exit(1)
+        o_data = json.loads(stdout) if stdout.strip() else {}
+        for o in (o_data.get("Contents") or []):
+            rc_d, _, _ = run_aws_s3api("delete-object", ["--bucket", bucket, "--key", o["Key"]])
+            if rc_d != 0:
+                sys.exit(1)
+
+    rc, stdout, stderr = run_aws_s3api("list-multipart-uploads", ["--bucket", bucket])
+    if rc != 0:
+        sys.exit(1)
+    mp_data = json.loads(stdout) if stdout.strip() else {}
+    for u in (mp_data.get("Uploads") or []):
+        rc_a, _, _ = run_aws_s3api("abort-multipart-upload", ["--bucket", bucket, "--key", u["Key"], "--upload-id", u["UploadId"]])
+        if rc_a != 0:
+            sys.exit(1)
+
+    rc, stdout, stderr = run_aws_s3api("delete-bucket", ["--bucket", bucket])
+    if rc != 0:
+        sys.stderr.write(f"delete-bucket failed: {stderr}\n")
+        sys.exit(1)
+
+    rc, stdout, stderr = run_aws_s3api("list-buckets", [])
+    if rc != 0:
+        sys.exit(1)
+    b_data = json.loads(stdout) if stdout.strip() else {}
+    buckets = [b["Name"] for b in b_data.get("Buckets", []) if "Name" in b]
+    if bucket in buckets:
+        sys.stderr.write(f"bucket still exists after delete: {bucket}\n")
+        sys.exit(1)
+
+    print(json.dumps({"bucket": bucket, "present": False, "deleted": True}))
+    return 0
+
+def s3_find_prefix(bucket: str, prefix: str):
+    rc, stdout, stderr = run_aws_s3api("get-bucket-versioning", ["--bucket", bucket])
+    if rc != 0:
+        sys.stderr.write(f"get-bucket-versioning failed: {stderr}\n")
+        sys.exit(1)
+    versioned = False
+    if stdout.strip():
+        try:
+            v_data = json.loads(stdout)
+            if v_data.get("Status") in ("Enabled", "Suspended"):
+                versioned = True
+        except Exception:
+            pass
+
+    objects = []
+    if versioned:
+        rc, stdout, stderr = run_aws_s3api("list-object-versions", ["--bucket", bucket, "--prefix", prefix])
+        if rc != 0:
+            sys.stderr.write(f"list-object-versions failed: {stderr}\n")
+            sys.exit(1)
+        ov_data = json.loads(stdout) if stdout.strip() else {}
+        for v in (ov_data.get("Versions") or []):
+            if v.get("Key", "").startswith(prefix):
+                objects.append({"key": v["Key"], "version_id": v.get("VersionId", ""), "delete_marker": False})
+        for m in (ov_data.get("DeleteMarkers") or []):
+            if m.get("Key", "").startswith(prefix):
+                objects.append({"key": m["Key"], "version_id": m.get("VersionId", ""), "delete_marker": True})
+    else:
+        rc, stdout, stderr = run_aws_s3api("list-objects-v2", ["--bucket", bucket, "--prefix", prefix])
+        if rc != 0:
+            sys.stderr.write(f"list-objects-v2 failed: {stderr}\n")
+            sys.exit(1)
+        o_data = json.loads(stdout) if stdout.strip() else {}
+        for o in (o_data.get("Contents") or []):
+            if o.get("Key", "").startswith(prefix):
+                objects.append({"key": o["Key"], "version_id": "", "delete_marker": False})
+
+    uploads = []
+    rc, stdout, stderr = run_aws_s3api("list-multipart-uploads", ["--bucket", bucket, "--prefix", prefix])
+    if rc != 0:
+        sys.stderr.write(f"list-multipart-uploads failed: {stderr}\n")
+        sys.exit(1)
+    mp_data = json.loads(stdout) if stdout.strip() else {}
+    for u in (mp_data.get("Uploads") or []):
+        if u.get("Key", "").startswith(prefix):
+            uploads.append({"key": u["Key"], "upload_id": u["UploadId"]})
+
+    out = {
+        "bucket": bucket,
+        "prefix": prefix,
+        "objects": objects,
+        "uploads": uploads,
+    }
+    print(json.dumps(out))
+    return 0
+
+def s3_find_buckets(prefix: str):
+    rc, stdout, stderr = run_aws_s3api("list-buckets", [])
+    if rc != 0:
+        sys.stderr.write(f"list-buckets failed: {stderr}\n")
+        sys.exit(1)
+    b_data = json.loads(stdout) if stdout.strip() else {}
+    buckets = [b["Name"] for b in b_data.get("Buckets", []) if "Name" in b and b["Name"].startswith(prefix)]
+    print(json.dumps(buckets))
+    return 0
+
 def main():
     if len(sys.argv) < 2:
-        sys.stderr.write("Usage: itlib.py <identity|cnt_total|schedule_has|schedule_get|schedule_days|schedule_days_strict|bucket_oids|state_raw|cnt_raw|control_fields|bucket_id|agent_json> ...\n")
+        sys.stderr.write("Usage: itlib.py <identity|cnt_total|schedule_has|schedule_get|schedule_days|schedule_days_strict|bucket_oids|state_raw|cnt_raw|control_fields|bucket_id|agent_json|s3_purge_key|s3_purge_bucket|s3_find_prefix|s3_find_buckets> ...\n")
         sys.exit(1)
 
     cmd = sys.argv[1]
@@ -737,6 +1034,30 @@ def main():
             sys.stderr.write("Usage: itlib.py agent_json <template> <output> [k1=v1 ...]\n")
             sys.exit(1)
         sys.exit(cmd_agent_json(args[0], args[1], *args[2:]))
+
+    elif cmd == "s3_purge_key":
+        if len(args) < 2:
+            sys.stderr.write("Usage: itlib.py s3_purge_key <bucket> <key>\n")
+            sys.exit(1)
+        sys.exit(s3_purge_key(args[0], args[1]))
+
+    elif cmd == "s3_purge_bucket":
+        if len(args) < 1:
+            sys.stderr.write("Usage: itlib.py s3_purge_bucket <bucket>\n")
+            sys.exit(1)
+        sys.exit(s3_purge_bucket(args[0]))
+
+    elif cmd == "s3_find_prefix":
+        if len(args) < 2:
+            sys.stderr.write("Usage: itlib.py s3_find_prefix <bucket> <prefix>\n")
+            sys.exit(1)
+        sys.exit(s3_find_prefix(args[0], args[1]))
+
+    elif cmd == "s3_find_buckets":
+        if len(args) < 1:
+            sys.stderr.write("Usage: itlib.py s3_find_buckets <prefix>\n")
+            sys.exit(1)
+        sys.exit(s3_find_buckets(args[0]))
 
     else:
         sys.stderr.write(f"Unknown command: {cmd}\n")

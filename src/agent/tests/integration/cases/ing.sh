@@ -28,6 +28,7 @@ I_ING_01() {
 
   # 1. PUT object
   run_cmd "put_object" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
   wait_flush
 
   # 2. Check cnt_total == 1
@@ -59,8 +60,23 @@ I_ING_01() {
 
   record_assertion "schedule_hint_present" "true (day $used_day)" "$has_sched" "$has_sched"
 
-  # Cleanup
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
+  # 4. Check control pool layout
+  local b_id
+  bucket_id b_id it-unver
+
+  local ctrl_oids
+  bucket_oids_inst ctrl_oids "tiering-control" "tiering-v1-d60" "$b_id"
+  local has_ctrl="false"
+  if [[ "$(jq -r --arg ctl ".$b_id" 'if . == [$ctl] then "true" else "false" end' <<<"$ctrl_oids")" == "true" ]]; then
+    has_ctrl="true"
+  fi
+  record_assertion "control_oid_in_control_pool" "true" "$has_ctrl" "$has_ctrl"
+
+  run_cmd "ls_state_pool" -- "$IT_OMAP_BIN" ls --pool "tiering-state" --ns "tiering-v1-d60" --conf "$conf"
+  local absent_state
+  absent_state=$(jq -r --arg oid ".$b_id" 'if (.oids | index($oid)) == null then "true" else "false" end' "$ls_state_file")
+  record_assertion "control_oid_absent_from_state_pool" "true" "$absent_state" "$absent_state"
+
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -71,6 +87,7 @@ I_ING_02() {
   k_hex=$(key_hex "$k")
 
   run_cmd "put_initial" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
   wait_flush
 
   local res_before cnt_before
@@ -111,7 +128,6 @@ I_ING_02() {
   local ok_delta=$([[ "$delta" -eq 1 ]] && echo "true" || echo "false")
   record_assertion "delta_equals_one" "1" "$delta" "$ok_delta"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -120,6 +136,7 @@ I_ING_04() {
   local k="case-${id}-${RANDOM}"
 
   run_cmd "put_ver" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-ver --key "$k" --body /etc/issue
+  register_run_cleanup it-ver "$k"
   local ver_id
   ver_id=$(jq -r '.VersionId // empty' "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-put_ver.out")
 
@@ -183,7 +200,14 @@ O_01() {
   record_assertion "versioned_key_delta" "observed" "$d_ver" "true"
   record_assertion "unversioned_key_delta" "observed" "$d_unver" "true"
 
-  run_cmd "cleanup_ver_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$k" --version-id="$ver_id"
+  local raw_shared="${CURRENT_CASE_DIR}/$(printf '%02d' $(( CMD_STEP_SEQ + 1 )))-cleanup_shared.raw"
+  mkdir -p "$raw_shared"
+  run_cmd "cleanup_shared" -- env "ITLIB_RAW_DIR=${raw_shared}" python3 "$ITLIB_PY" s3_purge_key it-ver "$k"
+  local f
+  for f in "$raw_shared"/*; do
+    [[ -e "$f" ]] || continue
+    CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${CMD_STEP_SEQ_STR}-cleanup_shared.raw/${f##*/}")
+  done
   write_result "$id" "OBSERVED"
 }
 
@@ -192,9 +216,11 @@ I_ING_05() {
   local kA="case-${id}-A-${RANDOM}"
   local part_file="${CURRENT_CASE_DIR}/part.dat"
   dd if=/dev/urandom of="$part_file" bs=5M count=1 status=none
+  register_cleanup rm_part -- rm -f "$part_file"
 
   # 1. create_mp
   run_cmd "create_mp" -- aws --endpoint-url "$endpoint" s3api create-multipart-upload --bucket it-unver --key "$kA"
+  register_cleanup purge_kA -- python3 "$ITLIB_PY" s3_purge_key it-unver "$kA"
   local U
   U=$(jq -r .UploadId "$(ing_out create_mp)")
 
@@ -219,6 +245,8 @@ I_ING_05() {
   # 5. complete_mp
   local parts_json="{\"Parts\":[{\"PartNumber\":1,\"ETag\":$etag1},{\"PartNumber\":2,\"ETag\":$etag2}]}"
   run_cmd "complete_mp" -- aws --endpoint-url "$endpoint" s3api complete-multipart-upload --bucket it-unver --key "$kA" --upload-id "$U" --multipart-upload "$parts_json"
+  run_cmd rm_part -- rm -f "$part_file"
+  unregister_cleanup rm_part
 
   # 6. wait_flush and verify complete counted once
   wait_flush
@@ -249,9 +277,6 @@ I_ING_05() {
   fi
   record_assertion "schedule_hint_present" "true (day $used_day)" "$has_sched" "$has_sched"
 
-  # 8. cleanup
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kA"
-  rm -f "$part_file"
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -262,6 +287,7 @@ I_ING_06() {
 
   # 1. put_src
   run_cmd "put_src" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$kS" --body /etc/issue
+  register_cleanup purge_src -- python3 "$ITLIB_PY" s3_purge_key it-unver "$kS"
   wait_flush
   local c_src
   ing_cnt c_src it-unver "$kS" "" total
@@ -269,6 +295,7 @@ I_ING_06() {
 
   # 2. copy_1
   run_cmd "copy_1" -- aws --endpoint-url "$endpoint" s3api copy-object --bucket it-unver --key "$kD" --copy-source "it-unver/$kS"
+  register_cleanup purge_dst -- python3 "$ITLIB_PY" s3_purge_key it-unver "$kD"
   wait_flush
   local c_dst c_src2
   ing_cnt c_dst it-unver "$kD" "" total
@@ -285,9 +312,6 @@ I_ING_06() {
   assert_eq "dst_overwrite_accumulates" "2" "$c_dst2"
   assert_eq "src_not_counted_by_second_copy" "1" "$c_src3"
 
-  # 4. cleanup
-  run_cmd "cleanup_src" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kS"
-  run_cmd "cleanup_dst" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kD"
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -298,9 +322,11 @@ I_ING_07() {
   local kD="case-${id}-D-${RANDOM}"
   local part_file="${CURRENT_CASE_DIR}/part.dat"
   dd if=/dev/urandom of="$part_file" bs=5M count=1 status=none
+  register_cleanup rm_part -- rm -f "$part_file"
 
   # 1. create_mp, upload_part1, complete_mp
   run_cmd "create_mp" -- aws --endpoint-url "$endpoint" s3api create-multipart-upload --bucket it-ver --key "$kM"
+  register_cleanup purge_m -- python3 "$ITLIB_PY" s3_purge_key it-ver "$kM"
   local U
   U=$(jq -r .UploadId "$(ing_out create_mp)")
 
@@ -310,6 +336,8 @@ I_ING_07() {
 
   local parts_json="{\"Parts\":[{\"PartNumber\":1,\"ETag\":$etag1}]}"
   run_cmd "complete_mp" -- aws --endpoint-url "$endpoint" s3api complete-multipart-upload --bucket it-ver --key "$kM" --upload-id "$U" --multipart-upload "$parts_json"
+  run_cmd rm_part -- rm -f "$part_file"
+  unregister_cleanup rm_part
   local VM
   VM=$(jq -r '.VersionId // empty' "$(ing_out complete_mp)")
   local b_vm="false"
@@ -324,11 +352,13 @@ I_ING_07() {
 
   # 3. put_src
   run_cmd "put_src" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-ver --key "$kS" --body /etc/issue
+  register_cleanup purge_s -- python3 "$ITLIB_PY" s3_purge_key it-ver "$kS"
   local VS
   VS=$(jq -r '.VersionId // empty' "$(ing_out put_src)")
 
   # 4. copy_1, head_d
   run_cmd "copy_1" -- aws --endpoint-url "$endpoint" s3api copy-object --bucket it-ver --key "$kD" --copy-source "it-ver/$kS"
+  register_cleanup purge_d -- python3 "$ITLIB_PY" s3_purge_key it-ver "$kD"
   run_cmd "head_d" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-ver --key "$kD"
   local VD
   VD=$(jq -r '.VersionId // empty' "$(ing_out head_d)")
@@ -350,11 +380,6 @@ I_ING_07() {
   assert_eq "copy_null_key_absent" "false" "$c_dn"
   assert_eq "src_version_only_put" "1" "$c_vs"
 
-  # 6. cleanup
-  run_cmd "cleanup_m" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kM" --version-id="$VM"
-  run_cmd "cleanup_s" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kS" --version-id="$VS"
-  run_cmd "cleanup_d" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kD" --version-id="$VD"
-  rm -f "$part_file"
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -367,8 +392,11 @@ I_ING_08() {
 
   # 1. put_k, put_x, put_v
   run_cmd "put_k" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$kK" --body /etc/issue
+  register_cleanup purge_k -- python3 "$ITLIB_PY" s3_purge_key it-unver "$kK"
   run_cmd "put_x" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$kX" --body /etc/issue
+  register_cleanup purge_x -- python3 "$ITLIB_PY" s3_purge_key it-unver "$kX"
   run_cmd "put_v" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-ver --key "$kV" --body /etc/issue
+  register_cleanup purge_v -- python3 "$ITLIB_PY" s3_purge_key it-ver "$kV"
   local VID
   VID=$(jq -r '.VersionId // empty' "$(ing_out put_v)")
   wait_flush
@@ -390,6 +418,7 @@ I_ING_08() {
 
   # 3. multipart ops on P
   run_cmd "create_mp_p" -- aws --endpoint-url "$endpoint" s3api create-multipart-upload --bucket it-unver --key "$kP"
+  register_cleanup purge_p -- python3 "$ITLIB_PY" s3_purge_key it-unver "$kP"
   local U
   U=$(jq -r .UploadId "$(ing_out create_mp_p)")
   run_cmd "upload_part_copy_p" -- aws --endpoint-url "$endpoint" s3api upload-part-copy --bucket it-unver --key "$kP" --part-number 1 --upload-id "$U" --copy-source "it-unver/$kK"
@@ -443,9 +472,6 @@ I_ING_08() {
   assert_eq "marker_key_absent" "false" "$c_v_mid"
   assert_eq "null_key_absent" "false" "$c_v_null"
 
-  # 9. cleanup
-  run_cmd "cleanup_marker" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kV" --version-id="$MID"
-  run_cmd "cleanup_v" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-ver --key "$kV" --version-id="$VID"
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -456,9 +482,11 @@ I_ING_09() {
   local kG="case-${id}-G-${RANDOM}"
   local part_file="${CURRENT_CASE_DIR}/part.dat"
   dd if=/dev/urandom of="$part_file" bs=5M count=1 status=none
+  register_cleanup rm_part -- rm -f "$part_file"
 
   # 1. create_mp_f, upload_part1_f
   run_cmd "create_mp_f" -- aws --endpoint-url "$endpoint" s3api create-multipart-upload --bucket it-unver --key "$kF"
+  register_cleanup purge_f -- python3 "$ITLIB_PY" s3_purge_key it-unver "$kF"
   local U
   U=$(jq -r .UploadId "$(ing_out create_mp_f)")
   run_cmd "upload_part1_f" -- aws --endpoint-url "$endpoint" s3api upload-part --bucket it-unver --key "$kF" --part-number 1 --upload-id "$U" --body "$part_file"
@@ -477,7 +505,8 @@ I_ING_09() {
 
   # 3. abort_mp_f
   run_cmd "abort_mp_f" -- aws --endpoint-url "$endpoint" s3api abort-multipart-upload --bucket it-unver --key "$kF" --upload-id "$U"
-  rm -f "$part_file"
+  run_cmd rm_part -- rm -f "$part_file"
+  unregister_cleanup rm_part
 
   # 4. copy_missing_src (allowed to fail)
   local rc_copy=0
@@ -494,6 +523,7 @@ I_ING_09() {
 
   # 5. put_g
   run_cmd "put_g" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$kG" --body /etc/issue
+  register_cleanup purge_g -- python3 "$ITLIB_PY" s3_purge_key it-unver "$kG"
   local ETAG
   ETAG=$(jq -r .ETag "$(ing_out put_g)")
   wait_flush
@@ -523,7 +553,5 @@ I_ING_09() {
   assert_eq "failed_copy_not_counted" "false" "$c_c_fail"
   assert_eq "not_modified_not_counted" "1" "$c_g_notmod"
 
-  # 8. cleanup
-  run_cmd "cleanup_g" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$kG"
   write_result "$id" "$CURRENT_STATUS"
 }

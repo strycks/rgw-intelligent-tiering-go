@@ -240,7 +240,7 @@ export RGW_ENDPOINT="$endpoint"
 # Step 3: Create pools
 step3_create_pools() {
   set -euo pipefail
-  local pools=("tiering-state" "tiering-cnt" "tiering-schedule" "it.standard" "it.cold" "it.glacier")
+  local pools=("tiering-state" "tiering-control" "tiering-cnt" "tiering-schedule" "it.standard" "it.cold" "it.glacier")
   for p in "${pools[@]}"; do
     "${CEPH_BUILD}/bin/ceph" -c "${CEPH_BUILD}/ceph.conf" osd pool create "$p" 8 8
     "${CEPH_BUILD}/bin/ceph" -c "${CEPH_BUILD}/ceph.conf" osd pool set "$p" size 1 --yes-i-really-mean-it
@@ -422,6 +422,8 @@ content = content.replace("<WS>", sys.argv[3])
 open(sys.argv[4], "w").write(content)
 ' "${WS}/src/agent/config.vstart.json" "${CEPH_BUILD}" "${WS}" "${WS}/agent.json"
 
+  jq -er '.control_pool == "tiering-control"' "${WS}/agent.json"
+
   "${WS}/bin/rgw-tiering-agent" mode set --day-seconds 60 --config "${WS}/agent.json"
 }
 export -f step8_configure_mode
@@ -544,6 +546,20 @@ cfg["transition_rpc_timeout_ms"] = 15000
 cfg["discover_rpc_timeout_ms"] = 10000
 json.dump(cfg, open(sys.argv[2], "w"), indent=2)
 ' "${WS}/agent.json" "${WS}/agent-shortlease.json"
+
+  python3 -c '
+import sys, json
+ag = json.load(open(sys.argv[1]))
+ing = json.load(open(sys.argv[2]))
+fields = ["state_pool", "control_pool", "counter_pool", "schedule_pool", "base_namespace"]
+ag_vals = {f: ag.get(f) for f in fields}
+ing_vals = {f: ing.get(f) for f in fields}
+print(f"agent config: {ag_vals}")
+print(f"ingress config: {ing_vals}")
+if ag_vals != ing_vals:
+    sys.stderr.write(f"configuration mismatch: {ag_vals} != {ing_vals}\n")
+    sys.exit(1)
+' "${WS}/agent.json" "${WS}/ingress.json"
 }
 export -f step11_configure_agent
 run_step 11 "configure-agent" -- bash -c "step11_configure_agent"
@@ -577,6 +593,22 @@ step12_smoke_test() {
         grep -i lua "$lf" >&2 || test $? -eq 1
       fi
     done
+    return 1
+  fi
+
+  local b_id
+  b_id=$("${CEPH_BUILD}/bin/radosgw-admin" bucket stats --bucket it-unver -c "${CEPH_BUILD}/ceph.conf" "${extra_args[@]}" | jq -er .id)
+  local expected_oid=".${b_id}"
+  local ctrl_ls state_ls
+  ctrl_ls=$("$it_omap" ls --pool tiering-control --ns tiering-v1-d60 --conf "${CEPH_BUILD}/ceph.conf" "${extra_args[@]}")
+  state_ls=$("$it_omap" ls --pool tiering-state --ns tiering-v1-d60 --conf "${CEPH_BUILD}/ceph.conf" "${extra_args[@]}")
+  echo "it-omap ls tiering-control: $ctrl_ls"
+  echo "it-omap ls tiering-state: $state_ls"
+  local ctrl_has state_has
+  ctrl_has=$(jq -r --arg oid "$expected_oid" 'if (.oids | index($oid)) != null then "true" else "false" end' <<<"$ctrl_ls")
+  state_has=$(jq -r --arg oid "$expected_oid" 'if (.oids | index($oid)) != null then "true" else "false" end' <<<"$state_ls")
+  if [[ "$ctrl_has" != "true" || "$state_has" != "false" ]]; then
+    echo "ERROR: smoke control OID layout check failed: ctrl_has=$ctrl_has (expected true), state_has=$state_has (expected false)" >&2
     return 1
   fi
 

@@ -47,11 +47,150 @@ trap 'rm -rf "$TMP_WS"' EXIT
 export WS="$TMP_WS"
 export RUN_ID="selftest-$(date +%s)"
 export CEPH_BUILD="/mock/ceph-build"
-export RGW_ENDPOINT="http://127.0.0.1:8000"
+export RGW_ENDPOINT="http://fake"
 source "${SCRIPT_DIR}/evlib.sh"
 source "${SCRIPT_DIR}/lib.sh"
 
-mkdir -p "${WS}/bin" "${WS}/run"
+mkdir -p "${WS}/bin" "${WS}/run" "${WS}/fake-s3"
+export FAKE_S3_DIR="${WS}/fake-s3"
+export PATH="${WS}/bin:${PATH}"
+
+cat <<'EOF' > "${WS}/bin/aws"
+#!/usr/bin/env python3
+import sys, os, json, shutil
+
+fake_dir = os.environ.get("FAKE_S3_DIR", "")
+if not fake_dir:
+    sys.stderr.write("FAKE_S3_DIR not set\n")
+    sys.exit(1)
+
+os.makedirs(fake_dir, exist_ok=True)
+log_file = os.path.join(fake_dir, "aws.log")
+with open(log_file, "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+
+args = sys.argv[1:]
+subcmd = None
+opts = {}
+i = 0
+while i < len(args):
+    arg = args[i]
+    if arg == "s3api":
+        i += 1
+        if i < len(args):
+            subcmd = args[i]
+        i += 1
+        continue
+    if arg.startswith("--"):
+        opt_name = arg[2:]
+        if "=" in opt_name:
+            k, v = opt_name.split("=", 1)
+            opts[k] = v
+        elif i + 1 < len(args) and not args[i+1].startswith("--"):
+            opts[opt_name] = args[i+1]
+            i += 1
+        else:
+            opts[opt_name] = True
+    i += 1
+
+bucket = opts.get("bucket", "")
+key = opts.get("key", "")
+bkt_dir = os.path.join(fake_dir, bucket) if bucket else ""
+uploads_dir = os.path.join(bkt_dir, ".uploads") if bkt_dir else ""
+
+if subcmd == "get-bucket-versioning":
+    sys.exit(0)
+
+elif subcmd == "put-object":
+    os.makedirs(bkt_dir, exist_ok=True)
+    obj_path = os.path.join(bkt_dir, key)
+    os.makedirs(os.path.dirname(obj_path), exist_ok=True)
+    with open(obj_path, "w") as f:
+        f.write("dummy")
+    print(json.dumps({"ETag": "\"dummy\""}))
+    sys.exit(0)
+
+elif subcmd == "delete-object":
+    if bkt_dir and key:
+        obj_path = os.path.join(bkt_dir, key)
+        if os.path.exists(obj_path):
+            os.remove(obj_path)
+    print("{}")
+    sys.exit(0)
+
+elif subcmd == "create-multipart-upload":
+    os.makedirs(uploads_dir, exist_ok=True)
+    uid = f"mp-{len(os.listdir(uploads_dir)) + 1}"
+    up_path = os.path.join(uploads_dir, uid)
+    with open(up_path, "w") as f:
+        json.dump({"Key": key, "UploadId": uid}, f)
+    print(json.dumps({"UploadId": uid, "Key": key}))
+    sys.exit(0)
+
+elif subcmd == "abort-multipart-upload":
+    uid = opts.get("upload-id", "")
+    if uploads_dir and uid:
+        up_path = os.path.join(uploads_dir, uid)
+        if os.path.exists(up_path):
+            os.remove(up_path)
+    print("{}")
+    sys.exit(0)
+
+elif subcmd == "list-multipart-uploads":
+    uploads = []
+    prefix = opts.get("prefix", "")
+    if uploads_dir and os.path.exists(uploads_dir):
+        for f in sorted(os.listdir(uploads_dir)):
+            try:
+                with open(os.path.join(uploads_dir, f)) as ufile:
+                    data = json.load(ufile)
+                    if not prefix or data.get("Key", "").startswith(prefix):
+                        uploads.append(data)
+            except Exception:
+                pass
+    out = {"Uploads": uploads} if uploads else {}
+    print(json.dumps(out))
+    sys.exit(0)
+
+elif subcmd == "list-objects-v2":
+    prefix = opts.get("prefix", "")
+    contents = []
+    if bkt_dir and os.path.exists(bkt_dir):
+        for root, dirs, files in os.walk(bkt_dir):
+            if ".uploads" in dirs:
+                dirs.remove(".uploads")
+            for fname in sorted(files):
+                rel = os.path.relpath(os.path.join(root, fname), bkt_dir)
+                if not prefix or rel.startswith(prefix):
+                    contents.append({"Key": rel})
+    out = {"Contents": contents} if contents else {}
+    print(json.dumps(out))
+    sys.exit(0)
+
+elif subcmd == "list-buckets":
+    prefix = opts.get("prefix", "")
+    bkts = []
+    if os.path.exists(fake_dir):
+        for entry in sorted(os.listdir(fake_dir)):
+            full = os.path.join(fake_dir, entry)
+            if os.path.isdir(full) and entry != ".uploads" and not entry.startswith("."):
+                if not prefix or entry.startswith(prefix):
+                    bkts.append({"Name": entry})
+    print(json.dumps({"Buckets": bkts}))
+    sys.exit(0)
+
+elif subcmd == "delete-bucket":
+    if bkt_dir and os.path.exists(bkt_dir):
+        shutil.rmtree(bkt_dir)
+    print("{}")
+    sys.exit(0)
+
+else:
+    print("{}")
+    sys.exit(0)
+EOF
+chmod +x "${WS}/bin/aws"
+
 # Create mock it-omap binary in WS/bin if needed
 touch "${WS}/bin/it-omap"
 chmod +x "${WS}/bin/it-omap"
@@ -65,7 +204,7 @@ args = sys.argv[1:]
 mode = args[0]
 opts = dict(zip(args[1::2], args[2::2]))
 pool, oid, key_hex = opts.get("--pool"), opts.get("--oid", ""), opts.get("--key-hex", "")
-kind = "control" if (pool == "tiering-state" and oid == ".b_inst") else "data"
+kind = "control" if (pool == "tiering-control" and oid == ".b_inst") else "data"
 for spec in filter(None, os.environ.get("MOCK_FAIL", "").split(",")):
     parts = spec.split(":")
     if parts[0] == mode and parts[1] == pool and (len(parts) < 3 or parts[2] == kind):
@@ -114,10 +253,10 @@ chmod +x "${WS}/bin/mock-it-omap"
   MOCK_FAIL="get:tiering-state:data" run_f "F1 state_raw_inst data fail" state_raw_inst dummy_var ns b_inst 6b31
   MOCK_FAIL="get:tiering-cnt" run_f "F2 cnt_raw_inst cnt fail" cnt_raw_inst dummy_var ns b_inst 6b31 1
   MOCK_FAIL="get:tiering-schedule" run_f "F3 schedule_has_inst sched fail" schedule_has_inst dummy_var ns 5 b_inst 6b31
-  MOCK_FAIL="get:tiering-state:control" run_f "F4 schedule_has_inst ctrl fail" schedule_has_inst dummy_var ns 5 b_inst 6b31
+  MOCK_FAIL="get:tiering-control:control" run_f "F4 schedule_has_inst ctrl fail" schedule_has_inst dummy_var ns 5 b_inst 6b31
   MOCK_FAIL="ls:tiering-schedule" run_f "F5 schedule_days_inst ls fail" schedule_days_inst dummy_var ns b_inst 6b31
   MOCK_SCHED_OIDS='["5..b_inst.0.0"]' MOCK_FAIL="get:tiering-schedule" run_f "F6 schedule_days_inst get fail" schedule_days_inst dummy_var ns b_inst 6b31
-  MOCK_FAIL="get:tiering-state:control" run_f "F7 control_fields_inst ctrl fail" control_fields_inst dummy_var ns b_inst
+  MOCK_FAIL="get:tiering-control:control" run_f "F7 control_fields_inst ctrl fail" control_fields_inst dummy_var ns b_inst
   MOCK_FAIL="ls:tiering-cnt" run_f "F8 bucket_oids_inst ls fail" bucket_oids_inst dummy_var tiering-cnt ns b_inst
 
   echo "--- Testing success paths G1..G4 ---"
@@ -588,6 +727,100 @@ if [[ -z "$pid_sub_matches" ]]; then
   echo "OK: no-pid-substitution"
 else
   echo "FAIL: no-pid-substitution: $pid_sub_matches" >&2
+  exit 1
+fi
+
+# S3 Selftest scenarios (§9.8)
+FAKE_S3_STORE="${WS}/fake-s3"
+
+# put-then-fail-cleans
+rm -rf "${FAKE_S3_STORE:?}"/*
+run_scenario "put-then-fail-cleans" "I-CAS-01" '
+  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "case-I-CAS-01-x" --body /etc/issue
+  register_cleanup purge_x -- python3 "$ITLIB_PY" s3_purge_key it-unver "case-I-CAS-01-x"
+  false
+  write_result I-CAS-01 PASS
+' "ERROR" 2
+
+has_del_transcript=0
+for f in "${WS}/it/${LAST_RUN_ID}/results/I-CAS-01/cleanup/01-purge_x.raw/"*aws-delete-object*; do
+  [[ -e "$f" ]] && has_del_transcript=1 && break
+done
+
+if [[ ! -f "${FAKE_S3_STORE}/it-unver/case-I-CAS-01-x" && $has_del_transcript -eq 1 ]]; then
+  echo "OK: put-then-fail-cleans"
+else
+  echo "FAIL: put-then-fail-cleans: key_exists=$([ -f "${FAKE_S3_STORE}/it-unver/case-I-CAS-01-x" ] && echo true || echo false), transcript=$has_del_transcript" >&2
+  exit 1
+fi
+
+# multipart-then-fail-cleans
+rm -rf "${FAKE_S3_STORE:?}"/*
+run_scenario "multipart-then-fail-cleans" "I-CAS-01" '
+  aws --endpoint-url "$endpoint" s3api create-multipart-upload --bucket it-unver --key "case-I-CAS-01-mp"
+  register_cleanup purge_mp -- python3 "$ITLIB_PY" s3_purge_key it-unver "case-I-CAS-01-mp"
+  false
+  write_result I-CAS-01 PASS
+' "ERROR" 2
+
+up_count=$(ls -1 "${FAKE_S3_STORE}/it-unver/.uploads" 2>/dev/null | wc -l)
+if [[ $up_count -eq 0 ]]; then
+  echo "OK: multipart-then-fail-cleans"
+else
+  echo "FAIL: multipart-then-fail-cleans: remaining uploads: $up_count" >&2
+  exit 1
+fi
+
+# leak-detected
+rm -rf "${FAKE_S3_STORE:?}"/*
+run_scenario "leak-detected" "I-CAS-01" '
+  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "case-I-CAS-01-y" --body /etc/issue
+  record_assertion a 1 1 true
+  write_result I-CAS-01 PASS
+' "ERROR" 2
+
+err_reason=$(jq -r '.error_reason // empty' "${WS}/it/${LAST_RUN_ID}/results/I-CAS-01.json")
+if [[ "$err_reason" == "leaked object: it-unver/case-I-CAS-01-y"* && ! -f "${FAKE_S3_STORE}/it-unver/case-I-CAS-01-y" ]]; then
+  echo "OK: leak-detected"
+else
+  echo "FAIL: leak-detected: err_reason='$err_reason', key_exists=$([ -f "${FAKE_S3_STORE}/it-unver/case-I-CAS-01-y" ] && echo true || echo false)" >&2
+  exit 1
+fi
+
+# run-cleanup
+rm -rf "${FAKE_S3_STORE:?}"/*
+run_scenario "run-cleanup" "I-E2E-01" '
+  aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "case-I-E2E-01-z" --body /etc/issue
+  register_run_cleanup it-unver "case-I-E2E-01-z"
+  record_assertion a 1 1 true
+  write_result I-E2E-01 PASS
+' "PASS" 0
+
+out_run="${WS}/${LAST_RUN_ID}.out"
+if grep -q "run_cleanup total=1 failed=0" "$out_run" && [[ ! -f "${FAKE_S3_STORE}/it-unver/case-I-E2E-01-z" ]]; then
+  echo "OK: run-cleanup"
+else
+  echo "FAIL: run-cleanup: missing run_cleanup summary or key still present" >&2
+  cat "$out_run" >&2
+  exit 1
+fi
+
+# cleanup-allowlist
+bad_cleanups=$(grep -n "register_cleanup" "${SCRIPT_DIR}/lib.sh" "${SCRIPT_DIR}"/cases/*.sh | grep -v 'register_cleanup()' | grep -v 'unregister_cleanup' | grep -vE '\b(python3|rm|stop_pid|restore_mode_60)\b' || true)
+if [[ -z "$bad_cleanups" ]]; then
+  echo "OK: cleanup-allowlist"
+else
+  echo "FAIL: cleanup-allowlist: $bad_cleanups" >&2
+  exit 1
+fi
+
+# itlib-single-subprocess
+subproc_count=$(grep -c 'subprocess.run' "${SCRIPT_DIR}/itlib.py" || true)
+banned_get=$(grep -nE '\.get\("(object_exists|key_present|value_hex|oids)"' "${SCRIPT_DIR}/itlib.py" || true)
+if [[ "$subproc_count" -eq 1 && -z "$banned_get" ]]; then
+  echo "OK: itlib-single-subprocess"
+else
+  echo "FAIL: itlib-single-subprocess: count=$subproc_count, banned=$banned_get" >&2
   exit 1
 fi
 

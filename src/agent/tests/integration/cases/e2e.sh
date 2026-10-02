@@ -14,6 +14,7 @@ I_E2E_01() {
 
   # 1. PUT + 3 GET
   run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_run_cleanup it-unver "$k"
   for i in {1..3}; do
     run_cmd "get_obj_${i}" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get_${i}.tmp"
   done
@@ -187,7 +188,14 @@ I_E2E_03() {
   local ok_class=$([[ "$class" == "STANDARD" ]] && echo "true" || echo "false")
   record_assertion "storage_class_standard" "STANDARD" "$class" "$ok_class"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
+  local raw_shared="${CURRENT_CASE_DIR}/$(printf '%02d' $(( CMD_STEP_SEQ + 1 )))-cleanup_shared.raw"
+  mkdir -p "$raw_shared"
+  run_cmd "cleanup_shared" -- env "ITLIB_RAW_DIR=${raw_shared}" python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
+  local f
+  for f in "$raw_shared"/*; do
+    [[ -e "$f" ]] || continue
+    CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${CMD_STEP_SEQ_STR}-cleanup_shared.raw/${f##*/}")
+  done
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -199,6 +207,7 @@ I_E2E_04() {
 
   # 1. Setup to COLD like 01-02
   run_cmd "put_initial" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
   for i in {1..3}; do
     run_cmd "get_initial_${i}" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get_${i}.tmp"
   done
@@ -267,7 +276,6 @@ I_E2E_04() {
   record_assertion "generation_greater_than_gen0" ">$gen0" "$gen_after" "$ok_gen_after"
   record_assertion "last_cnt_equals_tot" "$tot" "$last_cnt_after" "$ok_last_cnt"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -279,6 +287,7 @@ I_E2E_05() {
 
   # 1. Establish state
   run_cmd "put_initial" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
   wait_flush
 
   local b_id
@@ -336,6 +345,5 @@ I_E2E_05() {
   record_assertion "revived_delta_2" "2" "$delta" "$ok_delta"
   record_assertion "score_after_is_1" "1.0" "$score_after" "$ok_score"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }

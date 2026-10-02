@@ -16,6 +16,7 @@ I_SCH_01() {
   k_hex=$(key_hex "$k")
 
   run_cmd "put_obj" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_cleanup purge_obj -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
   run_cmd "get_obj" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get.tmp"
   wait_flush
 
@@ -43,7 +44,6 @@ I_SCH_01() {
   fi
   record_assertion "entry_today_remains" "true" "$has_entry" "$has_entry"
 
-  run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
   write_result "$id" "$CURRENT_STATUS"
 }
 
@@ -57,6 +57,7 @@ I_SCH_02() {
   # D1: wait_fresh_day, PUT + GET, wait_flush
   wait_fresh_day
   run_cmd "put_d1" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k" --body /etc/issue
+  register_run_cleanup it-unver "$k"
   run_cmd "get_d1" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get1.tmp"
   wait_flush
   local days1 d1
@@ -201,9 +202,14 @@ I_SCH_03() {
   if [[ -f "${WS}/it/${RUN_ID}/last_sch_key" ]]; then
     read -r k < "${WS}/it/${RUN_ID}/last_sch_key"
     if [[ -n "$k" ]]; then
-      register_cleanup cleanup_obj -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
-      run_cmd "cleanup_obj" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k"
-      unregister_cleanup cleanup_obj
+      local raw_shared="${CURRENT_CASE_DIR}/$(printf '%02d' $(( CMD_STEP_SEQ + 1 )))-cleanup_shared.raw"
+      mkdir -p "$raw_shared"
+      run_cmd "cleanup_shared" -- env "ITLIB_RAW_DIR=${raw_shared}" python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
+      local f
+      for f in "$raw_shared"/*; do
+        [[ -e "$f" ]] || continue
+        CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${CMD_STEP_SEQ_STR}-cleanup_shared.raw/${f##*/}")
+      done
     fi
   fi
 
@@ -228,13 +234,13 @@ I_SCH_04() {
   local k3="case-${id}-3-${RANDOM}"
 
   run_cmd "put_obj1" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k1" --body /etc/issue
-  register_cleanup cleanup_obj1 -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k1"
+  register_cleanup purge_obj1 -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k1"
 
   run_cmd "put_obj2" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k2" --body /etc/issue
-  register_cleanup cleanup_obj2 -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k2"
+  register_cleanup purge_obj2 -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k2"
 
   run_cmd "put_obj3" -- aws --endpoint-url "$endpoint" s3api put-object --bucket it-unver --key "$k3" --body /etc/issue
-  register_cleanup cleanup_obj3 -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k3"
+  register_cleanup purge_obj3 -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k3"
 
   for i in {1..6}; do
     sleep 30
@@ -318,13 +324,6 @@ print(f"{bad_json} {dropped_cnt}")
 
   local ok_dropped=$([[ "$dropped_other" -eq 0 ]] && echo "true" || echo "false")
   record_assertion "no_non_discover_dropped_jobs" "0" "$dropped_other" "$ok_dropped"
-
-  run_cmd "cleanup_obj1" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k1"
-  unregister_cleanup cleanup_obj1
-  run_cmd "cleanup_obj2" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k2"
-  unregister_cleanup cleanup_obj2
-  run_cmd "cleanup_obj3" -- aws --endpoint-url "$endpoint" s3api delete-object --bucket it-unver --key "$k3"
-  unregister_cleanup cleanup_obj3
 
   write_result "$id" "$CURRENT_STATUS"
 }
