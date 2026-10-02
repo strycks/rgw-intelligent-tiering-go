@@ -1,5 +1,5 @@
 // Purpose: In-memory fake Transitioner implementation for worker unit testing.
-// Spec reference: PLAN_v1.md §4.1, §21.2.
+// Spec reference: PLAN_v1.md §4.1, §21.2; docs/PLANS/agent/FIX_v3.md §7.1.
 // Key Invariant: Records invocations and returns configured responses or errors.
 // Boundary: In-memory test mock; no socket communication.
 
@@ -45,30 +45,34 @@ func NewFakeTransitioner() *FakeTransitioner {
 
 func (f *FakeTransitioner) Discover(ctx context.Context, req tp.Request) (tp.Response, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-
 	f.DiscoverCalls++
 	f.DiscoverRequests = append(f.DiscoverRequests, req)
-
-	if f.DiscoverFunc != nil {
-		return f.DiscoverFunc(ctx, req)
-	}
+	fn := f.DiscoverFunc
 	resp := f.DefaultDiscoverResp
+	err := f.DefaultDiscoverErr
+	f.mu.Unlock()
+
+	// Invariant: callbacks run without f.mu so that tests can observe concurrent RPCs.
+	if fn != nil {
+		return fn(ctx, req)
+	}
 	resp.JobID = req.JobID
-	return resp, f.DefaultDiscoverErr
+	return resp, err
 }
 
 func (f *FakeTransitioner) Transition(ctx context.Context, req tp.Request) (tp.Response, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-
 	f.TransitionCalls++
 	f.TransitionRequests = append(f.TransitionRequests, req)
-
-	if f.TransitionFunc != nil {
-		return f.TransitionFunc(ctx, req)
-	}
+	fn := f.TransitionFunc
 	resp := f.DefaultTransitionResp
+	err := f.DefaultTransitionErr
+	f.mu.Unlock()
+
+	// Invariant: callbacks run without f.mu so that tests can observe concurrent RPCs.
+	if fn != nil {
+		return fn(ctx, req)
+	}
 	resp.JobID = req.JobID
-	return resp, f.DefaultTransitionErr
+	return resp, err
 }

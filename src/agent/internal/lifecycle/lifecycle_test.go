@@ -1,5 +1,5 @@
 // Purpose: Unit tests for lifecycle coordination (U-LC-01..U-LC-04).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.1, section 5.2, section 6.4.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.1, section 5.2, section 6.4; docs/PLANS/agent/FIX_v3.md §7.1.
 // Key Invariant: Verifies graceful shutdown, queue draining under grace, and Once single-pass execution.
 // Boundary: In-memory tests using fake stores, transitioner, and clock.
 
@@ -365,8 +365,50 @@ func TestU_LC_03(t *testing.T) {
 	}
 }
 
-// U-LC-04: Once with same K in 3 closed days (D=1, 2, 3; ClosedDay=3)
-// Terminates after 1 pass; at least the entry with smallest day (D=1) processed; no jobs of K run in parallel.
+// overlapProbe measures job windows of one key: enter at the job's counter snapshot read, exit at its schedule
+// DeleteKey. Hooks of the fakes run outside the fakes' mutexes.
+type overlapProbe struct {
+	mu            sync.Mutex
+	cur, max      int
+	enters, exits int
+	negative      bool
+	overlap       chan struct{}
+	overlapOnce   sync.Once
+}
+
+func newOverlapProbe() *overlapProbe { return &overlapProbe{overlap: make(chan struct{})} }
+
+func (p *overlapProbe) enter() {
+	p.mu.Lock()
+	p.cur++
+	p.enters++
+	if p.cur > p.max {
+		p.max = p.cur
+	}
+	if p.cur >= 2 {
+		p.overlapOnce.Do(func() { close(p.overlap) })
+	}
+	p.mu.Unlock()
+	select { // give a concurrent job of the same key a deterministic chance to overlap
+	case <-p.overlap:
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func (p *overlapProbe) exit() {
+	p.mu.Lock()
+	p.cur--
+	p.exits++
+	if p.cur < 0 {
+		p.negative = true
+	}
+	p.mu.Unlock()
+}
+
+// U-LC-04: Once with same K in 3 closed days (D=1, 2, 3; ClosedDay=3).
+// Subtest 1 (scheduler_serializes_key): No concurrent jobs of same key run in parallel.
+// Subtest 2 (probe_detects_overlap): Sensitivity test verifying that the probe detects overlap
+// when two jobs run directly in parallel; fails if hooks are serialized under a shared mutex.
 func TestU_LC_04(t *testing.T) {
 	nowSec := int64(300)
 	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
@@ -391,105 +433,183 @@ func TestU_LC_04(t *testing.T) {
 		},
 	}
 
-	schedStore := store.NewFakeScheduleStore()
-	stateStore := store.NewFakeStateStore()
-	counterStore := store.NewFakeCounterStore()
-	ctlStore := store.NewFakeControlStore()
-	ctlStore.Set("", "b1", &protocol.BucketControl{BucketName: "b1", ShardVersion: 0, NumShards: 1, ReshardStatus: "ACTIVE"})
-	ctlCache := controlcache.New(ctlStore)
-	trans := transition.NewFakeTransitioner()
-	metrics := observability.NewMetrics()
-	q := queue.NewChannelQueue(10)
-	inf := inflight.NewSet()
+	t.Run("scheduler_serializes_key", func(t *testing.T) {
+		probe := newOverlapProbe()
 
-	var mu sync.Mutex
-	currentConcurrent := 0
-	maxConcurrent := 0
+		schedStore := store.NewFakeScheduleStore()
+		stateStore := store.NewFakeStateStore()
+		counterStore := store.NewFakeCounterStore()
+		ctlStore := store.NewFakeControlStore()
+		ctlStore.Set("", "b1", &protocol.BucketControl{BucketName: "b1", ShardVersion: 0, NumShards: 1, ReshardStatus: "ACTIVE"})
+		ctlCache := controlcache.New(ctlStore)
+		trans := transition.NewFakeTransitioner()
+		metrics := observability.NewMetrics()
+		q := queue.NewChannelQueue(10)
+		inf := inflight.NewSet()
 
-	trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
-		mu.Lock()
-		currentConcurrent++
-		if currentConcurrent > maxConcurrent {
-			maxConcurrent = currentConcurrent
+		oid1, err := protocol.ScheduleOID(1, "", "b1", 0, 0)
+		if err != nil {
+			t.Fatalf("ScheduleOID 1 failed: %v", err)
 		}
-		mu.Unlock()
+		oid2, err := protocol.ScheduleOID(2, "", "b1", 0, 0)
+		if err != nil {
+			t.Fatalf("ScheduleOID 2 failed: %v", err)
+		}
+		oid3, err := protocol.ScheduleOID(3, "", "b1", 0, 0)
+		if err != nil {
+			t.Fatalf("ScheduleOID 3 failed: %v", err)
+		}
 
-		time.Sleep(20 * time.Millisecond)
+		if err := schedStore.Insert(context.Background(), oid1, "k_same"); err != nil {
+			t.Fatalf("Insert oid1 failed: %v", err)
+		}
+		if err := schedStore.Insert(context.Background(), oid2, "k_same"); err != nil {
+			t.Fatalf("Insert oid2 failed: %v", err)
+		}
+		if err := schedStore.Insert(context.Background(), oid3, "k_same"); err != nil {
+			t.Fatalf("Insert oid3 failed: %v", err)
+		}
 
-		mu.Lock()
-		currentConcurrent--
-		mu.Unlock()
+		cntOID := protocol.CounterOID("", "b1", 0, 1, 0)
+		counterStore.Set(cntOID, "k_same", 5)
 
-		resp := trans.DefaultDiscoverResp
-		resp.JobID = req.JobID
-		return resp, nil
-	}
+		counterStore.ReadRawHook = func(n int, oid, key string) error {
+			if key == "k_same" {
+				probe.enter()
+			}
+			return nil
+		}
+		schedStore.DeleteKeyHook = func(n int, oid, key string) error {
+			if key == "k_same" {
+				probe.exit()
+			}
+			return nil
+		}
 
-	oid1, err := protocol.ScheduleOID(1, "", "b1", 0, 0)
-	if err != nil {
-		t.Fatalf("ScheduleOID 1 failed: %v", err)
-	}
-	oid2, err := protocol.ScheduleOID(2, "", "b1", 0, 0)
-	if err != nil {
-		t.Fatalf("ScheduleOID 2 failed: %v", err)
-	}
-	oid3, err := protocol.ScheduleOID(3, "", "b1", 0, 0)
-	if err != nil {
-		t.Fatalf("ScheduleOID 3 failed: %v", err)
-	}
+		w0 := worker.NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
+		w1 := worker.NewWorker(1, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
+		sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics, nil)
 
-	if err := schedStore.Insert(context.Background(), oid1, "k_same"); err != nil {
-		t.Fatalf("Insert oid1 failed: %v", err)
-	}
-	if err := schedStore.Insert(context.Background(), oid2, "k_same"); err != nil {
-		t.Fatalf("Insert oid2 failed: %v", err)
-	}
-	if err := schedStore.Insert(context.Background(), oid3, "k_same"); err != nil {
-		t.Fatalf("Insert oid3 failed: %v", err)
-	}
+		d := Deps{
+			Cfg:       cfg,
+			Scheduler: sched,
+			Workers:   []*worker.Worker{w0, w1},
+			Queue:     q,
+			Inflight:  inf,
+			Metrics:   metrics,
+		}
 
-	cntOID := protocol.CounterOID("", "b1", 0, 1, 0)
-	counterStore.Set(cntOID, "k_same", 5)
+		sigCtx := context.Background()
+		sel := scheduler.Selection{ClosedDay: 3}
 
-	// 2 workers
-	w0 := worker.NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
-	w1 := worker.NewWorker(1, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
-	sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics, nil)
+		summary, err := Once(sigCtx, d, sel)
+		if err != nil {
+			t.Fatalf("Once failed: %v", err)
+		}
 
-	d := Deps{
-		Cfg:       cfg,
-		Scheduler: sched,
-		Workers:   []*worker.Worker{w0, w1},
-		Queue:     q,
-		Inflight:  inf,
-		Metrics:   metrics,
-	}
+		if probe.max != 1 {
+			t.Fatalf("expected probe.max == 1, got %d", probe.max)
+		}
+		if probe.enters < 1 {
+			t.Fatalf("expected probe.enters >= 1, got %d", probe.enters)
+		}
+		if probe.enters != probe.exits {
+			t.Fatalf("expected probe.enters == probe.exits (%d vs %d)", probe.enters, probe.exits)
+		}
+		if probe.negative {
+			t.Fatal("expected !probe.negative")
+		}
+		if probe.cur != 0 {
+			t.Fatalf("expected probe.cur == 0, got %d", probe.cur)
+		}
+		if metrics.Snapshot(0, 0).Passes != 1 {
+			t.Fatalf("expected 1 pass, got %d", metrics.Snapshot(0, 0).Passes)
+		}
 
-	sigCtx := context.Background()
-	sel := scheduler.Selection{ClosedDay: 3}
+		has1, err := schedStore.HasKey(context.Background(), oid1, "k_same")
+		if err != nil {
+			t.Fatalf("HasKey oid1 failed: %v", err)
+		}
+		if has1 {
+			t.Fatal("expected entry D=1 to be processed and removed")
+		}
 
-	summary, err := Once(sigCtx, d, sel)
-	if err != nil {
-		t.Fatalf("Once failed: %v", err)
-	}
+		if summary.Jobs < 1 {
+			t.Fatalf("expected at least 1 job processed, got %d", summary.Jobs)
+		}
+	})
 
-	if maxConcurrent != 1 {
-		t.Fatalf("expected maxConcurrent == 1, got %d", maxConcurrent)
-	}
-	if metrics.Snapshot(0, 0).Passes != 1 {
-		t.Fatalf("expected 1 pass, got %d", metrics.Snapshot(0, 0).Passes)
-	}
+	t.Run("probe_detects_overlap", func(t *testing.T) {
+		probe := newOverlapProbe()
 
-	// At least entry D=1 was processed and removed
-	has1, err := schedStore.HasKey(context.Background(), oid1, "k_same")
-	if err != nil {
-		t.Fatalf("HasKey oid1 failed: %v", err)
-	}
-	if has1 {
-		t.Fatal("expected entry D=1 to be processed and removed")
-	}
+		schedStore := store.NewFakeScheduleStore()
+		stateStore := store.NewFakeStateStore()
+		counterStore := store.NewFakeCounterStore()
+		ctlStore := store.NewFakeControlStore()
+		ctlStore.Set("", "b1", &protocol.BucketControl{BucketName: "b1", ShardVersion: 0, NumShards: 1, ReshardStatus: "ACTIVE"})
+		ctlCache := controlcache.New(ctlStore)
+		trans := transition.NewFakeTransitioner()
+		metrics := observability.NewMetrics()
+		inf := inflight.NewSet()
 
-	if summary.Jobs < 1 {
-		t.Fatalf("expected at least 1 job processed, got %d", summary.Jobs)
-	}
+		oid1, err := protocol.ScheduleOID(1, "", "b1", 0, 0)
+		if err != nil {
+			t.Fatalf("ScheduleOID 1 failed: %v", err)
+		}
+		oid2, err := protocol.ScheduleOID(2, "", "b1", 0, 0)
+		if err != nil {
+			t.Fatalf("ScheduleOID 2 failed: %v", err)
+		}
+		oid3, err := protocol.ScheduleOID(3, "", "b1", 0, 0)
+		if err != nil {
+			t.Fatalf("ScheduleOID 3 failed: %v", err)
+		}
+		if err := schedStore.Insert(context.Background(), oid1, "k_same"); err != nil {
+			t.Fatalf("Insert oid1 failed: %v", err)
+		}
+		if err := schedStore.Insert(context.Background(), oid2, "k_same"); err != nil {
+			t.Fatalf("Insert oid2 failed: %v", err)
+		}
+		if err := schedStore.Insert(context.Background(), oid3, "k_same"); err != nil {
+			t.Fatalf("Insert oid3 failed: %v", err)
+		}
+
+		cntOID := protocol.CounterOID("", "b1", 0, 1, 0)
+		counterStore.Set(cntOID, "k_same", 5)
+
+		counterStore.ReadRawHook = func(n int, oid, key string) error {
+			if key == "k_same" {
+				probe.enter()
+			}
+			return nil
+		}
+		schedStore.DeleteKeyHook = func(n int, oid, key string) error {
+			if key == "k_same" {
+				probe.exit()
+			}
+			return nil
+		}
+
+		w0 := worker.NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
+		w1 := worker.NewWorker(1, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
+
+		j1 := job.Job{Day: 1, Tenant: "", BucketInstance: "b1", ShardVersion: 0, Shard: 0, Key: "k_same"}
+		j2 := job.Job{Day: 2, Tenant: "", BucketInstance: "b1", ShardVersion: 0, Shard: 0, Key: "k_same"}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			w0.Process(context.Background(), j1)
+		}()
+		go func() {
+			defer wg.Done()
+			w1.Process(context.Background(), j2)
+		}()
+		wg.Wait()
+
+		if probe.max != 2 {
+			t.Fatalf("expected probe.max == 2, got %d", probe.max)
+		}
+	})
 }

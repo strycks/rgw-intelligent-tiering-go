@@ -1,5 +1,5 @@
 // Purpose: Comprehensive unit tests for Worker execution logic covering U-WK-01 through U-WK-43 and GC.
-// Spec reference: PLAN_v1.md section 21.2, FIX_v1.md section 6, FIX_v2.md section 6.
+// Spec reference: PLAN_v1.md section 21.2, FIX_v1.md section 6, FIX_v2.md section 6; docs/PLANS/agent/FIX_v3.md §7.2.
 // Key Invariant: Verifies path, result, state mutation, schedule entries, and metrics across all scenarios.
 // Boundary: Unit tests using fake store, fake transitioner, and fake clock.
 
@@ -126,6 +126,7 @@ type jobWant struct {
 	Schedule                        map[string][]string // complete expected schedule: OID -> sorted keys (every OID in the fake)
 	Discover, Transition, CAS       int                 // calls made during Process (delta of fake counters)
 	EntryDeleted, HintMoved         bool
+	PendingRaw                      []byte // nil = don't compare raw bytes (FIX_v3 §7.2)
 }
 
 func assertJob(t *testing.T, env *testEnv, before callCounts, log observability.JobLog, want jobWant) {
@@ -224,12 +225,21 @@ func assertJob(t *testing.T, env *testEnv, before callCounts, log observability.
 			if gotSt.Pending.LeaseUntilUnixMs != want.State.Pending.LeaseUntilUnixMs {
 				t.Fatalf("State.Pending.LeaseUntilUnixMs mismatch: got %d, want %d", gotSt.Pending.LeaseUntilUnixMs, want.State.Pending.LeaseUntilUnixMs)
 			}
-			if want.State.Pending.JobID != "" && gotSt.Pending.JobID != want.State.Pending.JobID {
+			if want.State.Pending.JobID == "" {
+				t.Fatalf("assertJob: want.State.Pending.JobID must be set (FIX_v3 §7.2)")
+			}
+			if gotSt.Pending.JobID != want.State.Pending.JobID {
 				t.Fatalf("State.Pending.JobID mismatch: got %q, want %q", gotSt.Pending.JobID, want.State.Pending.JobID)
 			}
-			if gotSt.Pending.JobID == "" {
-				t.Fatal("State.Pending.JobID should not be empty")
-			}
+		}
+	}
+
+	if want.Result == "deferred" && want.State != nil && want.State.Pending != nil && want.PendingRaw == nil {
+		t.Fatalf("assertJob: deferred PENDING requires PendingRaw (FIX_v3 §7.2)")
+	}
+	if want.PendingRaw != nil {
+		if !bytes.Equal(raw, want.PendingRaw) {
+			t.Fatalf("State raw bytes mismatch:\ngot:  %s\nwant: %s", hex.EncodeToString(raw), hex.EncodeToString(want.PendingRaw))
 		}
 	}
 
@@ -279,6 +289,67 @@ func assertJob(t *testing.T, env *testEnv, before callCounts, log observability.
 	if !reflect.DeepEqual(actualSched, normWantSched) {
 		t.Fatalf("Schedule mismatch:\ngot:  %+v\nwant: %+v", actualSched, normWantSched)
 	}
+}
+
+// claimCapture records the first CAS whose new state carries a PENDING claim (raw bytes and decoded state).
+type claimCapture struct {
+	mu    sync.Mutex
+	Raw   []byte
+	State *state.State
+	err   error
+}
+
+// captureClaim wraps env.stateStore.CASHook (calling any previous hook first and returning its error
+// unchanged) and records the first successful-looking claim. It must be called before Process.
+func captureClaim(t *testing.T, env *testEnv) *claimCapture {
+	t.Helper()
+	c := &claimCapture{}
+	prevHook := env.stateStore.CASHook
+	env.stateStore.CASHook = func(n int, oid, key string, old, new []byte) error {
+		if prevHook != nil {
+			if err := prevHook(n, oid, key, old, new); err != nil {
+				return err
+			}
+		}
+		if len(new) > 0 {
+			st, err := state.Decode(new)
+			c.mu.Lock()
+			if err != nil {
+				c.err = err
+			} else if st.Pending != nil && c.Raw == nil {
+				c.Raw = append([]byte(nil), new...)
+				stCopy := st
+				if st.Pending != nil {
+					pCopy := *st.Pending
+					stCopy.Pending = &pCopy
+				}
+				c.State = &stCopy
+			}
+			c.mu.Unlock()
+		}
+		return nil
+	}
+	return c
+}
+
+// mustGet returns copies of the recorded claim; it fails the test when no claim was recorded or decoding failed.
+func (c *claimCapture) mustGet(t *testing.T) ([]byte, *state.State) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		t.Fatalf("claimCapture: decode failed: %v", c.err)
+	}
+	if c.Raw == nil || c.State == nil {
+		t.Fatal("claimCapture: no claim was recorded")
+	}
+	rawCopy := append([]byte(nil), c.Raw...)
+	stCopy := *c.State
+	if c.State.Pending != nil {
+		pCopy := *c.State.Pending
+		stCopy.Pending = &pCopy
+	}
+	return rawCopy, &stCopy
 }
 
 func defaultJob(day int64) job.Job {
@@ -525,8 +596,20 @@ func TestU_WK_06(t *testing.T) {
 
 	env.trans.DefaultTransitionResp.Outcome = tp.OutcomeBusy
 
+	claim := captureClaim(t, env)
 	before := getCallCounts(env)
 	log := env.worker.Process(context.Background(), j)
+	claimRaw, claimState := claim.mustGet(t)
+	for i := before.DiscoverCalls; i < env.trans.DiscoverCalls; i++ {
+		if env.trans.DiscoverRequests[i].JobID == "" {
+			t.Fatalf("DiscoverRequest[%d].JobID should not be empty", i)
+		}
+	}
+	for i := before.TransitionCalls; i < env.trans.TransitionCalls; i++ {
+		if env.trans.TransitionRequests[i].JobID != claimState.Pending.JobID {
+			t.Fatalf("TransitionRequest[%d].JobID = %q, want %q", i, env.trans.TransitionRequests[i].JobID, claimState.Pending.JobID)
+		}
+	}
 
 	want := jobWant{
 		Path:              "transition",
@@ -534,7 +617,6 @@ func TestU_WK_06(t *testing.T) {
 		Level:             "info",
 		TransitionOutcome: "BUSY",
 		State: &state.State{
-
 			Generation:    6,
 			Score:         0.5,
 			LastEvalDay:   100,
@@ -543,8 +625,10 @@ func TestU_WK_06(t *testing.T) {
 			Pending: &state.Pending{
 				Target:           "COLD",
 				LeaseUntilUnixMs: uint64((100*60+20)*1000 + 3600000),
+				JobID:            claimState.Pending.JobID,
 			},
 		},
+		PendingRaw:   claimRaw,
 		Schedule:     map[string][]string{schedOID: {"k1"}},
 		Discover:     1,
 		Transition:   3,
@@ -575,8 +659,20 @@ func TestU_WK_07(t *testing.T) {
 
 	env.trans.DefaultTransitionResp.Outcome = tp.OutcomeUnknown
 
+	claim := captureClaim(t, env)
 	before := getCallCounts(env)
 	log := env.worker.Process(context.Background(), j)
+	claimRaw, claimState := claim.mustGet(t)
+	for i := before.DiscoverCalls; i < env.trans.DiscoverCalls; i++ {
+		if env.trans.DiscoverRequests[i].JobID == "" {
+			t.Fatalf("DiscoverRequest[%d].JobID should not be empty", i)
+		}
+	}
+	for i := before.TransitionCalls; i < env.trans.TransitionCalls; i++ {
+		if env.trans.TransitionRequests[i].JobID != claimState.Pending.JobID {
+			t.Fatalf("TransitionRequest[%d].JobID = %q, want %q", i, env.trans.TransitionRequests[i].JobID, claimState.Pending.JobID)
+		}
+	}
 
 	want := jobWant{
 		Path:              "transition",
@@ -584,7 +680,6 @@ func TestU_WK_07(t *testing.T) {
 		Level:             "info",
 		TransitionOutcome: "UNKNOWN",
 		State: &state.State{
-
 			Generation:    6,
 			Score:         0.5,
 			LastEvalDay:   100,
@@ -593,8 +688,10 @@ func TestU_WK_07(t *testing.T) {
 			Pending: &state.Pending{
 				Target:           "COLD",
 				LeaseUntilUnixMs: uint64((100*60+20)*1000 + 3600000),
+				JobID:            claimState.Pending.JobID,
 			},
 		},
+		PendingRaw:   claimRaw,
 		Schedule:     map[string][]string{schedOID: {"k1"}},
 		Discover:     1,
 		Transition:   1,
@@ -683,6 +780,7 @@ func TestU_WK_09(t *testing.T) {
 		Result:       "deferred",
 		Level:        "info",
 		State:        &initSt,
+		PendingRaw:   initRaw,
 		Schedule:     map[string][]string{schedOID: {"k1"}},
 		Discover:     0,
 		Transition:   0,
@@ -2447,8 +2545,20 @@ func TestU_WK_43(t *testing.T) {
 				return resp, nil
 			}
 
+			claim := captureClaim(t, env)
 			before := getCallCounts(env)
 			log := env.worker.Process(context.Background(), j)
+			claimRaw, claimState := claim.mustGet(t)
+			for i := before.DiscoverCalls; i < env.trans.DiscoverCalls; i++ {
+				if env.trans.DiscoverRequests[i].JobID == "" {
+					t.Fatalf("DiscoverRequest[%d].JobID should not be empty", i)
+				}
+			}
+			for i := before.TransitionCalls; i < env.trans.TransitionCalls; i++ {
+				if env.trans.TransitionRequests[i].JobID != claimState.Pending.JobID {
+					t.Fatalf("TransitionRequest[%d].JobID = %q, want %q", i, env.trans.TransitionRequests[i].JobID, claimState.Pending.JobID)
+				}
+			}
 
 			var want jobWant
 			if tc.wantCAS2 {
@@ -2472,7 +2582,6 @@ func TestU_WK_43(t *testing.T) {
 					Level:             "info",
 					TransitionOutcome: tc.wantOutcome,
 					State: &state.State{
-
 						Generation:    6,
 						Score:         0.5,
 						LastEvalDay:   100,
@@ -2481,8 +2590,10 @@ func TestU_WK_43(t *testing.T) {
 						Pending: &state.Pending{
 							Target:           "COLD",
 							LeaseUntilUnixMs: pendingLease,
+							JobID:            claimState.Pending.JobID,
 						},
 					},
+					PendingRaw:   claimRaw,
 					Schedule:     map[string][]string{schedOID99: {"k1"}},
 					Discover:     1,
 					Transition:   tc.wantTransitionCalls,

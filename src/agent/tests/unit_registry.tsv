@@ -56,8 +56,8 @@ U-Q-02	agent	internal/queue	TestU_Q_02
 U-LC-01	agent	internal/lifecycle	TestU_LC_01
 U-LC-02	agent	internal/lifecycle	TestU_LC_02
 U-LC-03	agent	internal/lifecycle	TestU_LC_03
-U-LC-04	agent	internal/lifecycle	TestU_LC_04
-U-LC-05	agent	internal/worker	TestU_LC_05
+U-LC-04	agent	internal/lifecycle	TestU_LC_04	Once with the same K on 3 closed days: no jobs of K overlap in the window from counter read to entry delete; one pass; the entry of the earliest day is processed; a sensitivity subtest detects overlap when two jobs run directly
+U-LC-05	agent	internal/worker	TestU_LC_05	Backoff is waiting (BUSY, retry_base_ms = retry_max_ms = 60000) then ctx is canceled: returns < 1 s after the cancel, exactly 1 TRANSITION, deferred, PENDING and entry kept
 U-PO-05	agent	internal/policy	TestU_PO_05
 U-PO-06	agent	internal/policy	TestU_PO_06
 U-WK-31	agent	internal/worker	TestU_WK_31
@@ -69,7 +69,7 @@ U-WK-36	agent	internal/worker	TestU_WK_36
 U-WK-37	agent	internal/worker	TestU_WK_37
 U-WK-38	agent	internal/worker	TestU_WK_38
 U-WK-39	agent	internal/worker	TestU_WK_39
-U-WK-40	agent	internal/worker	TestU_WK_40
+U-WK-40	agent	internal/worker	TestU_WK_40	job.Day = a day that is not closed at the start; clock advances during DISCOVER so that day closes; the entry is deleted according to the clock at delete time
 U-WK-41	agent	internal/worker	TestU_WK_41
 U-WK-42	agent	internal/worker	TestU_WK_42
 U-WK-43	agent	internal/worker	TestU_WK_43	TRANSITION is retried only if backoff plus one RPC timeout still ends before lease_until: just enough, right at the boundary, too little
@@ -84,8 +84,8 @@ U-OBS-03	agent	internal/observability	TestU_OBS_03
 U-SC-06	agent	internal/scheduler	TestU_SC_06
 U-SC-07	agent	internal/scheduler	TestU_SC_07
 U-RC-02	agent	internal/reconcile	TestU_RC_02
-U-RC-03	agent	internal/reconcile	TestU_RC_03
-U-RC-04	agent	internal/reconcile	TestU_RC_04
+U-RC-03	agent	internal/reconcile	TestU_RC_03	2500 counter OIDs of an unknown ingress and 1 valid counter OID with a delta: listing tokens match the formula; each Read/ReadPage/Insert has exactly 1 token before it
+U-RC-04	agent	internal/reconcile	TestU_RC_04	Cancel ctx at the counter read of the 2nd key: returns context.Canceled, Insert ≤ 1, no store call after the cancel
 U-RC-05	agent	internal/reconcile	TestU_RC_05
 U-LUA-PUT-01	ingress	protocol	TestU_LUA_PUT_01
 U-LUA-OPS-01	ingress	protocol	TestU_LUA_OPS_01	Matrix of 29 requests through the real sender: only GET 200/206, PUT 200 without uploadId, copy_obj PUT 200 (destination), complete_multipart POST 200 are sent, in the right order and with the right kind; post_obj, delete, other multipart, HEAD, select, tagging, ACL, error, other placements are skipped
