@@ -39,36 +39,6 @@ I_MODE_01() {
   write_result "$id" "$CURRENT_STATUS"
 }
 
-restore_mode_60() {
-  "${WS}/bin/rgw-tiering-agent" mode set --day-seconds 60 --config "${WS}/agent.json"
-  restart_ingress "cleanup"
-}
-
-restart_ingress() {
-  local log_name="$1"
-  local old_pid=""
-  if [[ -f "${WS}/run/ingress.pid" ]]; then
-    read -r old_pid < "${WS}/run/ingress.pid"
-    if [[ -n "$old_pid" ]]; then
-      stop_pid "$old_pid" "${WS}/bin/rgw-tiering-ingress"
-    fi
-  fi
-
-  rm -f "${WS}/run/access.sock" "${WS}/run/ingress.lock"
-  local new_pid
-  start_bg "ingress_${log_name}" new_pid --keep -- "${WS}/bin/rgw-tiering-ingress" --config "${WS}/ingress.json"
-  echo "$new_pid" > "${WS}/run/ingress.pid"
-
-  for _ in {1..30}; do
-    if [[ -S "${WS}/run/access.sock" ]]; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  echo "access.sock not ready" >&2
-  return 1
-}
-
 I_MODE_02() {
   local id="I-MODE-02"
 
@@ -101,7 +71,7 @@ I_MODE_02() {
   register_cleanup restore_mode -- restore_mode_60
 
   # 4. Restart ingress
-  restart_ingress "86400"
+  restart_ingress "86400" 86400
 
   # 5. GET only under mode 86400
   run_cmd "get_obj" -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$k" "${CURRENT_CASE_DIR}/get.tmp"
@@ -124,7 +94,7 @@ I_MODE_02() {
 
   # 8. Restore mode to 60 and restart ingress
   agent_json "mode_set_60" -- mode set --day-seconds 60
-  restart_ingress "60_restored"
+  restart_ingress "60_restored" 60
   unregister_cleanup restore_mode
 
   # Assertions

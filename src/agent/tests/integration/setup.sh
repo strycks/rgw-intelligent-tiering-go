@@ -6,6 +6,8 @@
 
 set -euo pipefail
 
+[[ -z "${IT_STOP_PROC_NAMES:-}" ]] || { echo "IT_STOP_PROC_NAMES is for setup_selftest.sh only" >&2; exit 2; }
+
 : "${WS:?WS environment variable must be set}"
 : "${CEPH_BUILD:=/work/rgw-tier-helper/ceph-build}"
 : "${CEPH_SOURCE:=/work/rgw-tier-helper/source/ceph-v18.2.5}"
@@ -64,23 +66,27 @@ run_step --allow-fail 00 "stop-cluster" -- bash -c 'cd "$1" && exec "$2/src/stop
 
 step0_stop_procs() {
   set -euo pipefail
-  local procs=(
-    "ceph-mon"
-    "ceph-mgr"
-    "ceph-osd"
-    "ceph-mds"
-    "radosgw"
-    "rgw-tier-transitiond"
-    "rgw-tiering-ingress"
-    "rgw-tiering-agent"
-    "rgw-tiering-agent-testhooks"
-  )
+  local procs=()
+  if [[ -n "${IT_STOP_PROC_NAMES:-}" ]]; then
+    read -ra procs <<<"$IT_STOP_PROC_NAMES"
+  else
+    procs=(
+      "ceph-mon"
+      "ceph-mgr"
+      "ceph-osd"
+      "ceph-mds"
+      "radosgw"
+      "rgw-tier-transitiond"
+      "rgw-tiering-ingress"
+      "rgw-tiering-agent"
+      "rgw-tiering-agent-testhooks"
+    )
+  fi
+  echo "proc_names: ${procs[*]}"
 
   for p in "${procs[@]}"; do
     local pids=()
-    while IFS= read -r line; do
-      [[ -n "$line" ]] && pids+=("$line")
-    done < <(ev_pids_by_exe_name "$p")
+    ev_pids_into pids "$p"
 
     if [[ ${#pids[@]} -eq 0 ]]; then
       echo "${p}: none"
@@ -95,9 +101,7 @@ step0_stop_procs() {
     local any=false
     for p in "${procs[@]}"; do
       local cur_pids=()
-      while IFS= read -r line; do
-        [[ -n "$line" ]] && cur_pids+=("$line")
-      done < <(ev_pids_by_exe_name "$p")
+      ev_pids_into cur_pids "$p"
       if [[ ${#cur_pids[@]} -gt 0 ]]; then
         any=true
         break
@@ -112,37 +116,66 @@ step0_stop_procs() {
   # Send KILL to remaining processes
   for p in "${procs[@]}"; do
     local rem_pids=()
-    while IFS= read -r line; do
-      [[ -n "$line" ]] && rem_pids+=("$line")
-    done < <(ev_pids_by_exe_name "$p")
+    ev_pids_into rem_pids "$p"
     if [[ ${#rem_pids[@]} -gt 0 ]]; then
       kill -KILL "${rem_pids[@]}"
       echo "${p}: KILL ${rem_pids[*]}"
     fi
   done
+
+  # Wait <= 5s after KILL; if any still alive -> print to stderr and exit 1
+  for _ in {1..25}; do
+    local any_rem=false
+    for p in "${procs[@]}"; do
+      local check_pids=()
+      ev_pids_into check_pids "$p"
+      if [[ ${#check_pids[@]} -gt 0 ]]; then
+        any_rem=true
+        break
+      fi
+    done
+    if [[ "$any_rem" == "false" ]]; then
+      break
+    fi
+    sleep 0.2
+  done
+
+  for p in "${procs[@]}"; do
+    local check_pids=()
+    ev_pids_into check_pids "$p"
+    if [[ ${#check_pids[@]} -gt 0 ]]; then
+      echo "${p}: STILL ALIVE ${check_pids[*]}" >&2
+      exit 1
+    fi
+  done
 }
 export -f step0_stop_procs
-run_step 00 "stop-procs" -- bash -c "step0_stop_procs"
+run_step 00 "stop-procs" -- bash -c 'set -euo pipefail; source "$1"; step0_stop_procs' _ "${SCRIPT_DIR}/evlib.sh"
 
 step0_postcheck_procs() {
   set -euo pipefail
-  local procs=(
-    "ceph-mon"
-    "ceph-mgr"
-    "ceph-osd"
-    "ceph-mds"
-    "radosgw"
-    "rgw-tier-transitiond"
-    "rgw-tiering-ingress"
-    "rgw-tiering-agent"
-    "rgw-tiering-agent-testhooks"
-  )
+  local procs=()
+  if [[ -n "${IT_STOP_PROC_NAMES:-}" ]]; then
+    read -ra procs <<<"$IT_STOP_PROC_NAMES"
+  else
+    procs=(
+      "ceph-mon"
+      "ceph-mgr"
+      "ceph-osd"
+      "ceph-mds"
+      "radosgw"
+      "rgw-tier-transitiond"
+      "rgw-tiering-ingress"
+      "rgw-tiering-agent"
+      "rgw-tiering-agent-testhooks"
+    )
+  fi
+  echo "proc_names: ${procs[*]}"
+
   local any_alive=0
   for p in "${procs[@]}"; do
     local pids=()
-    while IFS= read -r line; do
-      [[ -n "$line" ]] && pids+=("$line")
-    done < <(ev_pids_by_exe_name "$p")
+    ev_pids_into pids "$p"
     if [[ ${#pids[@]} -eq 0 ]]; then
       echo "${p}: none"
     else
@@ -161,7 +194,7 @@ step0_postcheck_procs() {
   fi
 }
 export -f step0_postcheck_procs
-run_step 00 "postcheck-procs" -- bash -c "step0_postcheck_procs"
+run_step 00 "postcheck-procs" -- bash -c 'set -euo pipefail; source "$1"; step0_postcheck_procs' _ "${SCRIPT_DIR}/evlib.sh"
 
 # Step 1: Check old cluster status
 run_step --allow-fail 01 "check-old-cluster" -- "${ceph_bin}" -c "${conf}" -s
@@ -472,6 +505,7 @@ cfg["keyring_path"] = keyring
 cfg["flush_interval_ms"] = 2000
 cfg["worker_shard_cnt"] = 1
 cfg["state_pool"] = "tiering-state"
+cfg["control_pool"] = "tiering-control"
 cfg["counter_pool"] = "tiering-cnt"
 cfg["schedule_pool"] = "tiering-schedule"
 cfg["base_namespace"] = "tiering-v1"
@@ -486,6 +520,9 @@ json.dump(cfg, open(sys.argv[5], "w"), indent=2)
 
   for _ in {1..30}; do
     if [[ -S "${WS}/run/access.sock" ]]; then
+      grep -q -F 'DaySeconds: 60, Namespace: tiering-v1-d60)' "${WS}/evidence/setup/ingress.log" || return 1
+      grep -q -F 'ControlPool: tiering-control' "${WS}/evidence/setup/ingress.log" || return 1
+      printf '%s\n' "60" > "${WS}/run/ingress.ds"
       return 0
     fi
     sleep 0.5

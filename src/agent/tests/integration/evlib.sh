@@ -117,6 +117,7 @@ ev_env() {
 # ev_pids_by_exe_name <name>: prints PIDs (one per line, ascending) whose /proc/<pid>/exe basename equals <name>
 # exactly, after stripping a trailing " (deleted)". Unreadable /proc entries are skipped. Never uses comm.
 ev_pids_by_exe_name() {
+  [[ -r /proc/self/exe ]] || { echo "ev_pids_by_exe_name: /proc is not usable" >&2; return 1; }
   local target_name="$1"
   local pids=()
   local pdir
@@ -134,5 +135,17 @@ ev_pids_by_exe_name() {
   done
   if [[ ${#pids[@]} -gt 0 ]]; then
     printf '%s\n' "${pids[@]}" | sort -n
+  fi
+}
+
+# ev_pids_into <array-name> <exe-name>: fills the named array with ev_pids_by_exe_name output. A discovery failure is
+# returned (never read as "no process"); callers must not use process substitution with ev_pids_by_exe_name.
+ev_pids_into() {
+  local -n __ev_pids_ref="$1"
+  local __ev_out
+  __ev_out=$(ev_pids_by_exe_name "$2") || return $?
+  __ev_pids_ref=()
+  if [[ -n "$__ev_out" ]]; then
+    mapfile -t __ev_pids_ref <<<"$__ev_out"
   fi
 }

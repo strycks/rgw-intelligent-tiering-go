@@ -481,5 +481,108 @@ else
   exit 1
 fi
 
+# M4 Scenarios (§9.8)
+# restore-mode-set-fails
+cat <<'EOF' > "${WS}/bin/rgw-tiering-agent"
+#!/usr/bin/env bash
+exit 3
+EOF
+chmod +x "${WS}/bin/rgw-tiering-agent"
+
+ingress_started_file="${TMP_T}/ingress-started"
+rm -f "$ingress_started_file"
+cat <<EOF > "${WS}/bin/rgw-tiering-ingress"
+#!/usr/bin/env bash
+touch "$ingress_started_file"
+exit 0
+EOF
+chmod +x "${WS}/bin/rgw-tiering-ingress"
+touch "${WS}/agent.json"
+
+run_scenario "restore-mode-set-fails" "I-CAS-01" "
+  register_cleanup restore_mode -- restore_mode_60
+  record_assertion a 1 1 true
+  write_result I-CAS-01 PASS
+" "ERROR" 2
+
+err_reason=$(jq -r '.error_reason // empty' "${WS}/it/${LAST_RUN_ID}/results/I-CAS-01.json")
+cl_rc=""
+[[ -f "${WS}/it/${LAST_RUN_ID}/results/I-CAS-01/cleanup/01-restore_mode.rc" ]] && cl_rc=$(<"${WS}/it/${LAST_RUN_ID}/results/I-CAS-01/cleanup/01-restore_mode.rc")
+
+if [[ "$err_reason" == "cleanup failed" && "$cl_rc" == "3" && ! -f "$ingress_started_file" ]]; then
+  echo "OK: restore-mode-set-fails"
+else
+  echo "FAIL: restore-mode-set-fails: err_reason='$err_reason', cl_rc='$cl_rc', ingress_started=$([ -f "$ingress_started_file" ] && echo true || echo false)" >&2
+  exit 1
+fi
+
+# restart-stop-fails
+cat <<'EOF' > "${WS}/bin/rgw-tiering-agent"
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "${WS}/bin/rgw-tiering-agent"
+
+rm -f "$ingress_started_file"
+sleep 300 &
+sleep_pid=$!
+
+mkdir -p "${WS}/run"
+echo "$sleep_pid" > "${WS}/run/ingress.pid"
+touch "${WS}/run/access.sock" "${WS}/run/ingress.lock"
+
+run_scenario "restart-stop-fails" "I-CAS-01" "
+  register_cleanup restore_mode -- restore_mode_60
+  record_assertion a 1 1 true
+  write_result I-CAS-01 PASS
+" "ERROR" 2
+
+err_reason=$(jq -r '.error_reason // empty' "${WS}/it/${LAST_RUN_ID}/results/I-CAS-01.json")
+sock_exists=$([ -f "${WS}/run/access.sock" ] && echo true || echo false)
+lock_exists=$([ -f "${WS}/run/ingress.lock" ] && echo true || echo false)
+
+kill -9 "$sleep_pid" 2>/dev/null || true
+wait "$sleep_pid" 2>/dev/null || true
+
+if [[ "$err_reason" == "cleanup failed" && ! -f "$ingress_started_file" && "$sock_exists" == "true" && "$lock_exists" == "true" ]]; then
+  echo "OK: restart-stop-fails"
+else
+  echo "FAIL: restart-stop-fails: err_reason='$err_reason', ingress_started=$([ -f "$ingress_started_file" ] && echo true || echo false), sock=$sock_exists, lock=$lock_exists" >&2
+  exit 1
+fi
+rm -f "${WS}/run/access.sock" "${WS}/run/ingress.lock" "${WS}/run/ingress.pid"
+
+# cleanup-continues-after-failure
+marker_file="${TMP_T}/marker"
+touch "$marker_file"
+
+run_scenario "cleanup-continues-after-failure" "I-CAS-01" "
+  register_cleanup rm_marker -- rm -f '${marker_file}'
+  register_cleanup fail -- python3 -c 'import sys; sys.exit(4)'
+  record_assertion a 1 1 true
+  write_result I-CAS-01 PASS
+" "ERROR" 2
+
+fail_rc=""
+rm_rc=""
+[[ -f "${WS}/it/${LAST_RUN_ID}/results/I-CAS-01/cleanup/01-fail.rc" ]] && fail_rc=$(<"${WS}/it/${LAST_RUN_ID}/results/I-CAS-01/cleanup/01-fail.rc")
+[[ -f "${WS}/it/${LAST_RUN_ID}/results/I-CAS-01/cleanup/02-rm_marker.rc" ]] && rm_rc=$(<"${WS}/it/${LAST_RUN_ID}/results/I-CAS-01/cleanup/02-rm_marker.rc")
+
+if [[ "$fail_rc" == "4" && "$rm_rc" == "0" && ! -f "$marker_file" ]]; then
+  echo "OK: cleanup-continues-after-failure"
+else
+  echo "FAIL: cleanup-continues-after-failure: fail_rc='$fail_rc', rm_rc='$rm_rc', marker_exists=$([ -f "$marker_file" ] && echo true || echo false)" >&2
+  exit 1
+fi
+
+# no-pid-substitution
+pid_sub_matches=$(grep -nE '<\(ev_pids_by_exe_name|\(\$\(ev_pids_by_exe_name' "${SCRIPT_DIR}/run.sh" "${SCRIPT_DIR}/setup.sh" "${SCRIPT_DIR}/lib.sh" "${SCRIPT_DIR}/validate_buildhost.sh" "${SCRIPT_DIR}"/cases/*.sh || true)
+if [[ -z "$pid_sub_matches" ]]; then
+  echo "OK: no-pid-substitution"
+else
+  echo "FAIL: no-pid-substitution: $pid_sub_matches" >&2
+  exit 1
+fi
+
 echo "=== All selftest scenarios passed successfully! ==="
 exit 0

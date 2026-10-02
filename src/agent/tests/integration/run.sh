@@ -389,9 +389,21 @@ with open(res_file, "w") as f:
   # 1. Check agent and agent-testhooks
   for proc_name in "rgw-tiering-agent" "rgw-tiering-agent-testhooks"; do
     pids=()
-    while IFS= read -r line; do
-      [[ -n "$line" ]] && pids+=("$line")
-    done < <(ev_pids_by_exe_name "$proc_name")
+    if ! ev_pids_into pids "$proc_name"; then
+      python3 -c '
+import sys, json, os
+cid, res_file, reason = sys.argv[1], sys.argv[2], sys.argv[3]
+if os.path.exists(res_file):
+    try:
+        data = json.load(open(res_file))
+        data["status"] = "ERROR"
+        data["error_reason"] = reason
+        json.dump(data, open(res_file, "w"), indent=2)
+    except Exception:
+        pass
+' "$cid" "$res_file" "process discovery failed: $proc_name"
+      continue
+    fi
     if [[ ${#pids[@]} -gt 0 ]]; then
       echo "leaked process: $proc_name ${pids[*]}" >> "$leak_file"
       for p in "${pids[@]}"; do
@@ -445,6 +457,29 @@ if os.path.exists(res_file):
     except Exception:
         pass
 ' "$cid" "$res_file"
+    fi
+
+    # 2b. Check mode
+    ev_step "$postcase_dir" "mode_get" --allow-fail -- "${WS}/bin/rgw-tiering-agent" mode get --config "${WS}/agent.json"
+    agent_ds=$(jq -er .day_seconds "${postcase_dir}/mode_get.out" 2>&1) || agent_ds="error"
+    ingress_ds="missing"
+    if [[ -f "${WS}/run/ingress.ds" ]]; then
+      read -r ingress_ds < "${WS}/run/ingress.ds" || ingress_ds="missing"
+    fi
+    printf 'agent_ds=%s ingress_ds=%s\n' "$agent_ds" "$ingress_ds" > "${postcase_dir}/mode_check.txt"
+    if [[ "$agent_ds" != "60" || "$ingress_ds" != "60" ]]; then
+      python3 -c '
+import sys, json, os
+cid, res_file, reason = sys.argv[1], sys.argv[2], sys.argv[3]
+if os.path.exists(res_file):
+    try:
+        data = json.load(open(res_file))
+        data["status"] = "ERROR"
+        data["error_reason"] = reason
+        json.dump(data, open(res_file, "w"), indent=2)
+    except Exception:
+        pass
+' "$cid" "$res_file" "mode drift: agent_ds=${agent_ds} ingress_ds=${ingress_ds}"
     fi
 
     trans_ok=true

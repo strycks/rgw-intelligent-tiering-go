@@ -39,6 +39,9 @@ declare -a CURRENT_EVIDENCE=()
 declare -a CLEANUP=()
 CURRENT_STATUS="PASS"
 
+# Cleanup items run through ev_step on the left of '||', where bash ignores errexit even inside functions and
+# subshells. A shell function used as a cleanup item must check every step with '|| return $?'.
+# Allowed cleanup commands (FIX_v3 K6): python3 (itlib.py helpers), rm, stop_pid, restore_mode_60.
 register_cleanup() {
   local name="$1"
   shift
@@ -103,33 +106,32 @@ case_cleanup() {
 
 stop_pid() {
   local pid="$1" expected_exe="$2"
-  if [[ ! -d "/proc/$pid" ]]; then
-    return 0
-  fi
+  [[ -d "/proc/$pid" ]] || return 0
   local exe=""
-  exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || true
+  exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || exe=""
   if [[ -z "$exe" ]]; then
-    return 0
+    [[ -d "/proc/$pid" ]] || return 0
+    echo "stop_pid: cannot read exe of live pid $pid" >&2
+    return 1
   fi
   exe="${exe% (deleted)}"
   if [[ "$exe" != "$expected_exe" ]]; then
     echo "stop_pid: pid $pid exe '$exe' != expected '$expected_exe'" >&2
     return 1
   fi
-
   echo "stop_pid: terminating pid $pid ($expected_exe) with SIGTERM" >&2
   kill -TERM "$pid" 2>/dev/null || true
-
   local count=0
-  while [[ -d "/proc/$pid" ]] && (( count < 50 )); do
-    sleep 0.2
-    count=$(( count + 1 ))
-  done
-
+  while [[ -d "/proc/$pid" ]] && (( count < 50 )); do sleep 0.2; count=$(( count + 1 )); done
   if [[ -d "/proc/$pid" ]]; then
     echo "stop_pid: killing pid $pid ($expected_exe) with SIGKILL" >&2
     kill -KILL "$pid" 2>/dev/null || true
-    sleep 0.5
+    count=0
+    while [[ -d "/proc/$pid" ]] && (( count < 25 )); do sleep 0.2; count=$(( count + 1 )); done
+  fi
+  if [[ -d "/proc/$pid" ]]; then
+    echo "stop_pid: pid $pid still alive after SIGKILL" >&2
+    return 1
   fi
   return 0
 }
@@ -159,14 +161,14 @@ start_bg() {
   done
   [[ "${1:-}" == "--" ]] && shift
 
-  mkdir -p "$CURRENT_CASE_DIR"
-  printf '%q ' "$@" > "${CURRENT_CASE_DIR}/${name}.cmd"
-  printf '\n' >> "${CURRENT_CASE_DIR}/${name}.cmd"
+  mkdir -p "$CURRENT_CASE_DIR" || return $?
+  printf '%q ' "$@" > "${CURRENT_CASE_DIR}/${name}.cmd" || return $?
+  printf '\n' >> "${CURRENT_CASE_DIR}/${name}.cmd" || return $?
 
   "$@" > "${CURRENT_CASE_DIR}/${name}.out" 2> "${CURRENT_CASE_DIR}/${name}.err" &
   local bg_pid=$!
   printf -v "$pidvar" '%s' "$bg_pid"
-  echo "$bg_pid" > "${CURRENT_CASE_DIR}/${name}.pid"
+  echo "$bg_pid" > "${CURRENT_CASE_DIR}/${name}.pid" || return $?
 
   if [[ $keep -eq 0 ]]; then
     local exe="$1"
@@ -180,6 +182,49 @@ start_bg() {
     fi
     register_cleanup "stop_${name}" -- stop_pid "$bg_pid" "$exe"
   fi
+}
+
+# restore_mode_60: cleanup item of I-MODE-02; every step propagates its rc (see register_cleanup).
+restore_mode_60() {
+  "${WS}/bin/rgw-tiering-agent" mode set --day-seconds 60 --config "${WS}/agent.json" || return $?
+  restart_ingress cleanup 60 || return $?
+}
+
+# restart_ingress <log-name> <expected-day-seconds>: stops the recorded ingress (exe-checked), starts a new one
+# and verifies from its startup line that it runs in tiering-v1-d<expected>. Never starts a new ingress when the
+# old one could not be stopped.
+restart_ingress() {
+  local log_name="$1" expected_ds="$2"
+  local old_pid=""
+  if [[ -f "${WS}/run/ingress.pid" ]]; then
+    read -r old_pid < "${WS}/run/ingress.pid" || return $?
+  fi
+  if [[ -n "$old_pid" ]]; then
+    stop_pid "$old_pid" "${WS}/bin/rgw-tiering-ingress" || return $?
+  fi
+  rm -f "${WS}/run/access.sock" "${WS}/run/ingress.lock" "${WS}/run/ingress.ds" || return $?
+  local new_pid=""
+  start_bg "ingress_${log_name}" new_pid --keep -- "${WS}/bin/rgw-tiering-ingress" --config "${WS}/ingress.json" || return $?
+  printf '%s\n' "$new_pid" > "${WS}/run/ingress.pid" || return $?
+  local i
+  for (( i = 0; i < 30; i++ )); do
+    [[ -S "${WS}/run/access.sock" ]] && break
+    if ! kill -0 "$new_pid" 2>/dev/null; then
+      echo "restart_ingress: ingress pid $new_pid exited" >&2
+      return 1
+    fi
+    sleep 0.5
+  done
+  if [[ ! -S "${WS}/run/access.sock" ]]; then
+    echo "restart_ingress: access.sock not ready" >&2
+    return 1
+  fi
+  local want="DaySeconds: ${expected_ds}, Namespace: tiering-v1-d${expected_ds})"
+  if ! grep -F -- "$want" "${CURRENT_CASE_DIR}/ingress_${log_name}.err"; then
+    echo "restart_ingress: startup line with '${want}' not found" >&2
+    return 1
+  fi
+  printf '%s\n' "$expected_ds" > "${WS}/run/ingress.ds" || return $?
 }
 
 wait_bg() {

@@ -246,4 +246,140 @@ else
   exit 1
 fi
 
-echo "=== All 7 setup_selftest scenarios passed successfully! ==="
+# M4 Scenarios (§9.8)
+mkdir -p "${MOCK_DIR}/bin"
+cp "$(readlink -f "$(command -v sleep)")" "${MOCK_DIR}/bin/rgw-tiering-selftest-proc"
+chmod +x "${MOCK_DIR}/bin/rgw-tiering-selftest-proc"
+
+# 8. stop-procs-long-name
+"${MOCK_DIR}/bin/rgw-tiering-selftest-proc" 300 &
+proc_pid=$!
+sleep 0.2
+
+set +e
+out_stop=$(IT_STOP_PROC_NAMES="rgw-tiering-selftest-proc" bash -c "
+  $(extract_func step0_stop_procs)
+  set -euo pipefail; source \"\$1\"; step0_stop_procs
+" _ "${SCRIPT_DIR}/evlib.sh" 2>&1)
+rc=$?
+set -e
+
+wait "$proc_pid" 2>/dev/null || true
+
+if [[ $rc -eq 0 ]] && grep -q "rgw-tiering-selftest-proc: ${proc_pid}" <<< "$out_stop" && ! kill -0 "$proc_pid" 2>/dev/null; then
+  echo "PASS stop-procs-long-name"
+else
+  echo "FAIL stop-procs-long-name: rc=$rc, out='$out_stop'" >&2
+  kill -9 "$proc_pid" 2>/dev/null || true
+  exit 1
+fi
+
+# 9. postcheck-detects-alive
+"${MOCK_DIR}/bin/rgw-tiering-selftest-proc" 300 &
+proc_pid=$!
+sleep 0.2
+
+set +e
+out_post=$(IT_STOP_PROC_NAMES="rgw-tiering-selftest-proc" bash -c "
+  $(extract_func step0_postcheck_procs)
+  set -euo pipefail; source \"\$1\"; step0_postcheck_procs
+" _ "${SCRIPT_DIR}/evlib.sh" 2>&1)
+rc=$?
+set -e
+
+kill -9 "$proc_pid" 2>/dev/null || true
+wait "$proc_pid" 2>/dev/null || true
+
+if [[ $rc -ne 0 ]] && grep -q "rgw-tiering-selftest-proc: ${proc_pid} " <<< "$out_post"; then
+  echo "PASS postcheck-detects-alive"
+else
+  echo "FAIL postcheck-detects-alive: rc=$rc, out='$out_post'" >&2
+  exit 1
+fi
+
+# 10. postcheck-none
+set +e
+out_post_none=$(IT_STOP_PROC_NAMES="rgw-tiering-selftest-proc" bash -c "
+  $(extract_func step0_postcheck_procs)
+  set -euo pipefail; source \"\$1\"; step0_postcheck_procs
+" _ "${SCRIPT_DIR}/evlib.sh" 2>&1)
+rc=$?
+set -e
+
+if [[ $rc -eq 0 ]] && grep -q "rgw-tiering-selftest-proc: none" <<< "$out_post_none"; then
+  echo "PASS postcheck-none"
+else
+  echo "FAIL postcheck-none: rc=$rc, out='$out_post_none'" >&2
+  exit 1
+fi
+
+# 11. discovery-lib-missing
+set +e
+bash -c "
+  $(extract_func step0_stop_procs)
+  set -euo pipefail; source \"\$1\"; step0_stop_procs
+" _ "/nonexistent/evlib.sh" >/dev/null 2>&1
+rc=$?
+set -e
+
+if [[ $rc -ne 0 ]]; then
+  echo "PASS discovery-lib-missing"
+else
+  echo "FAIL discovery-lib-missing: expected rc!=0, got rc=$rc" >&2
+  exit 1
+fi
+
+# 12. discovery-error
+mock_evlib="${MOCK_DIR}/mock_evlib.sh"
+cat <<'EOF' > "$mock_evlib"
+ev_pids_by_exe_name() {
+  return 1
+}
+ev_pids_into() {
+  local -n __ev_pids_ref="$1"
+  local __ev_out
+  __ev_out=$(ev_pids_by_exe_name "$2") || return $?
+  __ev_pids_ref=()
+  if [[ -n "$__ev_out" ]]; then
+    mapfile -t __ev_pids_ref <<<"$__ev_out"
+  fi
+}
+EOF
+
+set +e
+out_disc_stop=$(IT_STOP_PROC_NAMES="rgw-tiering-selftest-proc" bash -c "
+  $(extract_func step0_stop_procs)
+  set -euo pipefail; source \"\$1\"; step0_stop_procs
+" _ "$mock_evlib" 2>&1)
+rc_stop=$?
+
+out_disc_post=$(IT_STOP_PROC_NAMES="rgw-tiering-selftest-proc" bash -c "
+  $(extract_func step0_postcheck_procs)
+  set -euo pipefail; source \"\$1\"; step0_postcheck_procs
+" _ "$mock_evlib" 2>&1)
+rc_post=$?
+set -e
+
+if [[ $rc_stop -ne 0 && $rc_post -ne 0 ]] && ! grep -q ": none" <<< "$out_disc_stop" && ! grep -q ": none" <<< "$out_disc_post"; then
+  echo "PASS discovery-error"
+else
+  echo "FAIL discovery-error: rc_stop=$rc_stop, rc_post=$rc_post, out_stop='$out_disc_stop', out_post='$out_disc_post'" >&2
+  exit 1
+fi
+
+# 13. setup-rejects-proc-override
+override_ws="${MOCK_DIR}/override_ws"
+rm -rf "$override_ws"
+set +e
+IT_STOP_PROC_NAMES=x WS="$override_ws" bash "$SETUP_SH" >/dev/null 2>&1
+rc_override=$?
+set -e
+
+if [[ $rc_override -eq 2 && ! -d "${override_ws}/evidence/setup" ]]; then
+  echo "PASS setup-rejects-proc-override"
+else
+  echo "FAIL setup-rejects-proc-override: rc=$rc_override, dir_exists=$([ -d "${override_ws}/evidence/setup" ] && echo true || echo false)" >&2
+  exit 1
+fi
+
+echo "=== All 13 setup_selftest scenarios passed successfully! ==="

@@ -198,10 +198,12 @@ ev_env "${S}/00-env.env"
 case "$PHASE" in
   prepare)
     leftover_procs_script='
+set -euo pipefail
 source "$1"
 procs=(ceph-mon ceph-mgr ceph-osd ceph-mds radosgw rgw-tier-transitiond rgw-tiering-ingress rgw-tiering-agent rgw-tiering-agent-testhooks)
 for p in "${procs[@]}"; do
-  pids=($(ev_pids_by_exe_name "$p"))
+  pids=()
+  ev_pids_into pids "$p"
   if [ ${#pids[@]} -eq 0 ]; then
     echo "$p: none"
   else
@@ -220,11 +222,13 @@ exit 0
 
     if grep -q -v ': none$' "${S}/leftover-procs.out"; then
       leftover_stop_script='
+set -euo pipefail
 source "$1"
 procs=(ceph-mon ceph-mgr ceph-osd ceph-mds radosgw rgw-tier-transitiond rgw-tiering-ingress rgw-tiering-agent rgw-tiering-agent-testhooks)
 all_pids=()
 for p in "${procs[@]}"; do
-  pids=($(ev_pids_by_exe_name "$p"))
+  pids=()
+  ev_pids_into pids "$p"
   if [ ${#pids[@]} -gt 0 ]; then
     echo "Stopping $p: ${pids[*]}"
     all_pids+=("${pids[@]}")
@@ -235,7 +239,8 @@ if [ ${#all_pids[@]} -gt 0 ]; then
   for i in {1..10}; do
     still=""
     for p in "${procs[@]}"; do
-      pids=($(ev_pids_by_exe_name "$p"))
+      pids=()
+      ev_pids_into pids "$p"
       if [ ${#pids[@]} -gt 0 ]; then
         still="yes"
         break
@@ -245,7 +250,8 @@ if [ ${#all_pids[@]} -gt 0 ]; then
     sleep 1
   done
   for p in "${procs[@]}"; do
-    pids=($(ev_pids_by_exe_name "$p"))
+    pids=()
+    ev_pids_into pids "$p"
     if [ ${#pids[@]} -gt 0 ]; then
       echo "Killing $p: ${pids[*]}"
       kill -KILL "${pids[@]}" 2>/dev/null || true
@@ -254,7 +260,8 @@ if [ ${#all_pids[@]} -gt 0 ]; then
 fi
 rc=0
 for p in "${procs[@]}"; do
-  pids=($(ev_pids_by_exe_name "$p"))
+  pids=()
+  ev_pids_into pids "$p"
   if [ ${#pids[@]} -gt 0 ]; then
     echo "Still running: $p ${pids[*]}"
     rc=1
@@ -412,11 +419,13 @@ exit $rc
     ev_step "$S" stop-cluster --cwd "$CEPH_BUILD" --allow-fail -- "${CEPH_SOURCE}/src/stop.sh"
 
     stop_procs_script='
+set -euo pipefail
 source "$1"
 procs=(ceph-mon ceph-mgr ceph-osd ceph-mds radosgw rgw-tier-transitiond rgw-tiering-ingress rgw-tiering-agent rgw-tiering-agent-testhooks)
 all_pids=()
 for p in "${procs[@]}"; do
-  pids=($(ev_pids_by_exe_name "$p"))
+  pids=()
+  ev_pids_into pids "$p"
   if [ ${#pids[@]} -gt 0 ]; then
     echo "$p: ${pids[*]}"
     all_pids+=("${pids[@]}")
@@ -429,7 +438,8 @@ if [ ${#all_pids[@]} -gt 0 ]; then
   for i in {1..10}; do
     still=""
     for p in "${procs[@]}"; do
-      pids=($(ev_pids_by_exe_name "$p"))
+      pids=()
+      ev_pids_into pids "$p"
       if [ ${#pids[@]} -gt 0 ]; then
         still="yes"
         break
@@ -439,7 +449,8 @@ if [ ${#all_pids[@]} -gt 0 ]; then
     sleep 1
   done
   for p in "${procs[@]}"; do
-    pids=($(ev_pids_by_exe_name "$p"))
+    pids=()
+    ev_pids_into pids "$p"
     if [ ${#pids[@]} -gt 0 ]; then
       echo "$p: KILL ${pids[*]}"
       kill -KILL "${pids[@]}" 2>/dev/null || true
@@ -450,11 +461,13 @@ fi
     ev_step "$S" stop-procs --cwd "$WS" --allow-fail --merge -- bash -c "$stop_procs_script" _ "${SCRIPT_DIR}/evlib.sh"
 
     postcheck_procs_script='
+set -euo pipefail
 source "$1"
 procs=(ceph-mon ceph-mgr ceph-osd ceph-mds radosgw rgw-tier-transitiond rgw-tiering-ingress rgw-tiering-agent rgw-tiering-agent-testhooks)
 rc=0
 for p in "${procs[@]}"; do
-  pids=($(ev_pids_by_exe_name "$p"))
+  pids=()
+  ev_pids_into pids "$p"
   if [ ${#pids[@]} -eq 0 ]; then
     echo "$p: none"
   else
