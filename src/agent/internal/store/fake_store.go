@@ -1,5 +1,5 @@
 // Purpose: In-memory fake RADOS store implementations for agent unit testing.
-// Spec reference: PLAN_v1.md section 4.1, section 8.1, section 8.3, section 21.1 (U-CAS-F).
+// Spec reference: PLAN_v1.md section 4.1, section 8.1, section 8.3, section 21.1 (U-CAS-F); docs/PLANS/agent/FIX_v3.md §5.7.
 // Key Invariant: Replicates Ceph OMAP semantics and strict CAS comparison (E6-E8).
 // Boundary: In-memory only; no network or librados cgo dependencies.
 
@@ -10,6 +10,7 @@ import (
 	"context"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/strycks/rgw-tiering-ingress/protocol"
@@ -24,6 +25,7 @@ type FakeStateStore struct {
 	casCalls       int
 	casDeleteCalls int
 	removeOIDCalls int
+	listOIDsCalls  int
 
 	// Fault injection hooks for unit tests per FIX_v1 section 6.2
 	NextCASError       error
@@ -34,6 +36,7 @@ type FakeStateStore struct {
 	CASHook            func(n int, oid, key string, old, new []byte) error
 	CASDeleteHook      func(n int, oid, key string, old []byte) error
 	RemoveOIDHook      func(n int, oid string) error
+	ListHook           func(n int) error
 }
 
 func NewFakeStateStore() *FakeStateStore {
@@ -267,6 +270,52 @@ func (s *FakeStateStore) OIDs() []string {
 	}
 	sort.Strings(oids)
 	return oids
+}
+
+func (s *FakeStateStore) ListOIDsCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.listOIDsCalls
+}
+
+func (s *FakeStateStore) CreateOID(oid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.data[oid]; !ok {
+		s.data[oid] = make(map[string][]byte)
+	}
+}
+
+func (s *FakeStateStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.listOIDsCalls++
+	n := s.listOIDsCalls
+	hook := s.ListHook
+	oids := make([]string, 0, len(s.data))
+	for oid := range s.data {
+		oids = append(oids, oid)
+	}
+	sort.Strings(oids)
+	s.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(n); err != nil {
+			return err
+		}
+	}
+
+	for _, oid := range oids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(oid); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // FakeScheduleStore implements ScheduleStore in-memory.
@@ -872,18 +921,19 @@ func (s *FakeCounterStore) OIDs() []string {
 
 // FakeControlStore implements ControlStore in-memory.
 type FakeControlStore struct {
-	mu        sync.Mutex
-	controls  map[string]*protocol.BucketControl // tenant\x00bucketInstance -> ctl
-	stateOIDs []string
+	mu       sync.Mutex
+	controls map[string]*protocol.BucketControl // tenant\x00bucketInstance -> ctl
+	rawOIDs  []string
 
-	readCalls          int
-	markDeletedCalls   int
-	markPurgedCalls    int
-	listStateOIDsCalls int
+	readCalls        int
+	markDeletedCalls int
+	markPurgedCalls  int
+	listOIDsCalls    int
 
 	ReadHook        func(n int, tenant, bucketInstance string) error
 	MarkDeletedHook func(n int, tenant, bucketInstance string, day int64) error
 	MarkPurgedHook  func(n int, tenant, bucketInstance string) error
+	ListHook        func(n int) error
 
 	NextReadError        error
 	NextMarkDeletedError error
@@ -914,10 +964,10 @@ func (s *FakeControlStore) MarkPurgedCalls() int {
 	return s.markPurgedCalls
 }
 
-func (s *FakeControlStore) ListStateOIDsCalls() int {
+func (s *FakeControlStore) ListOIDsCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.listStateOIDsCalls
+	return s.listOIDsCalls
 }
 
 func (s *FakeControlStore) Set(tenant, bucketInstance string, ctl *protocol.BucketControl) {
@@ -926,10 +976,10 @@ func (s *FakeControlStore) Set(tenant, bucketInstance string, ctl *protocol.Buck
 	s.controls[tenant+"\x00"+bucketInstance] = ctl
 }
 
-func (s *FakeControlStore) SetStateOIDs(oids []string) {
+func (s *FakeControlStore) AddRawOID(oid string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.stateOIDs = append([]string(nil), oids...)
+	s.rawOIDs = append(s.rawOIDs, oid)
 }
 
 func (s *FakeControlStore) Read(ctx context.Context, tenant, bucketInstance string) (*protocol.BucketControl, error) {
@@ -1046,15 +1096,38 @@ func (s *FakeControlStore) MarkPurged(ctx context.Context, tenant, bucketInstanc
 	return nil
 }
 
-func (s *FakeControlStore) ListStateOIDs(ctx context.Context, fn func(oid string) error) error {
+func (s *FakeControlStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
 	s.mu.Lock()
-	s.listStateOIDsCalls++
-	oids := append([]string(nil), s.stateOIDs...)
+	s.listOIDsCalls++
+	n := s.listOIDsCalls
+	hook := s.ListHook
+
+	oidSet := make(map[string]struct{})
+	for k := range s.controls {
+		parts := strings.SplitN(k, "\x00", 2)
+		if len(parts) == 2 {
+			oidSet[protocol.ControlOID(parts[0], parts[1])] = struct{}{}
+		}
+	}
+	for _, oid := range s.rawOIDs {
+		oidSet[oid] = struct{}{}
+	}
+	oids := make([]string, 0, len(oidSet))
+	for oid := range oidSet {
+		oids = append(oids, oid)
+	}
+	sort.Strings(oids)
 	s.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(n); err != nil {
+			return err
+		}
+	}
 
 	for _, oid := range oids {
 		if err := ctx.Err(); err != nil {

@@ -1,5 +1,5 @@
 // Purpose: Store interfaces and error classifications for tiering agent RADOS access.
-// Spec reference: PLAN_v1.md section 4.1, section 8.1.
+// Spec reference: PLAN_v1.md section 4.1, section 8.1; docs/PLANS/agent/FIX_v3.md §5.5.
 // Key Invariant: Interfaces hide backend specifics; error classification distinguishes CAS conflicts from transient/permanent failures.
 // Boundary: Data access contracts; implementations reside in fake_store.go and store_librados.go.
 
@@ -37,6 +37,8 @@ type StateStore interface {
 	CASDelete(ctx context.Context, oid, key string, old []byte) error
 	// RemoveOID removes the whole state object; absent -> nil.
 	RemoveOID(ctx context.Context, oid string) error
+	// ListOIDs lists every object of the state pool in the effective namespace (FIX_v3 §5.5).
+	ListOIDs(ctx context.Context, fn func(oid string) error) error
 }
 
 type ScheduleStore interface {
@@ -62,7 +64,9 @@ type CounterStore interface {
 
 type ControlStore interface {
 	Read(ctx context.Context, tenant, bucketInstance string) (*protocol.BucketControl, error)
-	ListStateOIDs(ctx context.Context, fn func(oid string) error) error
+	// ListOIDs lists every object of the control pool in the effective namespace; every object is a
+	// Bucket Control T.B (FIX_v3 §5.1).
+	ListOIDs(ctx context.Context, fn func(oid string) error) error
 	// MarkDeleted: on ControlOID, omap_cmp2("reshard_status", EQ, "ACTIVE")
 	//   + omap_set2({"reshard_status":"DELETED","deleted_day":canonical(day)}); no create.
 	MarkDeleted(ctx context.Context, tenant, bucketInstance string, day int64) error

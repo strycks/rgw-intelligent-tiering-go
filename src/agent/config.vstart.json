@@ -6,6 +6,7 @@
   "rados_osd_op_timeout_seconds": 30,
   "rados_mon_op_timeout_seconds": 5,
   "state_pool": "tiering-state",
+  "control_pool": "tiering-control",
   "counter_pool": "tiering-cnt",
   "schedule_pool": "tiering-schedule",
   "base_namespace": "tiering-v1",

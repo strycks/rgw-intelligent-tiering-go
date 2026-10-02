@@ -29,6 +29,7 @@ func validMinimalJSON(cephConf, keyring, ingressFile string) string {
 		"ceph_identity": "client.admin",
 		"keyring_path": "` + keyring + `",
 		"state_pool": "state-pool",
+		"control_pool": "ctl-pool",
 		"counter_pool": "cnt-pool",
 		"schedule_pool": "sched-pool",
 		"ingress_ids_file": "` + ingressFile + `",
@@ -73,6 +74,7 @@ func TestU_CFG_01(t *testing.T) {
 		"ceph_identity": "client.admin",
 		"keyring_path": "` + keyring + `",
 		"state_pool": "state-pool",
+		"control_pool": "ctl-pool",
 		"counter_pool": "cnt-pool",
 		"schedule_pool": "sched-pool",
 		"ingress_ids_file": "` + ingressFile + `",
@@ -308,4 +310,103 @@ func TestU_CFG_03(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestU_CFG_04(t *testing.T) {
+	cephConf := writeTempFile(t, "# ceph conf")
+	keyring := writeTempFile(t, "# keyring")
+	ingressFile := writeTempFile(t, "1\n2\n")
+	base := validMinimalJSON(cephConf, keyring, ingressFile)
+
+	t.Run("missing", func(t *testing.T) {
+		jsonStr := strings.Replace(base, `"control_pool": "ctl-pool",`, "", 1)
+		_, err := Load(strings.NewReader(jsonStr))
+		if err == nil {
+			t.Fatal("expected error for missing control_pool, got nil")
+		}
+		if !errors.Is(err, ErrConfigValidation) {
+			t.Fatalf("expected ErrConfigValidation, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "control_pool is required") {
+			t.Fatalf("expected error message to contain 'control_pool is required', got %v", err)
+		}
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		jsonStr := strings.Replace(base, `"control_pool": "ctl-pool"`, `"control_pool": ""`, 1)
+		_, err := Load(strings.NewReader(jsonStr))
+		if err == nil {
+			t.Fatal("expected error for empty control_pool, got nil")
+		}
+		if !errors.Is(err, ErrConfigValidation) {
+			t.Fatalf("expected ErrConfigValidation, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "control_pool is required") {
+			t.Fatalf("expected error message to contain 'control_pool is required', got %v", err)
+		}
+	})
+
+	t.Run("equals_state", func(t *testing.T) {
+		jsonStr := strings.Replace(base, `"control_pool": "ctl-pool"`, `"control_pool": "state-pool"`, 1)
+		_, err := Load(strings.NewReader(jsonStr))
+		if err == nil {
+			t.Fatal("expected error for control_pool equals state_pool, got nil")
+		}
+		if !errors.Is(err, ErrConfigValidation) {
+			t.Fatalf("expected ErrConfigValidation, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "control_pool must differ") {
+			t.Fatalf("expected error message to contain 'control_pool must differ', got %v", err)
+		}
+	})
+
+	t.Run("equals_counter", func(t *testing.T) {
+		jsonStr := strings.Replace(base, `"control_pool": "ctl-pool"`, `"control_pool": "cnt-pool"`, 1)
+		_, err := Load(strings.NewReader(jsonStr))
+		if err == nil {
+			t.Fatal("expected error for control_pool equals counter_pool, got nil")
+		}
+		if !errors.Is(err, ErrConfigValidation) {
+			t.Fatalf("expected ErrConfigValidation, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "control_pool must differ") {
+			t.Fatalf("expected error message to contain 'control_pool must differ', got %v", err)
+		}
+	})
+
+	t.Run("equals_schedule", func(t *testing.T) {
+		jsonStr := strings.Replace(base, `"control_pool": "ctl-pool"`, `"control_pool": "sched-pool"`, 1)
+		_, err := Load(strings.NewReader(jsonStr))
+		if err == nil {
+			t.Fatal("expected error for control_pool equals schedule_pool, got nil")
+		}
+		if !errors.Is(err, ErrConfigValidation) {
+			t.Fatalf("expected ErrConfigValidation, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "control_pool must differ") {
+			t.Fatalf("expected error message to contain 'control_pool must differ', got %v", err)
+		}
+	})
+
+	t.Run("valid", func(t *testing.T) {
+		cfg, err := Load(strings.NewReader(base))
+		if err != nil {
+			t.Fatalf("expected valid config to load, got %v", err)
+		}
+		if cfg.ControlPool != "ctl-pool" {
+			t.Fatalf("expected ControlPool == ctl-pool, got %q", cfg.ControlPool)
+		}
+	})
+
+	t.Run("mode_without_control", func(t *testing.T) {
+		jsonStr := strings.Replace(base, `"control_pool": "ctl-pool",`, "", 1)
+		cfgFile := writeTempFile(t, jsonStr)
+		cfg, err := LoadFileForMode(cfgFile)
+		if err != nil {
+			t.Fatalf("expected LoadFileForMode to succeed without control_pool, got %v", err)
+		}
+		if cfg == nil {
+			t.Fatal("expected non-nil config")
+		}
+	})
 }

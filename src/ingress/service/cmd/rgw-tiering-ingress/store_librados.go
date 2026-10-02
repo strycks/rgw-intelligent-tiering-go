@@ -14,6 +14,7 @@ func initStore(cfg *config.Config) (store.Store, error) {
 		CephIdentity:    cfg.CephIdentity,
 		KeyringPath:     cfg.KeyringPath,
 		StatePool:       cfg.StatePool,
+		ControlPool:     cfg.ControlPool,
 		CounterPool:     cfg.CounterPool,
 		SchedulePool:    cfg.SchedulePool,
 		BaseNamespace:   cfg.BaseNamespace,

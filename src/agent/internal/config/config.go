@@ -1,5 +1,5 @@
 // Purpose: Agent configuration parsing, validation, and ingress IDs file parsing.
-// Spec reference: PLAN_v1.md section 5.4, section 7.2, section 14.1.
+// Spec reference: PLAN_v1.md section 5.4, section 7.2, section 14.1; docs/PLANS/agent/FIX_v3.md §5.4.
 // Key Invariant: Unknown fields, invalid bounds, non-canonical numbers, or missing files are rejected.
 // Boundary: Pure configuration logic; does not establish RADOS or transition RPC connections.
 
@@ -33,6 +33,7 @@ type Config struct {
 	RadosOsdOpTimeoutSeconds  *int          `json:"rados_osd_op_timeout_seconds,omitempty"`
 	RadosMonOpTimeoutSeconds  *int          `json:"rados_mon_op_timeout_seconds,omitempty"`
 	StatePool                 string        `json:"state_pool"`
+	ControlPool               string        `json:"control_pool"`
 	CounterPool               string        `json:"counter_pool"`
 	SchedulePool              string        `json:"schedule_pool"`
 	BaseNamespace             *string       `json:"base_namespace,omitempty"`
@@ -68,6 +69,7 @@ type ResolvedConfig struct {
 	RadosOsdOpTimeoutSeconds int
 	RadosMonOpTimeoutSeconds int
 	StatePool                string
+	ControlPool              string
 	CounterPool              string
 	SchedulePool             string
 	BaseNamespace            string
@@ -213,6 +215,7 @@ func Load(r io.Reader) (*ResolvedConfig, error) {
 		RadosOsdOpTimeoutSeconds: defaultInt(raw.RadosOsdOpTimeoutSeconds, 30),
 		RadosMonOpTimeoutSeconds: defaultInt(raw.RadosMonOpTimeoutSeconds, 5),
 		StatePool:                raw.StatePool,
+		ControlPool:              raw.ControlPool,
 		CounterPool:              raw.CounterPool,
 		SchedulePool:             raw.SchedulePool,
 		BaseNamespace:            baseNS,
@@ -289,6 +292,7 @@ func LoadFileForMode(path string) (*ResolvedConfig, error) {
 		RadosOsdOpTimeoutSeconds: defaultInt(raw.RadosOsdOpTimeoutSeconds, 30),
 		RadosMonOpTimeoutSeconds: defaultInt(raw.RadosMonOpTimeoutSeconds, 5),
 		StatePool:                raw.StatePool,
+		ControlPool:              raw.ControlPool,
 		CounterPool:              raw.CounterPool,
 		SchedulePool:             raw.SchedulePool,
 		BaseNamespace:            baseNS,
@@ -372,6 +376,12 @@ func (c *ResolvedConfig) ValidateStatic() error {
 	}
 	if c.SchedulePool == "" {
 		return fmt.Errorf("%w: schedule_pool is required", ErrConfigValidation)
+	}
+	if c.ControlPool == "" {
+		return fmt.Errorf("%w: control_pool is required", ErrConfigValidation)
+	}
+	if c.ControlPool == c.StatePool || c.ControlPool == c.CounterPool || c.ControlPool == c.SchedulePool {
+		return fmt.Errorf("%w: control_pool must differ from state_pool, counter_pool and schedule_pool", ErrConfigValidation)
 	}
 	if err := protocol.ValidateBaseNamespace(c.BaseNamespace); err != nil {
 		return fmt.Errorf("%w: invalid base_namespace: %v", ErrConfigValidation, err)

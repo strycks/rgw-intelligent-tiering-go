@@ -30,6 +30,7 @@
   "ceph_identity": "client.rgw.tiering",
   "keyring_path": "/etc/ceph/ceph.client.rgw.tiering.keyring",
   "state_pool": "tiering-state",
+  "control_pool": "tiering-control",
   "counter_pool": "tiering-cnt",
   "schedule_pool": "tiering-schedule",
   "base_namespace": "tiering-v1",

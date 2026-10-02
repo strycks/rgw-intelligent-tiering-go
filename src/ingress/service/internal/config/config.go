@@ -49,6 +49,7 @@ type Config struct {
 	CephIdentity             string `json:"ceph_identity"`
 	KeyringPath              string `json:"keyring_path"`
 	StatePool                string `json:"state_pool"`
+	ControlPool              string `json:"control_pool"`
 	CounterPool              string `json:"counter_pool"`
 	SchedulePool             string `json:"schedule_pool"`
 	BaseNamespace            string `json:"base_namespace"`
@@ -97,6 +98,7 @@ func DefaultConfig() Config {
 		CephIdentity:             "",
 		KeyringPath:              "",
 		StatePool:                "tiering-state",
+		ControlPool:              "tiering-control",
 		CounterPool:              "tiering-cnt",
 		SchedulePool:             "tiering-schedule",
 		BaseNamespace:            "tiering-v1",
@@ -315,6 +317,12 @@ func (c *Config) Validate() error {
 	}
 	if c.SchedulePool == "" {
 		return errors.New("schedule_pool must not be empty")
+	}
+	if c.ControlPool == "" {
+		return errors.New("control_pool must not be empty")
+	}
+	if c.ControlPool == c.StatePool || c.ControlPool == c.CounterPool || c.ControlPool == c.SchedulePool {
+		return errors.New("control_pool must differ from state_pool, counter_pool and schedule_pool")
 	}
 	if err := protocol.ValidateBaseNamespace(c.BaseNamespace); err != nil {
 		return err

@@ -27,7 +27,7 @@ func (m *mockControlStore) Read(ctx context.Context, tenant, bucketInstance stri
 	return m.ctl, m.err
 }
 
-func (m *mockControlStore) ListStateOIDs(ctx context.Context, fn func(oid string) error) error {
+func (m *mockControlStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
 	return nil
 }
 

@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Reconciler service (discovering lost hints and repairing schedule entries).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.11, section 5.8, PLAN_v1.md section 16; docs/PLANS/agent/FIX_v2.md §5.3.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.11, section 5.8, PLAN_v1.md section 16; docs/PLANS/agent/FIX_v2.md §5.3; docs/PLANS/agent/FIX_v3.md §5.6, §6.
 // Key Invariant: Inserts hints only for un-evaluated or un-indexed delta; rate-limited token budget on all RADOS boundaries.
 // Boundary: Subcommand reconcile logic; accesses ControlStore, CounterStore, StateStore, ScheduleStore.
 
@@ -228,32 +228,30 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		return summary, fmt.Errorf("failed to compute today day index: %w", err)
 	}
 
-	// 1. Controls discovery
+	// 1. Controls discovery. The control pool holds only Bucket Control objects (FIX_v3 §5.1, K2).
 	controls := make(map[string]*controlEntry)
 
-	// Listing state OIDs: 1 token before opening iterator per FIX_v1 section 5.11
+	// Listing control OIDs: 1 token before opening the iterator, 1 more per 1000 OIDs (FIX_v1 §5.11)
 	if err := r.limiter.Wait(ctx); err != nil {
 		return summary, err
 	}
-	stateOidCount := 0
-	listStateErr := r.ctlStore.ListStateOIDs(ctx, func(oid string) error {
+	ctlOidCount := 0
+	listCtlErr := r.ctlStore.ListOIDs(ctx, func(oid string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		stateOidCount++
-		if stateOidCount%1000 == 0 {
+		ctlOidCount++
+		if ctlOidCount%1000 == 0 {
 			if err := r.limiter.Wait(ctx); err != nil {
 				return err
 			}
 		}
-
-		parts := strings.SplitN(oid, ".", 2)
-		if len(parts) != 2 {
+		t, b, ok := splitControlOID(oid)
+		if !ok {
+			// Invariant: every object of the control pool is a Bucket Control T.B; any other OID is an error.
+			summary.Errors++
 			return nil
 		}
-		t := parts[0]
-		b := parts[1]
-
 		// 1 token for ControlStore.Read
 		if err := r.limiter.Wait(ctx); err != nil {
 			return err
@@ -263,27 +261,21 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 			return err
 		}
 		if err != nil {
-			if errors.Is(err, store.ErrObjectNotFound) || errors.Is(err, protocol.ErrControlCorrupt) {
-				return nil
-			}
+			// Invariant: a control read error (absent, corrupt or backend) skips the bucket and is always counted.
 			summary.Errors++
 			return nil
 		}
-		if ctl != nil {
-			key := t + "\x00" + b
-			controls[key] = &controlEntry{
-				tenant:         t,
-				bucketInstance: b,
-				ctl:            ctl,
-			}
+		if ctl == nil {
+			return nil
 		}
+		controls[t+"\x00"+b] = &controlEntry{tenant: t, bucketInstance: b, ctl: ctl}
 		return nil
 	})
-	if listStateErr != nil {
-		if isCtxErr(listStateErr) {
-			return summary, listStateErr
+	if listCtlErr != nil {
+		if isCtxErr(listCtlErr) {
+			return summary, listCtlErr
 		}
-		return summary, fmt.Errorf("error listing state oids: %w", listStateErr)
+		return summary, fmt.Errorf("error listing control oids: %w", listCtlErr)
 	}
 	summary.Controls = len(controls)
 
@@ -555,7 +547,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 			return summary, err
 		}
 		stateOidCount2 := 0
-		listStateErr2 := r.ctlStore.ListStateOIDs(ctx, func(oid string) error {
+		listStateErr2 := r.stateStore.ListOIDs(ctx, func(oid string) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -566,7 +558,9 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 				}
 			}
 
-			// Invariant: I9: only OIDs of DELETED buckets that are due are removed; a control OID T.B has zero trailing tokens and is never matched. Known limit (docs/PLANS/gc/FIX_v1.md G2): a bucket ID equal to another bucket ID plus ".<n>.<m>" makes its control OID indistinguishable from a state OID.
+			// Invariant: I9: only OIDs of DELETED buckets that are due are removed. The state pool holds only state OIDs
+			// T.B.V.S (controls live in the control pool, FIX_v3 §5.1) and a match needs exactly two canonical tokens after
+			// "T.B.", so a bucket ID that extends another bucket ID never matches.
 			for bKey, db := range dueMap {
 				prefix := db.tenant + "." + db.bucketInstance + "."
 				if !strings.HasPrefix(oid, prefix) {
@@ -738,4 +732,13 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 		fmt.Fprintf(out, "%s\n", data)
 	}
 	return summary, nil
+}
+
+// splitControlOID splits a control OID T.B at the first '.'; the tenant may be empty, the bucket instance may not.
+func splitControlOID(oid string) (tenant, bucketInstance string, ok bool) {
+	parts := strings.SplitN(oid, ".", 2)
+	if len(parts) != 2 || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
 }

@@ -108,11 +108,13 @@ U-ICAS-11	ingress	internal/flush	TestU_ICAS_11	Two keys in the same chunk: kA=Ma
 U-ICTL-01	ingress	internal/store	TestU_ICTL_01	Cache: control status DELETED then PURGED (2 buckets)
 U-ICTL-02	ingress	internal/flush	TestU_ICTL_02	Batch 2 bucket: A DELETED (delta 4), B ACTIVE (delta 1)
 U-ICFG-01	ingress	internal/config	TestU_ICFG_01	counter_cas_conflict_max_attempts: absent, 0, 101, 5
+U-ICFG-02	ingress	internal/config	TestU_ICFG_02	control_pool: default tiering-control; empty; same as the state/counter/schedule pool; explicit value
 U-ST-04	agent	internal/state	TestU_ST_04	Encode/Decode the new S3; Decode the old S3; Encode tombstone NextEvalDay=-1; tombstone NextEvalDay == LastEvalDay
 U-GCD-01	agent	internal/gc	TestU_GCD_01	Two golden jobs of §8.3
 U-GCD-02	agent	internal/gc	TestU_GCD_02	70000 key k0..k69999, bucket b1, shard 0, today 1000, after 3, spread 7
 U-GCD-03	agent	internal/gc	TestU_GCD_03	today = math.MaxInt64 - 1, after 1, spread 7
 U-CFG-03	agent	internal/config	TestU_CFG_03	gc_after_days/gc_spread_days: absent; 0; 3651/366; null; "1"; 1.5
+U-CFG-04	agent	internal/config	TestU_CFG_04	control_pool: absent; empty; same as state_pool/counter_pool/schedule_pool; valid; the mode command does not need control_pool
 U-CS-02	agent	internal/countersum	TestU_CS_02	IDs [1,2]: I1 raw "5", I2 absent; then I2 raw "00"; then I1=MaxInt64, I2=1
 U-CAS-F2	agent	internal/store	TestU_CAS_F2	Fake CASDelete, CmpDelete, MarkDeleted, MarkPurged, RemoveOID
 U-CC-01	agent	internal/controlcache	TestU_CC_01	Get (cache ACTIVE) → MarkDeleted ok → Get; second time: MarkDeleted returns an error → Get
@@ -157,3 +159,5 @@ U-RC-13	agent	internal/reconcile	TestU_RC_13	As U-RC-08; MarkPurged transient er
 U-RC-14	agent	internal/reconcile	TestU_RC_14	Cancel at the last store call of every boundary returns a context error, no further op afterwards
 U-RC-15	agent	internal/reconcile	TestU_RC_15	A control read error other than context is counted in errors and skips only that bucket
 U-RC-16	agent	internal/reconcile	TestU_RC_16	Token bucket returns immediately when the context is canceled while waiting
+U-RC-17	agent	internal/reconcile	TestU_RC_17	Discovery only reads control in the control pool; OIDs that are not T.B, broken control and absent control all count in errors and skip the bucket
+U-RC-18	agent	internal/reconcile	TestU_RC_18	Purging bucket bk deletes no object of bucket bk.7.3 (extended ID) in any of the three pools and does not change its control

@@ -301,3 +301,65 @@ func TestU_ICFG_01(t *testing.T) {
 		t.Fatalf("expected validation success for CounterCASConflictMaxAttempts=5, got %v", err)
 	}
 }
+
+func TestU_ICFG_02(t *testing.T) {
+	// (a) file only containing {"socket_path": "/run/test.sock"} -> ControlPool == "tiering-control"
+	tmpDir := t.TempDir()
+	confPath := filepath.Join(tmpDir, "config_default_control.json")
+	if err := os.WriteFile(confPath, []byte(`{"socket_path": "/run/test.sock"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(confPath)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if cfg.ControlPool != "tiering-control" {
+		t.Fatalf("expected ControlPool == tiering-control, got %q", cfg.ControlPool)
+	}
+
+	// (b) DefaultConfig() with ControlPool = "" -> Validate() error
+	cfgEmpty := DefaultConfig()
+	cfgEmpty.ControlPool = ""
+	if err := cfgEmpty.Validate(); err == nil {
+		t.Fatal("expected error for empty ControlPool, got nil")
+	}
+
+	// (c) ControlPool equals StatePool, CounterPool, SchedulePool (3 cases) -> error
+	cfgSameState := DefaultConfig()
+	cfgSameState.ControlPool = cfgSameState.StatePool
+	if err := cfgSameState.Validate(); err == nil {
+		t.Fatal("expected error for ControlPool == StatePool, got nil")
+	}
+
+	cfgSameCnt := DefaultConfig()
+	cfgSameCnt.ControlPool = cfgSameCnt.CounterPool
+	if err := cfgSameCnt.Validate(); err == nil {
+		t.Fatal("expected error for ControlPool == CounterPool, got nil")
+	}
+
+	cfgSameSched := DefaultConfig()
+	cfgSameSched.ControlPool = cfgSameSched.SchedulePool
+	if err := cfgSameSched.Validate(); err == nil {
+		t.Fatal("expected error for ControlPool == SchedulePool, got nil")
+	}
+
+	// (d) "ctl-x" -> valid
+	cfgValid := DefaultConfig()
+	cfgValid.ControlPool = "ctl-x"
+	if err := cfgValid.Validate(); err != nil {
+		t.Fatalf("expected valid for ControlPool = ctl-x, got %v", err)
+	}
+
+	// (e) file {"control_pool": "ctl-x"} -> LoadConfig returns ControlPool == "ctl-x"
+	confPathCustom := filepath.Join(tmpDir, "config_custom_control.json")
+	if err := os.WriteFile(confPathCustom, []byte(`{"control_pool": "ctl-x"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfgCustom, err := LoadConfig(confPathCustom)
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if cfgCustom.ControlPool != "ctl-x" {
+		t.Fatalf("expected ControlPool == ctl-x, got %q", cfgCustom.ControlPool)
+	}
+}

@@ -1,5 +1,5 @@
 // Purpose: librados backed store implementations for State, Schedule, Counter, Control, and Mode.
-// Spec reference: PLAN_v1.md section 5.1, section 8.1, section 8.3.
+// Spec reference: PLAN_v1.md section 5.1, section 8.1, section 8.3; docs/PLANS/agent/FIX_v3.md §5.5.
 // Key Invariant: Dedicated ioctx per worker/scheduler/reconciler; strict error mapping and CAS semantics.
 // Boundary: Interacts with Ceph cluster through go-ceph and radosop; requires librados build tag.
 
@@ -135,13 +135,22 @@ func (c *LibradosConn) NewWorkerStores(effectiveNS string) (*WorkerStores, error
 	}
 	ioctxSched.SetNamespace(effectiveNS)
 
-	c.allIoctx = append(c.allIoctx, ioctxState, ioctxCnt, ioctxSched)
+	ioctxControl, err := c.conn.OpenIOContext(c.cfg.ControlPool)
+	if err != nil {
+		ioctxState.Destroy()
+		ioctxCnt.Destroy()
+		ioctxSched.Destroy()
+		return nil, fmt.Errorf("open control pool %q: %w", c.cfg.ControlPool, err)
+	}
+	ioctxControl.SetNamespace(effectiveNS)
+
+	c.allIoctx = append(c.allIoctx, ioctxState, ioctxCnt, ioctxSched, ioctxControl)
 
 	return &WorkerStores{
 		State:    &libradosStateStore{ioctx: ioctxState},
 		Counter:  &libradosCounterStore{ioctx: ioctxCnt},
 		Schedule: &libradosScheduleStore{ioctx: ioctxSched},
-		Control:  &libradosControlStore{ioctx: ioctxState},
+		Control:  &libradosControlStore{ioctx: ioctxControl},
 	}, nil
 }
 
@@ -227,6 +236,30 @@ func (s *libradosStateStore) RemoveOID(ctx context.Context, oid string) error {
 			return nil
 		}
 		return mapWriteError("remove_state_oid", oid, err)
+	}
+	return nil
+}
+
+func (s *libradosStateStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	iter, err := s.ioctx.Iter()
+	if err != nil {
+		return mapReadError("list_state_oids", "", err)
+	}
+	defer iter.Close()
+	for iter.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		oid := iter.Value()
+		if err := fn(oid); err != nil {
+			return err
+		}
+	}
+	if err := iter.Err(); err != nil {
+		return mapReadError("list_state_oids", "", err)
 	}
 	return nil
 }
@@ -520,13 +553,13 @@ func (s *libradosControlStore) Read(ctx context.Context, tenant, bucketInstance 
 	return protocol.ParseBucketControl(m)
 }
 
-func (s *libradosControlStore) ListStateOIDs(ctx context.Context, fn func(oid string) error) error {
+func (s *libradosControlStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	iter, err := s.ioctx.Iter()
 	if err != nil {
-		return mapReadError("list_state_oids", "", err)
+		return mapReadError("list_control_oids", "", err)
 	}
 	defer iter.Close()
 	for iter.Next() {
@@ -539,7 +572,7 @@ func (s *libradosControlStore) ListStateOIDs(ctx context.Context, fn func(oid st
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return mapReadError("list_state_oids", "", err)
+		return mapReadError("list_control_oids", "", err)
 	}
 	return nil
 }

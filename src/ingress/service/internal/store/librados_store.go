@@ -23,6 +23,7 @@ type RadosConfig struct {
 	CephIdentity    string
 	KeyringPath     string
 	StatePool       string
+	ControlPool     string
 	CounterPool     string
 	SchedulePool    string
 	BaseNamespace   string
@@ -42,6 +43,7 @@ type workerIoCtxPair struct {
 type LibradosStore struct {
 	conn        *rados.Conn
 	statePool   string
+	controlPool string
 	counterPool string
 	schedPool   string
 	daySeconds  int64
@@ -164,11 +166,11 @@ func NewLibradosStore(cfg RadosConfig) (*LibradosStore, error) {
 
 	effectiveNamespace := protocol.EffectiveNamespace(cfg.BaseNamespace, ds)
 
-	// 2. Initialize control ioctx in state pool with effective namespace
-	controlIoctx, err := conn.OpenIOContext(cfg.StatePool)
+	// 2. Initialize control ioctx in the control pool with effective namespace (FIX_v3 §5.3)
+	controlIoctx, err := conn.OpenIOContext(cfg.ControlPool)
 	if err != nil {
 		cleanupHandles()
-		return nil, fmt.Errorf("conn.OpenIOContext(%s) error: %w", cfg.StatePool, err)
+		return nil, fmt.Errorf("conn.OpenIOContext(%s) for control pool: %w", cfg.ControlPool, err)
 	}
 	allCreated = append(allCreated, controlIoctx)
 	if effectiveNamespace != "" {
@@ -206,6 +208,7 @@ func NewLibradosStore(cfg RadosConfig) (*LibradosStore, error) {
 	return &LibradosStore{
 		conn:         conn,
 		statePool:    cfg.StatePool,
+		controlPool:  cfg.ControlPool,
 		counterPool:  cfg.CounterPool,
 		schedPool:    cfg.SchedulePool,
 		daySeconds:   ds,

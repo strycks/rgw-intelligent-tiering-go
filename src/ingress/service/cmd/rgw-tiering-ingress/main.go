@@ -52,8 +52,8 @@ func main() {
 		log.Fatalf("Fatal: initialize store failed: %v", err)
 	}
 
-	log.Printf("Starting rgw-tiering-ingress (ID: %d, Workers: %d, StatePool: %s, CounterPool: %s, SchedulePool: %s, DaySeconds: %d, Namespace: %s)...",
-		cfg.IngressID, cfg.WorkerShardCnt, cfg.StatePool, cfg.CounterPool, cfg.SchedulePool, cfg.DaySeconds, cfg.Namespace)
+	log.Printf("Starting rgw-tiering-ingress (ID: %d, Workers: %d, StatePool: %s, ControlPool: %s, CounterPool: %s, SchedulePool: %s, DaySeconds: %d, Namespace: %s)...",
+		cfg.IngressID, cfg.WorkerShardCnt, cfg.StatePool, cfg.ControlPool, cfg.CounterPool, cfg.SchedulePool, cfg.DaySeconds, cfg.Namespace)
 
 	mgr := ingest.NewManager(cfg, st, collector)
 	mgr.SetProcessLock(lock)
