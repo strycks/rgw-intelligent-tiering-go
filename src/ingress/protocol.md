@@ -116,7 +116,7 @@ The two hashing functions have distinct inputs and separate purposes; `worker_ha
 
 ## 4. Bucket Control Schema and Atomic Bootstrap
 
-Each bucket managed by intelligent tiering has a single Bucket Control record located in the `state` pool at OID `T.B`.
+Each bucket managed by intelligent tiering has a single Bucket Control record located in the control pool (default tiering-control) at OID T.B. The control pool holds only Bucket Control records; algorithm state lives in the state pool.
 
 ### 4.1. Five OMAP Text Fields
 
@@ -149,7 +149,7 @@ Each bucket managed by intelligent tiering has a single Bucket Control record lo
 
 | Pool / Data Kind | OID Format | OMAP Key | OMAP Value |
 |---|---|---|---|
-| **state: control** | `T.B` | 5 text fields (Section 4.1) | Text values |
+| **control: bucket control** | `T.B` | 5 text fields (Section 4.1) | Text values |
 | **state: algorithm** | `T.B.V.S` | K | Binary versioned algorithm state (future service) |
 | **cnt: counter** | `T.B.V.I.S` | K | Canonical non-negative decimal int64 cumulative total |
 | **schedule: hint** | `D.T.B.V.S` | K | Exactly 1 ASCII byte `"1"` (`0x31`) |

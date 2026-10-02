@@ -90,6 +90,7 @@ Example configuration (`config.example.json`):
   "rados_osd_op_timeout_seconds": 30,
   "rados_mon_op_timeout_seconds": 5,
   "state_pool": "tiering-state",
+  "control_pool": "tiering-control",
   "counter_pool": "tiering-cnt",
   "schedule_pool": "tiering-schedule",
   "base_namespace": "tiering-v1",
@@ -235,7 +236,7 @@ Garbage collection removes the tiering state and access counters of objects that
 
 1. **Detection.** When `DISCOVER` returns `NOT_FOUND` with `error_code = -2002` (bucket instance not found), the Worker CAS-updates the bucket control from `reshard_status = ACTIVE` to `DELETED` with `deleted_day = today` and deletes the current entry. State and counters of the object are not touched.
 2. **Fast path.** Every later job of a `DELETED` or `PURGED` bucket takes path `bucket_deleted`: the entry is deleted without reading state or counters and without `DISCOVER`. Ingress drops deltas of such buckets (metrics `control_deleted_bucket`, `dropped_deltas_deleted_bucket`) without parking.
-3. **Purge.** `reconcile` inserts no hints for `DELETED`/`PURGED` buckets. For a bucket whose status is `DELETED` and `today >= deleted_day + gc_after_days`, it removes every existing schedule OID, counter OID and state OID of the bucket (in that order), then CAS-updates the control from `DELETED` to `PURGED`. A failed removal or a failed `PURGED` update is counted as an error of that bucket and the bucket is not reported as purged; while its status is still `DELETED`, the next `reconcile` processes it again. The control object itself is never removed.
+3. **Purge.** `reconcile` inserts no hints for `DELETED`/`PURGED` buckets. For a bucket whose status is `DELETED` and `today >= deleted_day + gc_after_days`, it removes every existing schedule OID, counter OID and state OID of the bucket (in that order), then CAS-updates the control from `DELETED` to `PURGED`. A failed removal or a failed `PURGED` update is counted as an error of that bucket and the bucket is not reported as purged; while its status is still `DELETED`, the next `reconcile` processes it again. The control object, which lives in the control pool, is never removed.
 
 ### 6.3. Configuration Parameters
 
@@ -271,6 +272,10 @@ Structured JSON logs are emitted on stdout:
   - `state_read`, `state_corrupt`, `state_write`
   - `counter`, `clock_regression`, `cas_unknown`, `cas_unknown_not_applied`, `overflow`, `score_invalid`
   - `discover_rpc`, `discover_no_snapshot`
+  - `discover_<OUTCOME>`: DISCOVER returned an outcome other than `DISCOVERED` or `NOT_FOUND` (and not bucket-not-found);
+    `<OUTCOME>` is the upper-case transition protocol name, one of `COMPLETED`, `ALREADY_IN_TARGET`, `STALE`, `BUSY`,
+    `OVERLOADED`, `RETRYABLE`, `UNKNOWN`, `INVALID_REQUEST`, `UNSUPPORTED`, `INTERNAL_ERROR`, `SHUTTING_DOWN`
+    (for example `discover_RETRYABLE`)
   - `schedule_insert`, `rados_permanent`
   - `gc_counter_delete`, `gc_counter_unknown`, `control_write`, `bucket_mark_conflict`, `bucket_mark_unknown`
 
@@ -293,7 +298,7 @@ Per design specifications (PLAN_v1 §23 and GC PLAN_v1 §20 and ingress PLAN_v4 
 13. **Multiple Instance Redundancy**: Multiple agent instances can run concurrently without corruption due to CAS fences, but they will perform redundant evaluations as schedule sharding is not implemented in v1.
 14. **Transition Exceeding Lease**: If an RGW native transition operation takes longer than `lease_ms`, another worker may resume the transition. The RADOS compare-and-swap fence prevents corruption, but redundant I/O may occur.
 15. **Versioning Semantics for Non-Versioned GET**: GET requests without an explicit `versionId` on versioned buckets record the version ID returned by RGW (observed behavior documented in O-01).
-16. **Bucket IDs that extend another bucket ID**: Bucket control and state share one pool and namespace, and their OIDs join the tenant, the bucket instance ID and numeric tokens with `.`. RGW builds bucket instance IDs as `<zone_id>.<n>.<m>`; the default zone ID is a UUID without dots, but `radosgw-admin zone create --zone-id` accepts arbitrary IDs. If one bucket instance ID equals another bucket instance ID followed by `.<number>.<number>` (possible only with custom zone IDs containing dots and a shared tiering pool), the control object of the longer ID and a state object of the shorter ID are the same RADOS object: state writes can overwrite control fields, and a `reconcile` purge of the shorter bucket can remove the control object of the other bucket. Use zone IDs without `.` (the default).
+16. **Bucket IDs that extend another bucket ID**: Bucket control objects live in the dedicated control pool, and every OID kind in the state, counter and schedule pools has a fixed number of numeric tokens after the bucket instance ID. A bucket instance ID that equals another one followed by `.<number>.<number>` therefore never shares a RADOS object with it, and `reconcile` purge matches only OIDs with the exact token count of their kind.
 17. **GC metrics count committed jobs only**: `gc_counter_deleted` and `gc_state_deleted` are incremented only when a GC job commits; counter keys removed by a GC job that stopped early (conflict or error) are visible only in that job's `counters_deleted` log field.
 18. **Copy source is not an access**: CopyObject records an access only for the destination object; UploadPartCopy records nothing. Reading the source object is not counted: the Lua `Request.CopyFrom` table exposes only the source bucket name, not the bucket instance ID that access events require, and it is absent for UploadPartCopy (`docs/PLANS/ingress/PLAN_v4.md` D3).
 19. **Browser-form POST uploads are not tracked**: `post_obj` requests are not counted, because RGW does not expose the version ID of the new object to Lua for POST uploads. Such objects enter tiering only after their first counted access (GET, PUT, CopyObject destination or CompleteMultipartUpload).
@@ -301,3 +306,4 @@ Per design specifications (PLAN_v1 §23 and GC PLAN_v1 §20 and ingress PLAN_v4 
 21. **Overwrites continue the existing state**: A PUT, CopyObject or CompleteMultipartUpload that overwrites the same key in an unversioned bucket, or the null version, adds to the existing counter and tiering state; the state is not reset. In versioning-enabled buckets each write creates a new version and therefore a new storage key.
 22. **Late CopyObject failures can be counted**: For large copies RGW may send the `200 OK` status before the copy finishes (`rgw_copy_obj_progress`). If the copy fails afterwards, the Lua postrequest still sees status 200 and one event is recorded for the destination key. If the destination does not exist, `DISCOVER` returns `NOT_FOUND` and the counter is garbage collected; otherwise one extra access is counted.
 23. **Process checks use /proc/<pid>/exe**: Process checks in the integration harness use the basename of /proc/<pid>/exe; pgrep -x cannot match names longer than 15 characters.
+24. **Out-of-date design notes**: docs/week-5/ingress-architecture.md and the slide 06_rados_omap.svg still show Bucket Control in the state pool; the code and src/ingress/protocol.md are authoritative.

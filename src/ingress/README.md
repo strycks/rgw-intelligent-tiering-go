@@ -10,7 +10,7 @@ according to [PLAN_v3](../../docs/PLANS/ingress/PLAN_v3.md).
 The v3 design completely decouples client S3 request processing from `librados` I/O:
 - Eligible successful access requests (GET, PUT, CopyObject destination, CompleteMultipartUpload) emit a single non-blocking `AF_UNIX` datagram (`SOCK_DGRAM`) to a local Ingress daemon.
 - The Ingress daemon aggregates access counts in memory per object identity and flushes cumulative totals in batches into dedicated replicated RADOS OMAP pools.
-- When an eligible bucket is encountered for the first time, Ingress automatically bootstraps a Bucket Control record via a compound atomic operation in the state pool.
+- When an eligible bucket is encountered for the first time, Ingress automatically bootstraps a Bucket Control record via a compound atomic operation in the control pool.
 
 ---
 
@@ -61,8 +61,10 @@ The v3 design completely decouples client S3 request processing from `librados` 
                                      |
                                      v
 [ Dedicated Replicated RADOS OMAP Pools ]
-  Pool: tiering-state, namespace: tiering-v1
+  Pool: tiering-control, namespace: tiering-v1
     OID: <tenant>.<bucket_instance> (Bucket Control: 5 text OMAP fields)
+  Pool: tiering-state, namespace: "" (root)
+    OID: tiering.mode (global day_seconds record)
   Pool: tiering-cnt, namespace: tiering-v1
     OID: <tenant>.<bucket_instance>.<shard_version>.<ingress_id>.<shard_number>
     Key: K (exact bytes, delimited by raw 0xFF byte)

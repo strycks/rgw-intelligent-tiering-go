@@ -69,9 +69,11 @@ The daemon requires an exclusive local process lock on `lock_path` and reads a p
 
 ### 3.1. Namespace and Global Mode (`tiering.mode`)
 
+`control_pool` (default `tiering-control`) must differ from `state_pool`, `counter_pool` and `schedule_pool`; the startup line prints it as `ControlPool`.
+
 The configuration parameter `base_namespace` (default: `"tiering-v1"`, regex `^[a-z0-9][a-z0-9-]{0,62}$`) defines the namespace root.
 At startup, the ingress service reads the global record `tiering.mode` from the state pool (`tiering-state`) under namespace `""` (root) and key `"day_seconds"` **exactly once**:
-- The effective namespace used for all three RADOS pools (`tiering-state`, `tiering-cnt`, `tiering-schedule`) is derived as:
+- The effective namespace used for all four RADOS pools (`tiering-state`, `tiering-control`, `tiering-cnt`, `tiering-schedule`) is derived as:
   `<base_namespace>-d<day_seconds>` (e.g. `tiering-v1-d60` or `tiering-v1-d86400`).
 - Changing the mode requires an administrative update (`agent mode set`) followed by restarting all ingress and agent daemons.
 
