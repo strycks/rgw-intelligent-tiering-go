@@ -161,3 +161,4 @@ U-RC-15	agent	internal/reconcile	TestU_RC_15	A control read error other than con
 U-RC-16	agent	internal/reconcile	TestU_RC_16	Token bucket returns immediately when the context is canceled while waiting
 U-RC-17	agent	internal/reconcile	TestU_RC_17	Discovery only reads control in the control pool; OIDs that are not T.B, broken control and absent control all count in errors and skip the bucket
 U-RC-18	agent	internal/reconcile	TestU_RC_18	Purging bucket bk deletes no object of bucket bk.7.3 (extended ID) in any of the three pools and does not change its control
+U-RC-19	agent	internal/reconcile	TestU_RC_19	Token bucket returns the context error even with tokens left and does not consume a token

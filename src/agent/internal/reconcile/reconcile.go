@@ -99,6 +99,9 @@ func newTokenBucket(opsPerSec int) *tokenBucket {
 
 func (tb *tokenBucket) Wait(ctx context.Context) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		tb.mu.Lock()
 		now := time.Now()
 		elapsed := now.Sub(tb.lastUpdate).Seconds()

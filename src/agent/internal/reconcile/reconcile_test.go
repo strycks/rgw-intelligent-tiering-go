@@ -2005,3 +2005,25 @@ func TestU_RC_18(t *testing.T) {
 		t.Fatalf("expected purged == true, got %v", purgeLog["purged"])
 	}
 }
+
+// U-RC-19: Token bucket returns the context error even with tokens left and does not consume a token per FIX_v3 §6
+func TestU_RC_19(t *testing.T) {
+	tb := newTokenBucket(1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := tb.Wait(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	start := time.Now()
+	err = tb.Wait(context.Background())
+	if err != nil {
+		t.Fatalf("expected nil from Wait(context.Background()), got %v", err)
+	}
+	dur := time.Since(start)
+	if dur >= 100*time.Millisecond {
+		t.Fatalf("expected token not consumed, waited %v >= 100ms", dur)
+	}
+}
