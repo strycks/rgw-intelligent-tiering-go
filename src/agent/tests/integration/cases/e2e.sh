@@ -7,6 +7,8 @@
 set -euo pipefail
 
 I_E2E_01() {
+  wait_fresh_day
+
   local id="I-E2E-01"
   local k="case-${id}-${RANDOM}"
   local k_hex
@@ -200,6 +202,8 @@ I_E2E_03() {
 }
 
 I_E2E_04() {
+  wait_fresh_day
+
   local id="I-E2E-04"
   local k="case-${id}-${RANDOM}"
   local k_hex

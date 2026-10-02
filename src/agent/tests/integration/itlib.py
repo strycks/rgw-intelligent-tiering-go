@@ -699,6 +699,14 @@ def run_aws_s3api(subcmd, args):
     return run_recorded(label, cmd)
 
 def s3_purge_key(bucket: str, key: str):
+    rc, stdout, stderr = run_aws_s3api("list-buckets", [])
+    if rc == 0:
+        b_data = json.loads(stdout) if stdout.strip() else {}
+        buckets = [b["Name"] for b in b_data.get("Buckets", []) if "Name" in b]
+        if bucket not in buckets:
+            print(json.dumps({"bucket": bucket, "key": key, "present": False}))
+            return 0
+
     rc, stdout, stderr = run_aws_s3api("get-bucket-versioning", ["--bucket", bucket])
     if rc != 0:
         sys.stderr.write(f"get-bucket-versioning failed: {stderr}\n")

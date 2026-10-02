@@ -507,8 +507,11 @@ I_GC_06() {
   wait_day_closed "$D_INIT"
 
   run_cmd del_k1 -- aws --endpoint-url "$endpoint" s3api delete-object --bucket "$BK" --key "$K1"
+  unregister_cleanup purge_k1
   run_cmd del_k2 -- aws --endpoint-url "$endpoint" s3api delete-object --bucket "$BK" --key "$K2"
+  unregister_cleanup purge_k2
   run_cmd del_bkt -- aws --endpoint-url "$endpoint" s3api delete-bucket --bucket "$BK"
+  unregister_cleanup purge_bucket
 
   local day_before
   day_before=$(current_day)

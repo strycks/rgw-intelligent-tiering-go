@@ -17,7 +17,15 @@ ing_cnt() {
 
 # ing_out <step-name>: path of the stdout file of the most recent run_cmd step with that name
 ing_out() {
-  echo "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-$1.out"
+  local matches=()
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && matches+=("$f")
+  done < <(find "${CURRENT_CASE_DIR}" -maxdepth 1 -name "*-$1.out" | sort)
+  if [[ ${#matches[@]} -gt 0 ]]; then
+    echo "${matches[-1]}"
+  else
+    echo "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-$1.out"
+  fi
 }
 
 I_ING_01() {
@@ -73,6 +81,8 @@ I_ING_01() {
   record_assertion "control_oid_in_control_pool" "true" "$has_ctrl" "$has_ctrl"
 
   run_cmd "ls_state_pool" -- "$IT_OMAP_BIN" ls --pool "tiering-state" --ns "tiering-v1-d60" --conf "$conf"
+  local ls_state_file
+  ls_state_file="$(ing_out ls_state_pool)"
   local absent_state
   absent_state=$(jq -r --arg oid ".$b_id" 'if (.oids | index($oid)) == null then "true" else "false" end' "$ls_state_file")
   record_assertion "control_oid_absent_from_state_pool" "true" "$absent_state" "$absent_state"
@@ -336,13 +346,13 @@ I_ING_07() {
 
   local parts_json="{\"Parts\":[{\"PartNumber\":1,\"ETag\":$etag1}]}"
   run_cmd "complete_mp" -- aws --endpoint-url "$endpoint" s3api complete-multipart-upload --bucket it-ver --key "$kM" --upload-id "$U" --multipart-upload "$parts_json"
-  run_cmd rm_part -- rm -f "$part_file"
-  unregister_cleanup rm_part
   local VM
   VM=$(jq -r '.VersionId // empty' "$(ing_out complete_mp)")
   local b_vm="false"
   [[ -n "$VM" && "$VM" != "null" ]] && b_vm="true"
   record_assertion "complete_has_version_id" "true" "$b_vm" "$b_vm"
+  run_cmd rm_part -- rm -f "$part_file"
+  unregister_cleanup rm_part
 
   # 2. head_m
   run_cmd "head_m" -- aws --endpoint-url "$endpoint" s3api head-object --bucket it-ver --key "$kM"
