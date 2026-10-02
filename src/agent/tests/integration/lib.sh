@@ -80,7 +80,13 @@ case_cleanup() {
       local -a cmd_arr=()
       eval "cmd_arr=($cmd_str)"
       local item_rc=0
-      ev_step "$cleanup_dir" "$step_name" --allow-fail -- "${cmd_arr[@]}" || item_rc=$?
+      if [[ "${cmd_arr[0]:-}" == "python3" ]]; then
+        local raw_dir="${cleanup_dir}/${step_name}.raw"
+        mkdir -p "$raw_dir"
+        ev_step "$cleanup_dir" "$step_name" --allow-fail -- env "ITLIB_RAW_DIR=${raw_dir}" "${cmd_arr[@]}" || item_rc=$?
+      else
+        ev_step "$cleanup_dir" "$step_name" --allow-fail -- "${cmd_arr[@]}" || item_rc=$?
+      fi
       if [[ -f "${cleanup_dir}/${step_name}.rc" ]]; then
         local recorded_rc
         recorded_rc=$(<"${cleanup_dir}/${step_name}.rc")
@@ -432,13 +438,24 @@ jobs_where() {
   jq -c "select($filter)" "$file"
 }
 
-# capture <var> <name> -- cmd...: runs cmd through run_cmd (evidence NN-name.{cmd,out,err,rc}) in the current
-# shell, then assigns its stdout to <var>. A non-zero rc is returned unchanged (errexit makes the case ERROR).
+# capture <var> <name> -- cmd...: runs cmd through run_cmd with ITLIB_RAW_DIR set to NN-name.raw/ (raw reads made by
+# itlib.py), adds every raw file to the case evidence, then assigns stdout to <var>. A non-zero rc is returned.
 capture() {
   local __var="$1" __name="$2"; shift 2
   [[ "${1:-}" == "--" ]] && shift
-  run_cmd "$__name" -- "$@" || return $?
-  printf -v "$__var" '%s' "$(<"${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-${__name}.out")"
+  local __seq
+  printf -v __seq '%02d' $(( CMD_STEP_SEQ + 1 ))
+  local __raw="${CURRENT_CASE_DIR}/${__seq}-${__name}.raw"
+  mkdir -p "$__raw" || return $?
+  local __rc=0
+  run_cmd "$__name" -- env "ITLIB_RAW_DIR=${__raw}" "$@" || __rc=$?
+  local __f
+  for __f in "$__raw"/*; do
+    [[ -e "$__f" ]] || continue
+    CURRENT_EVIDENCE+=("results/${CURRENT_CASE_ID}/${__seq}-${__name}.raw/${__f##*/}")
+  done
+  [[ $__rc -eq 0 ]] || return "$__rc"
+  printf -v "$__var" '%s' "$(<"${CURRENT_CASE_DIR}/${__seq}-${__name}.out")"
 }
 
 bucket_id() {

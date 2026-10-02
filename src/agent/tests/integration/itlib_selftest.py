@@ -8,6 +8,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +18,19 @@ import itlib
 
 
 class TestItlib(unittest.TestCase):
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.orig_raw_dir = os.environ.get("ITLIB_RAW_DIR")
+        os.environ["ITLIB_RAW_DIR"] = self.tmpdir.name
+        itlib.RAW_SEQ = 0
+
+    def tearDown(self):
+        if self.orig_raw_dir is not None:
+            os.environ["ITLIB_RAW_DIR"] = self.orig_raw_dir
+        else:
+            os.environ.pop("ITLIB_RAW_DIR", None)
+        self.tmpdir.cleanup()
 
     def test_parse_canonical_int64_valid(self):
         self.assertEqual(itlib.parse_canonical_int64("0"), 0)
@@ -621,7 +635,6 @@ class TestItlib(unittest.TestCase):
             self.assertNotIn("b1", captured_out.getvalue())
 
     def test_agent_json_bad_override(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as tmpdir:
             tmpl = os.path.join(tmpdir, "tmpl.json")
             out = os.path.join(tmpdir, "out.json")
@@ -630,6 +643,172 @@ class TestItlib(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm:
                 itlib.cmd_agent_json(tmpl, out, "foo")
             self.assertEqual(cm.exception.code, 1)
+
+    def test_schema_empty_object(self):
+        mock_proc = MagicMock(returncode=0, stdout="{}", stderr="")
+        with patch("subprocess.run", return_value=mock_proc):
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_cnt_total("ns", "b1", "6b31", allow_absent_control=True)
+            self.assertEqual(cm.exception.code, 1)
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_cnt_total("ns", "b1", "6b31", allow_absent_control=False)
+            self.assertEqual(cm.exception.code, 1)
+
+    def test_schema_missing_field(self):
+        mock_proc = MagicMock(returncode=0, stdout=json.dumps({"object_exists": False, "key_present": False}), stderr="")
+        with patch("subprocess.run", return_value=mock_proc):
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_cnt_total("ns", "b1", "6b31")
+            self.assertEqual(cm.exception.code, 1)
+
+    def test_schema_wrong_type(self):
+        for bad in [
+            {"object_exists": "false", "key_present": False, "value_hex": ""},
+            {"object_exists": True, "key_present": 0, "value_hex": ""},
+            {"object_exists": True, "key_present": True, "value_hex": 123},
+        ]:
+            mock_proc = MagicMock(returncode=0, stdout=json.dumps(bad), stderr="")
+            with patch("subprocess.run", return_value=mock_proc):
+                with self.assertRaises(SystemExit) as cm:
+                    itlib.cmd_cnt_total("ns", "b1", "6b31")
+                self.assertEqual(cm.exception.code, 1)
+
+    def test_schema_extra_field(self):
+        bad = {"object_exists": False, "key_present": False, "value_hex": "", "x": 1}
+        mock_proc = MagicMock(returncode=0, stdout=json.dumps(bad), stderr="")
+        with patch("subprocess.run", return_value=mock_proc):
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_cnt_total("ns", "b1", "6b31")
+            self.assertEqual(cm.exception.code, 1)
+
+    def test_schema_inconsistent(self):
+        for bad in [
+            {"object_exists": False, "key_present": True, "value_hex": ""},
+            {"object_exists": True, "key_present": False, "value_hex": "31"},
+            {"object_exists": False, "key_present": False, "value_hex": "31"},
+        ]:
+            mock_proc = MagicMock(returncode=0, stdout=json.dumps(bad), stderr="")
+            with patch("subprocess.run", return_value=mock_proc):
+                with self.assertRaises(SystemExit) as cm:
+                    itlib.cmd_cnt_total("ns", "b1", "6b31")
+                self.assertEqual(cm.exception.code, 1)
+
+    def test_schema_bad_hex(self):
+        for bad_hex in ["3", "ZZ", "3A"]:
+            bad = {"object_exists": True, "key_present": True, "value_hex": bad_hex}
+            mock_proc = MagicMock(returncode=0, stdout=json.dumps(bad), stderr="")
+            with patch("subprocess.run", return_value=mock_proc):
+                with self.assertRaises(SystemExit) as cm:
+                    itlib.cmd_cnt_total("ns", "b1", "6b31")
+                self.assertEqual(cm.exception.code, 1)
+
+    def test_schema_root_list(self):
+        mock_proc = MagicMock(returncode=0, stdout="[]", stderr="")
+        with patch("subprocess.run", return_value=mock_proc):
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_cnt_total("ns", "b1", "6b31")
+            self.assertEqual(cm.exception.code, 1)
+
+    def test_ls_schema(self):
+        for bad in [{}, {"oids": "a"}, {"oids": [1]}, {"oids": ["a", "a"]}]:
+            mock_proc = MagicMock(returncode=0, stdout=json.dumps(bad), stderr="")
+            with patch("subprocess.run", return_value=mock_proc):
+                with self.assertRaises(SystemExit) as cm:
+                    itlib.cmd_bucket_oids("tiering-schedule", "ns", "b1")
+                self.assertEqual(cm.exception.code, 1)
+
+    def test_raw_baseline_absent(self):
+        valid_absent = json.dumps({"object_exists": False, "key_present": False, "value_hex": ""})
+        mock_proc = MagicMock(returncode=0, stdout=valid_absent, stderr="")
+        with patch("subprocess.run", return_value=mock_proc), patch("sys.stdout"):
+            ret = itlib.cmd_cnt_total("ns", "b1", "6b31", allow_absent_control=True)
+            self.assertEqual(ret, 0)
+        raw_dir = os.environ["ITLIB_RAW_DIR"]
+        for i in range(1, 7):
+            prefix = f"{i:02d}-it-omap-get"
+            for ext in (".cmd", ".out", ".err", ".rc"):
+                fpath = os.path.join(raw_dir, f"{prefix}{ext}")
+                self.assertTrue(os.path.exists(fpath), f"missing {fpath}")
+            with open(os.path.join(raw_dir, f"{prefix}.out")) as f:
+                self.assertEqual(f.read(), valid_absent)
+
+    def test_raw_control_error(self):
+        mock_proc = MagicMock(returncode=1, stdout="", stderr="rados error")
+        with patch("subprocess.run", return_value=mock_proc):
+            with self.assertRaises(SystemExit) as cm:
+                itlib.cmd_cnt_total("ns", "b1", "6b31")
+            self.assertEqual(cm.exception.code, 1)
+        rc_file = os.path.join(os.environ["ITLIB_RAW_DIR"], "01-it-omap-get.rc")
+        self.assertTrue(os.path.exists(rc_file))
+        with open(rc_file) as f:
+            self.assertEqual(f.read().strip(), "1")
+
+    def test_raw_counter_reads(self):
+        ctrl_fields = {
+            "bucket_name": "b1",
+            "shard_version": "0",
+            "num_shards": "1",
+            "reshard_status": "ACTIVE",
+            "target_num_shards": "1",
+            "deleted_day": "",
+        }
+        ws = self.tmpdir.name
+        orig_ws = os.environ.get("WS")
+        os.environ["WS"] = ws
+        try:
+            with open(os.path.join(ws, "ingress-ids"), "w") as f:
+                f.write("1\n2\n")
+
+            def mock_run_call(argv, **kwargs):
+                if "--oid" in argv:
+                    oid_idx = argv.index("--oid") + 1
+                    oid = argv[oid_idx]
+                    key_idx = argv.index("--key-hex") + 1
+                    key_hex = argv[key_idx]
+                    key_name = bytes.fromhex(key_hex).decode("utf-8", errors="ignore")
+                    if key_name in ctrl_fields:
+                        val = ctrl_fields[key_name]
+                        if val != "":
+                            return MagicMock(returncode=0, stdout=json.dumps({"object_exists": True, "key_present": True, "value_hex": val.encode().hex()}), stderr="")
+                        else:
+                            return MagicMock(returncode=0, stdout=json.dumps({"object_exists": True, "key_present": False, "value_hex": ""}), stderr="")
+                    if ".1." in oid:
+                        return MagicMock(returncode=0, stdout=json.dumps({"object_exists": False, "key_present": False, "value_hex": ""}), stderr="")
+                    if ".2." in oid:
+                        return MagicMock(returncode=0, stdout=json.dumps({"object_exists": True, "key_present": True, "value_hex": "10".encode().hex()}), stderr="")
+                return MagicMock(returncode=0, stdout=json.dumps({"object_exists": False, "key_present": False, "value_hex": ""}), stderr="")
+
+            with patch("subprocess.run", side_effect=mock_run_call), patch("sys.stdout"):
+                ret = itlib.cmd_cnt_total("ns", "b1", "6b31")
+                self.assertEqual(ret, 0)
+            raw_dir = os.environ["ITLIB_RAW_DIR"]
+            for i in range(1, 9):
+                self.assertTrue(os.path.exists(os.path.join(raw_dir, f"{i:02d}-it-omap-get.cmd")))
+        finally:
+            if orig_ws is not None:
+                os.environ["WS"] = orig_ws
+            else:
+                os.environ.pop("WS", None)
+
+    def test_raw_dir_required(self):
+        saved = os.environ.pop("ITLIB_RAW_DIR", None)
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                itlib.run_recorded("test", ["echo"])
+            self.assertEqual(cm.exception.code, 2)
+        finally:
+            if saved:
+                os.environ["ITLIB_RAW_DIR"] = saved
+
+    def test_raw_no_overwrite(self):
+        raw_dir = os.environ["ITLIB_RAW_DIR"]
+        itlib.RAW_SEQ = 0
+        existing = os.path.join(raw_dir, "01-it-omap-get.cmd")
+        with open(existing, "w") as f:
+            f.write("echo\n")
+        with self.assertRaises(SystemExit) as cm:
+            itlib.run_recorded("it-omap-get", ["echo"])
+        self.assertEqual(cm.exception.code, 2)
 
 
 if __name__ == "__main__":

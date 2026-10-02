@@ -66,6 +66,20 @@ I_MODE_02() {
   ctrl_before=$(jq -r .control <<<"$res_before")
   record_assertion "baseline_control_state" "absent|present" "$ctrl_before" "true"
 
+  local base_raw="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-cnt_total.raw"
+  local raw_ok
+  capture raw_ok "baseline_raw_check" -- python3 -c '
+import glob, json, os, sys
+raw_dir, state = sys.argv[1], sys.argv[2]
+outs = sorted(glob.glob(os.path.join(raw_dir, "*-it-omap-get.out")))
+if state != "absent":
+    print("true"); sys.exit(0)
+docs = [json.load(open(p)) for p in outs]
+ok = len(docs) == 6 and all(d.get("object_exists") is False and d.get("key_present") is False for d in docs)
+print("true" if ok else "false")
+' "$base_raw" "$ctrl_before"
+  record_assertion "baseline_raw_reads_consistent" "true" "$raw_ok" "$([[ "$raw_ok" == "true" ]] && echo true || echo false)"
+
   # 3. mode set 86400
   agent_json "mode_set_86400" -- mode set --day-seconds 86400
   register_cleanup restore_mode -- restore_mode_60

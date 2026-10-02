@@ -111,14 +111,14 @@ chmod +x "${WS}/bin/mock-it-omap"
   }
 
   dummy_var=""
-  ( export MOCK_FAIL="get:tiering-state:data"; run_f "F1 state_raw_inst data fail" state_raw_inst dummy_var ns b_inst 6b31 )
-  ( export MOCK_FAIL="get:tiering-cnt"; run_f "F2 cnt_raw_inst cnt fail" cnt_raw_inst dummy_var ns b_inst 6b31 1 )
-  ( export MOCK_FAIL="get:tiering-schedule"; run_f "F3 schedule_has_inst sched fail" schedule_has_inst dummy_var ns 5 b_inst 6b31 )
-  ( export MOCK_FAIL="get:tiering-state:control"; run_f "F4 schedule_has_inst ctrl fail" schedule_has_inst dummy_var ns 5 b_inst 6b31 )
-  ( export MOCK_FAIL="ls:tiering-schedule"; run_f "F5 schedule_days_inst ls fail" schedule_days_inst dummy_var ns b_inst 6b31 )
-  ( export MOCK_SCHED_OIDS='["5..b_inst.0.0"]' MOCK_FAIL="get:tiering-schedule"; run_f "F6 schedule_days_inst get fail" schedule_days_inst dummy_var ns b_inst 6b31 )
-  ( export MOCK_FAIL="get:tiering-state:control"; run_f "F7 control_fields_inst ctrl fail" control_fields_inst dummy_var ns b_inst )
-  ( export MOCK_FAIL="ls:tiering-cnt"; run_f "F8 bucket_oids_inst ls fail" bucket_oids_inst dummy_var tiering-cnt ns b_inst )
+  MOCK_FAIL="get:tiering-state:data" run_f "F1 state_raw_inst data fail" state_raw_inst dummy_var ns b_inst 6b31
+  MOCK_FAIL="get:tiering-cnt" run_f "F2 cnt_raw_inst cnt fail" cnt_raw_inst dummy_var ns b_inst 6b31 1
+  MOCK_FAIL="get:tiering-schedule" run_f "F3 schedule_has_inst sched fail" schedule_has_inst dummy_var ns 5 b_inst 6b31
+  MOCK_FAIL="get:tiering-state:control" run_f "F4 schedule_has_inst ctrl fail" schedule_has_inst dummy_var ns 5 b_inst 6b31
+  MOCK_FAIL="ls:tiering-schedule" run_f "F5 schedule_days_inst ls fail" schedule_days_inst dummy_var ns b_inst 6b31
+  MOCK_SCHED_OIDS='["5..b_inst.0.0"]' MOCK_FAIL="get:tiering-schedule" run_f "F6 schedule_days_inst get fail" schedule_days_inst dummy_var ns b_inst 6b31
+  MOCK_FAIL="get:tiering-state:control" run_f "F7 control_fields_inst ctrl fail" control_fields_inst dummy_var ns b_inst
+  MOCK_FAIL="ls:tiering-cnt" run_f "F8 bucket_oids_inst ls fail" bucket_oids_inst dummy_var tiering-cnt ns b_inst
 
   echo "--- Testing success paths G1..G4 ---"
   out=""
@@ -454,16 +454,23 @@ else
   exit 1
 fi
 
-# S6. capture-evidence
+# S6. capture-raw-evidence
 (
   source "${SCRIPT_DIR}/lib.sh"
   init_case "I-CAS-01"
   v=""
-  capture v c1 -- echo hi
-  if [[ "$v" == "hi" && -f "${CURRENT_CASE_DIR}/01-c1.cmd" && -f "${CURRENT_CASE_DIR}/01-c1.out" && -f "${CURRENT_CASE_DIR}/01-c1.err" && -f "${CURRENT_CASE_DIR}/01-c1.rc" && ${#CURRENT_EVIDENCE[@]} -eq 4 ]]; then
-    echo "OK: capture-evidence"
+  capture v c1 -- bash -c 'echo dummy > "$ITLIB_RAW_DIR/01-x.out"; echo hi'
+  found_raw=0
+  for ev in "${CURRENT_EVIDENCE[@]}"; do
+    if [[ "$ev" == "results/I-CAS-01/01-c1.raw/01-x.out" ]]; then
+      found_raw=1
+      break
+    fi
+  done
+  if [[ "$v" == "hi" && -f "${CURRENT_CASE_DIR}/01-c1.cmd" && -f "${CURRENT_CASE_DIR}/01-c1.out" && -f "${CURRENT_CASE_DIR}/01-c1.err" && -f "${CURRENT_CASE_DIR}/01-c1.rc" && -f "${CURRENT_CASE_DIR}/01-c1.raw/01-x.out" && $found_raw -eq 1 ]]; then
+    echo "OK: capture-raw-evidence"
   else
-    echo "FAIL: capture-evidence: v='$v', evidence count=${#CURRENT_EVIDENCE[@]}" >&2
+    echo "FAIL: capture-raw-evidence: v='$v', evidence count=${#CURRENT_EVIDENCE[@]}, found_raw=$found_raw" >&2
     exit 1
   fi
 )

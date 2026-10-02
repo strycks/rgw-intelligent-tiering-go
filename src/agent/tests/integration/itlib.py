@@ -7,6 +7,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -70,6 +71,69 @@ def parse_schedule_oid(oid: str) -> dict:
     except Exception:
         return None
 
+class ItOmapSchemaError(Exception):
+    pass
+
+HEX_RE = re.compile(r"(?:[0-9a-f]{2})*")
+
+def validate_get_output(data):
+    """Exact it-omap get schema: {object_exists: bool, key_present: bool, value_hex: str}."""
+    if not isinstance(data, dict) or set(data.keys()) != {"object_exists", "key_present", "value_hex"}:
+        raise ItOmapSchemaError(f"get output keys invalid: {data!r}")
+    oe, kp, vh = data["object_exists"], data["key_present"], data["value_hex"]
+    if not isinstance(oe, bool) or not isinstance(kp, bool) or not isinstance(vh, str):
+        raise ItOmapSchemaError(f"get output types invalid: {data!r}")
+    if not oe and (kp or vh != ""):
+        raise ItOmapSchemaError(f"absent object with key or value: {data!r}")
+    if oe and not kp and vh != "":
+        raise ItOmapSchemaError(f"absent key with value: {data!r}")
+    if kp and HEX_RE.fullmatch(vh) is None:
+        raise ItOmapSchemaError(f"value_hex not lowercase even-length hex: {data!r}")
+    return data
+
+def validate_ls_output(data):
+    """Exact it-omap ls schema: {oids: [str, ...]} without duplicates."""
+    if not isinstance(data, dict) or set(data.keys()) != {"oids"}:
+        raise ItOmapSchemaError(f"ls output keys invalid: {data!r}")
+    oids = data["oids"]
+    if not isinstance(oids, list) or not all(isinstance(o, str) for o in oids) or len(set(oids)) != len(oids):
+        raise ItOmapSchemaError(f"ls oids invalid: {data!r}")
+    return oids
+
+RAW_SEQ = 0
+
+def run_recorded(label, argv):
+    """Run argv, record NN-<label>.{cmd,out,err,rc} into $ITLIB_RAW_DIR, return (rc, stdout, stderr)."""
+    global RAW_SEQ
+    raw_dir = os.environ.get("ITLIB_RAW_DIR")
+    if not raw_dir or not os.path.isdir(raw_dir):
+        sys.stderr.write("ITLIB_RAW_DIR must name an existing directory\n")
+        sys.exit(2)
+
+    RAW_SEQ += 1
+    prefix = f"{RAW_SEQ:02d}-{label}"
+    base_path = os.path.join(raw_dir, prefix)
+
+    for ext in (".cmd", ".out", ".err", ".rc"):
+        target = f"{base_path}{ext}"
+        if os.path.exists(target):
+            sys.stderr.write(f"file already exists: {target}\n")
+            sys.exit(2)
+
+    with open(f"{base_path}.cmd", "w") as f:
+        f.write(shlex.join(argv) + "\n")
+
+    res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    with open(f"{base_path}.out", "w") as f:
+        f.write(res.stdout)
+    with open(f"{base_path}.err", "w") as f:
+        f.write(res.stderr)
+    with open(f"{base_path}.rc", "w") as f:
+        f.write(f"{res.returncode}\n")
+
+    return res.returncode, res.stdout, res.stderr
+
 def run_it_omap_cmd(args):
     ws = os.environ.get("WS", "")
     it_omap_bin = os.environ.get("IT_OMAP_BIN")
@@ -77,32 +141,40 @@ def run_it_omap_cmd(args):
         it_omap_bin = os.path.join(ws, "bin/it-omap") if ws else "it-omap"
 
     cmd = [it_omap_bin] + args
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    return res.returncode, res.stdout.strip(), res.stderr.strip()
+    label = f"it-omap-{args[0]}"
+    return run_recorded(label, cmd)
 
 def it_omap_get(pool, ns, oid, key_hex, extra_flags=None):
     flags = extra_flags or []
     args = ["get", "--pool", pool, "--ns", ns, "--oid", oid, "--key-hex", key_hex] + flags
     rc, stdout, stderr = run_it_omap_cmd(args)
     if rc != 0:
-        return None, f"it-omap get failed (rc={rc}): {stderr}"
+        return None, f"it-omap get failed (rc={rc}): {stderr.strip()}"
     try:
         data = json.loads(stdout)
-        return data, None
     except Exception as e:
         return None, f"failed to parse it-omap JSON output: {e}"
+    try:
+        validated = validate_get_output(data)
+        return validated, None
+    except ItOmapSchemaError as e:
+        return None, f"schema error: {e}"
 
 def it_omap_ls(pool, ns, extra_flags=None):
     flags = extra_flags or []
     args = ["ls", "--pool", pool, "--ns", ns] + flags
     rc, stdout, stderr = run_it_omap_cmd(args)
     if rc != 0:
-        return None, f"it-omap ls failed (rc={rc}): {stderr}"
+        return None, f"it-omap ls failed (rc={rc}): {stderr.strip()}"
     try:
         data = json.loads(stdout)
-        return data.get("oids", []), None
     except Exception as e:
         return None, f"failed to parse it-omap ls output: {e}"
+    try:
+        oids = validate_ls_output(data)
+        return oids, None
+    except ItOmapSchemaError as e:
+        return None, f"schema error: {e}"
 
 def get_ceph_flags():
     flags = []
@@ -136,9 +208,9 @@ def read_control(ns, bucket_instance, tenant=""):
         data, err = it_omap_get("tiering-state", ns, control_oid, f_hex, flags)
         if err:
             raise ControlError(f"backend error reading control field {f} on {control_oid}: {err}")
-        exists = bool(data.get("object_exists"))
+        exists = data["object_exists"]
         obj_exists_states.append(exists)
-        if exists and data.get("key_present"):
+        if exists and data["key_present"]:
             try:
                 val_bytes = bytes.fromhex(data["value_hex"])
                 raw_vals[f] = val_bytes.decode("utf-8")
@@ -291,7 +363,7 @@ def cmd_cnt_total(ns, bucket_instance, key_hex, tenant="", allow_absent_control=
             sys.exit(1)
 
         val = 0
-        if data.get("object_exists") and data.get("key_present"):
+        if data["object_exists"] and data["key_present"]:
             raw_str = bytes.fromhex(data["value_hex"]).decode("utf-8", errors="replace")
             try:
                 val = parse_canonical_int64(raw_str)
@@ -340,8 +412,8 @@ def cmd_schedule_get(ns, day_str, bucket_instance, key_hex, tenant=""):
 
     out = {
         "oid": oid,
-        "object_exists": bool(data.get("object_exists")),
-        "key_present": bool(data.get("key_present")),
+        "object_exists": data["object_exists"],
+        "key_present": data["key_present"],
     }
     print(json.dumps(out))
     return 0
@@ -379,7 +451,7 @@ def cmd_schedule_days(ns, bucket_instance, key_hex, tenant=""):
             if err:
                 sys.stderr.write(f"Error getting schedule key {oid}: {err}\n")
                 sys.exit(1)
-            if data.get("object_exists") and data.get("key_present"):
+            if data["object_exists"] and data["key_present"]:
                 days.append(info["day"])
 
     days.sort()
@@ -433,9 +505,9 @@ def cmd_state_raw(ns, bucket_instance, key_hex, tenant=""):
         sys.exit(1)
 
     res = {
-        "object_exists": bool(data.get("object_exists")),
-        "key_present": bool(data.get("key_present")),
-        "value_hex": data.get("value_hex", ""),
+        "object_exists": data["object_exists"],
+        "key_present": data["key_present"],
+        "value_hex": data["value_hex"],
     }
     print(json.dumps(res))
     return 0
@@ -467,9 +539,9 @@ def cmd_cnt_raw(ns, bucket_instance, key_hex, ingress_id_str, tenant=""):
         sys.exit(1)
 
     res = {
-        "object_exists": bool(data.get("object_exists")),
-        "key_present": bool(data.get("key_present")),
-        "value_hex": data.get("value_hex", ""),
+        "object_exists": data["object_exists"],
+        "key_present": data["key_present"],
+        "value_hex": data["value_hex"],
     }
     print(json.dumps(res))
     return 0
@@ -494,9 +566,9 @@ def cmd_control_fields(ns, bucket_instance, tenant=""):
         if err:
             sys.stderr.write(f"Error reading control field {field} on {control_oid}: {err}\n")
             sys.exit(1)
-        if data.get("object_exists"):
+        if data["object_exists"]:
             obj_exists = True
-            if data.get("key_present"):
+            if data["key_present"]:
                 try:
                     raw_bytes = bytes.fromhex(data["value_hex"])
                     val_str = raw_bytes.decode("utf-8")
@@ -540,13 +612,13 @@ def cmd_bucket_id(bucket: str):
     if ceph_conf:
         cmd.extend(["-c", ceph_conf])
 
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if res.returncode != 0:
-        sys.stderr.write(res.stderr)
+    rc, stdout, stderr = run_recorded("radosgw-admin-bucket-stats", cmd)
+    if rc != 0:
+        sys.stderr.write(stderr)
         sys.exit(1)
 
     try:
-        data = json.loads(res.stdout)
+        data = json.loads(stdout.strip())
     except Exception as e:
         sys.stderr.write(f"failed to parse radosgw-admin output as JSON: {e}\n")
         sys.exit(1)
