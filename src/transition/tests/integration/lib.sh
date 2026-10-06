@@ -876,10 +876,12 @@ cli_discover() {
   jq -n \
     --arg inv "$inv" \
     --arg job "$job_id" \
+    --arg key "$obj" \
+    --arg ver "${ver:-}" \
     --arg send "$t_send_ns" \
     --arg recv "$t_recv_ns" \
     --argjson rc "$code" \
-    '{invocation: $inv, job_id: $job, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
+    '{invocation: $inv, job_id: $job, key: $key, version: $ver, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
     > "$meta_path"
 
   return "$code"
@@ -954,10 +956,12 @@ cli_transition() {
   jq -n \
     --arg inv "$inv" \
     --arg job "$job_id" \
+    --arg key "$obj" \
+    --arg ver "${ver:-}" \
     --arg send "$t_send_ns" \
     --arg recv "$t_recv_ns" \
     --argjson rc "$code" \
-    '{invocation: $inv, job_id: $job, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
+    '{invocation: $inv, job_id: $job, key: $key, version: $ver, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
     > "$meta_path"
 
   return "$code"
@@ -1304,10 +1308,12 @@ cli_transition_async() {
     jq -n \
       --arg inv "$inv" \
       --arg job "$job_id" \
+      --arg key "$obj" \
+      --arg ver "${ver:-}" \
       --arg send "$t_send_ns" \
       --arg recv "$t_recv_ns" \
       --argjson rc "$code" \
-      '{invocation: $inv, job_id: $job, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
+      '{invocation: $inv, job_id: $job, key: $key, version: $ver, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
       > "$meta_path"
   ) &
   local bg_pid=$!
@@ -1765,16 +1771,16 @@ assert_s3_object() {
   local head_rc=0
   head_out="$(s3 "${head_args[@]}")" || head_rc=$?
   if [ $head_rc -ne 0 ] || ! echo "$head_out" | jq -e . >/dev/null 2>&1; then
-    record_assertion "FAIL" "s3_class" "head_error(rc=$head_rc)" "$expected_class" "head-object"
+    record_assertion "FAIL" "s3_class" "head_error(rc=$head_rc)" "$expected_class" "head-object key=$k version=$ver"
     return 0
   fi
 
   local actual_class
   actual_class="$(echo "$head_out" | jq -r '.StorageClass // "STANDARD"')"
   if [ "$actual_class" = "$expected_class" ]; then
-    record_assertion "PASS" "s3_class" "$actual_class" "$expected_class" "head-object"
+    record_assertion "PASS" "s3_class" "$actual_class" "$expected_class" "head-object key=$k version=$ver"
   else
-    record_assertion "FAIL" "s3_class" "$actual_class" "$expected_class" "head-object"
+    record_assertion "FAIL" "s3_class" "$actual_class" "$expected_class" "head-object key=$k version=$ver"
   fi
 
   # Verify MD5 via GET (only if expected_md5 is provided)
@@ -1809,9 +1815,9 @@ assert_s3_object() {
     rm -f "$tmp_file"
 
     if [ "$actual_md5" = "$expected_md5" ]; then
-      record_assertion "PASS" "s3_md5" "$actual_md5" "$expected_md5" "get-object"
+      record_assertion "PASS" "s3_md5" "$actual_md5" "$expected_md5" "get-object key=$k version=$ver"
     else
-      record_assertion "FAIL" "s3_md5" "$actual_md5" "$expected_md5" "get-object"
+      record_assertion "FAIL" "s3_md5" "$actual_md5" "$expected_md5" "get-object key=$k version=$ver"
     fi
   fi
 }

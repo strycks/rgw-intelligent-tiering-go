@@ -84,6 +84,11 @@ done
 # 4. check_env (IT_SELFTEST=1: only bash/jq/python3/flock; no Ceph/S3 env, no aws/curl)
 check_env
 
+if [ "${IT_SELFTEST:-0}" != "1" ] && [ -z "${IT_SOURCE_REV:-}" ]; then
+  echo "ERROR: IT_SOURCE_REV is required (format: <commit> dirty=<0|1> diff_sha256=<hash>)" >&2
+  exit 2
+fi
+
 # 5. RUN_ID, mkdir evidence/run dirs, setup runner trap
 export RUN_ID="${RUN_ID:-$(date +%Y%m%d_%H%M%S)_$RANDOM}"
 export EVIDENCE_DIR="$IT_WS/evidence/$RUN_ID"
@@ -145,7 +150,7 @@ compute_binaries_json() {
 compute_harness_json() {
   local obj
   obj="$(jq -n '{}')"
-  for f in run.sh lib.sh log_poll.py report.sh registry.txt; do
+  for f in run.sh lib.sh log_poll.py report.sh registry.txt vstart_bluestore.sh; do
     if [ -f "$SCRIPT_DIR/$f" ]; then
       local h
       h="$(sha256sum "$SCRIPT_DIR/$f" | cut -d' ' -f1)"
@@ -210,6 +215,18 @@ write_manifest() {
     ceph_ver="$("$CEPH_BIN/ceph" --version 2>/dev/null || echo "unknown")"
   fi
 
+  local objectstore="unknown"
+  if [ -n "${CEPH_BIN:-}" ] && [ -x "$CEPH_BIN/ceph" ] && [ -n "${CEPH_CONF:-}" ]; then
+    objectstore="$("$CEPH_BIN/ceph" -c "$CEPH_CONF" osd metadata 0 2>/dev/null | jq -r .osd_objectstore 2>/dev/null || echo "unknown")"
+  fi
+
+  local scratch_device="none"
+  if findmnt /scratch >/dev/null 2>&1; then
+    scratch_device="$(findmnt -n -o SOURCE,FSTYPE /scratch 2>/dev/null || echo "/scratch")"
+  elif [ -b "/dev/sdX" ]; then
+    scratch_device="$(lsblk -n -o NAME,SIZE,FSTYPE,MOUNTPOINT /dev/sdX 2>/dev/null | tr -s ' ' || echo "/dev/sdX")"
+  fi
+
   local manifest_file="$EVIDENCE_DIR/manifest.json"
   jq -n \
     --arg run_id "$RUN_ID" \
@@ -217,6 +234,8 @@ write_manifest() {
     --arg ended_at "$ended_at" \
     --arg source_revision "${IT_SOURCE_REV:-unknown}" \
     --arg ceph_version "$ceph_ver" \
+    --arg objectstore "$objectstore" \
+    --arg scratch_device "$scratch_device" \
     --argjson runner_exit_code "$exit_code" \
     --argjson results "$results_json" \
     --argjson not_executed "$not_executed_json" \
@@ -229,6 +248,8 @@ write_manifest() {
       ended_at: $ended_at,
       source_revision: $source_revision,
       ceph_version: $ceph_version,
+      objectstore: $objectstore,
+      scratch_device: $scratch_device,
       runner_exit_code: $runner_exit_code,
       summary: $summary,
       results: $results,
