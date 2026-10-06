@@ -273,6 +273,9 @@ radmin() {
   if [ -f "$out_file" ]; then
     cat "$out_file"
   fi
+  if [ -f "$err_file" ]; then
+    cat "$err_file" >&2
+  fi
   return "$rc"
 }
 
@@ -324,6 +327,9 @@ rados_tool() {
   if [ -f "$out_file" ]; then
     cat "$out_file"
   fi
+  if [ -f "$err_file" ]; then
+    cat "$err_file" >&2
+  fi
   return "$rc"
 }
 
@@ -374,6 +380,9 @@ ceph_tool() {
 
   if [ -f "$out_file" ]; then
     cat "$out_file"
+  fi
+  if [ -f "$err_file" ]; then
+    cat "$err_file" >&2
   fi
   return "$rc"
 }

@@ -153,12 +153,13 @@ case_L1() {
   # Measure baseline latencies sequentially
   local base_latencies=()
   for i in $(seq 1 $n_objs); do
-    local t0
-    t0="$(date +%s%N)"
     cli_transition "$b" "$bid" "obj-l1-$i" "$COLD_CLASS" "" "" "base_$i" >/dev/null 2>&1
-    local t1
-    t1="$(date +%s%N)"
-    base_latencies+=($(( t1 - t0 )))
+    local meta="$CURRENT_CASE_DIR/responses/base_${i}.meta.json"
+    local lat=0
+    if [ -f "$meta" ]; then
+      lat="$(jq -r '((.t_recv_ns // 0) - (.t_send_ns // 0))' "$meta")"
+    fi
+    base_latencies+=("$lat")
   done
 
   # Calculate p95 baseline
@@ -234,15 +235,16 @@ except Exception:
   local stuck_latencies=()
   local stuck_all_already=1
   for i in $(seq 1 $n_objs); do
-    local t0
-    t0="$(date +%s%N)"
     local s_rc=0
     local rname="stuck_$i"
     [ "$i" -eq 1 ] && rname="main"
     cli_transition "$b" "$bid" "obj-l1-$i" "$COLD_CLASS" "" "" "$rname" || s_rc=$?
-    local t1
-    t1="$(date +%s%N)"
-    stuck_latencies+=($(( t1 - t0 )))
+    local meta="$CURRENT_CASE_DIR/responses/${rname}.meta.json"
+    local lat=0
+    if [ -f "$meta" ]; then
+      lat="$(jq -r '((.t_recv_ns // 0) - (.t_send_ns // 0))' "$meta")"
+    fi
+    stuck_latencies+=("$lat")
 
     local s_resp="$CURRENT_CASE_DIR/responses/$rname.json"
     local s_out
