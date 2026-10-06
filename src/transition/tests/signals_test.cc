@@ -10,6 +10,7 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -110,11 +111,69 @@ void test_signals_mask_and_delivery() {
   close(pipe_fds[1]);
 }
 
+void test_sigwait_subprocess() {
+  pid_t pid = fork();
+  ASSERT_TRUE(pid >= 0);
+  if (pid == 0) {
+    // Child process
+    sigset_t sigmask;
+    if (block_shutdown_signals(&sigmask) != 0) {
+      std::_Exit(10);
+    }
+
+    std::atomic<bool> thread_mask_ok{false};
+    std::atomic<bool> worker_ready{false};
+    std::thread worker([&]() {
+      sigset_t m;
+      if (pthread_sigmask(SIG_BLOCK, nullptr, &m) == 0) {
+        if (sigismember(&m, SIGHUP) && sigismember(&m, SIGINT) && sigismember(&m, SIGTERM)) {
+          thread_mask_ok.store(true);
+        }
+      }
+      worker_ready.store(true);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      kill(getpid(), SIGHUP);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      kill(getpid(), SIGTERM);
+    });
+
+    while (!worker_ready.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    int sig1 = 0;
+    int r1 = sigwait(&sigmask, &sig1);
+    if (r1 != 0 || sig1 != SIGHUP) {
+      std::_Exit(11);
+    }
+
+    int sig2 = 0;
+    int r2 = sigwait(&sigmask, &sig2);
+    if (r2 != 0 || sig2 != SIGTERM) {
+      std::_Exit(12);
+    }
+
+    worker.join();
+    if (!thread_mask_ok.load()) {
+      std::_Exit(13);
+    }
+
+    std::_Exit(0);
+  }
+
+  int status = 0;
+  pid_t waited = waitpid(pid, &status, 0);
+  ASSERT_EQ(waited, pid);
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status), 0);
+}
+
 }  // namespace rgw::tier::transition
 
 int main() {
   std::cout << "Starting signals_test...\n";
   rgw::tier::transition::test_signals_mask_and_delivery();
+  rgw::tier::transition::test_sigwait_subprocess();
 
   if (rgw::tier::transition::test::g_failures == 0) {
     std::cout << "[  PASSED  ] All signals tests passed successfully.\n";

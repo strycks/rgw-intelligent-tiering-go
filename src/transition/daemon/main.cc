@@ -9,7 +9,6 @@
 #include <pthread.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
-#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -270,17 +269,6 @@ int main(int argc, char** argv) {
     return stop_sink_and_exit(1);
   }
 
-  // Ceph's global_init resets the calling thread's signal mask; re-block shutdown signals
-  // so that main thread and subsequently spawned threads maintain the signal mask.
-  r = block_shutdown_signals(&sigmask);
-  if (r != 0) {
-    std::cerr << "rgw-tier-transitiond: failed to re-block shutdown signals: " << strerror(-r) << "\n";
-    shutdown_sal(&sal_ctx);
-    flock(lock_fd, LOCK_UN);
-    close(lock_fd);
-    return stop_sink_and_exit(1);
-  }
-
   SocketIdentity socket_id;
   int listen_fd = prepare_listen_socket(
       cfg.socket_path, cfg.parsed_socket_mode(),
@@ -439,43 +427,19 @@ int main(int argc, char** argv) {
     log_sink.note_external_drop();
   }
 
-  // Signal wait loop: use signalfd so that shutdown signals remain masked in
-  // SigBlk on all threads (including main) during wait. Fall back to sigwait if signalfd fails.
-  int sfd = signalfd(-1, &sigmask, SFD_CLOEXEC);
-  if (sfd >= 0) {
-    while (true) {
-      struct signalfd_siginfo fdsi{};
-      ssize_t s = read(sfd, &fdsi, sizeof(fdsi));
-      if (s != sizeof(fdsi)) {
-        if (s < 0 && errno == EINTR) continue;
-        break;
-      }
-      if (fdsi.ssi_signo == SIGHUP) {
-        std::cerr << "rgw-tier-transitiond: SIGHUP ignored" << std::endl;
-        continue;
-      }
-      if (fdsi.ssi_signo == SIGTERM || fdsi.ssi_signo == SIGINT) {
-        break;
-      }
+  while (true) {
+    int sig = 0;
+    int sig_err = sigwait(&sigmask, &sig);
+    if (sig_err != 0) {
+      if (sig_err == EINTR) continue;
+      std::cerr << "rgw-tier-transitiond: sigwait error: " << strerror(sig_err) << std::endl;
+      break;
     }
-    close(sfd);
-  } else {
-    while (true) {
-      int sig = 0;
-      int sig_err = sigwait(&sigmask, &sig);
-      if (sig_err != 0) {
-        if (sig_err == EINTR) continue;
-        std::cerr << "rgw-tier-transitiond: sigwait error: " << strerror(sig_err) << std::endl;
-        break;
-      }
-      if (sig == SIGHUP) {
-        std::cerr << "rgw-tier-transitiond: SIGHUP ignored" << std::endl;
-        continue;
-      }
-      if (sig == SIGTERM || sig == SIGINT) {
-        break;
-      }
+    if (sig == SIGHUP) {
+      std::cerr << "rgw-tier-transitiond: SIGHUP ignored" << std::endl;
+      continue;
     }
+    if (sig == SIGTERM || sig == SIGINT) break;
   }
 
   const auto signal_time = std::chrono::steady_clock::now();
