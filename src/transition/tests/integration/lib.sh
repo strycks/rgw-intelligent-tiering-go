@@ -1031,71 +1031,369 @@ md5_of() {
   echo "$res"
 }
 
-get_or_measure_large_object() {
-  local shared_json="${IT_WS:-/tmp}/large_object.json"
-  if [ -f "$shared_json" ]; then
-    cp "$shared_json" "$CURRENT_CASE_DIR/large_object.json"
-    echo "$CURRENT_CASE_DIR/large_object.json"
-    return 0
+# Large object measurement and copy proof helpers per FIX_v5 §6.5 and §6.6
+large_object_ensure() {
+  local rd="$(case_run_dir)"
+  local sock="$rd/transition.sock"
+  if [ ! -S "$sock" ]; then
+    echo "ERROR: daemon socket $sock not ready for large object measurement" >&2
+    echo "large_object_daemon_not_ready" > "$CURRENT_CASE_DIR/error_reason"
+    return 1
   fi
 
+  local cache_file="${IT_WS:-/tmp}/run/${RUN_ID:-default}/large_object.json"
+  if [ -f "$cache_file" ]; then
+    local is_valid
+    is_valid="$(jq -r '.valid // false' "$cache_file" 2>/dev/null || echo false)"
+    local cache_run_id
+    cache_run_id="$(jq -r '.run_id // empty' "$cache_file" 2>/dev/null || echo "")"
+    if [ "$is_valid" = "true" ] && [ "$cache_run_id" = "${RUN_ID:-default}" ]; then
+      cp "$cache_file" "$CURRENT_CASE_DIR/large_object.json"
+      return 0
+    fi
+  fi
+
+  # Selftest simulation branch
   if [ "${IT_SELFTEST:-0}" = "1" ]; then
-    jq -n '{size_mib: 256, duration_s: 5.2, mem_available_kb: 10000000}' > "$CURRENT_CASE_DIR/large_object.json"
-    cp "$CURRENT_CASE_DIR/large_object.json" "$shared_json"
-    echo "$CURRENT_CASE_DIR/large_object.json"
+    mkdir -p "$(dirname "$cache_file")"
+    if [ "${IT_SELFTEST_LARGE_ERR:-0}" = "1" ]; then
+      jq -n \
+        --arg run "${RUN_ID:-default}" \
+        --arg cid "${CASE_ID:-case}" \
+        '{run_id: $run, measured_by: $cid, invocation: "main", samples: [], selected_mib: null, valid: false, reason: "stub CLI exit 5"}' \
+        > "$cache_file"
+      cp "$cache_file" "$CURRENT_CASE_DIR/large_object.json"
+      echo "large_object_measure_failed" > "$CURRENT_CASE_DIR/error_reason"
+      return 1
+    fi
+    jq -n \
+      --arg run "${RUN_ID:-default}" \
+      --arg cid "${CASE_ID:-case}" \
+      '{run_id: $run, measured_by: $cid, invocation: "main", samples: [{size_mib: 256, duration_ns: 5200000000, cli_rc: 0, outcome: "COMPLETED", decision: "row5", job_id: "selftest_large_job", df_avail_vstart: 100000000000, df_avail_ws: 100000000000}], selected_mib: 256, valid: true, reason: "selftest"}' \
+      > "$cache_file"
+    cp "$cache_file" "$CURRENT_CASE_DIR/large_object.json"
     return 0
   fi
 
-  bucket_new none b bid
   local size_mib=256
   local max_mib="${IT_LARGE_MAX_MIB:-2048}"
-  local chosen_size=0
-  local chosen_duration=0
-  local mem_avail_kb=0
+  local samples=()
+  local selected_mib="null"
+  local reason="none"
+  local measure_err=0
+
+  bucket_new none m_b m_bid
 
   while [ "$size_mib" -le "$max_mib" ]; do
-    mem_avail_kb="$(grep MemAvailable /proc/meminfo | awk '{print $2}')"
-    local needed_kb=$((size_mib * 1024 * 3))
-    if [ "$mem_avail_kb" -lt "$needed_kb" ]; then
+    local vstart_dir="${VSTART_DEST:-/scratch/vstart}"
+    local df_vstart
+    df_vstart="$(df -B1 --output=avail "$vstart_dir" 2>/dev/null | tail -n1 | tr -d '[:space:]')"
+    local df_ws
+    df_ws="$(df -B1 --output=avail "${IT_WS:-/tmp}" 2>/dev/null | tail -n1 | tr -d '[:space:]')"
+    local needed_bytes=$(( size_mib * 1024 * 1024 * 3 ))
+
+    if [ -n "$df_vstart" ] && [ "$df_vstart" -lt "$needed_bytes" ]; then
+      reason="insufficient_disk_space_vstart"
+      break
+    fi
+    if [ -n "$df_ws" ] && [ "$df_ws" -lt "$needed_bytes" ]; then
+      reason="insufficient_disk_space_ws"
       break
     fi
 
     local k="measure-obj-$size_mib"
-    local tmp_f="$CURRENT_CASE_DIR/measure_$size_mib.bin"
-    dd if=/dev/urandom of="$tmp_f" bs=1M count="$size_mib" status=none
-    aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
+    local tmp_dir="${TMPDIR:-/tmp}"
+    local tmp_f="$tmp_dir/measure_${size_mib}.bin"
+    head -c "$((size_mib * 1024 * 1024))" /dev/urandom > "$tmp_f"
+    local src_md5
+    src_md5="$(md5sum "$tmp_f" | awk '{print $1}')"
+
+    local put_rc=0
+    s3 put-object --bucket "$m_b" --key "$k" --body "$tmp_f" >/dev/null 2>&1 || put_rc=$?
     rm -f "$tmp_f"
-
-    local t0
-    t0="$(date +%s%N)"
-    cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "measure_$size_mib" >/dev/null 2>&1 || true
-    local t1
-    t1="$(date +%s%N)"
-    s3 delete-object --bucket "$b" --key "$k" >/dev/null 2>&1 || true
-
-    local dur_s
-    dur_s="$(awk -v t0="$t0" -v t1="$t1" 'BEGIN { printf "%.2f", (t1 - t0) / 1000000000 }')"
-    chosen_size="$size_mib"
-    chosen_duration="$dur_s"
-
-    local int_dur
-    int_dur="$(awk -v d="$dur_s" 'BEGIN { print int(d) }')"
-    if [ "$int_dur" -ge 5 ]; then
+    if [ $put_rc -ne 0 ]; then
+      reason="put_object_failed"
+      measure_err=1
       break
     fi
+
+    local disc_rc=0
+    cli_discover "$m_b" "$m_bid" "$k" "" "measure_disc_${size_mib}" >/dev/null 2>&1 || disc_rc=$?
+    if [ $disc_rc -ne 0 ]; then
+      reason="discover_failed"
+      measure_err=1
+      break
+    fi
+    local disc_outcome
+    disc_outcome="$(jq -r '.outcome // empty' "$CURRENT_CASE_DIR/responses/measure_disc_${size_mib}.json" 2>/dev/null || echo "")"
+    if [ "$disc_outcome" != "DISCOVERED" ]; then
+      reason="discover_outcome_not_discovered"
+      measure_err=1
+      break
+    fi
+
+    local t_start_ns
+    t_start_ns="$(date +%s%N)"
+    local trans_rc=0
+    cli_transition "$m_b" "$m_bid" "$k" "$COLD_CLASS" "" "" "measure_trans_${size_mib}" "600s" >/dev/null 2>&1 || trans_rc=$?
+    local t_end_ns
+    t_end_ns="$(date +%s%N)"
+    local duration_ns=$((t_end_ns - t_start_ns))
+
+    local trans_resp="$CURRENT_CASE_DIR/responses/measure_trans_${size_mib}.json"
+    local trans_outcome=""
+    local trans_job=""
+    if [ -f "$trans_resp" ]; then
+      trans_outcome="$(jq -r '.outcome // empty' "$trans_resp" 2>/dev/null || echo "")"
+      trans_job="$(jq -r '.job_id // empty' "$trans_resp" 2>/dev/null || echo "")"
+    fi
+
+    local decision_found=""
+    if [ -n "$trans_job" ]; then
+      local poll_out
+      poll_out="$(python3 "$SCRIPT_DIR/log_poll.py" --file "$CURRENT_CASE_DIR/daemon.stdout" --job "$trans_job" --deadline-s 5 2>&1)" || true
+      decision_found="$(echo "$poll_out" | jq -r '.decision // empty' 2>/dev/null || echo "")"
+    fi
+
+    if [ $trans_rc -ne 0 ] || [ "$trans_outcome" != "COMPLETED" ] || [ "$decision_found" != "row5" ]; then
+      reason="sample_validation_failed(rc=$trans_rc,outcome=$trans_outcome,decision=$decision_found)"
+      measure_err=1
+      s3 delete-object --bucket "$m_b" --key "$k" >/dev/null 2>&1 || true
+      break
+    fi
+
+    local sample_json
+    sample_json="$(jq -n \
+      --argjson size "$size_mib" \
+      --argjson dur "$duration_ns" \
+      --argjson rc "$trans_rc" \
+      --arg out "$trans_outcome" \
+      --arg dec "$decision_found" \
+      --arg job "$trans_job" \
+      --arg df_v "${df_vstart:-0}" \
+      --arg df_w "${df_ws:-0}" \
+      '{size_mib: $size, duration_ns: $dur, cli_rc: $rc, outcome: $out, decision: $dec, job_id: $job, df_avail_vstart: ($df_v | tonumber), df_avail_ws: ($df_w | tonumber)}')"
+    samples+=("$sample_json")
+
+    local del_rc=0
+    s3 delete-object --bucket "$m_b" --key "$k" >/dev/null 2>&1 || del_rc=$?
+    if [ $del_rc -ne 0 ]; then
+      reason="delete_object_failed"
+      measure_err=1
+      break
+    fi
+
+    if [ "$duration_ns" -ge 5000000000 ]; then
+      selected_mib="$size_mib"
+      reason="sample_reached_threshold"
+      break
+    fi
+
     size_mib=$((size_mib * 2))
   done
 
-  bucket_force_delete "$b" || true
+  bucket_force_delete "$m_b" || true
+
+  local samples_array="[]"
+  if [ ${#samples[@]} -gt 0 ]; then
+    samples_array="$(printf "%s\n" "${samples[@]}" | jq -s .)"
+  fi
+
+  local is_valid=true
+  if [ $measure_err -ne 0 ]; then
+    is_valid=false
+  fi
+
+  mkdir -p "$(dirname "$cache_file")"
+  jq -n \
+    --arg run "${RUN_ID:-default}" \
+    --arg cid "${CASE_ID:-case}" \
+    --arg inv "${CURRENT_DAEMON_INVOCATION:-main}" \
+    --argjson samples "$samples_array" \
+    --argjson selected "$selected_mib" \
+    --argjson valid "$is_valid" \
+    --arg reason "$reason" \
+    '{run_id: $run, measured_by: $cid, invocation: $inv, samples: $samples, selected_mib: $selected, valid: $valid, reason: $reason}' \
+    > "$cache_file"
+
+  cp "$cache_file" "$CURRENT_CASE_DIR/large_object.json"
+
+  if [ "$is_valid" != "true" ]; then
+    echo "ERROR: large object measurement failed: $reason" >&2
+    echo "large_object_measure_failed" > "$CURRENT_CASE_DIR/error_reason"
+    return 1
+  fi
+  return 0
+}
+
+get_or_measure_large_object() {
+  large_object_ensure
+  echo "$CURRENT_CASE_DIR/large_object.json"
+}
+
+cli_transition_async() {
+  local b="$1"
+  local bid="$2"
+  local obj="$3"
+  local target="$4"
+  local ver="${5:-}"
+  local exp_mtime="${6:-}"
+  local resp_name="${7:-main}"
+  local timeout="${8:-600s}"
+  local job_id="$9"
+
+  local seq_str
+  seq_str="$(next_seq)"
+  local op="cli-transition"
+
+  local sock="$(case_run_dir)/transition.sock"
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local resp_dir="$base_dir/responses"
+  local cmd_dir="$base_dir/commands"
+  mkdir -p "$resp_dir" "$cmd_dir"
+
+  local out_path="$resp_dir/${resp_name}.json"
+  local meta_path="$resp_dir/${resp_name}.meta.json"
+  local exit_path="$resp_dir/${resp_name}.exit"
+  local timing_file="$base_dir/timing_${resp_name}.json"
+
+  local cmd_file="$cmd_dir/${seq_str}-${op}.cmd"
+  local cmd_out="$cmd_dir/${seq_str}-${op}.out"
+  local cmd_err="$cmd_dir/${seq_str}-${op}.err"
+  local cmd_rc="$cmd_dir/${seq_str}-${op}.rc"
+
+  local cmd=("$CLI_BIN" --socket "$sock" --op transition --bucket "$b" --bucket-id "$bid" --object "$obj" --target "$target" --timeout "$timeout" --job-id "$job_id")
+  if [ -n "$ver" ]; then
+    cmd+=(--version-id "$ver")
+  fi
+  if [ -n "$exp_mtime" ]; then
+    cmd+=(--expected-mtime-ns "$exp_mtime")
+  fi
+
+  local cmd_str="${cmd[*]}"
+  echo "$cmd_str" > "$cmd_file"
+
+  (
+    local t_send_ns
+    t_send_ns="$(date +%s%N)"
+    echo "$t_send_ns" > "$timing_file.t_send"
+
+    local code=0
+    "${cmd[@]}" > "$cmd_out" 2> "$cmd_err" || code=$?
+
+    local t_recv_ns
+    t_recv_ns="$(date +%s%N)"
+    echo "$t_recv_ns" > "$timing_file.t_recv"
+
+    echo "$code" > "$cmd_rc"
+    echo "$code" > "$exit_path"
+    cp "$cmd_out" "$out_path"
+
+    local inv="${CURRENT_DAEMON_INVOCATION:-main}"
+    jq -n \
+      --arg inv "$inv" \
+      --arg job "$job_id" \
+      --arg send "$t_send_ns" \
+      --arg recv "$t_recv_ns" \
+      --argjson rc "$code" \
+      '{invocation: $inv, job_id: $job, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
+      > "$meta_path"
+  ) &
+  local bg_pid=$!
+  register_bg_pid "$bg_pid"
+  echo "$bg_pid"
+}
+
+poll_copy_in_progress() {
+  local job_id="$1"
+  local t_send_ns="$2"
+  local max_wait_ms="${3:-2500}"
+  local invocation="${4:-${CURRENT_DAEMON_INVOCATION:-main}}"
+
+  local inv_dir=""
+  for cand in "$CURRENT_CASE_DIR/daemon/"*"-$invocation" "$CURRENT_CASE_DIR/daemon/$invocation"; do
+    if [ -d "$cand" ]; then
+      inv_dir="$cand"
+      break
+    fi
+  done
+  local stdout_file="${inv_dir:-$CURRENT_CASE_DIR}/stdout"
+  if [ ! -f "$stdout_file" ]; then
+    stdout_file="$CURRENT_CASE_DIR/daemon.stdout"
+  fi
+
+  local iters=$(( max_wait_ms / 200 ))
+  [ "$iters" -lt 1 ] && iters=1
+  local i=0
+
+  while [ "$i" -lt "$iters" ]; do
+    local cond1=0
+    if [ -f "$stdout_file" ]; then
+      while read -r mline; do
+        [ -z "$mline" ] && continue
+        local mts
+        mts="$(echo "$mline" | jq -r '.ts // empty' 2>/dev/null || true)"
+        [ -z "$mts" ] && continue
+        local mts_ns
+        mts_ns="$(date -d "$mts" +%s%N 2>/dev/null || echo 0)"
+        if [ "$mts_ns" -ge "$t_send_ns" ]; then
+          local busy inflight
+          busy="$(echo "$mline" | jq -r '.busy_workers // 0' 2>/dev/null || echo 0)"
+          inflight="$(echo "$mline" | jq -r '.inflight // 0' 2>/dev/null || echo 0)"
+          if [ "$busy" -ge 1 ] && [ "$inflight" -ge 1 ]; then
+            cond1=1
+            break
+          fi
+        fi
+      done < <(grep '"event":"metrics"' "$stdout_file" 2>/dev/null || true)
+    fi
+
+    local cond2=0
+    if [ "$cond1" -eq 1 ]; then
+      local poll_rc=0
+      python3 "$SCRIPT_DIR/log_poll.py" --file "$stdout_file" --job "$job_id" --deadline-s 0 >/dev/null 2>&1 || poll_rc=$?
+      if [ "$poll_rc" -ne 0 ]; then
+        cond2=1
+      fi
+    fi
+
+    if [ "$cond1" -eq 1 ] && [ "$cond2" -eq 1 ]; then
+      return 0
+    fi
+
+    sleep 0.2
+    i=$((i + 1))
+  done
+
+  return 1
+}
+
+verify_copy_overlap() {
+  local job_id="$1"
+  local t_send_ns="$2"
+  local t_action_ns="$3"
+  local t_recv_ns="$4"
+  local timing_file="$CURRENT_CASE_DIR/timing.json"
+
+  local overlap=false
+  if [ "$t_action_ns" -lt "$t_recv_ns" ]; then
+    overlap=true
+  fi
 
   jq -n \
-    --argjson size "$chosen_size" \
-    --argjson duration "$chosen_duration" \
-    --argjson mem "${mem_avail_kb:-0}" \
-    '{size_mib: $size, duration_s: $duration, mem_available_kb: $mem}' > "$CURRENT_CASE_DIR/large_object.json"
+    --arg job "$job_id" \
+    --arg send "$t_send_ns" \
+    --arg act "$t_action_ns" \
+    --arg recv "$t_recv_ns" \
+    --argjson ov "$overlap" \
+    '{job_id: $job, t_send_ns: ($send | tonumber), t_action_ns: ($act | tonumber), t_recv_ns: ($recv | tonumber), overlap_verified: $ov}' \
+    > "$timing_file"
 
-  cp "$CURRENT_CASE_DIR/large_object.json" "$shared_json"
-  echo "$CURRENT_CASE_DIR/large_object.json"
+  if [ "$overlap" != "true" ]; then
+    mark_inconclusive "completed_before_action"
+    return 1
+  fi
+  return 0
 }
 
 obj_stat() {

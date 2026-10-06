@@ -9,61 +9,6 @@
 
 set -euo pipefail
 
-measure_large_object() {
-  local b="$1"
-  local bid="$2"
-  local size_mib=256
-  local max_mib="${IT_LARGE_MAX_MIB:-2048}"
-  local chosen_size=0
-  local chosen_duration=0
-
-  while [ "$size_mib" -le "$max_mib" ]; do
-    local mem_avail_kb
-    mem_avail_kb="$(grep MemAvailable /proc/meminfo | awk '{print $2}')"
-    local needed_kb=$((size_mib * 1024 * 3))
-    if [ "$mem_avail_kb" -lt "$needed_kb" ]; then
-      echo "MemAvailable ($mem_avail_kb kB) < 3x size ($needed_kb kB); stopping sizing at $size_mib MiB" >&2
-      break
-    fi
-
-    local k="measure-obj-$size_mib"
-    local tmp_f="$CURRENT_CASE_DIR/measure_$size_mib.bin"
-    dd if=/dev/urandom of="$tmp_f" bs=1M count="$size_mib" status=none
-    aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
-    rm -f "$tmp_f"
-
-    local t0
-    t0="$(date +%s%N)"
-    local trans_rc=0
-    cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "measure_$size_mib" || trans_rc=$?
-    local t1
-    t1="$(date +%s%N)"
-    s3 delete-object --bucket "$b" --key "$k" >/dev/null 2>&1 || true
-
-    local dur_s
-    dur_s="$(awk -v t0="$t0" -v t1="$t1" 'BEGIN { printf "%.2f", (t1 - t0) / 1000000000 }')"
-    echo "Measurement $size_mib MiB copy took ${dur_s}s" >> "$CURRENT_CASE_DIR/commands.txt"
-
-    chosen_size="$size_mib"
-    chosen_duration="$dur_s"
-
-    local int_dur
-    int_dur="$(awk -v d="$dur_s" 'BEGIN { print int(d) }')"
-    if [ "$int_dur" -ge 5 ]; then
-      break
-    fi
-    size_mib=$((size_mib * 2))
-  done
-
-  local out_json="$CURRENT_CASE_DIR/large_object.json"
-  jq -n \
-    --argjson size "$chosen_size" \
-    --argjson duration "$chosen_duration" \
-    --argjson mem "$mem_avail_kb" \
-    '{size_mib: $size, duration_s: $duration, mem_available_kb: $mem}' > "$out_json"
-
-  echo "$out_json"
-}
 
 case_T1() {
   local cfg="$CURRENT_CASE_DIR/config.json"
