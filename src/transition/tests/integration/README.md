@@ -10,21 +10,38 @@ This directory contains the integration test harness for `rgw-tier-transitiond`,
 
 ## Preparing `/scratch` on `build-host`
 
-Per FIX_v5 §3.1, before deploying the cluster:
-1. Ensure `/dev/sdX` (a dedicated test disk) is formatted as ext4 with label `tier-scratch`:
+This follows `docs/PLANS/transition/FIX_v5.md` §3.1, which is authoritative. Run it once, on the
+disposable `build-host` only. Check the exit code of every step; if any condition below is not met,
+**stop and ask** — do not try another device and do not format.
+
+1. Inspect the device (read-only):
    ```bash
-   sudo mkfs.ext4 -L tier-scratch -E discard /dev/sdX
+   lsblk -b -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT /dev/sdX
+   sudo blkid /dev/sdX || true          # exit 2 = no signature
+   sudo wipefs --no-act /dev/sdX
    ```
-2. Mount to `/scratch` and add to `/etc/fstab` by UUID:
+   Decide from the output:
+   - **Reuse, do not format:** `/dev/sdX` already carries ext4 label `tier-scratch` from a previous
+     run and is mounted at `/scratch`. Skip step 2 and go to step 3.
+   - **Format allowed only if all hold:** `/dev/sdX` is a `disk`, dedicated to this test,
+     no partitions, no filesystem or other signature, not mounted.
+   - **Anything else** (unknown signature, partitions, different size): stop and ask.
+2. Format and mount (only in the "format allowed" case):
    ```bash
+   sudo mkfs.ext4 -L tier-scratch -E lazy_itable_init=0,lazy_journal_init=0 /dev/sdX
+   uuid=$(sudo blkid -s UUID -o value /dev/sdX)
    sudo mkdir -p /scratch
-   sudo mount -o discard,noatime /dev/sdX /scratch
+   grep -q "$uuid" /etc/fstab || \
+     echo "UUID=$uuid /scratch ext4 defaults,noatime,discard,nofail 0 2" | sudo tee -a /etc/fstab
+   sudo mount /scratch
+   sudo chown "$USER": /scratch
+   mkdir -p /scratch/vstart /scratch/it /scratch/tmp
    ```
-3. Prepare directories for vstart and test workspaces:
-   ```bash
-   sudo mkdir -p /scratch/vstart /scratch/it /scratch/tmp
-   sudo chown -R ubuntu:ubuntu /scratch/vstart /scratch/it /scratch/tmp
-   ```
+3. Verify and record into `$WS/setup/scratch.txt`: `findmnt /scratch`, `df -B1 /scratch`,
+   `lsblk -o NAME,SIZE,ROTA,DISC-GRAN,DISC-MAX /dev/sdX`, the `/scratch` fstab line, and
+   `sudo fstrim -v /scratch` (must exit 0).
+
+Do not touch the system disk, and use `/scratch` only for the directories above.
 
 Deploy the cluster using:
 ```bash
@@ -73,7 +90,8 @@ Run specific test cases:
 
 Run full integration suite (61 cases from `registry.txt`):
 ```bash
-export IT_SOURCE_REV="$(git rev-parse HEAD) dirty=0 diff_sha256=$(git diff -- src/transition | sha256sum | cut -d' ' -f1)"
+# on the host, from the repository root
+export IT_SOURCE_REV="$(git rev-parse HEAD) dirty=$(test -n "$(git status --porcelain -- src/transition)" && echo 1 || echo 0) diff_sha256=$(git diff -- src/transition | sha256sum | cut -d' ' -f1)"
 ./run.sh
 ```
 
@@ -90,9 +108,9 @@ Run harness self-test (21 verification assertions without Ceph/S3):
 ## Special Test Considerations & Operational Warnings
 
 - **H8a RADOS Deletion Warning**: Case `H8a` intentionally deletes a secondary tail data chunk from the RADOS pool via `rados -c "$CEPH_CONF" -p <pool> rm` to simulate missing tail corruption (Row 8). **NEVER execute H8a on a production, staging, or shared Ceph cluster**. It is strictly confined to dedicated, disposable vstart test clusters.
-- **H8b Concurrent Helper & GC**: Case `H8b` creates a 64 MiB multipart object, pauses before transition, runs `rgw-tier-helper-smoke` to rewrite storage class while preserving mtime, triggers Ceph GC (`radosgw-admin gc process`), and tests concurrent transition behavior.
-- **L1 LogSink Non-Blocking & Backpressure**: Case `L1` verifies daemon stdout LogSink non-blocking behavior under consumer backpressure. The daemon output is connected to a named FIFO (`daemon.fifo`) drained by a background consumer. Sending `SIGSTOP` to the reader simulates consumer stalling; the harness dispatches 100 transitions, verifies that transition operations proceed without blocking on stdout (p95 latency bounded), and confirms dropped log records are counted via metrics and log sink counters.
-- **Large Objects**: Cases `H8a`, `H8b`, and `F20` operate on 16 MiB to 64 MiB objects to exercise multipart tail handling and slow-op thresholds. Ensure sufficient storage space in the `/scratch` test cluster.
+- **H8b Concurrent Helper & GC**: Case `H8b` creates a 64 MiB object with a single `s3api put-object`, pauses the transition at the `pretransition` hook, runs `rgw-tier-helper-smoke` to rewrite the object STANDARD→STANDARD with the discovered mtime, triggers Ceph GC (`radosgw-admin gc process --include-all`), then releases the hook and records the transition outcome.
+- **L1 LogSink Non-Blocking & Backpressure**: Case `L1` connects daemon stdout to a FIFO (`daemon/<NN>-<label>/stdout.fifo`) drained by a registered `cat` reader. It measures a baseline p95 over 20 sequential TRANSITION calls on already-COLD objects, sends `SIGSTOP` to the reader, then sends `int((4096 + pipe_size / avg_line_len) * 1.2)` requests (several thousand in practice) to fill the ring and the pipe. It requires proof that the writer is blocked (`wchan` or `FIONREAD`), checks that the stuck-phase p95 is at most 2× the baseline, and after `SIGCONT` and stop requires `log_records_dropped > 0`.
+- **Large Objects**: `H8a` and `H8b` use 64 MiB objects. `F16`, `F18`, `F19`, `F20`, `T1` and `L3` use the size selected by `large_object_ensure`: starting at 256 MiB and doubling up to `IT_LARGE_MAX_MIB` (default 2048) until one copy takes at least 5 s. Each sample needs 3× its size free on both the `VSTART_DEST` and `IT_WS` filesystems.
 
 ## Evidence Layout
 
