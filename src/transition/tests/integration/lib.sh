@@ -633,76 +633,76 @@ daemon_stop() {
 
 # Bucket management per FIX_v5 §6.1
 bucket_new() {
-  local cid="${CASE_ID:-case}"
-  local versioning="none"
-  local var_b=""
-  local var_bid=""
+  local _bn_cid="${CASE_ID:-case}"
+  local _bn_versioning="none"
+  local _bn_var_b=""
+  local _bn_var_bid=""
 
   if [ "$#" -ge 4 ]; then
-    cid="$1"
-    versioning="$2"
-    var_b="$3"
-    var_bid="$4"
+    _bn_cid="$1"
+    _bn_versioning="$2"
+    _bn_var_b="$3"
+    _bn_var_bid="$4"
   elif [ "$#" -eq 3 ]; then
-    versioning="$1"
-    var_b="$2"
-    var_bid="$3"
+    _bn_versioning="$1"
+    _bn_var_b="$2"
+    _bn_var_bid="$3"
   elif [ "$#" -eq 2 ]; then
-    versioning="$1"
-    var_b="$2"
+    _bn_versioning="$1"
+    _bn_var_b="$2"
   elif [ "$#" -eq 1 ]; then
-    versioning="$1"
+    _bn_versioning="$1"
   fi
 
-  local name="it-$(date +%s%N | cut -b1-13)-${cid,,}-$RANDOM"
-  name="${name,,}"
+  local _bn_name="it-$(date +%s%N | cut -b1-13)-${_bn_cid,,}-$RANDOM"
+  _bn_name="${_bn_name,,}"
 
-  register_owned_bucket "$name"
+  register_owned_bucket "$_bn_name"
 
-  if ! s3 create-bucket --bucket "$name" >/dev/null; then
+  if ! s3 create-bucket --bucket "$_bn_name" >/dev/null; then
     return 1
   fi
 
-  if [ "$versioning" = "enabled" ]; then
-    if ! s3 put-bucket-versioning --bucket "$name" --versioning-configuration Status=Enabled >/dev/null; then
+  if [ "$_bn_versioning" = "enabled" ]; then
+    if ! s3 put-bucket-versioning --bucket "$_bn_name" --versioning-configuration Status=Enabled >/dev/null; then
       return 1
     fi
-    local v_status
-    v_status="$(s3 get-bucket-versioning --bucket "$name" | jq -r '.Status // empty')" || return 1
-    if [ "$v_status" != "Enabled" ]; then
+    local _bn_v_status
+    _bn_v_status="$(s3 get-bucket-versioning --bucket "$_bn_name" | jq -r '.Status // empty')" || return 1
+    if [ "$_bn_v_status" != "Enabled" ]; then
       return 1
     fi
-  elif [ "$versioning" = "suspended" ]; then
-    if ! s3 put-bucket-versioning --bucket "$name" --versioning-configuration Status=Suspended >/dev/null; then
+  elif [ "$_bn_versioning" = "suspended" ]; then
+    if ! s3 put-bucket-versioning --bucket "$_bn_name" --versioning-configuration Status=Suspended >/dev/null; then
       return 1
     fi
-    local v_status
-    v_status="$(s3 get-bucket-versioning --bucket "$name" | jq -r '.Status // empty')" || return 1
-    if [ "$v_status" != "Suspended" ]; then
+    local _bn_v_status
+    _bn_v_status="$(s3 get-bucket-versioning --bucket "$_bn_name" | jq -r '.Status // empty')" || return 1
+    if [ "$_bn_v_status" != "Suspended" ]; then
       return 1
     fi
   fi
 
-  local bid=""
+  local _bn_bid=""
   if [ "${IT_SELFTEST:-0}" != "1" ]; then
-    local stats_out
-    stats_out="$(radmin bucket stats --bucket "$name")" || return 1
-    bid="$(echo "$stats_out" | jq -r '.id // .bucket.bucket_id // empty')"
-    if [ -z "$bid" ] || [ "$bid" = "null" ]; then
-      echo "ERROR: failed to query bucket_id for $name" >&2
+    local _bn_stats_out
+    _bn_stats_out="$(radmin bucket stats --bucket "$_bn_name")" || return 1
+    _bn_bid="$(echo "$_bn_stats_out" | jq -r '.id // .bucket.bucket_id // empty')"
+    if [ -z "$_bn_bid" ] || [ "$_bn_bid" = "null" ]; then
+      echo "ERROR: failed to query bucket_id for $_bn_name" >&2
       return 1
     fi
   else
-    bid="selftest_bid_${name}"
+    _bn_bid="selftest_bid_${_bn_name}"
   fi
 
-  if [ -n "$var_b" ] && [ -n "$var_bid" ]; then
-    local -n _ref_b="$var_b"
-    local -n _ref_bid="$var_bid"
-    _ref_b="$name"
-    _ref_bid="$bid"
+  if [ -n "$_bn_var_b" ] && [ -n "$_bn_var_bid" ]; then
+    local -n _ref_b="$_bn_var_b"
+    local -n _ref_bid="$_bn_var_bid"
+    _ref_b="$_bn_name"
+    _ref_bid="$_bn_bid"
   else
-    echo "$name $bid"
+    echo "$_bn_name $_bn_bid"
   fi
 }
 
