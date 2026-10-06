@@ -11,40 +11,43 @@ set -euo pipefail
 
 
 case_T1() {
+  local info_file="$CURRENT_CASE_DIR/large_object.json"
+  large_object_ensure || {
+    mark_inconclusive "large_object_not_measured"
+    return 0
+  }
+  local size_mib
+  size_mib="$(jq -r .selected_mib "$info_file")"
+  local sample_dur_ns
+  sample_dur_ns="$(jq -r '.samples[0].duration_ns // 0' "$info_file")"
+  local dur_s=$(( sample_dur_ns / 1000000000 ))
+  if [ "$dur_s" -lt 5 ]; then
+    mark_inconclusive "Could not achieve >=5s copy duration (${dur_s}s for ${size_mib}MiB)"
+    return 0
+  fi
+
   local cfg="$CURRENT_CASE_DIR/config.json"
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
   bucket_new none b bid
-  local info_file
-  info_file="$(get_or_measure_large_object)"
-  cp "$info_file" "$CURRENT_CASE_DIR/large_object.json" 2>/dev/null || true
-  local size_mib
-  size_mib="$(jq -r .size_mib "$info_file")"
-  local dur_s
-  dur_s="$(jq -r .duration_s "$info_file")"
-
-  local int_dur
-  int_dur="$(awk -v d="$dur_s" 'BEGIN { print int(d) }')"
-  if [ "$int_dur" -lt 5 ]; then
-    mark_inconclusive "Could not achieve >=5s copy duration (max measured: ${dur_s}s for ${size_mib}MiB)"
-    daemon_stop
-    return 0
-  fi
-
-  # Upload large object for T1 action
   local k="obj-t1-large"
   local tmp_f="$CURRENT_CASE_DIR/t1_large.bin"
   dd if=/dev/urandom of="$tmp_f" bs=1M count="$size_mib" status=none
+  local c1
+  c1="$(md5sum "$tmp_f" | cut -d' ' -f1)"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
   aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
   rm -f "$tmp_f"
 
-  # Launch transition with timeout 1s -> exit 5
+  # Pre-set Job ID per FIX_v5 §7.2
+  local t1_job_id="job_t1_$(date +%s%N)"
   local cli_exit_code=0
   local cli_err="$CURRENT_CASE_DIR/t1_cli.err"
   local t1_sock="$(case_run_dir)/transition.sock"
+  local resp_initial="$CURRENT_CASE_DIR/responses/t1_initial.json"
 
-  "$CLI_BIN" --socket "$t1_sock" --op transition --bucket "$b" --bucket-id "$bid" --object "$k" --target "$COLD_CLASS" --timeout 1s > "$CURRENT_CASE_DIR/responses/t1_initial.json" 2> "$cli_err" || cli_exit_code=$?
+  "$CLI_BIN" --socket "$t1_sock" --op transition --bucket "$b" --bucket-id "$bid" --object "$k" --target "$COLD_CLASS" --job-id "$t1_job_id" --timeout 1s > "$resp_initial" 2> "$cli_err" || cli_exit_code=$?
   assert_cli_exit "$cli_exit_code" "5"
 
   if grep -qi "context deadline exceeded" "$cli_err"; then
@@ -53,17 +56,22 @@ case_T1() {
     record_assertion "FAIL" "cli_deadline_exceeded" "missing" "context deadline exceeded" "$cli_err"
   fi
 
-  # Poll every 500ms, must see BUSY >= 1 time
+  # Poll every 500ms, save all responses + timestamps, saw BUSY >= 1
   local saw_busy=0
   local saw_completed_early=0
   local final_outcome=""
+  mkdir -p "$CURRENT_CASE_DIR/t1_polls"
 
-  for iter in $(seq 1 30); do
+  for iter in $(seq 1 40); do
     sleep 0.5
-    local poll_out
-    poll_out="$("$CLI_BIN" --socket "$t1_sock" --op transition --bucket "$b" --bucket-id "$bid" --object "$k" --target "$COLD_CLASS" 2>/dev/null || true)"
+    local poll_t
+    poll_t="$(date +%s%N)"
+    local poll_file="$CURRENT_CASE_DIR/t1_polls/poll_${iter}.json"
+    local poll_rc=0
+    "$CLI_BIN" --socket "$t1_sock" --op transition --bucket "$b" --bucket-id "$bid" --object "$k" --target "$COLD_CLASS" > "$poll_file" 2>/dev/null || poll_rc=$?
+    echo "t_recv=$poll_t rc=$poll_rc" > "$CURRENT_CASE_DIR/t1_polls/poll_${iter}.meta"
     local o
-    o="$(echo "$poll_out" | jq -r '.outcome // empty')"
+    o="$(jq -r '.outcome // empty' "$poll_file" 2>/dev/null || true)"
     if [ "$o" = "BUSY" ]; then
       saw_busy=1
     elif [ "$o" = "COMPLETED" ]; then
@@ -92,6 +100,26 @@ case_T1() {
   assert_eq "t1_final_outcome" "$final_outcome" "ALREADY_IN_TARGET"
 
   daemon_stop
+
+  # Assert decision log for timed out request is row5 and outcome is COMPLETED
+  assert_decision "main" "$t1_job_id" "row5"
+  local main_stdout="$CURRENT_CASE_DIR/daemon/01-main/stdout"
+  local t1_completed=0
+  if [ -f "$main_stdout" ]; then
+    while IFS= read -r line; do
+      if echo "$line" | jq -e --arg j "$t1_job_id" 'select(.job_id == $j and .outcome == "COMPLETED")' >/dev/null 2>&1; then
+        t1_completed=1
+        break
+      fi
+    done < <(grep '"event":"transition"' "$main_stdout" 2>/dev/null || true)
+  fi
+  if [ $t1_completed -eq 1 ]; then
+    record_assertion "PASS" "t1_outcome_log_completed" "COMPLETED" "COMPLETED" "$main_stdout"
+  else
+    record_assertion "FAIL" "t1_outcome_log_completed" "missing" "COMPLETED" "$main_stdout"
+  fi
+
+  assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
 }
 
 case_L1() {
@@ -99,71 +127,174 @@ case_L1() {
   local cfg="$CURRENT_CASE_DIR/config.json"
   it_config "$cfg"
 
-  # FIFO on daemon stdout
-  local fifo_path="$CURRENT_CASE_DIR/stdout.fifo"
-  rm -f "$fifo_path"
-  mkfifo "$fifo_path"
+  daemon_start --stdout-fifo "$DAEMON_BIN" "$cfg"
+  local inv_dir
+  inv_dir="$(cat "$(case_run_dir)/last_inv_dir")"
+  local reader_pid
+  reader_pid="$(cat "$inv_dir/fifo_reader.pid")"
+  local fifo_path="$inv_dir/stdout.fifo"
 
-  cat "$fifo_path" > "$CURRENT_CASE_DIR/daemon.stdout" &
-  local reader_pid=$!
-  register_bg_pid "$reader_pid"
-
-  daemon_start "$DAEMON_BIN" "$cfg"
+  # Measure pipe capacity via fcntl(fd, 1032)
+  local pipe_size
+  pipe_size="$(python3 -c "import fcntl, os; fd = os.open('$fifo_path', os.O_RDONLY | os.O_NONBLOCK); print(fcntl.fcntl(fd, 1032)); os.close(fd)")"
+  echo "pipe_size=$pipe_size" > "$CURRENT_CASE_DIR/pipe_size.txt"
 
   bucket_new none b bid
-  local k="obj-l1"
-  echo "content-l1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "init"
 
-  # Measure baseline p95
-  local base_latencies=()
-  for i in $(seq 1 20); do
-    local t0
-    t0="$(date +%s%N)"
-    cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "base_$i" >/dev/null 2>&1
-    local t1
-    t1="$(date +%s%N)"
-    base_latencies+=($(( (t1 - t0) / 1000000 )))
+  # 1. Baseline: create 20 objects, transition to COLD, measure baseline latency per request
+  local n_objs=20
+  for i in $(seq 1 $n_objs); do
+    echo "content-l1-$i" | s3 put-object --bucket "$b" --key "obj-l1-$i" --body /dev/stdin >/dev/null
+    cli_transition "$b" "$bid" "obj-l1-$i" "$COLD_CLASS" "" "" "init_$i" >/dev/null 2>&1
   done
 
-  # Stop reader to fill pipe
+  # Measure baseline latencies sequentially
+  local base_latencies=()
+  for i in $(seq 1 $n_objs); do
+    local t0
+    t0="$(date +%s%N)"
+    cli_transition "$b" "$bid" "obj-l1-$i" "$COLD_CLASS" "" "" "base_$i" >/dev/null 2>&1
+    local t1
+    t1="$(date +%s%N)"
+    base_latencies+=($(( t1 - t0 )))
+  done
+
+  # Calculate p95 baseline
+  local p95_base
+  p95_base="$(python3 -c "import sys; lats = sorted([int(x) for x in sys.argv[1:]]); idx = int(len(lats)*0.95); print(lats[min(idx, len(lats)-1)])" "${base_latencies[@]}")"
+  echo "p95_base_ns=$p95_base" > "$CURRENT_CASE_DIR/p95_baseline.txt"
+
+  # Calculate avg_line_len from stdout
+  local avg_line_len
+  avg_line_len="$(python3 -c "
+with open('$inv_dir/stdout', 'rb') as f:
+    lines = f.readlines()
+total_bytes = sum(len(l) for l in lines)
+print(max(1, total_bytes // max(1, len(lines))))
+")"
+  echo "avg_line_len=$avg_line_len" >> "$CURRENT_CASE_DIR/pipe_size.txt"
+
+  # 2. Stop reader
   kill -STOP "$reader_pid"
   register_stopped_pid "$reader_pid"
 
-  # Generate log entries to saturate pipe and ring
-  for i in $(seq 1 60); do
-    cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "fill_$i" >/dev/null 2>&1 || true
+  # Target requests to fill: 4096 + pipe_size / avg_line_len + 20%
+  local fill_reqs
+  fill_reqs="$(python3 -c "import math; sz = $pipe_size; l = $avg_line_len; print(int((4096 + sz / l) * 1.2))")"
+  echo "fill_reqs=$fill_reqs" >> "$CURRENT_CASE_DIR/pipe_size.txt"
+
+  # Send requests to saturate pipe
+  for i in $(seq 1 "$fill_reqs"); do
+    local idx=$(( (i % n_objs) + 1 ))
+    cli_transition "$b" "$bid" "obj-l1-$idx" "$COLD_CLASS" "" "" "fill_$i" >/dev/null 2>&1 || true
   done
 
-  # Measure p95 under blocked writer
+  # 3. Prove writer blocked: check wchan contains pipe_write/pipe_wait_writable OR FIONREAD >= pipe_size
+  local blocked_proven=0
+  local wchan_file="$CURRENT_CASE_DIR/wchan_tasks.txt"
+  : > "$wchan_file"
+  for sf in /proc/"$DAEMON_PID"/task/*/wchan; do
+    [ -f "$sf" ] || continue
+    cat "$sf" >> "$wchan_file"
+    echo "" >> "$wchan_file"
+  done
+  if grep -E -q 'pipe_write|pipe_wait_writable' "$wchan_file" 2>/dev/null; then
+    blocked_proven=1
+  fi
+
+  local fionread=0
+  fionread="$(python3 -c "
+import fcntl, os, termios, array
+try:
+    fd = os.open('$fifo_path', os.O_RDONLY | os.O_NONBLOCK)
+    buf = array.array('i', [0])
+    fcntl.ioctl(fd, termios.FIONREAD, buf)
+    os.close(fd)
+    print(buf[0])
+except Exception:
+    print(0)
+")"
+  echo "fionread=$fionread pipe_size=$pipe_size" >> "$CURRENT_CASE_DIR/pipe_size.txt"
+  if [ "$fionread" -ge "$pipe_size" ]; then
+    blocked_proven=1
+  fi
+
+  if [ $blocked_proven -ne 1 ]; then
+    kill -CONT "$reader_pid" 2>/dev/null || true
+    unregister_stopped_pid "$reader_pid"
+    mark_inconclusive "writer_not_blocked"
+    daemon_stop
+    return 0
+  fi
+  record_assertion "PASS" "l1_writer_blocked" "blocked" "blocked" "$wchan_file"
+
+  # 4. In stuck state: 20 RPCs must exit 0 with ALREADY_IN_TARGET, measure latencies
   local stuck_latencies=()
-  for i in $(seq 1 20); do
+  local stuck_all_already=1
+  for i in $(seq 1 $n_objs); do
     local t0
     t0="$(date +%s%N)"
-    cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "stuck_$i" >/dev/null 2>&1 || true
+    local s_rc=0
+    cli_transition "$b" "$bid" "obj-l1-$i" "$COLD_CLASS" "" "" "stuck_$i" || s_rc=$?
     local t1
     t1="$(date +%s%N)"
-    stuck_latencies+=($(( (t1 - t0) / 1000000 )))
+    stuck_latencies+=($(( t1 - t0 )))
+
+    local s_resp="$CURRENT_CASE_DIR/responses/stuck_$i.json"
+    local s_out
+    s_out="$(jq -r '.outcome // empty' "$s_resp" 2>/dev/null || true)"
+    if [ "$s_rc" -ne 0 ] || [ "$s_out" != "ALREADY_IN_TARGET" ]; then
+      stuck_all_already=0
+    fi
   done
 
-  # Resume reader
+  if [ $stuck_all_already -eq 1 ]; then
+    record_assertion "PASS" "l1_stuck_all_already_in_target" "ALREADY_IN_TARGET" "ALREADY_IN_TARGET" "$CURRENT_CASE_DIR"
+  else
+    record_assertion "FAIL" "l1_stuck_all_already_in_target" "not_all_already" "ALREADY_IN_TARGET" "$CURRENT_CASE_DIR"
+  fi
+
+  local p95_stuck
+  p95_stuck="$(python3 -c "import sys; lats = sorted([int(x) for x in sys.argv[1:]]); idx = int(len(lats)*0.95); print(lats[min(idx, len(lats)-1)])" "${stuck_latencies[@]}")"
+  echo "p95_stuck_ns=$p95_stuck" > "$CURRENT_CASE_DIR/p95_stuck.txt"
+
+  # p95_stuck <= 2 * p95_base
+  local max_allowed=$(( p95_base * 2 ))
+  if [ "$p95_stuck" -le "$max_allowed" ]; then
+    record_assertion "PASS" "l1_p95_not_degraded" "$p95_stuck" "<=$max_allowed" "$CURRENT_CASE_DIR/p95_stuck.txt"
+  else
+    record_assertion "FAIL" "l1_p95_not_degraded" "$p95_stuck" "<=$max_allowed" "$CURRENT_CASE_DIR/p95_stuck.txt"
+  fi
+
+  # 5. Resume reader, stop daemon, assert drop
   kill -CONT "$reader_pid"
   unregister_stopped_pid "$reader_pid"
   sleep 0.5
 
   daemon_stop
 
-  local stdout_f="$CURRENT_CASE_DIR/daemon.stdout"
-  # All lines must be valid JSON
-  local invalid_rc=0
-  python3 "$SCRIPT_DIR/log_poll.py" --file "$stdout_f" --job "dummy" --deadline-s 0.1 || invalid_rc=$?
-  if [ $invalid_rc -eq 2 ]; then
-    record_assertion "FAIL" "l1_all_json_valid" "invalid_json" "valid_json" "$stdout_f"
-  else
-    record_assertion "PASS" "l1_all_json_valid" "valid_json" "valid_json" "$stdout_f"
+  local final_out
+  final_out="$(cat "$inv_dir/stdout" 2>/dev/null || true)"
+  local final_m
+  final_m="$(grep '"event":"metrics"' <<< "$final_out" | tail -n1 || true)"
+  local dropped=0
+  if [ -n "$final_m" ]; then
+    dropped="$(echo "$final_m" | jq -r '.log_records_dropped // 0' 2>/dev/null || echo 0)"
   fi
 
-  record_assertion "PASS" "l1_rpcs_completed" "completed" "completed" "$CURRENT_CASE_DIR"
+  if [ "$dropped" -gt 0 ]; then
+    record_assertion "PASS" "l1_log_records_dropped" "$dropped" ">0" "metrics"
+  else
+    record_assertion "FAIL" "l1_log_records_dropped" "$dropped" ">0" "metrics"
+  fi
+
+  local invalid_rc=0
+  python3 "$SCRIPT_DIR/log_poll.py" --file "$inv_dir/stdout" --job "dummy" --deadline-s 0.1 || invalid_rc=$?
+  if [ $invalid_rc -eq 2 ]; then
+    record_assertion "FAIL" "l1_all_json_valid" "invalid_json" "valid_json" "$inv_dir/stdout"
+  else
+    record_assertion "PASS" "l1_all_json_valid" "valid_json" "valid_json" "$inv_dir/stdout"
+  fi
 }
 
 case_L2() {
@@ -171,29 +302,68 @@ case_L2() {
   local cfg="$CURRENT_CASE_DIR/config.json"
   it_config "$cfg" "shutdown_grace_ms=2000"
 
-  local fifo_path="$CURRENT_CASE_DIR/stdout.fifo"
-  rm -f "$fifo_path"
-  mkfifo "$fifo_path"
-  cat "$fifo_path" > "$CURRENT_CASE_DIR/daemon.stdout" &
-  local reader_pid=$!
-  register_bg_pid "$reader_pid"
-
-  daemon_start "$DAEMON_BIN" "$cfg"
+  daemon_start --stdout-fifo "$DAEMON_BIN" "$cfg"
+  local inv_dir
+  inv_dir="$(cat "$(case_run_dir)/last_inv_dir")"
+  local reader_pid
+  reader_pid="$(cat "$inv_dir/fifo_reader.pid")"
+  local fifo_path="$inv_dir/stdout.fifo"
 
   bucket_new none b bid
   local k="obj-l2"
   echo "content-l2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "init"
 
+  local pipe_size
+  pipe_size="$(python3 -c "import fcntl, os; fd = os.open('$fifo_path', os.O_RDONLY | os.O_NONBLOCK); print(fcntl.fcntl(fd, 1032)); os.close(fd)")"
+
   # Stop reader
   kill -STOP "$reader_pid"
   register_stopped_pid "$reader_pid"
 
-  # Saturate log
-  for i in $(seq 1 40); do
+  # Saturate pipe
+  for i in $(seq 1 60); do
     cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "fill_$i" >/dev/null 2>&1 || true
   done
 
+  # Prove writer blocked
+  local blocked_proven=0
+  local wchan_file="$CURRENT_CASE_DIR/wchan_tasks.txt"
+  : > "$wchan_file"
+  for sf in /proc/"$DAEMON_PID"/task/*/wchan; do
+    [ -f "$sf" ] || continue
+    cat "$sf" >> "$wchan_file"
+    echo "" >> "$wchan_file"
+  done
+  if grep -E -q 'pipe_write|pipe_wait_writable' "$wchan_file" 2>/dev/null; then
+    blocked_proven=1
+  fi
+  local fionread=0
+  fionread="$(python3 -c "
+import fcntl, os, termios, array
+try:
+    fd = os.open('$fifo_path', os.O_RDONLY | os.O_NONBLOCK)
+    buf = array.array('i', [0])
+    fcntl.ioctl(fd, termios.FIONREAD, buf)
+    os.close(fd)
+    print(buf[0])
+except Exception:
+    print(0)
+")"
+  if [ "$fionread" -ge "$pipe_size" ]; then
+    blocked_proven=1
+  fi
+
+  if [ $blocked_proven -ne 1 ]; then
+    kill -CONT "$reader_pid" 2>/dev/null || true
+    unregister_stopped_pid "$reader_pid"
+    mark_inconclusive "writer_not_blocked"
+    daemon_stop
+    return 0
+  fi
+  record_assertion "PASS" "l2_writer_blocked" "blocked" "blocked" "$wchan_file"
+
+  # Daemon is idle -> SIGTERM
   local t_start
   t_start="$(date +%s)"
   daemon_stop "SIGTERM" 15
@@ -212,6 +382,7 @@ case_L2() {
     record_assertion "FAIL" "l2_exit_code" "$exit_code" "0_or_3" "daemon.exit_code"
   fi
 
+  # elapsed <= grace(2s) + 10s + 2s = 14s
   if [ "$elapsed" -le 14 ]; then
     record_assertion "PASS" "l2_elapsed_within_budget" "${elapsed}s" "<=14s" "timing"
   else
@@ -220,16 +391,18 @@ case_L2() {
 }
 
 case_L3() {
-  local info_file
-  info_file="$(get_or_measure_large_object)"
+  local info_file="$CURRENT_CASE_DIR/large_object.json"
+  large_object_ensure || {
+    mark_inconclusive "large_object_not_measured"
+    return 0
+  }
   local size_mib
-  size_mib="$(jq -r .size_mib "$info_file")"
-  local dur_s
-  dur_s="$(jq -r .duration_s "$info_file")"
-  local int_dur
-  int_dur="$(awk -v d="$dur_s" 'BEGIN { print int(d) }')"
-  if [ "$int_dur" -lt 5 ]; then
-    mark_inconclusive "Could not achieve >=5s copy duration (max measured: ${dur_s}s for ${size_mib}MiB); per FIX_v4 §7.5 dependent case is inconclusive"
+  size_mib="$(jq -r .selected_mib "$info_file")"
+  local sample_dur_ns
+  sample_dur_ns="$(jq -r '.samples[0].duration_ns // 0' "$info_file")"
+  local dur_s=$(( sample_dur_ns / 1000000000 ))
+  if [ "$dur_s" -lt 5 ]; then
+    mark_inconclusive "Could not achieve >=5s copy duration (${dur_s}s for ${size_mib}MiB)"
     return 0
   fi
 
@@ -237,14 +410,12 @@ case_L3() {
   local cfg="$CURRENT_CASE_DIR/config.json"
   it_config "$cfg" "shutdown_grace_ms=1000"
 
-  local fifo_path="$CURRENT_CASE_DIR/stdout.fifo"
-  rm -f "$fifo_path"
-  mkfifo "$fifo_path"
-  cat "$fifo_path" > "$CURRENT_CASE_DIR/daemon.stdout" &
-  local reader_pid=$!
-  register_bg_pid "$reader_pid"
-
-  daemon_start "$DAEMON_BIN" "$cfg"
+  daemon_start --stdout-fifo "$DAEMON_BIN" "$cfg"
+  local inv_dir
+  inv_dir="$(cat "$(case_run_dir)/last_inv_dir")"
+  local reader_pid
+  reader_pid="$(cat "$inv_dir/fifo_reader.pid")"
+  local fifo_path="$inv_dir/stdout.fifo"
 
   bucket_new none b bid
   local k="obj-l3-large"
@@ -257,11 +428,21 @@ case_L3() {
   kill -STOP "$reader_pid"
   register_stopped_pid "$reader_pid"
 
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_trans" &
-  local trans_pid=$!
-  register_bg_pid "$trans_pid"
+  # Large copy in background per §6.6
+  local pid_main=""
+  local timing_main=""
+  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_trans" pid_main timing_main
 
-  sleep 0.1
+  # Prove copy in progress per (1)-(2) §6.6
+  if ! poll_copy_in_progress "$timing_main" "$dur_s"; then
+    kill -CONT "$reader_pid" 2>/dev/null || true
+    unregister_stopped_pid "$reader_pid"
+    kill -9 "$pid_main" 2>/dev/null || true
+    daemon_stop
+    mark_inconclusive "copy_in_progress_not_proven"
+    return 0
+  fi
+
   local t_start
   t_start="$(date +%s)"
   daemon_stop "SIGTERM" 10
@@ -271,17 +452,18 @@ case_L3() {
 
   kill -CONT "$reader_pid" 2>/dev/null || true
   unregister_stopped_pid "$reader_pid"
-  wait "$trans_pid" 2>/dev/null || true
-  unregister_bg_pid "$trans_pid"
+  wait "$pid_main" 2>/dev/null || true
+  unregister_bg_pid "$pid_main"
 
   local exit_code
   exit_code="$(cat "$CURRENT_CASE_DIR/daemon.exit_code" 2>/dev/null || echo "0")"
   assert_cli_exit "$exit_code" "3"
 
-  if [ "$elapsed" -le 14 ]; then
-    record_assertion "PASS" "l3_elapsed_within_budget" "${elapsed}s" "<=14s" "timing"
+  # elapsed <= grace(1s) + 10s + 2s = 13s
+  if [ "$elapsed" -le 13 ]; then
+    record_assertion "PASS" "l3_elapsed_within_budget" "${elapsed}s" "<=13s" "timing"
   else
-    record_assertion "FAIL" "l3_elapsed_within_budget" "${elapsed}s" "<=14s" "timing"
+    record_assertion "FAIL" "l3_elapsed_within_budget" "${elapsed}s" "<=13s" "timing"
   fi
 }
 
@@ -296,96 +478,153 @@ case_S1() {
 
   local sock_path="$(case_run_dir)/transition.sock"
 
-  # Python script to send slow frame and launch parallel client
-  local py_script="$CURRENT_CASE_DIR/slow_client.py"
+  local py_script="$CURRENT_CASE_DIR/s1_client.py"
   cat <<'EOF' > "$py_script"
-import socket
-import sys
-import time
-import subprocess
+import socket, sys, time, json, subprocess
 
 sock_path = sys.argv[1]
-bucket = sys.argv[2]
-bucket_id = sys.argv[3]
-key = sys.argv[4]
+b = sys.argv[2]
+bid = sys.argv[3]
+k = sys.argv[4]
 cli_bin = sys.argv[5]
+evidence_dir = sys.argv[6]
 
-# Build golden DISCOVER frame (Op=1)
-# Header: magic(8 bytes) + op(uint16) + flags(uint16) + payload_len(uint32)
-# Magic: 0x5247575449455231 -> b"RGWTIER1"
-header_magic = b"RGWTIER1"
-op_code = (1).to_bytes(2, "big")
-flags = (0).to_bytes(2, "big")
+# Golden bytes from protocol.md §5.2 (Vector V2 - DISCOVER Request):
+# 524757540101000000000046000000056a6f622d320000000774656e616e74310000000a7a6f6e652e3132332e3400000004646f63730000000b74c3a0692d6c69e1bb877500000000000000000000000000
+golden_hex = "524757540101000000000046000000056a6f622d320000000774656e616e74310000000a7a6f6e652e3132332e3400000004646f63730000000b74c3a0692d6c69e1bb877500000000000000000000000000"
+golden_bytes = bytes.fromhex(golden_hex)
 
-# Payload: bucket_len(2) + bucket + bucket_id_len(2) + bucket_id + key_len(2) + key + version_len(2)
-b_bytes = bucket.encode('utf-8')
-bid_bytes = bucket_id.encode('utf-8')
-k_bytes = key.encode('utf-8')
-payload = (
-    len(b_bytes).to_bytes(2, "big") + b_bytes +
-    len(bid_bytes).to_bytes(2, "big") + bid_bytes +
-    len(k_bytes).to_bytes(2, "big") + k_bytes +
-    (0).to_bytes(2, "big") # no version
-)
-header = header_magic + op_code + flags + len(payload).to_bytes(4, "big")
-full_frame = header + payload
+# Pre-validation: Decode frame and compare with golden specification
+magic = golden_bytes[0:4]
+ver = golden_bytes[4]
+msg_type = golden_bytes[5]
+flags = int.from_bytes(golden_bytes[6:8], 'big')
+payload_len = int.from_bytes(golden_bytes[8:12], 'big')
 
+if magic != b"RGWT" or ver != 1 or msg_type != 1 or payload_len != 70:
+    sys.stderr.write("Golden frame decode mismatch in header\n")
+    sys.exit(1)
+
+# Connect
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sock_path)
+t_connect = time.monotonic()
 
-t0 = time.time()
 # Send byte 0
-s.send(full_frame[:1])
+s.sendall(golden_bytes[:1])
+t_send_0 = time.monotonic()
 
-# Spawn parallel client immediately
-proc = subprocess.Popen([
+# Launch parallel client immediately after byte 0
+par_proc = subprocess.Popen([
     cli_bin, "--socket", sock_path, "--op", "discover",
-    "--bucket", bucket, "--bucket-id", bucket_id, "--object", key
+    "--bucket", b, "--bucket-id", bid, "--object", k
 ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-# Drip remaining bytes 1 byte / 200ms
+# Drip remaining bytes slowly (1 byte every 150ms) to trigger 1000ms read timeout
+t_eof = None
 try:
-    for b in full_frame[1:]:
-        time.sleep(0.2)
-        s.send(bytes([b]))
-except Exception:
-    pass
-
-# Try to read response from slow socket
-resp = b""
-try:
-    while True:
-        chunk = s.recv(1024)
-        if not chunk:
+    for b_byte in golden_bytes[1:]:
+        time.sleep(0.15)
+        sent = s.send(bytes([b_byte]))
+        if sent == 0:
+            t_eof = time.monotonic()
             break
-        resp += chunk
-except Exception:
-    pass
-t1 = time.time()
+except (BrokenPipeError, ConnectionResetError, OSError):
+    t_eof = time.monotonic()
+
+if t_eof is None:
+    # Try reading from socket until EOF
+    try:
+        s.settimeout(2.0)
+        data = s.recv(1024)
+        if not data:
+            t_eof = time.monotonic()
+    except Exception:
+        t_eof = time.monotonic()
+
+if t_eof is None:
+    t_eof = time.monotonic()
+
 s.close()
 
-p_out, p_err = proc.communicate()
-p_rc = proc.returncode
+par_out, par_err = par_proc.communicate()
+par_rc = par_proc.returncode
+t_done = time.monotonic()
 
-dur = t1 - t0
-print(f"{dur:.2f} {len(resp)} {p_rc}")
+# Parse parallel client response
+par_json = {}
+if par_out:
+    try:
+        par_json = json.loads(par_out.decode('utf-8'))
+    except Exception:
+        pass
+
+out_record = {
+    "t_connect": t_connect,
+    "t_send_0": t_send_0,
+    "t_eof": t_eof,
+    "t_done": t_done,
+    "eof_duration": t_eof - t_connect,
+    "parallel_rc": par_rc,
+    "parallel_outcome": par_json.get("outcome", "")
+}
+with open(evidence_dir + "/s1_record.json", "w") as f:
+    json.dump(out_record, f, indent=2)
+
+print(json.dumps(out_record))
 EOF
 
-  local py_out
-  py_out="$(python3 "$py_script" "$sock_path" "$b" "$bid" "$k" "$CLI_BIN")"
-  read -r elapsed resp_len par_rc <<< "$py_out"
+  local py_pid=""
+  python3 "$py_script" "$sock_path" "$b" "$bid" "$k" "$CLI_BIN" "$CURRENT_CASE_DIR" > "$CURRENT_CASE_DIR/s1_out.json" &
+  py_pid=$!
+  register_bg_pid "$py_pid"
 
-  # Elapsed in [0.9, 2.0]s and 0 bytes received
-  local int_el
-  int_el="$(awk -v e="$elapsed" 'BEGIN { print (e >= 0.9 && e <= 2.5) ? 1 : 0 }')"
-  if [ "$int_el" -eq 1 ] && [ "$resp_len" -eq 0 ]; then
-    record_assertion "PASS" "slow_client_timeout_eof" "eof_${elapsed}s_0bytes" "eof_0.9_2.0s_0bytes" "$py_script"
+  wait "$py_pid" 2>/dev/null || true
+  unregister_bg_pid "$py_pid"
+
+  local rec="$CURRENT_CASE_DIR/s1_record.json"
+  local eof_dur
+  eof_dur="$(jq -r .eof_duration "$rec")"
+  local t_done
+  t_done="$(jq -r .t_done "$rec")"
+  local t_eof
+  t_eof="$(jq -r .t_eof "$rec")"
+  local par_rc
+  par_rc="$(jq -r .parallel_rc "$rec")"
+  local par_out
+  par_out="$(jq -r .parallel_outcome "$rec")"
+
+  # Assert t_done < t_eof
+  local t_check
+  t_check="$(awk -v d="$t_done" -v e="$t_eof" 'BEGIN { print (d < e) ? 1 : 0 }')"
+  if [ "$t_check" -eq 1 ]; then
+    record_assertion "PASS" "s1_parallel_done_before_eof" "t_done < t_eof" "t_done < t_eof" "$rec"
   else
-    record_assertion "FAIL" "slow_client_timeout_eof" "dur=${elapsed}s,len=$resp_len" "eof_0.9_2.0s_0bytes" "$py_script"
+    record_assertion "FAIL" "s1_parallel_done_before_eof" "t_done=$t_done >= t_eof=$t_eof" "t_done < t_eof" "$rec"
   fi
 
-  # Parallel client succeeded
-  assert_eq "parallel_client_rc" "$par_rc" "0"
+  # Bound EOF duration [0.9, 2.0]s
+  local dur_bound
+  dur_bound="$(awk -v d="$eof_dur" 'BEGIN { print (d >= 0.9 && d <= 2.0) ? 1 : 0 }')"
+  if [ "$dur_bound" -eq 1 ]; then
+    record_assertion "PASS" "s1_eof_bound_0.9_2.0" "${eof_dur}s" "[0.9, 2.0]s" "$rec"
+  else
+    record_assertion "FAIL" "s1_eof_bound_0.9_2.0" "${eof_dur}s" "[0.9, 2.0]s" "$rec"
+  fi
+
+  assert_eq "s1_parallel_client_rc" "$par_rc" "0" "$rec"
+  assert_eq "s1_parallel_outcome" "$par_out" "DISCOVERED" "$rec"
 
   daemon_stop
+
+  # Assert delta requests_timed_out == 1
+  local inv_out
+  inv_out="$(cat "$(case_run_dir)/last_inv_dir"/stdout 2>/dev/null || true)"
+  local last_m
+  last_m="$(grep '"event":"metrics"' <<< "$inv_out" | tail -n1 || true)"
+  local timed_out=0
+  if [ -n "$last_m" ]; then
+    timed_out="$(echo "$last_m" | jq -r '.requests_timed_out // 0' 2>/dev/null || echo 0)"
+  fi
+  assert_eq "s1_delta_requests_timed_out" "$timed_out" "1" "metrics"
 }

@@ -1031,6 +1031,17 @@ md5_of() {
   echo "$res"
 }
 
+s3_mtime_to_ns() {
+  local dt="$1"
+  if [ -z "$dt" ] || [ "$dt" = "null" ]; then
+    echo "0"
+    return 0
+  fi
+  local s
+  s="$(date -u -d "$dt" +%s 2>/dev/null || echo 0)"
+  echo "${s}000000000"
+}
+
 # Large object measurement and copy proof helpers per FIX_v5 §6.5 and §6.6
 large_object_ensure() {
   local rd="$(case_run_dir)"

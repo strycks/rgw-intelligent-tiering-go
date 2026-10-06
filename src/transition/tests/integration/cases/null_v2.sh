@@ -28,6 +28,20 @@ case_N1() {
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="DISCOVERED" present=1 id_tag=0 current=0
 
+  # Compare mtime_ns with the mtime of the null version per FIX_v5 §7.6
+  local head_null_out
+  head_null_out="$(s3 head-object --bucket "$b" --key "$k" --version-id "null")"
+  local s3_null_mtime
+  s3_null_mtime="$(echo "$head_null_out" | jq -r .LastModified)"
+  local s3_null_ns
+  s3_null_ns="$(s3_mtime_to_ns "$s3_null_mtime")"
+  local disc_mtime_ns
+  disc_mtime_ns="$(jq -r .mtime_ns "$resp")"
+  echo "N1: s3_null_ns=$s3_null_ns disc_mtime_ns=$disc_mtime_ns" > "$CURRENT_CASE_DIR/mtime_compare.txt"
+  local s3_sec=$(( s3_null_ns / 1000000000 ))
+  local disc_sec=$(( disc_mtime_ns / 1000000000 ))
+  assert_eq "n1_mtime_match" "$disc_sec" "$s3_sec" "head-object_null"
+
   assert_s3_object "$b" "$k" version="null" class="STANDARD" md5="$c1"
   assert_current_version "$b" "$k" "delete-marker"
   daemon_stop
@@ -54,6 +68,7 @@ case_N1t() {
   assert_decision "$(jq -r .job_id "$resp")" "pre_null_noncurrent"
 
   assert_s3_object "$b" "$k" version="null" class="STANDARD" md5="$c1"
+  assert_current_version "$b" "$k" "delete-marker"
   daemon_stop
 }
 
@@ -94,6 +109,7 @@ case_N2() {
   fi
 
   assert_s3_object "$b" "$k" version="null" class="STANDARD" md5="$c1"
+  assert_current_version "$b" "$k" "delete-marker"
   daemon_stop
 }
 
@@ -127,6 +143,7 @@ case_N3() {
   assert_decision "$(jq -r .job_id "$resp")" "pre_null_noncurrent"
 
   assert_s3_object "$b" "$k" version="null" class="STANDARD" md5="$c1"
+  assert_current_version "$b" "$k" "delete-marker"
   daemon_stop
 }
 
@@ -177,6 +194,7 @@ case_N4() {
   assert_response "$resp_ret" outcome="UNSUPPORTED"
   assert_decision "$(jq -r .job_id "$resp_ret")" "pre_null_noncurrent"
 
+  assert_current_version "$b" "$k" "delete-marker"
   daemon_stop
 }
 

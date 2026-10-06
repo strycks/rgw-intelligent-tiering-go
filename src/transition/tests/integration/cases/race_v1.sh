@@ -167,6 +167,7 @@ case_R3() {
   assert_response "$resp_ret" outcome="STALE"
   assert_decision "$(jq -r .job_id "$resp_ret")" "pre_expected_mtime_mismatch"
 
+  assert_current_version "$b" "$k" "null"
   daemon_stop
 }
 

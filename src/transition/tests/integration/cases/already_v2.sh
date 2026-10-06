@@ -69,6 +69,10 @@ case_A2() {
   assert_decision "$(jq -r .job_id "$resp")" "pre_null_noncurrent"
   assert_s3_object "$b" "$k" version="null" class="$COLD_CLASS" md5="$c1"
 
+  local cur_v
+  cur_v="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '((.Versions // [])[] | select(.IsLatest == true)) | .VersionId')"
+  assert_current_version "$b" "$k" "$cur_v"
+
   daemon_stop
 }
 

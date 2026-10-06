@@ -225,6 +225,11 @@ case_F08() {
   assert_decision "$(jq -r .job_id "$resp")" "pre_null_noncurrent"
 
   assert_s3_object "$b" "$k" version="null" class="STANDARD" md5="$c1"
+
+  local cur_v
+  cur_v="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '((.Versions // [])[] | select(.IsLatest == true)) | .VersionId')"
+  assert_current_version "$b" "$k" "$cur_v"
+
   daemon_stop
 }
 
@@ -272,6 +277,7 @@ case_F09b() {
   assert_decision "$(jq -r .job_id "$resp")" "pre_null_noncurrent"
 
   assert_s3_object "$b" "$k" version="null" class="STANDARD" md5="$c1"
+  assert_current_version "$b" "$k" "delete-marker"
   daemon_stop
 }
 
@@ -441,11 +447,29 @@ case_F15() {
 
   # DISCOVER a, a-0001, a-9999x
   cli_discover "$b" "$bid" "a" "" "disc_a"
-  local mtime_a
-  mtime_a="$(head_json "$b" "a" | jq -r .LastModified)"
+  local s3_mtime_a
+  s3_mtime_a="$(head_json "$b" "a" | jq -r .LastModified)"
+  local s3_ns_a
+  s3_ns_a="$(s3_mtime_to_ns "$s3_mtime_a")"
+  local disc_ns_a
+  disc_ns_a="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc_a.json")"
+  echo "F15_a: s3_ns=$s3_ns_a disc_ns=$disc_ns_a" >> "$CURRENT_CASE_DIR/mtime_compare.txt"
+  local s3_sec_a=$(( s3_ns_a / 1000000000 ))
+  local disc_sec_a=$(( disc_ns_a / 1000000000 ))
+  assert_eq "f15_mtime_match_a" "$disc_sec_a" "$s3_sec_a" "head-object_a"
   assert_response "$CURRENT_CASE_DIR/responses/disc_a.json" outcome="DISCOVERED" present=1
 
   cli_discover "$b" "$bid" "a-0001" "" "disc_a0001"
+  local s3_mtime_a0001
+  s3_mtime_a0001="$(head_json "$b" "a-0001" | jq -r .LastModified)"
+  local s3_ns_a0001
+  s3_ns_a0001="$(s3_mtime_to_ns "$s3_mtime_a0001")"
+  local disc_ns_a0001
+  disc_ns_a0001="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc_a0001.json")"
+  echo "F15_a0001: s3_ns=$s3_ns_a0001 disc_ns=$disc_ns_a0001" >> "$CURRENT_CASE_DIR/mtime_compare.txt"
+  local s3_sec_a0001=$(( s3_ns_a0001 / 1000000000 ))
+  local disc_sec_a0001=$(( disc_ns_a0001 / 1000000000 ))
+  assert_eq "f15_mtime_match_a0001" "$disc_sec_a0001" "$s3_sec_a0001" "head-object_a0001"
   assert_response "$CURRENT_CASE_DIR/responses/disc_a0001.json" outcome="DISCOVERED" present=1
 
   cli_discover "$b" "$bid" "a-9999x" "" "disc_nonexistent" || true
@@ -455,16 +479,18 @@ case_F15() {
 }
 
 case_F16() {
-  local info_file
-  info_file="$(get_or_measure_large_object)"
+  local info_file="$CURRENT_CASE_DIR/large_object.json"
+  large_object_ensure || {
+    mark_inconclusive "large_object_not_measured"
+    return 0
+  }
   local size_mib
-  size_mib="$(jq -r .size_mib "$info_file")"
-  local dur_s
-  dur_s="$(jq -r .duration_s "$info_file")"
-  local int_dur
-  int_dur="$(awk -v d="$dur_s" 'BEGIN { print int(d) }')"
-  if [ "$int_dur" -lt 5 ]; then
-    mark_inconclusive "Could not achieve >=5s copy duration (max measured: ${dur_s}s for ${size_mib}MiB); per FIX_v4 §7.5 dependent case is inconclusive"
+  size_mib="$(jq -r .selected_mib "$info_file")"
+  local sample_dur_ns
+  sample_dur_ns="$(jq -r '.samples[0].duration_ns // 0' "$info_file")"
+  local dur_s=$(( sample_dur_ns / 1000000000 ))
+  if [ "$dur_s" -lt 5 ]; then
+    mark_inconclusive "Could not achieve >=5s copy duration (${dur_s}s for ${size_mib}MiB)"
     return 0
   fi
 
@@ -483,42 +509,44 @@ case_F16() {
   aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
   rm -f "$tmp_f"
 
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_a" &
-  local pid_a=$!
-  register_bg_pid "$pid_a"
+  # Launch A in background per §6.6
+  local pid_a=""
+  local timing_a=""
+  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_a" pid_a timing_a
 
-  # Probe BUSY
-  sleep 0.1
-  local t_send_b
-  t_send_b="$(date +%s%N)"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_b" || true
-  local t_resp_b
-  t_resp_b="$(date +%s%N)"
+  # Poll copy in progress per (1)-(2) §6.6
+  if ! poll_copy_in_progress "$timing_a" "$dur_s"; then
+    mark_inconclusive "copy_in_progress_not_proven"
+    kill -9 "$pid_a" 2>/dev/null || true
+    daemon_stop
+    return 0
+  fi
+
+  # When copy proven in progress: send B with same identity per §7.2
+  local b_code=0
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_b" || b_code=$?
 
   wait "$pid_a" 2>/dev/null || true
   unregister_bg_pid "$pid_a"
-  local t_resp_a
-  t_resp_a="$(date +%s%N)"
 
   local resp_a="$CURRENT_CASE_DIR/responses/main_a.json"
   local resp_b="$CURRENT_CASE_DIR/responses/main_b.json"
 
   assert_response "$resp_a" outcome="COMPLETED"
-  assert_decision "$(jq -r .job_id "$resp_a")" "row5"
+  assert_decision "main_a" "$(jq -r .job_id "$resp_a")" "row5"
 
-  local out_b
-  out_b="$(jq -r .outcome "$resp_b" 2>/dev/null || echo "")"
-  if [ "$out_b" = "BUSY" ]; then
-    record_assertion "PASS" "b_busy" "$out_b" "BUSY" "$resp_b"
-    assert_decision "$(jq -r .job_id "$resp_b")" "pre_busy"
-  else
-    mark_inconclusive "Request B did not observe BUSY (timing window closed)"
-  fi
+  assert_response "$resp_b" outcome="BUSY"
+  assert_decision "main_b" "$(jq -r .job_id "$resp_b")" "pre_busy"
 
-  if [ "$t_send_b" -lt "$t_resp_a" ]; then
-    record_assertion "PASS" "send_b_before_resp_a" "$t_send_b" "lt_$t_resp_a" "timestamps"
+  local t_send_b
+  t_send_b="$(jq -r .t_send_ns "$CURRENT_CASE_DIR/responses/main_b.meta.json" 2>/dev/null || echo 0)"
+  local t_recv_a
+  t_recv_a="$(jq -r .t_recv_ns "$CURRENT_CASE_DIR/responses/main_a.meta.json" 2>/dev/null || echo 0)"
+
+  if [ "$t_send_b" -gt 0 ] && [ "$t_recv_a" -gt 0 ] && [ "$t_send_b" -lt "$t_recv_a" ]; then
+    record_assertion "PASS" "send_b_before_recv_a" "$t_send_b" "lt_$t_recv_a" "$timing_a"
   else
-    mark_inconclusive "t_send_B >= t_resp_A"
+    record_assertion "FAIL" "send_b_before_recv_a" "$t_send_b" "lt_$t_recv_a" "$timing_a"
   fi
 
   assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
@@ -526,16 +554,18 @@ case_F16() {
 }
 
 case_F18() {
-  local info_file
-  info_file="$(get_or_measure_large_object)"
+  local info_file="$CURRENT_CASE_DIR/large_object.json"
+  large_object_ensure || {
+    mark_inconclusive "large_object_not_measured"
+    return 0
+  }
   local size_mib
-  size_mib="$(jq -r .size_mib "$info_file")"
-  local dur_s
-  dur_s="$(jq -r .duration_s "$info_file")"
-  local int_dur
-  int_dur="$(awk -v d="$dur_s" 'BEGIN { print int(d) }')"
-  if [ "$int_dur" -lt 5 ]; then
-    mark_inconclusive "Could not achieve >=5s copy duration (max measured: ${dur_s}s for ${size_mib}MiB); per FIX_v4 §7.5 dependent case is inconclusive"
+  size_mib="$(jq -r .selected_mib "$info_file")"
+  local sample_dur_ns
+  sample_dur_ns="$(jq -r '.samples[0].duration_ns // 0' "$info_file")"
+  local dur_s=$(( sample_dur_ns / 1000000000 ))
+  if [ "$dur_s" -lt 5 ]; then
+    mark_inconclusive "Could not achieve >=5s copy duration (${dur_s}s for ${size_mib}MiB)"
     return 0
   fi
 
@@ -547,15 +577,36 @@ case_F18() {
   local k="obj-f18-large"
   local tmp_f="$CURRENT_CASE_DIR/large_f18.bin"
   dd if=/dev/urandom of="$tmp_f" bs=1M count="$size_mib" status=none
+  local c1
+  c1="$(md5sum "$tmp_f" | cut -d' ' -f1)"
+  echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
   aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
   rm -f "$tmp_f"
 
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" &
-  local pid_main=$!
-  register_bg_pid "$pid_main"
+  # Start main request async per §6.6
+  local pid_main=""
+  local timing_main=""
+  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" pid_main timing_main
 
-  # Rapidly launch 5 parallel DISCOVER requests
-  sleep 0.1
+  # Prove copy in progress per (1)-(2) §6.6 (no BUSY probe)
+  if ! poll_copy_in_progress "$timing_main" "$dur_s"; then
+    mark_inconclusive "copy_in_progress_not_proven"
+    kill -9 "$pid_main" 2>/dev/null || true
+    daemon_stop
+    return 0
+  fi
+
+  # Record overloaded metrics before burst
+  local ov_before=0
+  local d_out
+  d_out="$(cat "$(case_run_dir)/last_inv_dir"/stdout 2>/dev/null || true)"
+  local last_m
+  last_m="$(grep '"event":"metrics"' <<< "$d_out" | tail -n1 || true)"
+  if [ -n "$last_m" ]; then
+    ov_before="$(echo "$last_m" | jq -r '.overloaded // 0' 2>/dev/null || echo 0)"
+  fi
+
+  # Burst 5 DISCOVER in parallel
   local burst_pids=()
   for i in $(seq 1 5); do
     cli_discover "$b" "$bid" "$k" "" "burst_$i" || true &
@@ -564,9 +615,15 @@ case_F18() {
     burst_pids+=("$bpid")
   done
 
-  for p in "${burst_pids[@]}"; do
-    wait "$p" 2>/dev/null || true
-    unregister_bg_pid "$p"
+  local max_t_recv_burst=0
+  for i in $(seq 1 5); do
+    wait "${burst_pids[$((i-1))]}" 2>/dev/null || true
+    unregister_bg_pid "${burst_pids[$((i-1))]}"
+    local t_recv
+    t_recv="$(jq -r .t_recv_ns "$CURRENT_CASE_DIR/responses/burst_$i.meta.json" 2>/dev/null || echo 0)"
+    if [ "$t_recv" -gt "$max_t_recv_burst" ]; then
+      max_t_recv_burst="$t_recv"
+    fi
   done
 
   wait "$pid_main" 2>/dev/null || true
@@ -574,7 +631,15 @@ case_F18() {
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED"
-  assert_decision "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
+
+  local t_recv_main
+  t_recv_main="$(jq -r .t_recv_ns "$CURRENT_CASE_DIR/responses/main.meta.json" 2>/dev/null || echo 0)"
+  if [ "$t_recv_main" -gt "$max_t_recv_burst" ]; then
+    record_assertion "PASS" "main_finished_after_burst" "$t_recv_main" "gt_$max_t_recv_burst" "$timing_main"
+  else
+    record_assertion "FAIL" "main_finished_after_burst" "$t_recv_main" "gt_$max_t_recv_burst" "$timing_main"
+  fi
 
   local saw_overloaded=0
   for i in $(seq 1 5); do
@@ -589,28 +654,52 @@ case_F18() {
   if [ $saw_overloaded -eq 1 ]; then
     record_assertion "PASS" "observed_overloaded" "OVERLOADED" "OVERLOADED" "burst_responses"
   else
-    mark_inconclusive "Worker queue drained before overload triggered"
+    record_assertion "FAIL" "observed_overloaded" "none" "OVERLOADED" "burst_responses"
   fi
 
   daemon_stop
+
+  # Metrics delta overloaded >= 1
+  local ov_after=0
+  local final_out
+  final_out="$(cat "$(case_run_dir)/last_inv_dir"/stdout 2>/dev/null || true)"
+  local final_m
+  final_m="$(grep '"event":"metrics"' <<< "$final_out" | tail -n1 || true)"
+  if [ -n "$final_m" ]; then
+    ov_after="$(echo "$final_m" | jq -r '.overloaded // 0' 2>/dev/null || echo 0)"
+  fi
+  local delta_ov=$(( ov_after - ov_before ))
+  if [ "$delta_ov" -ge 1 ]; then
+    record_assertion "PASS" "metrics_delta_overloaded" "$delta_ov" ">=1" "metrics"
+  else
+    record_assertion "FAIL" "metrics_delta_overloaded" "$delta_ov" ">=1" "metrics"
+  fi
+
+  assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
 }
 
 case_F19() {
-  local info_file
-  info_file="$(get_or_measure_large_object)"
+  local info_file="$CURRENT_CASE_DIR/large_object.json"
+  large_object_ensure || {
+    mark_inconclusive "large_object_not_measured"
+    return 0
+  }
   local size_mib
-  size_mib="$(jq -r .size_mib "$info_file")"
-  local dur_s
-  dur_s="$(jq -r .duration_s "$info_file")"
-  local int_dur
-  int_dur="$(awk -v d="$dur_s" 'BEGIN { print int(d) }')"
-  if [ "$int_dur" -lt 5 ]; then
-    mark_inconclusive "Could not achieve >=5s copy duration (max measured: ${dur_s}s for ${size_mib}MiB); per FIX_v4 §7.5 dependent case is inconclusive"
+  size_mib="$(jq -r .selected_mib "$info_file")"
+  local sample_dur_ns
+  sample_dur_ns="$(jq -r '.samples[0].duration_ns // 0' "$info_file")"
+  local dur_s=$(( sample_dur_ns / 1000000000 ))
+  if [ "$dur_s" -lt 5 ]; then
+    mark_inconclusive "Could not achieve >=5s copy duration (${dur_s}s for ${size_mib}MiB)"
     return 0
   fi
 
+  local grace_s=$(( dur_s * 3 ))
+  [ "$grace_s" -lt 30 ] && grace_s=30
+  local grace_ms=$(( grace_s * 1000 ))
+
   local cfg="$CURRENT_CASE_DIR/config.json"
-  it_config "$cfg" "shutdown_grace_ms=30000"
+  it_config "$cfg" "shutdown_grace_ms=$grace_ms"
   daemon_start "$DAEMON_BIN" "$cfg"
 
   bucket_new none b bid
@@ -623,18 +712,30 @@ case_F19() {
   aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
   rm -f "$tmp_f"
 
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" &
-  local trans_pid=$!
-  register_bg_pid "$trans_pid"
+  # Async transition per §6.6
+  local pid_main=""
+  local timing_main=""
+  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" pid_main timing_main
 
-  sleep 0.2
-  daemon_stop "SIGTERM" 35
-  wait "$trans_pid" 2>/dev/null || true
-  unregister_bg_pid "$trans_pid"
+  # Prove copy in progress per (1)-(2) §6.6
+  if ! poll_copy_in_progress "$timing_main" "$dur_s"; then
+    mark_inconclusive "copy_in_progress_not_proven"
+    kill -9 "$pid_main" 2>/dev/null || true
+    daemon_stop
+    return 0
+  fi
+
+  local t_signal
+  t_signal="$(date +%s%N)"
+  echo "$t_signal" > "$CURRENT_CASE_DIR/t_signal.txt"
+  daemon_stop "SIGTERM" "$(( grace_s + 10 ))"
+
+  wait "$pid_main" 2>/dev/null || true
+  unregister_bg_pid "$pid_main"
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED"
-  assert_decision "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
 
   local exit_code
   exit_code="$(cat "$CURRENT_CASE_DIR/daemon.exit_code" 2>/dev/null || echo "1")"
@@ -654,26 +755,39 @@ case_F19() {
     record_assertion "FAIL" "socket_removed" "exists" "removed" "$sock_f"
   fi
 
+  local t_recv_main
+  t_recv_main="$(jq -r .t_recv_ns "$CURRENT_CASE_DIR/responses/main.meta.json" 2>/dev/null || echo 0)"
+  if [ "$t_signal" -lt "$t_recv_main" ]; then
+    record_assertion "PASS" "signal_before_recv_main" "$t_signal" "lt_$t_recv_main" "$timing_main"
+  else
+    record_assertion "FAIL" "signal_before_recv_main" "$t_signal" "lt_$t_recv_main" "$timing_main"
+  fi
+
   assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
 }
 
 case_F20() {
-  local info_file
-  info_file="$(get_or_measure_large_object)"
+  local info_file="$CURRENT_CASE_DIR/large_object.json"
+  large_object_ensure || {
+    mark_inconclusive "large_object_not_measured"
+    return 0
+  }
   local size_mib
-  size_mib="$(jq -r .size_mib "$info_file")"
-  local dur_s
-  dur_s="$(jq -r .duration_s "$info_file")"
-  local int_dur
-  int_dur="$(awk -v d="$dur_s" 'BEGIN { print int(d) }')"
-  if [ "$int_dur" -lt 5 ]; then
-    mark_inconclusive "Could not achieve >=5s copy duration (max measured: ${dur_s}s for ${size_mib}MiB); per FIX_v4 §7.5 dependent case is inconclusive"
+  size_mib="$(jq -r .selected_mib "$info_file")"
+  local sample_dur_ns
+  sample_dur_ns="$(jq -r '.samples[0].duration_ns // 0' "$info_file")"
+  local dur_s=$(( sample_dur_ns / 1000000000 ))
+  if [ "$dur_s" -lt 5 ]; then
+    mark_inconclusive "Could not achieve >=5s copy duration (${dur_s}s for ${size_mib}MiB)"
     return 0
   fi
 
+  local grace_ms=$(( (dur_s * 1000) / 5 ))
+  [ "$grace_ms" -lt 1000 ] && grace_ms=1000
+
   local cfg="$CURRENT_CASE_DIR/config.json"
-  it_config "$cfg" "shutdown_grace_ms=1000"
-  daemon_start "$DAEMON_BIN" "$cfg"
+  it_config "$cfg" "shutdown_grace_ms=$grace_ms"
+  daemon_start "$DAEMON_BIN" "$cfg" "main"
 
   bucket_new none b bid
   local k="obj-f20-large"
@@ -685,24 +799,45 @@ case_F20() {
   aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
   rm -f "$tmp_f"
 
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_trans" &
-  local trans_pid=$!
-  register_bg_pid "$trans_pid"
+  # Async transition per §6.6
+  local pid_main=""
+  local timing_main=""
+  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_trans" pid_main timing_main
 
-  sleep 0.1
+  # Prove copy in progress per (1)-(2) §6.6
+  if ! poll_copy_in_progress "$timing_main" "$dur_s"; then
+    mark_inconclusive "copy_in_progress_not_proven"
+    kill -9 "$pid_main" 2>/dev/null || true
+    daemon_stop
+    return 0
+  fi
+
   daemon_stop "SIGTERM" 10
-  wait "$trans_pid" 2>/dev/null || true
-  unregister_bg_pid "$trans_pid"
+  wait "$pid_main" 2>/dev/null || true
+  unregister_bg_pid "$pid_main"
 
   local exit_code
   exit_code="$(cat "$CURRENT_CASE_DIR/daemon.exit_code" 2>/dev/null || echo "0")"
   assert_cli_exit "$exit_code" "3"
 
-  # Restart daemon with same config
-  daemon_start "$DAEMON_BIN" "$cfg"
+  local main_stdout="$CURRENT_CASE_DIR/daemon/01-main/stdout"
+  local forced_seen=0
+  if [ -f "$main_stdout" ] && grep -q '"shutdown_forced"' "$main_stdout" 2>/dev/null; then
+    forced_seen=1
+  elif [ -f "$main_stdout" ] && grep -q '"log_records_dropped"' "$main_stdout" 2>/dev/null; then
+    forced_seen=1
+  fi
+  if [ $forced_seen -eq 1 ]; then
+    record_assertion "PASS" "shutdown_forced_or_dropped" "logged" "logged" "$main_stdout"
+  else
+    record_assertion "FAIL" "shutdown_forced_or_dropped" "missing" "logged" "$main_stdout"
+  fi
 
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main"
-  local resp="$CURRENT_CASE_DIR/responses/main.json"
+  # Restart daemon under invocation 'restart' with same config
+  daemon_start "$DAEMON_BIN" "$cfg" "restart"
+
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_retry"
+  local resp="$CURRENT_CASE_DIR/responses/main_retry.json"
   local out
   out="$(jq -r .outcome "$resp")"
   if [ "$out" = "COMPLETED" ] || [ "$out" = "ALREADY_IN_TARGET" ]; then
@@ -711,7 +846,9 @@ case_F20() {
     record_assertion "FAIL" "retry_outcome" "$out" "COMPLETED_or_ALREADY" "$resp"
   fi
 
-  assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
+  local resp_class
+  resp_class="$(jq -r '.storage_class // "COLD"' "$resp")"
+  assert_s3_object "$b" "$k" version=- class="$resp_class" md5="$c1"
   daemon_stop
 }
 

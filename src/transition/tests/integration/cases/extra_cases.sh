@@ -23,7 +23,7 @@ case_X01() {
   # Send 12-byte header with invalid magic "BADM"
   local py_client="$CURRENT_CASE_DIR/bad_magic.py"
   cat <<'EOF' > "$py_client"
-import socket, sys
+import socket, sys, json
 
 sock_path = sys.argv[1]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -40,31 +40,64 @@ while True:
     resp += chunk
 s.close()
 
-# Parse response header: magic(4) + ver(1) + msg_type(1) + reserved(2) + payload_len(4)
-# followed by response payload: outcome(1 byte at offset 12)
-if len(resp) >= 13:
-    outcome_val = resp[12]
-    # Outcome::InvalidRequest = 10
-    print(f"outcome={outcome_val} len={len(resp)}")
-else:
-    print(f"invalid len={len(resp)}")
+if len(resp) < 13:
+    sys.stderr.write(f"Response too short: {len(resp)} bytes\n")
+    sys.exit(1)
+
+# Decode entire response frame per protocol.md
+magic = resp[0:4].decode('latin1', errors='replace')
+ver = resp[4]
+msg_type = resp[5]
+flags = int.from_bytes(resp[6:8], 'big')
+payload_len = int.from_bytes(resp[8:12], 'big')
+outcome = resp[12]
+payload_body = resp[13:12 + payload_len].decode('utf-8', errors='replace')
+
+data = {
+    "magic": magic,
+    "version": ver,
+    "msg_type": msg_type,
+    "flags": flags,
+    "payload_len": payload_len,
+    "outcome": outcome,
+    "payload_body": payload_body
+}
+print(json.dumps(data))
 EOF
 
   local py_out
   py_out="$(python3 "$py_client" "$sock")"
+  echo "$py_out" > "$CURRENT_CASE_DIR/x01_decoded.json"
   echo "X01 bad magic response: $py_out" >> "$CURRENT_CASE_DIR/assertions.txt"
 
-  if echo "$py_out" | grep -q "outcome=10"; then
-    record_assertion "PASS" "bad_magic_invalid_request" "outcome_10" "outcome_10" "$py_client"
-  else
-    record_assertion "FAIL" "bad_magic_invalid_request" "$py_out" "outcome_10" "$py_client"
-  fi
+  local outcome_val
+  outcome_val="$(jq -r .outcome "$CURRENT_CASE_DIR/x01_decoded.json")"
+  assert_eq "bad_magic_outcome_invalid_request" "$outcome_val" "10" "$CURRENT_CASE_DIR/x01_decoded.json"
+
+  local magic_val
+  magic_val="$(jq -r .magic "$CURRENT_CASE_DIR/x01_decoded.json")"
+  assert_eq "bad_magic_resp_magic" "$magic_val" "RGWT" "$CURRENT_CASE_DIR/x01_decoded.json"
+
+  local ver_val
+  ver_val="$(jq -r .version "$CURRENT_CASE_DIR/x01_decoded.json")"
+  assert_eq "bad_magic_resp_version" "$ver_val" "1" "$CURRENT_CASE_DIR/x01_decoded.json"
 
   # Daemon still serves valid DISCOVER
   cli_discover "$b" "$bid" "$k" "" "main"
   assert_response "$CURRENT_CASE_DIR/responses/main.json" outcome="DISCOVERED"
 
   daemon_stop
+
+  # Assert delta requests_invalid == 1 per FIX_v5 §7.5
+  local inv_out
+  inv_out="$(cat "$(case_run_dir)/last_inv_dir"/stdout 2>/dev/null || true)"
+  local last_m
+  last_m="$(grep '"event":"metrics"' <<< "$inv_out" | tail -n1 || true)"
+  local req_inv=0
+  if [ -n "$last_m" ]; then
+    req_inv="$(echo "$last_m" | jq -r '.requests_invalid // 0' 2>/dev/null || echo 0)"
+  fi
+  assert_eq "x01_delta_requests_invalid" "$req_inv" "1" "metrics"
 }
 
 case_X02() {
@@ -81,7 +114,7 @@ case_X02() {
   # Send valid header with payload_len > 8192 (e.g. 65536), send 1 KiB, then wait
   local py_client="$CURRENT_CASE_DIR/oversize_payload.py"
   cat <<'EOF' > "$py_client"
-import socket, sys, time
+import socket, sys, time, json
 
 sock_path = sys.argv[1]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -97,30 +130,66 @@ s.sendall(b"A" * 1024)
 # Daemon should reject immediately without reading remaining 64 KiB
 resp = b""
 s.settimeout(3.0)
+t_resp = 0
 try:
     while True:
         chunk = s.recv(1024)
         if not chunk:
             break
+        if not resp:
+            t_resp = time.monotonic()
         resp += chunk
 except Exception:
     pass
+
+t_client_close = time.monotonic()
 s.close()
 
-if len(resp) >= 13:
-    print(f"outcome={resp[12]} len={len(resp)}")
-else:
-    print(f"invalid len={len(resp)}")
+if len(resp) < 13:
+    sys.stderr.write(f"Response too short: {len(resp)} bytes\n")
+    sys.exit(1)
+
+magic = resp[0:4].decode('latin1', errors='replace')
+ver = resp[4]
+msg_type = resp[5]
+flags = int.from_bytes(resp[6:8], 'big')
+payload_len = int.from_bytes(resp[8:12], 'big')
+outcome = resp[12]
+payload_body = resp[13:12 + payload_len].decode('utf-8', errors='replace')
+
+data = {
+    "magic": magic,
+    "version": ver,
+    "msg_type": msg_type,
+    "flags": flags,
+    "payload_len": payload_len,
+    "outcome": outcome,
+    "payload_body": payload_body,
+    "t_resp": t_resp,
+    "t_client_close": t_client_close
+}
+print(json.dumps(data))
 EOF
 
   local py_out
   py_out="$(python3 "$py_client" "$sock")"
+  echo "$py_out" > "$CURRENT_CASE_DIR/x02_decoded.json"
   echo "X02 oversize payload response: $py_out" >> "$CURRENT_CASE_DIR/assertions.txt"
 
-  if echo "$py_out" | grep -q "outcome=10"; then
-    record_assertion "PASS" "oversize_invalid_request" "outcome_10" "outcome_10" "$py_client"
+  local outcome_val
+  outcome_val="$(jq -r .outcome "$CURRENT_CASE_DIR/x02_decoded.json")"
+  assert_eq "oversize_outcome_invalid_request" "$outcome_val" "10" "$CURRENT_CASE_DIR/x02_decoded.json"
+
+  local t_resp
+  t_resp="$(jq -r .t_resp "$CURRENT_CASE_DIR/x02_decoded.json")"
+  local t_close
+  t_close="$(jq -r .t_client_close "$CURRENT_CASE_DIR/x02_decoded.json")"
+  local t_diff
+  t_diff="$(awk -v r="$t_resp" -v c="$t_close" 'BEGIN { print (r > 0 && r < c) ? 1 : 0 }')"
+  if [ "$t_diff" -eq 1 ]; then
+    record_assertion "PASS" "x02_resp_before_client_close" "t_resp < t_close" "t_resp < t_close" "$CURRENT_CASE_DIR/x02_decoded.json"
   else
-    record_assertion "FAIL" "oversize_invalid_request" "$py_out" "outcome_10" "$py_client"
+    record_assertion "FAIL" "x02_resp_before_client_close" "t_resp=$t_resp t_close=$t_close" "t_resp < t_close" "$CURRENT_CASE_DIR/x02_decoded.json"
   fi
 
   # Daemon still serves valid DISCOVER
@@ -128,39 +197,92 @@ EOF
   assert_response "$CURRENT_CASE_DIR/responses/main.json" outcome="DISCOVERED"
 
   daemon_stop
+
+  # Assert delta requests_invalid == 1 per FIX_v5 §7.5
+  local inv_out
+  inv_out="$(cat "$(case_run_dir)/last_inv_dir"/stdout 2>/dev/null || true)"
+  local last_m
+  last_m="$(grep '"event":"metrics"' <<< "$inv_out" | tail -n1 || true)"
+  local req_inv=0
+  if [ -n "$last_m" ]; then
+    req_inv="$(echo "$last_m" | jq -r '.requests_invalid // 0' 2>/dev/null || echo 0)"
+  fi
+  assert_eq "x02_delta_requests_invalid" "$req_inv" "1" "metrics"
 }
 
 case_X03() {
-  # Configuration validation checks — does not require Ceph or daemon startup
   local bin="$DAEMON_BIN"
 
-  # 1. Missing config file -> exit 2
+  # 1. Missing config file -> exit 2 and stderr contains 'failed to open config file'
   local rc1=0
   local err1="$CURRENT_CASE_DIR/x03_missing.err"
   "$bin" --config "$CURRENT_CASE_DIR/nonexistent.json" >/dev/null 2> "$err1" || rc1=$?
-  assert_eq "missing_config_exit" "$rc1" "2"
+  assert_cli_exit "$rc1" "2"
+  if grep -q "failed to open config file" "$err1"; then
+    record_assertion "PASS" "x03_missing_stderr_matched" "matched" "failed to open config file" "$err1"
+  else
+    record_assertion "FAIL" "x03_missing_stderr_matched" "missing" "failed to open config file" "$err1"
+  fi
+  if [ ! -e "$CURRENT_CASE_DIR/nonexistent.sock" ] && [ ! -e "$CURRENT_CASE_DIR/nonexistent.lock" ]; then
+    record_assertion "PASS" "x03_missing_no_sock_lock" "none" "none" "$CURRENT_CASE_DIR"
+  else
+    record_assertion "FAIL" "x03_missing_no_sock_lock" "created" "none" "$CURRENT_CASE_DIR"
+  fi
 
-  # 2. Invalid JSON -> exit 2
+  # 2. Invalid JSON -> exit 2 and stderr contains "expected '{' at start of JSON object"
   local bad_json="$CURRENT_CASE_DIR/bad.json"
   echo "NOT_JSON" > "$bad_json"
   local rc2=0
   local err2="$CURRENT_CASE_DIR/x03_badjson.err"
   "$bin" --config "$bad_json" >/dev/null 2> "$err2" || rc2=$?
-  assert_eq "invalid_json_exit" "$rc2" "2"
+  assert_cli_exit "$rc2" "2"
+  if grep -q "expected '{' at start of JSON object" "$err2"; then
+    record_assertion "PASS" "x03_badjson_stderr_matched" "matched" "expected '{' at start of JSON object" "$err2"
+  else
+    record_assertion "FAIL" "x03_badjson_stderr_matched" "missing" "expected '{' at start of JSON object" "$err2"
+  fi
+  if [ ! -e "$CURRENT_CASE_DIR/bad.sock" ] && [ ! -e "$CURRENT_CASE_DIR/bad.lock" ]; then
+    record_assertion "PASS" "x03_badjson_no_sock_lock" "none" "none" "$CURRENT_CASE_DIR"
+  else
+    record_assertion "FAIL" "x03_badjson_no_sock_lock" "created" "none" "$CURRENT_CASE_DIR"
+  fi
 
-  # 3. Unknown CLI flag -> exit 2
+  # 3. Unknown CLI flag -> exit 2 and stderr contains 'Usage: rgw-tier-transitiond'
   local rc3=0
   local err3="$CURRENT_CASE_DIR/x03_flag.err"
   "$bin" --invalid-flag-xyz >/dev/null 2> "$err3" || rc3=$?
-  assert_eq "unknown_flag_exit" "$rc3" "2"
+  assert_cli_exit "$rc3" "2"
+  if grep -q "Usage: rgw-tier-transitiond --config <absolute-path-to-config.json>" "$err3"; then
+    record_assertion "PASS" "x03_flag_stderr_matched" "matched" "Usage: rgw-tier-transitiond" "$err3"
+  else
+    record_assertion "FAIL" "x03_flag_stderr_matched" "missing" "Usage: rgw-tier-transitiond" "$err3"
+  fi
+  if [ ! -e "$CURRENT_CASE_DIR/flag.sock" ] && [ ! -e "$CURRENT_CASE_DIR/flag.lock" ]; then
+    record_assertion "PASS" "x03_flag_no_sock_lock" "none" "none" "$CURRENT_CASE_DIR"
+  else
+    record_assertion "FAIL" "x03_flag_no_sock_lock" "created" "none" "$CURRENT_CASE_DIR"
+  fi
 
-  # 4. Out of range request_read_timeout_ms -> exit 2
+  # 4. Out of range request_read_timeout_ms -> exit 2 and stderr contains 'invalid request_read_timeout_ms'
   local cfg_range="$CURRENT_CASE_DIR/config_range.json"
-  it_config "$cfg_range" "request_read_timeout_ms=100000000"
+  it_config "$cfg_range" \
+    socket_path="$CURRENT_CASE_DIR/x03_range.sock" \
+    lock_file_path="$CURRENT_CASE_DIR/x03_range.lock" \
+    request_read_timeout_ms=100000000
   local rc4=0
   local err4="$CURRENT_CASE_DIR/x03_range.err"
   "$bin" --config "$cfg_range" >/dev/null 2> "$err4" || rc4=$?
-  assert_eq "timeout_range_exit" "$rc4" "2"
+  assert_cli_exit "$rc4" "2"
+  if grep -q "invalid request_read_timeout_ms: must be between 100 and 600000" "$err4"; then
+    record_assertion "PASS" "x03_range_stderr_matched" "matched" "invalid request_read_timeout_ms" "$err4"
+  else
+    record_assertion "FAIL" "x03_range_stderr_matched" "missing" "invalid request_read_timeout_ms" "$err4"
+  fi
+  if [ ! -e "$CURRENT_CASE_DIR/x03_range.sock" ] && [ ! -e "$CURRENT_CASE_DIR/x03_range.lock" ]; then
+    record_assertion "PASS" "x03_range_no_sock_lock" "none" "none" "$CURRENT_CASE_DIR"
+  else
+    record_assertion "FAIL" "x03_range_no_sock_lock" "created" "none" "$CURRENT_CASE_DIR"
+  fi
 }
 
 case_X04() {

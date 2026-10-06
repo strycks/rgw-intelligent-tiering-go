@@ -57,8 +57,8 @@ EOF
   fi
 
   local match_cfg=1
-  for opt in "rgw_cache_enabled=false" "log_to_stderr=true" "err_to_stderr=true" "log_to_file=false" "rados_osd_op_timeout=0" "rados_mon_op_timeout=0"; do
-    if ! echo "$eff_line" | grep -q "$opt"; then
+  for opt in "rgw_cache_enabled=false" "log_to_stderr=true" "err_to_stderr=true" "log_to_file=false" "log_file=" "rados_osd_op_timeout=0" "rados_mon_op_timeout=0"; do
+    if ! echo "$eff_line" | grep -q -- "$opt"; then
       match_cfg=0
       echo "Missing opt in effective config: $opt" >> "$CURRENT_CASE_DIR/assertions.txt"
     fi
@@ -69,22 +69,37 @@ EOF
     record_assertion "FAIL" "effective_config_options" "mismatch" "matched" "$err_file"
   fi
 
-  # Query admin socket config get for each option
+  # Query admin socket config get for all 7 options per §7.6
   local asok="$(case_run_dir)/transition.asok"
-  if [ -S "$asok" ] && [ -x "${CEPH_BIN:-/usr/bin}/ceph" ]; then
-    local asok_cache
-    asok_cache="$(ceph_tool --admin-daemon "$asok" config get rgw_cache_enabled 2>/dev/null | jq -r '.rgw_cache_enabled // empty')"
-    assert_eq "asok_rgw_cache_enabled" "$asok_cache" "false"
-
-    local asok_osd
-    asok_osd="$(ceph_tool --admin-daemon "$asok" config get rados_osd_op_timeout 2>/dev/null | jq -r '.rados_osd_op_timeout // empty')"
-    assert_eq "asok_rados_osd_op_timeout" "${asok_osd%%.*}" "0"
-
-    local asok_mon
-    asok_mon="$(ceph_tool --admin-daemon "$asok" config get rados_mon_op_timeout 2>/dev/null | jq -r '.rados_mon_op_timeout // empty')"
-    assert_eq "asok_rados_mon_op_timeout" "${asok_mon%%.*}" "0"
+  if [ ! -S "$asok" ]; then
+    record_assertion "FAIL" "asok_exists" "missing" "exists" "$asok"
   else
-    record_assertion "FAIL" "asok_query" "socket_unavailable" "socket_available" "$asok"
+    record_assertion "PASS" "asok_exists" "exists" "exists" "$asok"
+    if [ -x "${CEPH_BIN:-/usr/bin}/ceph" ]; then
+      local asok_cache asok_log_stderr asok_err_stderr asok_log_file_bool asok_log_file asok_osd asok_mon
+      asok_cache="$(ceph_tool --admin-daemon "$asok" config get rgw_cache_enabled 2>/dev/null | jq -r '.rgw_cache_enabled // empty')"
+      assert_eq "asok_rgw_cache_enabled" "$asok_cache" "false"
+
+      asok_log_stderr="$(ceph_tool --admin-daemon "$asok" config get log_to_stderr 2>/dev/null | jq -r '.log_to_stderr // empty')"
+      assert_eq "asok_log_to_stderr" "$asok_log_stderr" "true"
+
+      asok_err_stderr="$(ceph_tool --admin-daemon "$asok" config get err_to_stderr 2>/dev/null | jq -r '.err_to_stderr // empty')"
+      assert_eq "asok_err_to_stderr" "$asok_err_stderr" "true"
+
+      asok_log_file_bool="$(ceph_tool --admin-daemon "$asok" config get log_to_file 2>/dev/null | jq -r '.log_to_file // empty')"
+      assert_eq "asok_log_to_file" "$asok_log_file_bool" "false"
+
+      asok_log_file="$(ceph_tool --admin-daemon "$asok" config get log_file 2>/dev/null | jq -r '.log_file // empty')"
+      assert_eq "asok_log_file" "$asok_log_file" ""
+
+      asok_osd="$(ceph_tool --admin-daemon "$asok" config get rados_osd_op_timeout 2>/dev/null | jq -r '.rados_osd_op_timeout // empty')"
+      assert_eq "asok_rados_osd_op_timeout" "${asok_osd%%.*}" "0"
+
+      asok_mon="$(ceph_tool --admin-daemon "$asok" config get rados_mon_op_timeout 2>/dev/null | jq -r '.rados_mon_op_timeout // empty')"
+      assert_eq "asok_rados_mon_op_timeout" "${asok_mon%%.*}" "0"
+    else
+      record_assertion "FAIL" "asok_query" "ceph_bin_unavailable" "ceph_bin_available" "$asok"
+    fi
   fi
 
   # Verify no log file created in $c1_dir/log
@@ -129,9 +144,10 @@ EOF
   local eff_line=""
   eff_line="$(grep 'effective ceph config' "$err_file" 2>/dev/null || true)"
   local match_c2=1
-  for opt in "rados_osd_op_timeout=7" "rados_mon_op_timeout=9" "rgw_cache_enabled=false"; do
-    if ! echo "$eff_line" | grep -q "$opt"; then
+  for opt in "rgw_cache_enabled=false" "log_to_stderr=true" "err_to_stderr=true" "log_to_file=false" "log_file=" "rados_osd_op_timeout=7" "rados_mon_op_timeout=9"; do
+    if ! echo "$eff_line" | grep -q -- "$opt"; then
       match_c2=0
+      echo "Missing opt in C2 effective config: $opt" >> "$CURRENT_CASE_DIR/assertions.txt"
     fi
   done
   if [ $match_c2 -eq 1 ]; then
@@ -141,14 +157,44 @@ EOF
   fi
 
   local asok="$(case_run_dir)/transition.asok"
-  if [ -S "$asok" ] && [ -x "${CEPH_BIN:-/usr/bin}/ceph" ]; then
-    local asok_osd
-    asok_osd="$(ceph_tool --admin-daemon "$asok" config get rados_osd_op_timeout 2>/dev/null | jq -r '.rados_osd_op_timeout // empty')"
-    assert_eq "asok_c2_rados_osd_op_timeout" "${asok_osd%%.*}" "7"
+  if [ ! -S "$asok" ]; then
+    record_assertion "FAIL" "asok_c2_exists" "missing" "exists" "$asok"
+  else
+    record_assertion "PASS" "asok_c2_exists" "exists" "exists" "$asok"
+    if [ -x "${CEPH_BIN:-/usr/bin}/ceph" ]; then
+      local asok_cache asok_log_stderr asok_err_stderr asok_log_file_bool asok_log_file asok_osd asok_mon
+      asok_cache="$(ceph_tool --admin-daemon "$asok" config get rgw_cache_enabled 2>/dev/null | jq -r '.rgw_cache_enabled // empty')"
+      assert_eq "asok_c2_rgw_cache_enabled" "$asok_cache" "false"
 
-    local asok_mon
-    asok_mon="$(ceph_tool --admin-daemon "$asok" config get rados_mon_op_timeout 2>/dev/null | jq -r '.rados_mon_op_timeout // empty')"
-    assert_eq "asok_c2_rados_mon_op_timeout" "${asok_mon%%.*}" "9"
+      asok_log_stderr="$(ceph_tool --admin-daemon "$asok" config get log_to_stderr 2>/dev/null | jq -r '.log_to_stderr // empty')"
+      assert_eq "asok_c2_log_to_stderr" "$asok_log_stderr" "true"
+
+      asok_err_stderr="$(ceph_tool --admin-daemon "$asok" config get err_to_stderr 2>/dev/null | jq -r '.err_to_stderr // empty')"
+      assert_eq "asok_c2_err_to_stderr" "$asok_err_stderr" "true"
+
+      asok_log_file_bool="$(ceph_tool --admin-daemon "$asok" config get log_to_file 2>/dev/null | jq -r '.log_to_file // empty')"
+      assert_eq "asok_c2_log_to_file" "$asok_log_file_bool" "false"
+
+      asok_log_file="$(ceph_tool --admin-daemon "$asok" config get log_file 2>/dev/null | jq -r '.log_file // empty')"
+      assert_eq "asok_c2_log_file" "$asok_log_file" ""
+
+      asok_osd="$(ceph_tool --admin-daemon "$asok" config get rados_osd_op_timeout 2>/dev/null | jq -r '.rados_osd_op_timeout // empty')"
+      assert_eq "asok_c2_rados_osd_op_timeout" "${asok_osd%%.*}" "7"
+
+      asok_mon="$(ceph_tool --admin-daemon "$asok" config get rados_mon_op_timeout 2>/dev/null | jq -r '.rados_mon_op_timeout // empty')"
+      assert_eq "asok_c2_rados_mon_op_timeout" "${asok_mon%%.*}" "9"
+    else
+      record_assertion "FAIL" "asok_c2_query" "ceph_bin_unavailable" "ceph_bin_available" "$asok"
+    fi
+  fi
+
+  # Verify no log file created in $c2_dir/log
+  local log_cnt_c2
+  log_cnt_c2="$(find "$c2_dir/log" -type f | wc -l)"
+  if [ "$log_cnt_c2" -eq 0 ]; then
+    record_assertion "PASS" "c2_no_log_file" "0" "0" "$c2_dir/log"
+  else
+    record_assertion "FAIL" "c2_no_log_file" "$log_cnt_c2" "0" "$c2_dir/log"
   fi
 
   daemon_stop
@@ -167,12 +213,18 @@ case_G1() {
   c1_md5="$(md5_of "$b" "$k")"
   echo "c1 $c1_md5" > "$CURRENT_CASE_DIR/md5.txt"
 
-  # Read SigBlk of every task in /proc/<pid>/task/*/status
+  # Read SigBlk of every task in /proc/<pid>/task/*/status per FIX_v5 §7.7
   local sigmask_file="$CURRENT_CASE_DIR/sigmask.txt"
   : > "$sigmask_file"
   local dpid="$DAEMON_PID"
-  local all_masked=1
+  local all_nonmain_masked=1
   local task_count=0
+  local nonmain_count=0
+
+  # Record wchan of main thread
+  local main_wchan=""
+  main_wchan="$(cat /proc/"$dpid"/task/"$dpid"/wchan 2>/dev/null || cat /proc/"$dpid"/wchan 2>/dev/null || echo "unknown")"
+  echo "main_tid=$dpid wchan=$main_wchan" > "$CURRENT_CASE_DIR/wchan_main.txt"
 
   for status_file in /proc/"$dpid"/task/*/status; do
     [ -f "$status_file" ] || continue
@@ -183,27 +235,41 @@ case_G1() {
     blk="$(grep '^SigBlk:' "$status_file" | awk '{print $2}')"
     echo "$tid $blk" >> "$sigmask_file"
 
+    if [ "$tid" = "$dpid" ]; then
+      # Main thread in sigwait is exempt from bit 1/2/15 per FIX_v5 §7.7
+      continue
+    fi
+
+    nonmain_count=$((nonmain_count + 1))
     local blk_dec
     blk_dec="$((16#$blk))"
-    # SIGHUP=1 (0x1), SIGINT=2 (0x2), SIGTERM=15 (0x4000) -> 0x4003
+    # SIGHUP=1 (0x1), SIGINT=2 (0x2), SIGTERM=15 (0x4000) -> 0x4003 (16387)
     if [ $((blk_dec & 0x4003)) -ne 16387 ]; then
-      all_masked=0
+      all_nonmain_masked=0
+      echo "Non-main thread $tid missing 0x4003 mask: SigBlk=$blk" >> "$CURRENT_CASE_DIR/assertions.txt"
     fi
   done
 
-  if [ "$task_count" -ge 2 ] && [ $all_masked -eq 1 ]; then
+  if [ "$task_count" -ge 2 ] && [ "$nonmain_count" -ge 1 ] && [ $all_nonmain_masked -eq 1 ]; then
     record_assertion "PASS" "all_tasks_sigblk_masked" "masked_0x4003" "masked_0x4003" "$sigmask_file"
   else
-    record_assertion "FAIL" "all_tasks_sigblk_masked" "tasks=$task_count,all_masked=$all_masked" "masked_0x4003" "$sigmask_file"
+    record_assertion "FAIL" "all_tasks_sigblk_masked" "tasks=$task_count,nonmain=$nonmain_count,all_masked=$all_nonmain_masked" "masked_0x4003" "$sigmask_file"
   fi
 
-  # Send SIGHUP -> daemon remains alive
+  # Send SIGHUP -> daemon remains alive and logs 'SIGHUP ignored' to stderr
   kill -HUP "$dpid"
   sleep 0.1
   if kill -0 "$dpid" 2>/dev/null; then
     record_assertion "PASS" "sighup_ignored" "alive" "alive" "proc"
   else
     record_assertion "FAIL" "sighup_ignored" "died" "alive" "proc"
+  fi
+
+  local g1_err="$CURRENT_CASE_DIR/daemon.stderr"
+  if grep -q "SIGHUP ignored" "$g1_err" 2>/dev/null; then
+    record_assertion "PASS" "sighup_logged" "logged" "logged" "$g1_err"
+  else
+    record_assertion "FAIL" "sighup_logged" "missing" "SIGHUP ignored" "$g1_err"
   fi
 
   # DISCOVER succeeds
