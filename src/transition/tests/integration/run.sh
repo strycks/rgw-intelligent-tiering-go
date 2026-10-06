@@ -248,9 +248,6 @@ runner_handle_signal() {
     local cid="$CURRENT_RUNNING_CASE"
     local cdir="$EVIDENCE_DIR/$cid"
     mkdir -p "$cdir"
-    echo "ERROR" > "$cdir/status"
-    echo "signal" > "$cdir/error_reason"
-    echo "Interrupted by $sig" >> "$cdir/error.txt"
 
     kill -TERM "$CURRENT_CASE_PID" 2>/dev/null || true
     sleep 0.2
@@ -264,14 +261,23 @@ runner_handle_signal() {
       CURRENT_TIMER_PID=""
     fi
 
-    cleanup_case "$cid" || true
+    local clean_rc=0
+    cleanup_case "$cid" || clean_rc=$?
+
+    local err_reason="signal"
+    if [ $clean_rc -ne 0 ]; then
+      err_reason="cleanup_failed"
+    fi
+    echo "ERROR" > "$cdir/status"
+    echo "$err_reason" > "$cdir/error_reason"
+    echo "Interrupted by $sig" >> "$cdir/error.txt"
 
     local ended
     ended="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
     jq -n \
       --arg id "$cid" \
       --arg status "ERROR" \
-      --arg error_reason "signal" \
+      --arg error_reason "$err_reason" \
       --arg started "$STARTED_AT" \
       --arg ended "$ended" \
       --arg ev "cases/$cid" \
@@ -283,8 +289,16 @@ runner_handle_signal() {
   exit 1
 }
 
+runner_exit_handler() {
+  local exit_code=$?
+  trap - EXIT
+  write_manifest "$exit_code"
+  exit "$exit_code"
+}
+
 trap 'runner_handle_signal SIGINT' INT
 trap 'runner_handle_signal SIGTERM' TERM
+trap 'runner_exit_handler' EXIT
 
 passed_count=0
 failed_count=0
@@ -300,18 +314,34 @@ for c in "${SELECTED_CASES[@]}"; do
 
   cdir="$EVIDENCE_DIR/$c"
   mkdir -p "$cdir"
+  rd="${IT_WS:-/tmp}/run/${RUN_ID:-default}/cases/$c"
+  mkdir -p "$rd"
 
-  # Run case in background subshell
+  # Run case in background subshell with setsid per FIX_v5 §6.3
   case_begin "$c"
-  (
+  setsid bash -c '
     set -Eeuo pipefail
-    trap 'code=$?; echo "exit=$code cmd=$BASH_COMMAND line=$LINENO" > "'"$cdir/error.txt"'"; exit $code' ERR
-    trap 'exit 143' TERM
-    trap 'exit 130' INT
-    "case_$c"
+    cid="$1"
+    cdir="$2"
+    rd="$3"
+    sdir="$4"
+    source "$sdir/lib.sh"
+    if [ "${IT_SELFTEST:-0}" = "1" ]; then
+      source "$sdir/selftest_cases.sh"
+    else
+      for cf in "$sdir/cases/"*.sh; do
+        [ -f "$cf" ] && source "$cf"
+      done
+    fi
+    echo "$$" > "$rd/pgid"
+    trap '\''code=$?; echo "exit=$code cmd=$BASH_COMMAND line=$LINENO" > "'"$cdir/error.txt"'"; exit $code'\'' ERR
+    trap '\''exit 143'\'' TERM
+    trap '\''exit 130'\'' INT
+    "case_$cid"
     case_end
-  ) &
+  ' _ "$c" "$cdir" "$rd" "$SCRIPT_DIR" &
   CURRENT_CASE_PID=$!
+  echo "$CURRENT_CASE_PID" > "$rd/pgid"
 
   # Timeout handler
   timeout_s="${IT_CASE_TIMEOUT_S:-3600}"
@@ -319,9 +349,9 @@ for c in "${SELECTED_CASES[@]}"; do
     sleep "$timeout_s"
     if kill -0 "$CURRENT_CASE_PID" 2>/dev/null; then
       echo "timeout" > "$cdir/timeout.flag"
-      kill -TERM "$CURRENT_CASE_PID" 2>/dev/null || true
+      kill -TERM -"$CURRENT_CASE_PID" 2>/dev/null || true
       sleep 2
-      kill -KILL "$CURRENT_CASE_PID" 2>/dev/null || true
+      kill -KILL -"$CURRENT_CASE_PID" 2>/dev/null || true
     fi
   ) </dev/null >/dev/null 2>&1 &
   timer_pid=$!

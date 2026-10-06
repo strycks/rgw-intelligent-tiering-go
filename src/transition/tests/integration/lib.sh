@@ -286,22 +286,38 @@ daemon_start() {
 
 daemon_stop() {
   local sig="${1:-SIGTERM}"
-  local grace_s="${2:-15}"
+  local custom_grace_s="${2:-}"
   if [ -z "${DAEMON_PID:-}" ]; then
     return 0
   fi
 
   local dpid="$DAEMON_PID"
+  local grace_ms=1000
+  if [ -n "$custom_grace_s" ]; then
+    grace_ms=$((custom_grace_s * 1000))
+  else
+    local cfg_candidate=""
+    for cand in "${CURRENT_CASE_DIR:-/tmp}"/daemon/*/config.json "${CURRENT_CASE_DIR:-/tmp}"/config.json; do
+      if [ -f "$cand" ]; then
+        cfg_candidate="$cand"
+        break
+      fi
+    done
+    if [ -n "$cfg_candidate" ]; then
+      grace_ms="$(jq -r '.shutdown_grace_ms // 1000' "$cfg_candidate" 2>/dev/null || echo 1000)"
+    fi
+  fi
+  local max_iter=$(( (grace_ms + 10000) / 100 ))
+
   if kill -0 "$dpid" 2>/dev/null; then
     kill "-$sig" "$dpid" 2>/dev/null || true
     local waited=0
-    local max_iter=$((grace_s * 10))
     while kill -0 "$dpid" 2>/dev/null && [ $waited -lt $max_iter ]; do
       sleep 0.1
       waited=$((waited + 1))
     done
     if kill -0 "$dpid" 2>/dev/null; then
-      kill -9 "$dpid" 2>/dev/null || true
+      kill -KILL "$dpid" 2>/dev/null || true
     fi
   fi
 
@@ -391,7 +407,9 @@ bucket_new() {
 
 bucket_force_delete() {
   local b="$1"
-  if [ "${IT_SELFTEST:-0}" = "1" ]; then
+  local clean_timeout="${IT_CLEANUP_CMD_TIMEOUT_S:-120}"
+
+  if [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_SELFTEST_STUB_S3:-0}" != "1" ]; then
     echo "$b" >> "${IT_WS:-/tmp}/deleted_buckets"
     unregister_owned_bucket "$b"
     return 0
@@ -401,7 +419,7 @@ bucket_force_delete() {
   local key_marker=""
   local ver_marker=""
   while true; do
-    local list_cmd=(s3 list-object-versions --bucket "$b" --max-keys 1000)
+    local list_cmd=(s3 list-object-versions --bucket "$b" --max-keys 1000 --no-paginate)
     if [ -n "$key_marker" ]; then
       list_cmd+=(--key-marker "$key_marker")
     fi
@@ -409,10 +427,12 @@ bucket_force_delete() {
       list_cmd+=(--version-id-marker "$ver_marker")
     fi
 
-    local resp
-    resp="$("${list_cmd[@]}" 2>/dev/null || true)"
-    if [ -z "$resp" ]; then
-      break
+    local resp=""
+    local list_rc=0
+    resp="$(timeout "$clean_timeout" "${list_cmd[@]}" 2>&1)" || list_rc=$?
+    if [ $list_rc -ne 0 ] || ! echo "$resp" | jq -e . >/dev/null 2>&1; then
+      echo "ERROR: list-object-versions failed or invalid JSON for bucket $b (rc=$list_rc)" >&2
+      return 1
     fi
 
     local del_payload
@@ -420,15 +440,19 @@ bucket_force_delete() {
     local count=0
     count="$(echo "$del_payload" | jq '.Objects | length' 2>/dev/null || echo 0)"
     count="${count:-0}"
-    if [ "$count" -gt 0 ] 2>/dev/null; then
-      local del_out
-      del_out="$(s3 delete-objects --bucket "$b" --delete "$del_payload" 2>/dev/null || true)"
-      # Check Errors
+    if [ "$count" -gt 0 ]; then
+      local del_out=""
+      local del_rc=0
+      del_out="$(timeout "$clean_timeout" s3 delete-objects --bucket "$b" --delete "$del_payload" 2>&1)" || del_rc=$?
+      if [ $del_rc -ne 0 ] || ! echo "$del_out" | jq -e . >/dev/null 2>&1; then
+        echo "ERROR: delete-objects failed (rc=$del_rc) for bucket $b" >&2
+        return 1
+      fi
       local err_count=0
       err_count="$(echo "$del_out" | jq '(.Errors // []) | length' 2>/dev/null || echo 0)"
       err_count="${err_count:-0}"
-      if [ "$err_count" -gt 0 ] 2>/dev/null; then
-        echo "ERROR: bucket delete-objects failed with errors" >&2
+      if [ "$err_count" -gt 0 ]; then
+        echo "ERROR: delete-objects returned errors for bucket $b: $(echo "$del_out" | jq -c .Errors)" >&2
         return 1
       fi
     fi
@@ -446,32 +470,47 @@ bucket_force_delete() {
   done
 
   # Abort in-progress multipart uploads
-  local mp_list
-  mp_list="$(s3 list-multipart-uploads --bucket "$b" 2>/dev/null || true)"
-  if [ -n "$mp_list" ]; then
-    local uploads
-    uploads="$(echo "$mp_list" | jq -r '(.Uploads // [])[] | "\(.Key) \(.UploadId)"' 2>/dev/null || true)"
-    while read -r mp_k mp_id || [ -n "$mp_id" ]; do
-      [ -z "$mp_id" ] && continue
-      s3 abort-multipart-upload --bucket "$b" --key "$mp_k" --upload-id "$mp_id" >/dev/null 2>&1 || true
-    done <<< "$uploads"
+  local mp_list=""
+  local mp_rc=0
+  mp_list="$(timeout "$clean_timeout" s3 list-multipart-uploads --bucket "$b" 2>&1)" || mp_rc=$?
+  if [ $mp_rc -ne 0 ] || ! echo "$mp_list" | jq -e . >/dev/null 2>&1; then
+    echo "ERROR: list-multipart-uploads failed for bucket $b" >&2
+    return 1
   fi
+  local uploads
+  uploads="$(echo "$mp_list" | jq -r '(.Uploads // [])[] | "\(.Key) \(.UploadId)"')"
+  while read -r mp_k mp_id || [ -n "$mp_id" ]; do
+    [ -z "$mp_id" ] && continue
+    if ! timeout "$clean_timeout" s3 abort-multipart-upload --bucket "$b" --key "$mp_k" --upload-id "$mp_id" >/dev/null 2>&1; then
+      echo "ERROR: abort-multipart-upload failed for $mp_k" >&2
+      return 1
+    fi
+  done <<< "$uploads"
 
   # Delete bucket
   local del_rc=0
-  s3 delete-bucket --bucket "$b" >/dev/null 2>&1 || del_rc=$?
+  timeout "$clean_timeout" s3 delete-bucket --bucket "$b" >/dev/null 2>&1 || del_rc=$?
   if [ $del_rc -ne 0 ]; then
+    echo "ERROR: delete-bucket failed for $b (rc=$del_rc)" >&2
     return 1
   fi
 
   # Verify 404 via head-bucket
+  local head_err=""
   local head_rc=0
-  s3 head-bucket --bucket "$b" >/dev/null 2>&1 || head_rc=$?
+  head_err="$({ timeout "$clean_timeout" s3 head-bucket --bucket "$b" >/dev/null; } 2>&1)" || head_rc=$?
   if [ $head_rc -eq 0 ]; then
-    # Still exists
+    echo "ERROR: head-bucket succeeded after delete-bucket on $b" >&2
+    return 1
+  fi
+  if ! echo "$head_err" | grep -q -E '\(404\)|Not Found'; then
+    echo "ERROR: head-bucket returned non-404 error: $head_err" >&2
     return 1
   fi
 
+  if [ "${IT_SELFTEST:-0}" = "1" ]; then
+    echo "$b" >> "${IT_WS:-/tmp}/deleted_buckets"
+  fi
   unregister_owned_bucket "$b"
   return 0
 }
@@ -1129,12 +1168,17 @@ case_end() {
 }
 
 # Cleanup per case executed by runner
+# Cleanup per case executed by runner per FIX_v5 §6.3
 cleanup_case() {
   local cid="$1"
   local rd="${IT_WS:-/tmp}/run/${RUN_ID:-default}/cases/$cid"
   local edir="${IT_WS:-/tmp}/evidence/${RUN_ID:-default}/$cid"
   export CURRENT_CASE_DIR="$edir"
   mkdir -p "$edir/s3"
+  local clean_err=0
+
+  local pgid=""
+  [ -f "$rd/pgid" ] && pgid="$(cat "$rd/pgid" | tr -d '[:space:]')"
 
   # 1. Release armed hooks
   if [ -f "$rd/armed_hooks" ]; then
@@ -1163,7 +1207,7 @@ cleanup_case() {
     rm -f "$rd/stopped_pids"
   fi
 
-  # 3. Kill background PIDs
+  # 3. Kill background PIDs in registry: TERM -> wait deadline -> KILL
   if [ -f "$rd/bg_pids" ]; then
     while read -r bpid || [ -n "$bpid" ]; do
       [ -z "$bpid" ] && continue
@@ -1171,7 +1215,7 @@ cleanup_case() {
     done < "$rd/bg_pids"
 
     local waited=0
-    while [ $waited -lt 100 ]; do
+    while [ $waited -lt 50 ]; do
       local alive=0
       while read -r bpid || [ -n "$bpid" ]; do
         [ -z "$bpid" ] && continue
@@ -1189,19 +1233,44 @@ cleanup_case() {
         wait "$bpid" 2>/dev/null || true
       fi
     done < "$rd/bg_pids"
-    rm -f "$rd/bg_pids"
+
+    local remaining_bg=()
+    while read -r bpid || [ -n "$bpid" ]; do
+      [ -z "$bpid" ] && continue
+      if kill -0 "$bpid" 2>/dev/null; then
+        remaining_bg+=("$bpid")
+      fi
+    done < "$rd/bg_pids"
+    if [ ${#remaining_bg[@]} -eq 0 ]; then
+      rm -f "$rd/bg_pids"
+    else
+      printf "%s\n" "${remaining_bg[@]}" > "$rd/bg_pids"
+    fi
   fi
 
-  # 4. Stop daemon: TERM -> wait grace+10s -> KILL
+  # 4. Stop daemon: TERM -> wait grace+10s of config case -> KILL
   if [ -f "$rd/daemon_pids" ]; then
+    local grace_ms=1000
+    local cfg_candidate=""
+    for cand in "$edir"/daemon/*/config.json "$edir"/config.json; do
+      if [ -f "$cand" ]; then
+        cfg_candidate="$cand"
+        break
+      fi
+    done
+    if [ -n "$cfg_candidate" ]; then
+      grace_ms="$(jq -r '.shutdown_grace_ms // 1000' "$cfg_candidate" 2>/dev/null || echo 1000)"
+    fi
+    local max_wait_iters=$(( (grace_ms + 10000) / 100 ))
+
     while read -r dpid || [ -n "$dpid" ]; do
       [ -z "$dpid" ] && continue
       if kill -0 "$dpid" 2>/dev/null; then
         kill -TERM "$dpid" 2>/dev/null || true
-        local waited=0
-        while kill -0 "$dpid" 2>/dev/null && [ $waited -lt 250 ]; do
+        local dwaited=0
+        while kill -0 "$dpid" 2>/dev/null && [ $dwaited -lt $max_wait_iters ]; do
           sleep 0.1
-          waited=$((waited + 1))
+          dwaited=$((dwaited + 1))
         done
         if kill -0 "$dpid" 2>/dev/null; then
           kill -KILL "$dpid" 2>/dev/null || true
@@ -1213,33 +1282,63 @@ cleanup_case() {
         fi
       fi
     done < "$rd/daemon_pids"
-    rm -f "$rd/daemon_pids"
+
+    local remaining_daemon=()
+    while read -r dpid || [ -n "$dpid" ]; do
+      [ -z "$dpid" ] && continue
+      if kill -0 "$dpid" 2>/dev/null; then
+        remaining_daemon+=("$dpid")
+      fi
+    done < "$rd/daemon_pids"
+    if [ ${#remaining_daemon[@]} -eq 0 ]; then
+      rm -f "$rd/daemon_pids"
+    else
+      printf "%s\n" "${remaining_daemon[@]}" > "$rd/daemon_pids"
+    fi
   fi
 
-  # 5. Confirm no PIDs are alive
-  # (verified by steps 3 and 4)
+  # 5. Process group sweep
+  if [ -n "$pgid" ] && [ "$pgid" -gt 1 ]; then
+    kill -TERM -"$pgid" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL -"$pgid" 2>/dev/null || true
+  fi
 
-  # 6. Bucket cleanup
+  # 6. Verify: kill -0 on each PID in registry and pgrep -g <pgid> is empty
+  local pids_alive=0
+  for pf in "$rd/bg_pids" "$rd/daemon_pids" "$rd/stopped_pids"; do
+    if [ -f "$pf" ]; then
+      while read -r p || [ -n "$p" ]; do
+        [ -z "$p" ] && continue
+        if kill -0 "$p" 2>/dev/null; then
+          pids_alive=$((pids_alive + 1))
+        fi
+      done < "$pf"
+    fi
+  done
+
+  local group_alive=0
+  if [ -n "$pgid" ] && [ "$pgid" -gt 1 ]; then
+    if pgrep -g "$pgid" >/dev/null 2>&1; then
+      group_alive=1
+    fi
+  fi
+
+  if [ $pids_alive -gt 0 ] || [ $group_alive -gt 0 ]; then
+    clean_err=1
+    echo "cleanup_failed" > "$edir/error_reason"
+    echo "ERROR" > "$edir/status"
+  fi
+
+  # 7. Bucket cleanup
   local cleanup_mode="${IT_CLEANUP:-pass}"
   local cstatus="FAIL"
   if [ -f "$edir/status" ]; then
     cstatus="$(cat "$edir/status")"
   fi
 
-  local clean_err=0
   if [ -f "$rd/owned_buckets" ]; then
-    if [ "$cstatus" = "PASS" ] || [ "$cleanup_mode" = "always" ]; then
-      if [ "$cleanup_mode" != "never" ]; then
-        while read -r bucket || [ -n "$bucket" ]; do
-          [ -z "$bucket" ] && continue
-          if ! bucket_force_delete "$bucket"; then
-            if [ "$cid" != "H8a" ]; then
-              clean_err=1
-            fi
-          fi
-        done < "$rd/owned_buckets"
-      fi
-    else
+    if [ "$cleanup_mode" = "never" ] || { [ "$cleanup_mode" = "pass" ] && [ "$cstatus" != "PASS" ]; }; then
       # Retain buckets for evidence
       mkdir -p "$edir"
       while read -r bucket || [ -n "$bucket" ]; do
@@ -1247,6 +1346,20 @@ cleanup_case() {
         echo "$bucket" >> "$edir/retained_buckets.txt"
         if [ "${IT_SELFTEST:-0}" != "1" ] && command -v aws >/dev/null 2>&1; then
           s3 list-object-versions --bucket "$bucket" > "$edir/bucket_${bucket}_versions.json" 2>&1 || true
+        fi
+      done < "$rd/owned_buckets"
+    else
+      # Delete buckets
+      while read -r bucket || [ -n "$bucket" ]; do
+        [ -z "$bucket" ] && continue
+        if ! bucket_force_delete "$bucket"; then
+          echo "$bucket" >> "$edir/retained_buckets.txt"
+          if [ "${IT_SELFTEST:-0}" != "1" ] && command -v aws >/dev/null 2>&1; then
+            s3 list-object-versions --bucket "$bucket" > "$edir/bucket_${bucket}_versions.json" 2>&1 || true
+          fi
+          if [ "$cid" != "H8a" ]; then
+            clean_err=1
+          fi
         fi
       done < "$rd/owned_buckets"
     fi
