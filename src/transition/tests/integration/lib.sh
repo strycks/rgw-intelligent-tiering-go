@@ -220,6 +220,9 @@ s3() {
   if [ -f "$out_file" ]; then
     cat "$out_file"
   fi
+  if [ -f "$err_file" ] && [ -s "$err_file" ]; then
+    cat "$err_file" >&2
+  fi
   return "$rc"
 }
 
@@ -807,6 +810,13 @@ bucket_force_delete() {
   if [ $head_rc -eq 0 ]; then
     echo "ERROR: head-bucket succeeded after delete-bucket on $b" >&2
     return 1
+  fi
+  if [ -z "$head_err" ]; then
+    local last_err
+    last_err="$(find "${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}/s3" "${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}/commands" -name "*-head-bucket.err" 2>/dev/null | sort -V | tail -n 1)"
+    if [ -n "$last_err" ] && [ -f "$last_err" ]; then
+      head_err="$(cat "$last_err")"
+    fi
   fi
   if ! echo "$head_err" | grep -q -E '\(404\)|Not Found'; then
     echo "ERROR: head-bucket returned non-404 error: $head_err" >&2
