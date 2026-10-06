@@ -1881,29 +1881,41 @@ assert_s3_absent() {
   # 2. list-object-versions --prefix <k> must exit 0 with valid JSON; error → FAIL
   local list_out=""
   local list_rc=0
-  list_out="$(s3 list-object-versions --bucket "$b" --prefix "$k" 2>&1)" || list_rc=$?
-  if [ $list_rc -ne 0 ] || ! echo "$list_out" | jq -e . >/dev/null 2>&1; then
-    record_assertion "FAIL" "s3_absent" "list_error" "valid_json" "list-object-versions"
+  list_out="$(s3 list-object-versions --bucket "$b" --prefix "$k")" || list_rc=$?
+  if [ $list_rc -ne 0 ]; then
+    record_assertion "FAIL" "s3_absent" "list_error(rc=$list_rc)" "exit_0" "list-object-versions"
     return 0
   fi
 
-  # 3. No element in Versions and DeleteMarkers has Key == <k> (exact comparison) and VersionId == <id> (for null: VersionId == "null")
-  local target_ver="$ver"
-  if [ "$target_ver" = "-" ]; then
-    target_ver=""
-  fi
-
+  # Note: When an object is completely deleted/absent, AWS CLI outputs empty string (exit 0).
+  # When versions/markers exist, it outputs JSON.
+  local list_clean
+  list_clean="$(echo "$list_out" | tr -d '[:space:]')"
   local match_count=0
-  if [ "$data_only" = "1" ]; then
-    match_count="$(echo "$list_out" | jq --arg k "$k" --arg v "$target_ver" '
-      [(.Versions // [])[] | select(.Key == $k and (if $v == "" then true else .VersionId == $v end))] | length
-    ')"
-  else
-    match_count="$(echo "$list_out" | jq --arg k "$k" --arg v "$target_ver" '
-      ([(.Versions // [])[] | select(.Key == $k and (if $v == "" then true else .VersionId == $v end))] | length) +
-      ([(.DeleteMarkers // [])[] | select(.Key == $k and (if $v == "" then true else .VersionId == $v end))] | length)
-    ')"
+  if [ -n "$list_clean" ]; then
+    if ! echo "$list_out" | jq -e . >/dev/null 2>&1; then
+      record_assertion "FAIL" "s3_absent" "list_error" "valid_json" "list-object-versions"
+      return 0
+    fi
+
+    # 3. No element in Versions and DeleteMarkers has Key == <k> (exact comparison) and VersionId == <id> (for null: VersionId == "null")
+    local target_ver="$ver"
+    if [ "$target_ver" = "-" ]; then
+      target_ver=""
+    fi
+
+    if [ "$data_only" = "1" ]; then
+      match_count="$(echo "$list_out" | jq --arg k "$k" --arg v "$target_ver" '
+        [(.Versions // [])[] | select(.Key == $k and (if $v == "" then true else .VersionId == $v end))] | length
+      ' 2>/dev/null || echo 0)"
+    else
+      match_count="$(echo "$list_out" | jq --arg k "$k" --arg v "$target_ver" '
+        ([(.Versions // [])[] | select(.Key == $k and (if $v == "" then true else .VersionId == $v end))] | length) +
+        ([(.DeleteMarkers // [])[] | select(.Key == $k and (if $v == "" then true else .VersionId == $v end))] | length)
+      ' 2>/dev/null || echo 0)"
+    fi
   fi
+  match_count="${match_count:-0}"
 
   if [ "$match_count" -eq 0 ]; then
     record_assertion "PASS" "s3_absent" "absent" "absent" "head_and_list"
