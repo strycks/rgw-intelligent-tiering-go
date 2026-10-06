@@ -211,6 +211,19 @@ if [ "$op" = "transition" ]; then
         sleep 2
       elif [ "$obj" = "measure-obj-512" ]; then
         sleep 6
+      else
+        if [ -n "$sock" ]; then
+          rd="$(dirname "$sock")"
+          if [ -f "$rd/last_inv_dir" ]; then
+            inv_dir="$(cat "$rd/last_inv_dir")"
+            if [ -d "$inv_dir" ]; then
+              next_sec=$(($(date +%s) + 1))
+              m_ts="$(date -u -d "@$next_sec" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
+              echo "{\"event\":\"metrics\",\"ts\":\"$m_ts\",\"busy_workers\":1,\"inflight\":1,\"overloaded\":0}" >> "$inv_dir/stdout"
+            fi
+          fi
+        fi
+        sleep 0.8
       fi
 
       if [ -n "$sock" ]; then
@@ -766,6 +779,89 @@ fi
 
 assert_selftest 22 "Run on its own a fake case that depends on large objects: starts measure on its own, chooses 512, duration >= 5s, main starts after measure" \
   '[ $p22_ok -eq 1 ]'
+
+# 23. copy_proof.py: metrics before send; metrics after send busy=0; broken JSON; job already present; missing field (FIX_v6 §15 Probe 23)
+proof_fix_dir="$SELF_WS/copy_proof_fixtures"
+mkdir -p "$proof_fix_dir"
+
+# (1) metrics before send -> rc 1
+echo '{"event":"metrics","ts":"2023-11-14T22:13:20Z","busy_workers":1,"inflight":1}' > "$proof_fix_dir/f1.log"
+rc_p23_1=0
+python3 "$SCRIPT_DIR/copy_proof.py" --stdout "$proof_fix_dir/f1.log" --job "j1" --after-ns 1700000000000000000 >/dev/null 2>&1 || rc_p23_1=$?
+
+# (2) metrics after send busy=0 -> rc 1
+echo '{"event":"metrics","ts":"2023-11-14T22:13:21Z","busy_workers":0,"inflight":1}' > "$proof_fix_dir/f2.log"
+rc_p23_2=0
+python3 "$SCRIPT_DIR/copy_proof.py" --stdout "$proof_fix_dir/f2.log" --job "j1" --after-ns 1700000000000000000 >/dev/null 2>&1 || rc_p23_2=$?
+
+# (3) broken JSON -> rc 2
+echo '{"event":"metrics"' > "$proof_fix_dir/f3.log"
+rc_p23_3=0
+python3 "$SCRIPT_DIR/copy_proof.py" --stdout "$proof_fix_dir/f3.log" --job "j1" --after-ns 1700000000000000000 >/dev/null 2>&1 || rc_p23_3=$?
+
+# (4) job already present -> rc 3
+cat << 'EOF' > "$proof_fix_dir/f4.log"
+{"event":"metrics","ts":"2023-11-14T22:13:21Z","busy_workers":1,"inflight":1}
+{"event":"transition","job_id":"j1"}
+EOF
+rc_p23_4=0
+python3 "$SCRIPT_DIR/copy_proof.py" --stdout "$proof_fix_dir/f4.log" --job "j1" --after-ns 1700000000000000000 >/dev/null 2>&1 || rc_p23_4=$?
+
+# (5) missing field -> rc 2
+echo '{"event":"metrics","ts":"2023-11-14T22:13:21Z","inflight":1}' > "$proof_fix_dir/f5.log"
+rc_p23_5=0
+python3 "$SCRIPT_DIR/copy_proof.py" --stdout "$proof_fix_dir/f5.log" --job "j1" --after-ns 1700000000000000000 >/dev/null 2>&1 || rc_p23_5=$?
+
+# (6) metrics after send busy>=1 + job missing -> rc 0
+echo '{"event":"metrics","ts":"2023-11-14T22:13:21Z","busy_workers":1,"inflight":1}' > "$proof_fix_dir/f6.log"
+rc_p23_6=0
+python3 "$SCRIPT_DIR/copy_proof.py" --stdout "$proof_fix_dir/f6.log" --job "j1" --after-ns 1700000000000000000 >/dev/null 2>&1 || rc_p23_6=$?
+
+p23_ok=0
+if [ $rc_p23_1 -eq 1 ] && [ $rc_p23_2 -eq 1 ] && [ $rc_p23_3 -eq 2 ] && \
+   [ $rc_p23_4 -eq 3 ] && [ $rc_p23_5 -eq 2 ] && [ $rc_p23_6 -eq 0 ]; then
+  p23_ok=1
+fi
+
+assert_selftest 23 "copy_proof.py: metrics before send (1), busy=0 (1), broken JSON (2), job already present (3), missing field (2), valid (0)" \
+  '[ $p23_ok -eq 1 ]'
+
+# 24. Async timing: CLI stub finishes right after the poll is satisfied -> timing.json has every field, overlap=false -> INCONCLUSIVE, not FAIL (FIX_v6 §15 Probe 24)
+rc_p24=0
+RUN_ID="self_async_timing" "$SCRIPT_DIR/run.sh" SELF_ASYNC_TIMING >/dev/null 2>&1 || rc_p24=$?
+manifest_p24="$SELF_WS/evidence/self_async_timing/manifest.json"
+status_p24="$(jq -r '.results[] | select(.id == "SELF_ASYNC_TIMING") | .status' "$manifest_p24" 2>/dev/null || true)"
+timing_p24="$SELF_WS/evidence/self_async_timing/SELF_ASYNC_TIMING/timing.json"
+
+p24_ok=0
+if [ "$status_p24" = "INCONCLUSIVE" ] && [ -f "$timing_p24" ]; then
+  p24_overlap="$(jq -r '.overlap' "$timing_p24" 2>/dev/null || echo "")"
+  p24_main="$(jq -r '.main_name // empty' "$timing_p24" 2>/dev/null || echo "")"
+  p24_job="$(jq -r '.job_id // empty' "$timing_p24" 2>/dev/null || echo "")"
+  p24_inv="$(jq -r '.invocation_id // empty' "$timing_p24" 2>/dev/null || echo "")"
+  p24_act="$(jq -r '.action // empty' "$timing_p24" 2>/dev/null || echo "")"
+  p24_tact="$(jq -r '.t_action_ns // 0' "$timing_p24" 2>/dev/null || echo 0)"
+  p24_trecv="$(jq -r '.t_recv_ns // 0' "$timing_p24" 2>/dev/null || echo 0)"
+  p24_proof="$(jq -r '.proof.metrics_line // empty' "$timing_p24" 2>/dev/null || echo "")"
+
+  if [ "$p24_overlap" = "false" ] && [ -n "$p24_main" ] && [ -n "$p24_job" ] && \
+     [ -n "$p24_inv" ] && [ -n "$p24_act" ] && [ "$p24_tact" -gt 0 ] && \
+     [ "$p24_trecv" -gt 0 ] && [ -n "$p24_proof" ]; then
+    p24_ok=1
+  fi
+fi
+
+assert_selftest 24 "Async timing: CLI stub finishes right after the poll is satisfied -> timing.json has every field, overlap=false -> INCONCLUSIVE, not FAIL" \
+  '[ $p24_ok -eq 1 ]'
+
+# 25. F20 drop: metrics log_records_dropped:0, no shutdown_forced -> FAIL (FIX_v6 §15 Probe 25)
+rc_p25=0
+RUN_ID="self_f20_nodrop" "$SCRIPT_DIR/run.sh" SELF_F20_NODROP >/dev/null 2>&1 || rc_p25=$?
+manifest_p25="$SELF_WS/evidence/self_f20_nodrop/manifest.json"
+status_p25="$(jq -r '.results[] | select(.id == "SELF_F20_NODROP") | .status' "$manifest_p25" 2>/dev/null || true)"
+
+assert_selftest 25 "F20 drop: metrics log_records_dropped:0, no shutdown_forced -> FAIL" \
+  '[ $rc_p25 -eq 1 ] && [ "$status_p25" = "FAIL" ]'
 
 # 31. Cleanup: stub LIST retained hangs; stub ceph osd metadata hangs; mode never; restart with a different grace (FIX_v6 §15 Probe 31)
 touch "$SELF_WS/ceph.conf"

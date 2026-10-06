@@ -42,7 +42,10 @@ case_T1() {
   local cli_exit_code=0
   local cli_err="$CURRENT_CASE_DIR/t1_cli.err"
   local t1_sock="$(case_run_dir)/transition.sock"
-  local resp_initial="$CURRENT_CASE_DIR/responses/t1_initial.json"
+  local t_send_ns
+  t_send_ns="$(date +%s%N)"
+  echo "$t1_job_id" > "$CURRENT_CASE_DIR/responses/t1_initial.job_id"
+  echo "$t_send_ns" > "$CURRENT_CASE_DIR/responses/t1_initial.t_send"
 
   "$CLI_BIN" --socket "$t1_sock" --op transition --bucket "$b" --bucket-id "$bid" --object "$k" --target "$COLD_CLASS" --job-id "$t1_job_id" --timeout 1s > "$resp_initial" 2> "$cli_err" || cli_exit_code=$?
   assert_cli_exit "$cli_exit_code" "5"
@@ -52,6 +55,15 @@ case_T1() {
   else
     record_assertion "FAIL" "cli_deadline_exceeded" "missing" "context deadline exceeded" "$cli_err"
   fi
+
+  # Prove copy in progress before first poll per §7.4
+  if ! poll_copy_in_progress "t1_initial" "$duration_ns"; then
+    mark_inconclusive "copy_not_in_progress"
+    daemon_stop
+    return 0
+  fi
+
+  timing_record_action "poll_start"
 
   # Poll every 500ms, save all responses + timestamps, saw BUSY >= 1
   local saw_busy=0

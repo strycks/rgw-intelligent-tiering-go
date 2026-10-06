@@ -506,25 +506,37 @@ case_F16() {
   aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
   rm -f "$tmp_f"
 
-  # Launch A in background per §6.6
+  # Launch A in background per §7.1
   local pid_a=""
-  local timing_a=""
-  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_a" pid_a timing_a
+  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_a" pid_a
 
-  # Poll copy in progress per (1)-(2) §6.6
-  if ! poll_copy_in_progress "$timing_a" "$dur_s"; then
+  # Poll copy in progress per §7.2
+  if ! poll_copy_in_progress "main_a" "$duration_ns"; then
     mark_inconclusive "copy_in_progress_not_proven"
-    kill -9 "$pid_a" 2>/dev/null || true
+    cancel_transition_async "main_a"
     daemon_stop
     return 0
   fi
 
-  # When copy proven in progress: send B with same identity per §7.2
+  # Record action send_B per §7.3 & §7.4
+  timing_record_action "send_B"
+
+  # When copy proven in progress: send B with same identity per §7.4
   local b_code=0
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_b" || b_code=$?
 
   wait "$pid_a" 2>/dev/null || true
   unregister_bg_pid "$pid_a"
+
+  local ov_rc=0
+  verify_copy_overlap "main_a" || ov_rc=$?
+  if [ $ov_rc -eq 3 ]; then
+    daemon_stop
+    return 0
+  elif [ $ov_rc -ne 0 ]; then
+    daemon_stop
+    return 1
+  fi
 
   local resp_a="$CURRENT_CASE_DIR/responses/main_a.json"
   local resp_b="$CURRENT_CASE_DIR/responses/main_b.json"
@@ -534,17 +546,6 @@ case_F16() {
 
   assert_response "$resp_b" outcome="BUSY"
   assert_decision "main" "$(jq -r .job_id "$resp_b")" "pre_busy"
-
-  local t_send_b
-  t_send_b="$(jq -r .t_send_ns "$CURRENT_CASE_DIR/responses/main_b.meta.json" 2>/dev/null || echo 0)"
-  local t_recv_a
-  t_recv_a="$(jq -r .t_recv_ns "$CURRENT_CASE_DIR/responses/main_a.meta.json" 2>/dev/null || echo 0)"
-
-  if [ "$t_send_b" -gt 0 ] && [ "$t_recv_a" -gt 0 ] && [ "$t_send_b" -lt "$t_recv_a" ]; then
-    record_assertion "PASS" "send_b_before_recv_a" "$t_send_b" "lt_$t_recv_a" "$timing_a"
-  else
-    record_assertion "FAIL" "send_b_before_recv_a" "$t_send_b" "lt_$t_recv_a" "$timing_a"
-  fi
 
   assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
   daemon_stop
@@ -577,27 +578,49 @@ case_F18() {
   aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
   rm -f "$tmp_f"
 
-  # Start main request async per §6.6
+  # Start main request async per §7.1
   local pid_main=""
-  local timing_main=""
-  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" pid_main timing_main
+  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" pid_main
 
-  # Prove copy in progress per (1)-(2) §6.6 (no BUSY probe)
-  if ! poll_copy_in_progress "$timing_main" "$dur_s"; then
+  # Prove copy in progress per §7.2
+  if ! poll_copy_in_progress "main" "$duration_ns"; then
     mark_inconclusive "copy_in_progress_not_proven"
-    kill -9 "$pid_main" 2>/dev/null || true
+    cancel_transition_async "main"
     daemon_stop
     return 0
   fi
 
-  # Record overloaded metrics before burst
+  # Record action burst per §7.3 & §7.4
+  timing_record_action "burst"
+  local t_act
+  t_act="$(jq -r '.t_action_ns // 0' "$CURRENT_CASE_DIR/timing.json" 2>/dev/null || echo 0)"
+  local t_act_sec=$(( t_act / 1000000000 ))
+
+  # ov_before from last metrics line of the invocation before t_action_ns
   local ov_before=0
-  local d_out
-  d_out="$(cat "$CURRENT_CASE_DIR/daemon.stdout" 2>/dev/null || true)"
-  local last_m
-  last_m="$(grep '"event":"metrics"' <<< "$d_out" | tail -n1 || true)"
-  if [ -n "$last_m" ]; then
-    ov_before="$(echo "$last_m" | jq -r '.overloaded // 0' 2>/dev/null || echo 0)"
+  local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
+  local inv_stdout="$CURRENT_CASE_DIR/daemon/$inv_id/stdout"
+  if [ -f "$inv_stdout" ]; then
+    local last_m
+    last_m="$(python3 -c '
+import sys, json, datetime
+t_act_sec = int(sys.argv[1])
+last_line = ""
+for line in open(sys.argv[2], "r", errors="replace"):
+    line = line.strip()
+    if not line: continue
+    try:
+        d = json.loads(line)
+        if d.get("event") == "metrics" and "ts" in d:
+            dt = datetime.datetime.strptime(d["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+            if int(dt.timestamp()) <= t_act_sec:
+                last_line = line
+    except: pass
+print(last_line)
+' "$t_act_sec" "$inv_stdout" 2>/dev/null || true)"
+    if [ -n "$last_m" ]; then
+      ov_before="$(echo "$last_m" | jq -r '.overloaded // 0' 2>/dev/null || echo 0)"
+    fi
   fi
 
   # Burst 5 DISCOVER in parallel
@@ -623,6 +646,16 @@ case_F18() {
   wait "$pid_main" 2>/dev/null || true
   unregister_bg_pid "$pid_main"
 
+  local ov_rc=0
+  verify_copy_overlap "main" || ov_rc=$?
+  if [ $ov_rc -eq 3 ]; then
+    daemon_stop
+    return 0
+  elif [ $ov_rc -ne 0 ]; then
+    daemon_stop
+    return 1
+  fi
+
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED"
   assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
@@ -630,9 +663,9 @@ case_F18() {
   local t_recv_main
   t_recv_main="$(jq -r .t_recv_ns "$CURRENT_CASE_DIR/responses/main.meta.json" 2>/dev/null || echo 0)"
   if [ "$t_recv_main" -gt "$max_t_recv_burst" ]; then
-    record_assertion "PASS" "main_finished_after_burst" "$t_recv_main" "gt_$max_t_recv_burst" "$timing_main"
+    record_assertion "PASS" "main_finished_after_burst" "$t_recv_main" "gt_$max_t_recv_burst" "main.meta"
   else
-    record_assertion "FAIL" "main_finished_after_burst" "$t_recv_main" "gt_$max_t_recv_burst" "$timing_main"
+    record_assertion "FAIL" "main_finished_after_burst" "$t_recv_main" "gt_$max_t_recv_burst" "main.meta"
   fi
 
   local saw_overloaded=0
@@ -653,14 +686,14 @@ case_F18() {
 
   daemon_stop
 
-  # Metrics delta overloaded >= 1
+  # Metrics delta overloaded >= 1 from correct invocation
   local ov_after=0
-  local final_out
-  final_out="$(cat "$CURRENT_CASE_DIR/daemon.stdout" 2>/dev/null || true)"
-  local final_m
-  final_m="$(grep '"event":"metrics"' <<< "$final_out" | tail -n1 || true)"
-  if [ -n "$final_m" ]; then
-    ov_after="$(echo "$final_m" | jq -r '.overloaded // 0' 2>/dev/null || echo 0)"
+  if [ -f "$inv_stdout" ]; then
+    local final_m
+    final_m="$(grep '"event":"metrics"' "$inv_stdout" 2>/dev/null | tail -n1 || true)"
+    if [ -n "$final_m" ]; then
+      ov_after="$(echo "$final_m" | jq -r '.overloaded // 0' 2>/dev/null || echo 0)"
+    fi
   fi
   local delta_ov=$(( ov_after - ov_before ))
   if [ "$delta_ov" -ge 1 ]; then
@@ -703,27 +736,34 @@ case_F19() {
   aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
   rm -f "$tmp_f"
 
-  # Async transition per §6.6
+  # Async transition per §7.1
   local pid_main=""
-  local timing_main=""
-  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" pid_main timing_main
+  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" pid_main
 
-  # Prove copy in progress per (1)-(2) §6.6
-  if ! poll_copy_in_progress "$timing_main" "$dur_s"; then
+  # Prove copy in progress per §7.2
+  if ! poll_copy_in_progress "main" "$duration_ns"; then
     mark_inconclusive "copy_in_progress_not_proven"
-    kill -9 "$pid_main" 2>/dev/null || true
+    cancel_transition_async "main"
     daemon_stop
     return 0
   fi
 
-  local t_signal
-  t_signal="$(date +%s%N)"
-  echo "$t_signal" > "$CURRENT_CASE_DIR/t_signal.txt"
+  # Action = SIGTERM per §7.3 & §7.4
+  timing_record_action "sigterm"
   local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
   daemon_stop "SIGTERM" "$(( grace_s + 10 ))"
 
   wait "$pid_main" 2>/dev/null || true
   unregister_bg_pid "$pid_main"
+
+  # Wrong overlap -> INCONCLUSIVE
+  local ov_rc=0
+  verify_copy_overlap "main" || ov_rc=$?
+  if [ $ov_rc -eq 3 ]; then
+    return 0
+  elif [ $ov_rc -ne 0 ]; then
+    return 1
+  fi
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED"
@@ -733,8 +773,8 @@ case_F19() {
   exit_code="$(daemon_exit_code "$inv_id")" || case_error "daemon_exit_code_missing"
   assert_cli_exit "$exit_code" "0"
 
-  local stdout_f="$CURRENT_CASE_DIR/daemon.stdout"
-  if grep -q '"shutdown_clean"' "$stdout_f" 2>/dev/null; then
+  local stdout_f="$CURRENT_CASE_DIR/daemon/$inv_id/stdout"
+  if [ -f "$stdout_f" ] && grep -q '"shutdown_clean"' "$stdout_f" 2>/dev/null; then
     record_assertion "PASS" "shutdown_clean_logged" "logged" "logged" "$stdout_f"
   else
     record_assertion "FAIL" "shutdown_clean_logged" "missing" "logged" "$stdout_f"
@@ -745,14 +785,6 @@ case_F19() {
     record_assertion "PASS" "socket_removed" "removed" "removed" "$sock_f"
   else
     record_assertion "FAIL" "socket_removed" "exists" "removed" "$sock_f"
-  fi
-
-  local t_recv_main
-  t_recv_main="$(jq -r .t_recv_ns "$CURRENT_CASE_DIR/responses/main.meta.json" 2>/dev/null || echo 0)"
-  if [ "$t_signal" -lt "$t_recv_main" ]; then
-    record_assertion "PASS" "signal_before_recv_main" "$t_signal" "lt_$t_recv_main" "$timing_main"
-  else
-    record_assertion "FAIL" "signal_before_recv_main" "$t_signal" "lt_$t_recv_main" "$timing_main"
   fi
 
   assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
@@ -788,34 +820,46 @@ case_F20() {
   aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
   rm -f "$tmp_f"
 
-  # Async transition per §6.6
+  # Async transition per §7.1
   local pid_main=""
-  local timing_main=""
-  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_trans" pid_main timing_main
+  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_trans" pid_main
 
-  # Prove copy in progress per (1)-(2) §6.6
-  if ! poll_copy_in_progress "$timing_main" "$dur_s"; then
+  # Prove copy in progress per §7.2
+  if ! poll_copy_in_progress "main_trans" "$duration_ns"; then
     mark_inconclusive "copy_in_progress_not_proven"
-    kill -9 "$pid_main" 2>/dev/null || true
+    cancel_transition_async "main_trans"
     daemon_stop
     return 0
   fi
 
+  timing_record_action "sigterm"
   local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
-  daemon_stop "SIGTERM" 10
+  daemon_stop "SIGTERM" "$(( grace_ms / 1000 + 5 ))"
   wait "$pid_main" 2>/dev/null || true
   unregister_bg_pid "$pid_main"
+
+  local ov_rc=0
+  verify_copy_overlap "main_trans" || ov_rc=$?
+  if [ $ov_rc -eq 3 ]; then
+    return 0
+  elif [ $ov_rc -ne 0 ]; then
+    return 1
+  fi
 
   local exit_code=""
   exit_code="$(daemon_exit_code "$inv_id")" || case_error "daemon_exit_code_missing"
   assert_cli_exit "$exit_code" "3"
 
-  local main_stdout="$CURRENT_CASE_DIR/daemon/01-main/stdout"
+  local main_stdout="$CURRENT_CASE_DIR/daemon/$inv_id/stdout"
   local forced_seen=0
   if [ -f "$main_stdout" ] && grep -q '"shutdown_forced"' "$main_stdout" 2>/dev/null; then
     forced_seen=1
-  elif [ -f "$main_stdout" ] && grep -q '"log_records_dropped"' "$main_stdout" 2>/dev/null; then
-    forced_seen=1
+  else
+    local max_dropped=0
+    max_dropped="$(jq -s '[.[] | select(.event == "metrics") | .log_records_dropped // 0] | max // 0' "$main_stdout" 2>/dev/null || echo 0)"
+    if [ "$max_dropped" -gt 0 ]; then
+      forced_seen=1
+    fi
   fi
   if [ $forced_seen -eq 1 ]; then
     record_assertion "PASS" "shutdown_forced_or_dropped" "logged" "logged" "$main_stdout"

@@ -30,6 +30,8 @@ SELFTEST_CASES=(
   SELF_CHILD
   SELF_LARGE_ERR
   SELF_LARGE_OK
+  SELF_ASYNC_TIMING
+  SELF_F20_NODROP
   SELF_CLEANUP_BOUNDED
 )
 
@@ -221,4 +223,58 @@ case_SELF_CLEANUP_BOUNDED() {
   echo '{"shutdown_grace_ms": 500}' > "$cfg2"
   daemon_start --label "second" "$mock_daemon" "$cfg2"
   # Daemon second is left running so runner cleanup_case must stop it
+}
+
+case_SELF_ASYNC_TIMING() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg" "metrics_interval_ms=1000"
+  daemon_start "$DAEMON_BIN" "$cfg" "main"
+
+  local pid_main=""
+  cli_transition_async "b-stub" "bid-stub" "k-stub" "COLD" "" "" "main" pid_main
+
+  poll_copy_in_progress "main" 2000000000
+
+  wait "$pid_main" 2>/dev/null || true
+  unregister_bg_pid "$pid_main"
+
+  timing_record_action "sigterm"
+
+  local ov_rc=0
+  verify_copy_overlap "main" || ov_rc=$?
+  daemon_stop
+  if [ $ov_rc -eq 3 ]; then
+    return 0
+  fi
+  return $ov_rc
+}
+
+case_SELF_F20_NODROP() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg" "shutdown_grace_ms=1000" "metrics_interval_ms=1000"
+  daemon_start "$DAEMON_BIN" "$cfg" "main"
+
+  local inv_dir
+  inv_dir="$(cat "$(case_run_dir)/last_inv_dir")"
+  echo '{"event":"metrics","log_records_dropped":0,"busy_workers":0,"inflight":0}' >> "$inv_dir/stdout"
+
+  daemon_stop
+
+  local main_stdout="$inv_dir/stdout"
+  local forced_seen=0
+  if [ -f "$main_stdout" ] && grep -q '"shutdown_forced"' "$main_stdout" 2>/dev/null; then
+    forced_seen=1
+  else
+    local max_dropped=0
+    max_dropped="$(jq -s '[.[] | select(.event == "metrics") | .log_records_dropped // 0] | max // 0' "$main_stdout" 2>/dev/null || echo 0)"
+    if [ "$max_dropped" -gt 0 ]; then
+      forced_seen=1
+    fi
+  fi
+
+  if [ $forced_seen -eq 1 ]; then
+    record_assertion "PASS" "shutdown_forced_or_dropped" "logged" "logged" "$main_stdout"
+  else
+    record_assertion "FAIL" "shutdown_forced_or_dropped" "missing" "logged" "$main_stdout"
+  fi
 }

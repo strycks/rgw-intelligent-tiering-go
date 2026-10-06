@@ -1498,8 +1498,9 @@ cli_transition_async() {
   local _var_pid="${8:-}"
   local _var_timing="${9:-}"
   local timeout="${10:-600s}"
-  local job_id="${11:-}"
+  local custom_job_id="${11:-}"
 
+  local job_id="$custom_job_id"
   if [ -z "$job_id" ]; then
     job_id="job_${resp_name}_$(date +%s%N)_$RANDOM"
   fi
@@ -1517,7 +1518,13 @@ cli_transition_async() {
   local out_path="$resp_dir/${resp_name}.json"
   local meta_path="$resp_dir/${resp_name}.meta.json"
   local exit_path="$resp_dir/${resp_name}.exit"
-  local timing_file="$base_dir/timing_${resp_name}.json"
+  local rc_path="$resp_dir/${resp_name}.rc"
+  local job_file="$resp_dir/${resp_name}.job_id"
+  local t_send_file="$resp_dir/${resp_name}.t_send"
+  local cli_pid_file="$resp_dir/${resp_name}.cli_pid"
+  local subshell_pid_file="$resp_dir/${resp_name}.subshell_pid"
+
+  echo "$job_id" > "$job_file"
 
   local cmd_file="$cmd_dir/${seq_str}-${op}.cmd"
   local cmd_out="$cmd_dir/${seq_str}-${op}.out"
@@ -1535,165 +1542,247 @@ cli_transition_async() {
   local cmd_str="${cmd[*]}"
   echo "$cmd_str" > "$cmd_file"
 
-  local t_init_send
-  t_init_send="$(date +%s%N)"
-  jq -n \
-    --arg job "$job_id" \
-    --arg send "$t_init_send" \
-    --arg path "$timing_file" \
-    '{job_id: $job, t_send_ns: ($send | tonumber), timing_file: $path}' \
-    > "$timing_file"
+  local t_send_init
+  t_send_init="$(date +%s%N)"
+  echo "$t_send_init" > "$t_send_file"
+
+  local inv="${CURRENT_DAEMON_INVOCATION:-main}"
+  local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
 
   (
     local t_send_ns
     t_send_ns="$(date +%s%N)"
-    echo "$t_send_ns" > "$timing_file.t_send"
+    echo "$t_send_ns" > "$t_send_file"
+
+    "${cmd[@]}" > "$cmd_out" 2> "$cmd_err" &
+    local cpid=$!
+    echo "$cpid" > "$cli_pid_file"
+    register_bg_pid "$cpid"
 
     local code=0
-    "${cmd[@]}" > "$cmd_out" 2> "$cmd_err" || code=$?
+    wait "$cpid" 2>/dev/null || code=$?
+    unregister_bg_pid "$cpid"
 
     local t_recv_ns
     t_recv_ns="$(date +%s%N)"
-    echo "$t_recv_ns" > "$timing_file.t_recv"
 
     echo "$code" > "$cmd_rc"
     echo "$code" > "$exit_path"
+    echo "$code" > "$rc_path"
     cp "$cmd_out" "$out_path"
 
-    local inv="${CURRENT_DAEMON_INVOCATION:-main}"
+    if [ -f "$base_dir/commands.txt" ]; then
+      echo "$seq_str [rc=$code] $cmd_str" >> "$base_dir/commands.txt"
+      cat "$cmd_err" >> "$base_dir/commands.txt"
+    fi
+
     jq -n \
       --arg inv "$inv" \
+      --arg inv_id "$inv_id" \
       --arg job "$job_id" \
+      --arg bucket "$b" \
       --arg key "$obj" \
       --arg ver "${ver:-}" \
-      --arg send "$t_send_ns" \
-      --arg recv "$t_recv_ns" \
+      --argjson send "$t_send_ns" \
+      --argjson recv "$t_recv_ns" \
       --argjson rc "$code" \
-      '{invocation: $inv, job_id: $job, key: $key, version: $ver, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
+      '{invocation: $inv, invocation_id: $inv_id, job_id: $job, bucket: $bucket, key: $key, version: $ver, t_send_ns: $send, t_recv_ns: $recv, cli_rc: $rc}' \
       > "$meta_path"
-
-    jq --arg recv "$t_recv_ns" --argjson rc "$code" \
-      '. + {t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
-      "$timing_file" > "$timing_file.tmp" 2>/dev/null && mv "$timing_file.tmp" "$timing_file"
   ) &
   local bg_pid=$!
   register_bg_pid "$bg_pid"
+  echo "$bg_pid" > "$subshell_pid_file"
 
   if [ -n "$_var_pid" ]; then
     eval "$_var_pid=\$bg_pid"
   fi
   if [ -n "$_var_timing" ]; then
-    eval "$_var_timing=\"\$timing_file\""
+    eval "$_var_timing=\"\$resp_name\""
   fi
   echo "$bg_pid"
 }
 
+cancel_transition_async() {
+  local resp_name="${1:-main}"
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local cpid_file="$base_dir/responses/${resp_name}.cli_pid"
+  local spid_file="$base_dir/responses/${resp_name}.subshell_pid"
+  if [ -f "$cpid_file" ]; then
+    local cpid
+    cpid="$(cat "$cpid_file" 2>/dev/null || echo "")"
+    if [ -n "$cpid" ]; then
+      kill -9 "$cpid" 2>/dev/null || true
+    fi
+  fi
+  if [ -f "$spid_file" ]; then
+    local spid
+    spid="$(cat "$spid_file" 2>/dev/null || echo "")"
+    if [ -n "$spid" ]; then
+      wait "$spid" 2>/dev/null || true
+    fi
+  fi
+}
+
 poll_copy_in_progress() {
-  local target_ref="$1"
-  local dur_s="${2:-5}"
-  local max_wait_ms="${3:-0}"
-  local invocation="${4:-${CURRENT_DAEMON_INVOCATION:-main}}"
+  local main_name="$1"
+  local selected_duration_ns="${2:-5000000000}"
+  local inv_id="${3:-${CURRENT_DAEMON_INV_ID:-01-main}}"
+
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local inv_dir="$base_dir/daemon/$inv_id"
+  local stdout_file="$inv_dir/stdout"
+
+  if [[ "$main_name" == *timing_*.json ]] || [ -f "$main_name" ]; then
+    local f_base
+    f_base="$(basename "$main_name" .json)"
+    main_name="${f_base#timing_}"
+  fi
 
   local job_id=""
+  local job_file="$base_dir/responses/${main_name}.job_id"
+  if [ -f "$job_file" ]; then
+    job_id="$(cat "$job_file" 2>/dev/null || echo "")"
+  fi
+  if [ -z "$job_id" ] && [ -f "$base_dir/responses/${main_name}.meta.json" ]; then
+    job_id="$(jq -r '.job_id // empty' "$base_dir/responses/${main_name}.meta.json" 2>/dev/null || echo "")"
+  fi
+
   local t_send_ns=0
-
-  if [ -f "$target_ref" ]; then
-    job_id="$(jq -r '.job_id // empty' "$target_ref" 2>/dev/null || echo "")"
-    t_send_ns="$(jq -r '.t_send_ns // 0' "$target_ref" 2>/dev/null || echo 0)"
-  else
-    job_id="$target_ref"
-    t_send_ns="$dur_s"
+  local t_send_file="$base_dir/responses/${main_name}.t_send"
+  if [ -f "$t_send_file" ]; then
+    t_send_ns="$(cat "$t_send_file" 2>/dev/null || echo 0)"
+  fi
+  if [ "$t_send_ns" -eq 0 ] && [ -f "$base_dir/responses/${main_name}.meta.json" ]; then
+    t_send_ns="$(jq -r '.t_send_ns // 0' "$base_dir/responses/${main_name}.meta.json" 2>/dev/null || echo 0)"
   fi
 
-  if [ "$max_wait_ms" -le 0 ]; then
-    if [ "$dur_s" -gt 0 ]; then
-      max_wait_ms=$(( (dur_s * 1000) / 2 ))
-    else
-      max_wait_ms=5000
-    fi
-  fi
-  [ "$max_wait_ms" -lt 2000 ] && max_wait_ms=2000
-
-  local inv_dir=""
-  for cand in "$CURRENT_CASE_DIR/daemon/"*"-$invocation" "$CURRENT_CASE_DIR/daemon/$invocation"; do
-    if [ -d "$cand" ]; then
-      inv_dir="$cand"
-      break
-    fi
-  done
-  local stdout_file="${inv_dir:-$CURRENT_CASE_DIR}/stdout"
-  if [ ! -f "$stdout_file" ]; then
-    stdout_file="$CURRENT_CASE_DIR/daemon.stdout"
+  if [ "$selected_duration_ns" -lt 1000 ]; then
+    selected_duration_ns=$(( selected_duration_ns * 1000000000 ))
   fi
 
+  local half_dur=$(( selected_duration_ns / 2 ))
+  local min_wait=2000000000
+  local max_wait_ns=$half_dur
+  if [ "$max_wait_ns" -lt "$min_wait" ]; then
+    max_wait_ns=$min_wait
+  fi
+  local max_wait_ms=$(( max_wait_ns / 1000000 ))
   local iters=$(( max_wait_ms / 200 ))
   [ "$iters" -lt 1 ] && iters=1
+
   local i=0
-
   while [ "$i" -lt "$iters" ]; do
-    local cond1=0
-    if [ -f "$stdout_file" ]; then
-      while read -r mline; do
-        [ -z "$mline" ] && continue
-        local busy inflight
-        busy="$(echo "$mline" | jq -r '.busy_workers // 0' 2>/dev/null || echo 0)"
-        inflight="$(echo "$mline" | jq -r '.inflight // 0' 2>/dev/null || echo 0)"
-        if [ "$busy" -ge 1 ] && [ "$inflight" -ge 1 ]; then
-          cond1=1
-          break
-        fi
-      done < <(grep '"event":"metrics"' "$stdout_file" 2>/dev/null || true)
-    fi
-
-    local cond2=0
-    if [ "$cond1" -eq 1 ]; then
-      local poll_rc=0
-      python3 "$SCRIPT_DIR/log_poll.py" --file "$stdout_file" --job "$job_id" --deadline-s 0 >/dev/null 2>&1 || poll_rc=$?
-      if [ "$poll_rc" -ne 0 ]; then
-        cond2=1
-      fi
-    fi
-
-    if [ "$cond1" -eq 1 ] && [ "$cond2" -eq 1 ]; then
-      if [ -f "$target_ref" ]; then
-        local t_act
-        t_act="$(date +%s%N)"
-        jq --arg act "$t_act" '. + {t_action_ns: ($act | tonumber)}' "$target_ref" > "$target_ref.tmp" 2>/dev/null && mv "$target_ref.tmp" "$target_ref"
-      fi
-      return 0
-    fi
-
     sleep 0.2
     i=$((i + 1))
+
+    local proof_json=""
+    local proof_rc=0
+    proof_json="$(python3 "$SCRIPT_DIR/copy_proof.py" --stdout "$stdout_file" --job "$job_id" --after-ns "$t_send_ns" 2>&1)" || proof_rc=$?
+
+    if [ "$proof_rc" -eq 0 ]; then
+      local m_line m_ts checked_ns
+      m_line="$(echo "$proof_json" | jq -r '.metrics_line // empty' 2>/dev/null || echo "")"
+      m_ts="$(echo "$proof_json" | jq -r '.metrics_ts_epoch // 0' 2>/dev/null || echo 0)"
+      checked_ns="$(date +%s%N)"
+
+      local timing_file="$base_dir/timing.json"
+      local tmp_file="$timing_file.$$.tmp"
+      jq -n \
+        --arg mn "$main_name" \
+        --arg job "$job_id" \
+        --arg inv "$inv_id" \
+        --argjson send "$t_send_ns" \
+        --arg m_line "$m_line" \
+        --argjson m_ts "$m_ts" \
+        --argjson chk "$checked_ns" \
+        '{main_name: $mn, job_id: $job, invocation_id: $inv, t_send_ns: $send, proof: {metrics_line: $m_line, metrics_ts_epoch: $m_ts, checked_at_ns: $chk}, t_action_ns: 0, action: null, t_recv_ns: 0, overlap: null}' \
+        > "$tmp_file" && mv "$tmp_file" "$timing_file"
+
+      return 0
+    elif [ "$proof_rc" -eq 3 ]; then
+      return 1
+    elif [ "$proof_rc" -eq 2 ]; then
+      case_error "copy_proof_parse_error"
+      return 1
+    fi
   done
 
   return 1
 }
 
+timing_record_action() {
+  local action="$1"
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local timing_file="$base_dir/timing.json"
+  local t_act
+  t_act="$(date +%s%N)"
+  local tmp_file="$timing_file.$$.tmp"
+  if [ -f "$timing_file" ]; then
+    jq \
+      --arg act "$action" \
+      --argjson t_act "$t_act" \
+      '. + {action: $act, t_action_ns: $t_act}' \
+      "$timing_file" > "$tmp_file" 2>/dev/null && mv "$tmp_file" "$timing_file"
+  else
+    jq -n \
+      --arg act "$action" \
+      --argjson t_act "$t_act" \
+      '{main_name: null, job_id: null, invocation_id: null, t_send_ns: 0, proof: null, t_action_ns: $t_act, action: $act, t_recv_ns: 0, overlap: null}' \
+      > "$tmp_file" && mv "$tmp_file" "$timing_file"
+  fi
+}
+
 verify_copy_overlap() {
-  local job_id="$1"
-  local t_send_ns="$2"
-  local t_action_ns="$3"
-  local t_recv_ns="$4"
-  local timing_file="$CURRENT_CASE_DIR/timing.json"
+  local main_name="${1:-}"
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local timing_file="$base_dir/timing.json"
+
+  if [ ! -f "$timing_file" ]; then
+    case_error "timing_incomplete"
+    return 1
+  fi
+
+  if [ -z "$main_name" ]; then
+    main_name="$(jq -r '.main_name // empty' "$timing_file" 2>/dev/null || echo "")"
+  fi
+
+  local meta_file="$base_dir/responses/${main_name}.meta.json"
+  if [ ! -f "$meta_file" ]; then
+    case_error "timing_incomplete"
+    return 1
+  fi
+
+  local t_send_ns t_recv_ns
+  t_send_ns="$(jq -r '.t_send_ns // empty' "$meta_file" 2>/dev/null || echo "")"
+  t_recv_ns="$(jq -r '.t_recv_ns // empty' "$meta_file" 2>/dev/null || echo "")"
+  if [ -z "$t_send_ns" ] || [ -z "$t_recv_ns" ] || [ "$t_send_ns" = "null" ] || [ "$t_recv_ns" = "null" ]; then
+    case_error "timing_incomplete"
+    return 1
+  fi
+
+  local t_action_ns
+  t_action_ns="$(jq -r '.t_action_ns // empty' "$timing_file" 2>/dev/null || echo "")"
+  if [ -z "$t_action_ns" ] || [ "$t_action_ns" = "null" ] || [ "$t_action_ns" -eq 0 ]; then
+    case_error "timing_incomplete"
+    return 1
+  fi
 
   local overlap=false
   if [ "$t_action_ns" -lt "$t_recv_ns" ]; then
     overlap=true
   fi
 
-  jq -n \
-    --arg job "$job_id" \
-    --arg send "$t_send_ns" \
-    --arg act "$t_action_ns" \
-    --arg recv "$t_recv_ns" \
+  local tmp_file="$timing_file.$$.tmp"
+  jq \
+    --argjson send "$t_send_ns" \
+    --argjson recv "$t_recv_ns" \
     --argjson ov "$overlap" \
-    '{job_id: $job, t_send_ns: ($send | tonumber), t_action_ns: ($act | tonumber), t_recv_ns: ($recv | tonumber), overlap_verified: $ov}' \
-    > "$timing_file"
+    '. + {t_send_ns: $send, t_recv_ns: $recv, overlap: $ov}' \
+    "$timing_file" > "$tmp_file" && mv "$tmp_file" "$timing_file"
 
   if [ "$overlap" != "true" ]; then
     mark_inconclusive "completed_before_action"
-    return 1
+    return 3
   fi
   return 0
 }
