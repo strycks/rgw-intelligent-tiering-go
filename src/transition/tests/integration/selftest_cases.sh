@@ -29,6 +29,7 @@ SELFTEST_CASES=(
   SELF_DAEMON_RESTART
   SELF_CHILD
   SELF_LARGE_ERR
+  SELF_LARGE_OK
   SELF_CLEANUP_BOUNDED
 )
 
@@ -173,10 +174,39 @@ case_SELF_CHILD() {
 }
 
 case_SELF_LARGE_ERR() {
-  local rd="$(case_run_dir)"
-  mkdir -p "$rd"
-  python3 -c "import socket; s=socket.socket(socket.AF_UNIX); s.bind('$rd/transition.sock')"
-  IT_SELFTEST_LARGE_ERR=1 large_object_ensure
+  local sz="" dur=""
+  local prep_rc=0
+  large_object_prepare sz dur || prep_rc=$?
+  if [ $prep_rc -eq 3 ]; then
+    mark_inconclusive "copy_under_5s"
+    return 0
+  elif [ $prep_rc -ne 0 ]; then
+    case_error "large_object_measure_failed"
+    return 1
+  fi
+  record_assertion "PASS" "large_err_should_not_reach" "0" "1" "selftest"
+}
+
+case_SELF_LARGE_OK() {
+  local sz="" dur=""
+  local prep_rc=0
+  large_object_prepare sz dur || prep_rc=$?
+  if [ $prep_rc -eq 3 ]; then
+    mark_inconclusive "copy_under_5s"
+    return 0
+  elif [ $prep_rc -ne 0 ]; then
+    case_error "large_object_measure_failed"
+    return 1
+  fi
+  if [ "$sz" != "512" ]; then
+    record_assertion "FAIL" "large_object_selected_512" "$sz" "512" "selftest"
+    return 1
+  fi
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg" "metrics_interval_ms=1000"
+  daemon_start "$DAEMON_BIN" "$cfg" "main"
+  daemon_stop
+  record_assertion "PASS" "large_object_ok" "1" "1" "selftest"
 }
 
 case_SELF_CLEANUP_BOUNDED() {

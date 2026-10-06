@@ -11,23 +11,20 @@ set -euo pipefail
 
 
 case_T1() {
-  local info_file="$CURRENT_CASE_DIR/large_object.json"
-  large_object_ensure || {
-    mark_inconclusive "large_object_not_measured"
+  local size_mib="" duration_ns=""
+  local prep_rc=0
+  large_object_prepare size_mib duration_ns || prep_rc=$?
+  if [ $prep_rc -eq 3 ]; then
+    mark_inconclusive "copy_under_5s"
     return 0
-  }
-  local size_mib
-  size_mib="$(jq -r .selected_mib "$info_file")"
-  local sample_dur_ns
-  sample_dur_ns="$(jq -r '.samples[0].duration_ns // 0' "$info_file")"
-  local dur_s=$(( sample_dur_ns / 1000000000 ))
-  if [ "$dur_s" -lt 5 ]; then
-    mark_inconclusive "Could not achieve >=5s copy duration (${dur_s}s for ${size_mib}MiB)"
-    return 0
+  elif [ $prep_rc -ne 0 ]; then
+    case_error "large_object_measure_failed"
+    return 1
   fi
+  local dur_s=$(( duration_ns / 1000000000 ))
 
   local cfg="$CURRENT_CASE_DIR/config.json"
-  it_config "$cfg"
+  it_config "$cfg" "metrics_interval_ms=1000"
   daemon_start "$DAEMON_BIN" "$cfg"
 
   bucket_new none b bid
@@ -413,24 +410,21 @@ except Exception:
 }
 
 case_L3() {
-  local info_file="$CURRENT_CASE_DIR/large_object.json"
-  large_object_ensure || {
-    mark_inconclusive "large_object_not_measured"
+  local size_mib="" duration_ns=""
+  local prep_rc=0
+  large_object_prepare size_mib duration_ns || prep_rc=$?
+  if [ $prep_rc -eq 3 ]; then
+    mark_inconclusive "copy_under_5s"
     return 0
-  }
-  local size_mib
-  size_mib="$(jq -r .selected_mib "$info_file")"
-  local sample_dur_ns
-  sample_dur_ns="$(jq -r '.samples[0].duration_ns // 0' "$info_file")"
-  local dur_s=$(( sample_dur_ns / 1000000000 ))
-  if [ "$dur_s" -lt 5 ]; then
-    mark_inconclusive "Could not achieve >=5s copy duration (${dur_s}s for ${size_mib}MiB)"
-    return 0
+  elif [ $prep_rc -ne 0 ]; then
+    case_error "large_object_measure_failed"
+    return 1
   fi
+  local dur_s=$(( duration_ns / 1000000000 ))
 
   CASE_ALLOW_LOG_DROP=1
   local cfg="$CURRENT_CASE_DIR/config.json"
-  it_config "$cfg" "shutdown_grace_ms=1000"
+  it_config "$cfg" "worker_threads=4" "metrics_interval_ms=1000" "shutdown_grace_ms=1000"
 
   daemon_start --stdout-fifo "$DAEMON_BIN" "$cfg"
   local inv_dir

@@ -26,7 +26,7 @@ cat << 'EOF' > "$STUBS_DIR/aws"
 op=""
 for arg in "$@"; do
   case "$arg" in
-    create-bucket|head-object|get-object|list-objects-v2|list-object-versions|delete-objects|head-bucket|put-bucket-versioning|delete-object|abort-multipart-upload|list-multipart-uploads)
+    create-bucket|head-object|get-object|list-objects-v2|list-object-versions|delete-objects|head-bucket|put-bucket-versioning|delete-object|abort-multipart-upload|list-multipart-uploads|put-object)
       op="$arg"
       break
       ;;
@@ -76,6 +76,17 @@ case "$op" in
     if [ -n "$dst" ] && [ "$dst" != "get-object" ]; then
       printf "1234567890" > "$dst"
     fi
+    exit 0
+    ;;
+  delete-object)
+    if [ "${STUB_AWS_DEL_ERR:-0}" = "1" ]; then
+      echo "simulated delete-object error" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  put-object)
+    echo '{"ETag": "\"stub-etag\""}'
     exit 0
     ;;
   delete-objects)
@@ -143,9 +154,88 @@ while true; do
 done
 EOF
 
+cat << 'EOF' > "$STUBS_DIR/rgw-tier-transition-cli"
+#!/usr/bin/env bash
+op=""
+sock=""
+b=""
+bid=""
+obj=""
+job_id=""
+target=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --op) op="$2"; shift 2 ;;
+    --socket) sock="$2"; shift 2 ;;
+    --bucket) b="$2"; shift 2 ;;
+    --bucket-id) bid="$2"; shift 2 ;;
+    --object) obj="$2"; shift 2 ;;
+    --job-id) job_id="$2"; shift 2 ;;
+    --target) target="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+if [ "$op" = "discover" ]; then
+  echo "{\"outcome\":\"DISCOVERED\",\"job_id\":\"job_disc_${RANDOM}\"}"
+  exit 0
+fi
+
+if [ "$op" = "transition" ]; then
+  mode="${STUB_CLI_MEASURE_MODE:-}"
+  case "$mode" in
+    exit5)
+      echo "CLI context deadline exceeded" >&2
+      exit 5
+      ;;
+    stale)
+      echo "{\"outcome\":\"STALE\",\"job_id\":\"${job_id:-job_stub}\"}"
+      exit 0
+      ;;
+    row1)
+      if [ -n "$sock" ]; then
+        rd="$(dirname "$sock")"
+        if [ -f "$rd/last_inv_dir" ]; then
+          inv_dir="$(cat "$rd/last_inv_dir")"
+          if [ -d "$inv_dir" ]; then
+            echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"row1\"}" >> "$inv_dir/stdout"
+          fi
+        fi
+      fi
+      echo "{\"outcome\":\"COMPLETED\",\"job_id\":\"${job_id:-job_stub}\"}"
+      exit 0
+      ;;
+    *)
+      if [ "$obj" = "measure-obj-256" ]; then
+        sleep 2
+      elif [ "$obj" = "measure-obj-512" ]; then
+        sleep 6
+      fi
+
+      if [ -n "$sock" ]; then
+        rd="$(dirname "$sock")"
+        if [ -f "$rd/last_inv_dir" ]; then
+          inv_dir="$(cat "$rd/last_inv_dir")"
+          if [ -d "$inv_dir" ]; then
+            echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"row5\"}" >> "$inv_dir/stdout"
+          fi
+        fi
+      fi
+      echo "{\"outcome\":\"COMPLETED\",\"job_id\":\"${job_id:-job_stub}\"}"
+      exit 0
+      ;;
+  esac
+fi
+
+exit 0
+EOF
+
 chmod +x "$STUBS_DIR/"*
 export PATH="$STUBS_DIR:/usr/bin:/bin:$PATH"
 export IT_MOCK_DAEMON="$STUBS_DIR/stub_daemon"
+export DAEMON_BIN="$STUBS_DIR/stub_daemon"
+export CLI_BIN="$STUBS_DIR/rgw-tier-transition-cli"
 
 PASS_CNT=0
 FAIL_CNT=0
@@ -472,15 +562,60 @@ fi
 assert_selftest 19 "SELF_CHILD: grandchild process spawned by shell function reaped on cleanup" \
   '[ $rc_child -eq 1 ] && [ $child_dead -eq 1 ]'
 
-# 20. SELF_LARGE_ERR: stub CLI exit 5 when measuring -> case ERROR, cache valid=false
-rc_large=0
-RUN_ID="self_large_err" "$SCRIPT_DIR/run.sh" SELF_LARGE_ERR >/dev/null 2>&1 || rc_large=$?
-manifest_large="$SELF_WS/evidence/self_large_err/manifest.json"
-status_large="$(jq -r '.results[] | select(.id == "SELF_LARGE_ERR") | .status' "$manifest_large" 2>/dev/null || true)"
-cache_large="$SELF_WS/run/self_large_err/large_object.json"
-cache_valid="$(jq -r '.valid' "$cache_large" 2>/dev/null || echo "missing")"
-assert_selftest 20 "SELF_LARGE_ERR: stub CLI exit 5 -> case ERROR and cache valid=false" \
-  '[ $rc_large -eq 1 ] && [ "$status_large" = "ERROR" ] && [ "$cache_valid" = "false" ]'
+# 20. SELF_LARGE_ERR: stub CLI: (a) exit 5; (b) outcome STALE; (c) decision log row1; (d) delete-object exit 1
+# Expectation: Case ERROR (large_object_measure_failed), cache valid=false
+large_err_ok=1
+
+# (a) exit 5
+rc_l_a=0
+STUB_CLI_MEASURE_MODE="exit5" RUN_ID="self_large_err_a" "$SCRIPT_DIR/run.sh" SELF_LARGE_ERR >/dev/null 2>&1 || rc_l_a=$?
+manifest_a="$SELF_WS/evidence/self_large_err_a/manifest.json"
+status_a="$(jq -r '.results[] | select(.id == "SELF_LARGE_ERR") | .status' "$manifest_a" 2>/dev/null || true)"
+reason_a="$(jq -r '.results[] | select(.id == "SELF_LARGE_ERR") | .error_reason' "$manifest_a" 2>/dev/null || true)"
+cache_a="$SELF_WS/run/self_large_err_a/large_object.json"
+cache_valid_a="$(jq -r '.valid' "$cache_a" 2>/dev/null || echo "missing")"
+if [ $rc_l_a -ne 1 ] || [ "$status_a" != "ERROR" ] || [ "$reason_a" != "large_object_measure_failed" ] || [ "$cache_valid_a" != "false" ]; then
+  large_err_ok=0
+fi
+
+# (b) outcome STALE
+rc_l_b=0
+STUB_CLI_MEASURE_MODE="stale" RUN_ID="self_large_err_b" "$SCRIPT_DIR/run.sh" SELF_LARGE_ERR >/dev/null 2>&1 || rc_l_b=$?
+manifest_b="$SELF_WS/evidence/self_large_err_b/manifest.json"
+status_b="$(jq -r '.results[] | select(.id == "SELF_LARGE_ERR") | .status' "$manifest_b" 2>/dev/null || true)"
+reason_b="$(jq -r '.results[] | select(.id == "SELF_LARGE_ERR") | .error_reason' "$manifest_b" 2>/dev/null || true)"
+cache_b="$SELF_WS/run/self_large_err_b/large_object.json"
+cache_valid_b="$(jq -r '.valid' "$cache_b" 2>/dev/null || echo "missing")"
+if [ $rc_l_b -ne 1 ] || [ "$status_b" != "ERROR" ] || [ "$reason_b" != "large_object_measure_failed" ] || [ "$cache_valid_b" != "false" ]; then
+  large_err_ok=0
+fi
+
+# (c) decision row1
+rc_l_c=0
+STUB_CLI_MEASURE_MODE="row1" RUN_ID="self_large_err_c" "$SCRIPT_DIR/run.sh" SELF_LARGE_ERR >/dev/null 2>&1 || rc_l_c=$?
+manifest_c="$SELF_WS/evidence/self_large_err_c/manifest.json"
+status_c="$(jq -r '.results[] | select(.id == "SELF_LARGE_ERR") | .status' "$manifest_c" 2>/dev/null || true)"
+reason_c="$(jq -r '.results[] | select(.id == "SELF_LARGE_ERR") | .error_reason' "$manifest_c" 2>/dev/null || true)"
+cache_c="$SELF_WS/run/self_large_err_c/large_object.json"
+cache_valid_c="$(jq -r '.valid' "$cache_c" 2>/dev/null || echo "missing")"
+if [ $rc_l_c -ne 1 ] || [ "$status_c" != "ERROR" ] || [ "$reason_c" != "large_object_measure_failed" ] || [ "$cache_valid_c" != "false" ]; then
+  large_err_ok=0
+fi
+
+# (d) delete-object exit 1
+rc_l_d=0
+STUB_AWS_DEL_ERR=1 RUN_ID="self_large_err_d" "$SCRIPT_DIR/run.sh" SELF_LARGE_ERR >/dev/null 2>&1 || rc_l_d=$?
+manifest_d="$SELF_WS/evidence/self_large_err_d/manifest.json"
+status_d="$(jq -r '.results[] | select(.id == "SELF_LARGE_ERR") | .status' "$manifest_d" 2>/dev/null || true)"
+reason_d="$(jq -r '.results[] | select(.id == "SELF_LARGE_ERR") | .error_reason' "$manifest_d" 2>/dev/null || true)"
+cache_d="$SELF_WS/run/self_large_err_d/large_object.json"
+cache_valid_d="$(jq -r '.valid' "$cache_d" 2>/dev/null || echo "missing")"
+if [ $rc_l_d -ne 1 ] || [ "$status_d" != "ERROR" ] || [ "$reason_d" != "large_object_measure_failed" ] || [ "$cache_valid_d" != "false" ]; then
+  large_err_ok=0
+fi
+
+assert_selftest 20 "Stub CLI: (a) exit 5; (b) outcome STALE; (c) decision log row1; (d) delete-object exit 1 -> Case ERROR and cache valid=false" \
+  '[ $large_err_ok -eq 1 ]'
 
 # 21. Report regression probes (V5-09, V5-10)
 report_fixtures_ok=1
@@ -607,6 +742,30 @@ fi
 
 assert_selftest 21 "Report regression probes: missing_decision violation, per-row decision, H8b inconclusive, >=3 responses no 141" \
   '[ $report_fixtures_ok -eq 1 ]'
+
+# 22. Probe 22: Run on its own a fake case that depends on large objects, empty cache, stub CLI 256 MiB = 2 s, 512 MiB = 6 s
+# Start measure on its own, choose 512, selected_duration_ns = sample 512, invocation main starts after measure
+rc_p22=0
+RUN_ID="self_large_ok" "$SCRIPT_DIR/run.sh" SELF_LARGE_OK >/dev/null 2>&1 || rc_p22=$?
+manifest_p22="$SELF_WS/evidence/self_large_ok/manifest.json"
+status_p22="$(jq -r '.results[] | select(.id == "SELF_LARGE_OK") | .status' "$manifest_p22" 2>/dev/null || true)"
+cache_p22="$SELF_WS/run/self_large_ok/large_object.json"
+sel_mib_p22="$(jq -r '.selected_mib // empty' "$cache_p22" 2>/dev/null || true)"
+sel_dur_p22="$(jq -r '.selected_duration_ns // empty' "$cache_p22" 2>/dev/null || true)"
+meas_by_p22="$(jq -r '.measured_by // empty' "$cache_p22" 2>/dev/null || true)"
+inv_id_p22="$(jq -r '.invocation_id // empty' "$cache_p22" 2>/dev/null || true)"
+ev_p22_dir="$SELF_WS/evidence/self_large_ok/SELF_LARGE_OK/daemon"
+
+p22_ok=0
+if [ $rc_p22 -eq 0 ] && [ "$status_p22" = "PASS" ] && [ "$sel_mib_p22" = "512" ] && \
+   [ -n "$sel_dur_p22" ] && [ "$sel_dur_p22" -ge 5000000000 ] && \
+   [ "$meas_by_p22" = "SELF_LARGE_OK" ] && [ "$inv_id_p22" = "01-measure" ] && \
+   [ -d "$ev_p22_dir/01-measure" ] && [ -d "$ev_p22_dir/02-main" ]; then
+  p22_ok=1
+fi
+
+assert_selftest 22 "Run on its own a fake case that depends on large objects: starts measure on its own, chooses 512, duration >= 5s, main starts after measure" \
+  '[ $p22_ok -eq 1 ]'
 
 # 31. Cleanup: stub LIST retained hangs; stub ceph osd metadata hangs; mode never; restart with a different grace (FIX_v6 §15 Probe 31)
 touch "$SELF_WS/ceph.conf"
