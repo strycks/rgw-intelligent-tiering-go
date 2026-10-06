@@ -62,7 +62,9 @@ case_T1() {
   local final_outcome=""
   mkdir -p "$CURRENT_CASE_DIR/t1_polls"
 
-  for iter in $(seq 1 40); do
+  local max_iters=$(( dur_s * 3 ))
+  [ "$max_iters" -lt 80 ] && max_iters=80
+  for iter in $(seq 1 "$max_iters"); do
     sleep 0.5
     local poll_t
     poll_t="$(date +%s%N)"

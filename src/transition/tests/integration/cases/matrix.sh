@@ -535,10 +535,10 @@ case_F16() {
   local resp_b="$CURRENT_CASE_DIR/responses/main_b.json"
 
   assert_response "$resp_a" outcome="COMPLETED"
-  assert_decision "main_a" "$(jq -r .job_id "$resp_a")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp_a")" "row5"
 
   assert_response "$resp_b" outcome="BUSY"
-  assert_decision "main_b" "$(jq -r .job_id "$resp_b")" "pre_busy"
+  assert_decision "main" "$(jq -r .job_id "$resp_b")" "pre_busy"
 
   local t_send_b
   t_send_b="$(jq -r .t_send_ns "$CURRENT_CASE_DIR/responses/main_b.meta.json" 2>/dev/null || echo 0)"

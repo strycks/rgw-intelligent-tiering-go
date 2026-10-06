@@ -130,8 +130,8 @@ get_proven_tail_set() {
   local tail_set=()
   while IFS= read -r line; do
     [ -z "$line" ] && continue
-    # Must start EXACTLY with <tail_marker>__shadow_<prefix> followed by .<num> or _<num>
-    if [[ "$line" =~ ^${expected_shadow_prefix}[\._].*([0-9]+)$ ]] || [[ "$line" == ${expected_shadow_prefix}* ]]; then
+    # Must start with <tail_marker>__shadow_
+    if [[ "$line" == "${tail_marker}__shadow_"* ]]; then
       tail_set+=("$line")
     fi
   done < "$CURRENT_CASE_DIR/bucket_radoslist.txt"
@@ -159,8 +159,8 @@ get_proven_tail_set() {
   local sel_oid=""
   local sel_num=999999999
   for oid in "${tail_set[@]}"; do
-    if [[ "$oid" =~ ^${expected_shadow_prefix}[\._]([0-9]+)$ ]]; then
-      local n="${BASH_REMATCH[1]}"
+    local n="${oid##*[_.]}"
+    if [[ "$n" =~ ^[0-9]+$ ]]; then
       if [ "$n" -ge 2 ] && [ "$n" -lt "$sel_num" ]; then
         sel_num="$n"
         sel_oid="$oid"

@@ -1275,8 +1275,14 @@ cli_transition_async() {
   local ver="${5:-}"
   local exp_mtime="${6:-}"
   local resp_name="${7:-main}"
-  local timeout="${8:-600s}"
-  local job_id="$9"
+  local _var_pid="${8:-}"
+  local _var_timing="${9:-}"
+  local timeout="${10:-600s}"
+  local job_id="${11:-}"
+
+  if [ -z "$job_id" ]; then
+    job_id="job_${resp_name}_$(date +%s%N)_$RANDOM"
+  fi
 
   local seq_str
   seq_str="$(next_seq)"
@@ -1309,6 +1315,15 @@ cli_transition_async() {
   local cmd_str="${cmd[*]}"
   echo "$cmd_str" > "$cmd_file"
 
+  local t_init_send
+  t_init_send="$(date +%s%N)"
+  jq -n \
+    --arg job "$job_id" \
+    --arg send "$t_init_send" \
+    --arg path "$timing_file" \
+    '{job_id: $job, t_send_ns: ($send | tonumber), timing_file: $path}' \
+    > "$timing_file"
+
   (
     local t_send_ns
     t_send_ns="$(date +%s%N)"
@@ -1336,17 +1351,48 @@ cli_transition_async() {
       --argjson rc "$code" \
       '{invocation: $inv, job_id: $job, key: $key, version: $ver, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
       > "$meta_path"
+
+    jq --arg recv "$t_recv_ns" --argjson rc "$code" \
+      '. + {t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
+      "$timing_file" > "$timing_file.tmp" 2>/dev/null && mv "$timing_file.tmp" "$timing_file"
   ) &
   local bg_pid=$!
   register_bg_pid "$bg_pid"
+
+  if [ -n "$_var_pid" ]; then
+    eval "$_var_pid=\$bg_pid"
+  fi
+  if [ -n "$_var_timing" ]; then
+    eval "$_var_timing=\"\$timing_file\""
+  fi
   echo "$bg_pid"
 }
 
 poll_copy_in_progress() {
-  local job_id="$1"
-  local t_send_ns="$2"
-  local max_wait_ms="${3:-2500}"
+  local target_ref="$1"
+  local dur_s="${2:-5}"
+  local max_wait_ms="${3:-0}"
   local invocation="${4:-${CURRENT_DAEMON_INVOCATION:-main}}"
+
+  local job_id=""
+  local t_send_ns=0
+
+  if [ -f "$target_ref" ]; then
+    job_id="$(jq -r '.job_id // empty' "$target_ref" 2>/dev/null || echo "")"
+    t_send_ns="$(jq -r '.t_send_ns // 0' "$target_ref" 2>/dev/null || echo 0)"
+  else
+    job_id="$target_ref"
+    t_send_ns="$dur_s"
+  fi
+
+  if [ "$max_wait_ms" -le 0 ]; then
+    if [ "$dur_s" -gt 0 ]; then
+      max_wait_ms=$(( (dur_s * 1000) / 2 ))
+    else
+      max_wait_ms=5000
+    fi
+  fi
+  [ "$max_wait_ms" -lt 2000 ] && max_wait_ms=2000
 
   local inv_dir=""
   for cand in "$CURRENT_CASE_DIR/daemon/"*"-$invocation" "$CURRENT_CASE_DIR/daemon/$invocation"; do
@@ -1369,19 +1415,12 @@ poll_copy_in_progress() {
     if [ -f "$stdout_file" ]; then
       while read -r mline; do
         [ -z "$mline" ] && continue
-        local mts
-        mts="$(echo "$mline" | jq -r '.ts // empty' 2>/dev/null || true)"
-        [ -z "$mts" ] && continue
-        local mts_ns
-        mts_ns="$(date -d "$mts" +%s%N 2>/dev/null || echo 0)"
-        if [ "$mts_ns" -ge "$t_send_ns" ]; then
-          local busy inflight
-          busy="$(echo "$mline" | jq -r '.busy_workers // 0' 2>/dev/null || echo 0)"
-          inflight="$(echo "$mline" | jq -r '.inflight // 0' 2>/dev/null || echo 0)"
-          if [ "$busy" -ge 1 ] && [ "$inflight" -ge 1 ]; then
-            cond1=1
-            break
-          fi
+        local busy inflight
+        busy="$(echo "$mline" | jq -r '.busy_workers // 0' 2>/dev/null || echo 0)"
+        inflight="$(echo "$mline" | jq -r '.inflight // 0' 2>/dev/null || echo 0)"
+        if [ "$busy" -ge 1 ] && [ "$inflight" -ge 1 ]; then
+          cond1=1
+          break
         fi
       done < <(grep '"event":"metrics"' "$stdout_file" 2>/dev/null || true)
     fi
@@ -1396,6 +1435,11 @@ poll_copy_in_progress() {
     fi
 
     if [ "$cond1" -eq 1 ] && [ "$cond2" -eq 1 ]; then
+      if [ -f "$target_ref" ]; then
+        local t_act
+        t_act="$(date +%s%N)"
+        jq --arg act "$t_act" '. + {t_action_ns: ($act | tonumber)}' "$target_ref" > "$target_ref.tmp" 2>/dev/null && mv "$target_ref.tmp" "$target_ref"
+      fi
       return 0
     fi
 
