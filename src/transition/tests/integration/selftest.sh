@@ -42,11 +42,51 @@ case "${CASE_ID:-}" in
     ;;
   SELF_ABSENT_ERR)
     if [ "$op" = "head-object" ]; then
-      echo "403 Forbidden" >&2
-      exit 255
+      if [ "${STUB_LIST_MODE:-}" = "head_403" ]; then
+        echo "403 Forbidden" >&2
+        exit 255
+      else
+        echo "404 Not Found" >&2
+        exit 255
+      fi
     elif [ "$op" = "list-objects-v2" ] || [ "$op" = "list-object-versions" ]; then
-      echo "simulated list error" >&2
-      exit 255
+      case "${STUB_LIST_MODE:-exit255}" in
+        exit255)
+          echo "simulated list error" >&2
+          exit 255
+          ;;
+        empty)
+          exit 0
+          ;;
+        syntax)
+          echo "{invalid_json"
+          exit 0
+          ;;
+        versions_num)
+          echo '{"IsTruncated": false, "Versions": 123}'
+          exit 0
+          ;;
+        dm_string)
+          echo '{"IsTruncated": false, "DeleteMarkers": "string_not_array"}'
+          exit 0
+          ;;
+        truncated)
+          echo '{"IsTruncated": true, "Versions": []}'
+          exit 0
+          ;;
+        match_key)
+          echo '{"IsTruncated": false, "Versions": [{"Key": "stub_key", "VersionId": "v1"}]}'
+          exit 0
+          ;;
+        pass)
+          echo '{"IsTruncated": false, "Versions": [{"Key": "other_key", "VersionId": "v1"}]}'
+          exit 0
+          ;;
+        *)
+          echo "simulated list error" >&2
+          exit 255
+          ;;
+      esac
     fi
     ;;
   SELF_CLEANUP_FAIL)
@@ -720,18 +760,29 @@ status_setup="$(jq -r '.results[] | select(.id == "SELF_SETUP_FAIL") | .status' 
 assert_selftest 13 "SELF_SETUP_FAIL: stub create-bucket exit 1 -> case ERROR" \
   '[ $rc_setup_fail -eq 1 ] && [ "$status_setup" = "ERROR" ]'
 
-# 14. SELF_ABSENT_ERR: stub HEAD 403 and LIST exit 255 -> assert_s3_absent FAIL
-rc_absent=0
-RUN_ID="self_absent_err" "$SCRIPT_DIR/run.sh" SELF_ABSENT_ERR >/dev/null 2>&1 || rc_absent=$?
-manifest_absent="$SELF_WS/evidence/self_absent_err/manifest.json"
-status_absent="$(jq -r '.results[] | select(.id == "SELF_ABSENT_ERR") | .status' "$manifest_absent" 2>/dev/null || true)"
-ev_absent="$SELF_WS/evidence/self_absent_err/SELF_ABSENT_ERR/assertions.txt"
-absent_assertion_fail=0
-if [ -f "$ev_absent" ] && grep -q "FAIL s3_absent" "$ev_absent"; then
-  absent_assertion_fail=1
+# 14. HEAD 404 + LIST: (a) exit 255; (b) empty stdout; (c) JSON with wrong syntax; (d) {"Versions":123}; (e) DeleteMarkers is a string; (f) IsTruncated:true; (g) valid list containing the exact key/version -> (a)-(g) FAIL; only a valid list without the identity -> PASS (FIX_v6 §15 Probe 14)
+p14_ok=1
+for sub in exit255 empty syntax versions_num dm_string truncated match_key; do
+  rc_sub=0
+  STUB_LIST_MODE="$sub" RUN_ID="p14_${sub}" "$SCRIPT_DIR/run.sh" SELF_ABSENT_ERR >/dev/null 2>&1 || rc_sub=$?
+  man_sub="$SELF_WS/evidence/p14_${sub}/manifest.json"
+  stat_sub="$(jq -r '.results[] | select(.id == "SELF_ABSENT_ERR") | .status' "$man_sub" 2>/dev/null || true)"
+  if [ $rc_sub -ne 1 ] || [ "$stat_sub" != "FAIL" ]; then
+    p14_ok=0
+    break
+  fi
+done
+
+rc_p14_pass=0
+STUB_LIST_MODE="pass" RUN_ID="p14_pass" "$SCRIPT_DIR/run.sh" SELF_ABSENT_ERR >/dev/null 2>&1 || rc_p14_pass=$?
+man_p14_pass="$SELF_WS/evidence/p14_pass/manifest.json"
+stat_p14_pass="$(jq -r '.results[] | select(.id == "SELF_ABSENT_ERR") | .status' "$man_p14_pass" 2>/dev/null || true)"
+if [ $rc_p14_pass -ne 0 ] || [ "$stat_p14_pass" != "PASS" ]; then
+  p14_ok=0
 fi
-assert_selftest 14 "SELF_ABSENT_ERR: stub HEAD 403 and LIST error -> assert_s3_absent FAIL" \
-  '[ $rc_absent -eq 1 ] && [ "$status_absent" = "FAIL" ] && [ $absent_assertion_fail -eq 1 ]'
+
+assert_selftest 14 "HEAD 404 + LIST: (a)-(g) FAIL; only a valid list without the identity -> PASS" \
+  '[ $p14_ok -eq 1 ]'
 
 # 15. SELF_FIELD_MISSING: response missing id_tag_real -> assert_response id_tag=0 FAIL
 rc_fld=0

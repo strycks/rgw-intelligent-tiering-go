@@ -2503,6 +2503,53 @@ assert_s3_object() {
   fi
 }
 
+list_versions_strict() {
+  local b="$1"
+  local k="$2"
+  local out_file_var="$3"
+  local err_var="$4"
+
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local seq_str
+  seq_str="$(next_seq)"
+  local list_raw="$base_dir/list_versions_${seq_str}.json"
+
+  local list_rc=0
+  s3 list-object-versions --bucket "$b" --prefix "$k" --max-keys 1000 --no-paginate > "$list_raw" 2>&1 || list_rc=$?
+  if [ $list_rc -ne 0 ]; then
+    printf -v "$err_var" "%s" "list_error"
+    printf -v "$out_file_var" "%s" "$list_raw"
+    return 1
+  fi
+
+  # Validate stdout: must be single JSON object, IsTruncated: false,
+  # Versions and DeleteMarkers if present must be array of objects with Key and VersionId strings.
+  local schema_check
+  schema_check="$(jq -re '
+    if type != "object" then
+      "list_invalid"
+    elif (.IsTruncated | type != "boolean" or . == true) then
+      "list_truncated"
+    elif (has("Versions") and (.Versions | (type != "array" or any(.[]; type != "object" or (.Key | type != "string") or (.VersionId | type != "string"))))) then
+      "list_schema"
+    elif (has("DeleteMarkers") and (.DeleteMarkers | (type != "array" or any(.[]; type != "object" or (.Key | type != "string") or (.VersionId | type != "string"))))) then
+      "list_schema"
+    else
+      "ok"
+    end
+  ' "$list_raw" 2>/dev/null || echo "list_invalid")"
+
+  if [ "$schema_check" != "ok" ]; then
+    printf -v "$err_var" "%s" "$schema_check"
+    printf -v "$out_file_var" "%s" "$list_raw"
+    return 1
+  fi
+
+  printf -v "$out_file_var" "%s" "$list_raw"
+  printf -v "$err_var" "%s" ""
+  return 0
+}
+
 assert_s3_absent() {
   local b="$1"
   local k="$2"
@@ -2545,49 +2592,31 @@ assert_s3_absent() {
     return 0
   fi
 
-  # 2. list-object-versions --prefix <k> must exit 0 with valid JSON; error → FAIL
-  local list_out=""
-  local list_rc=0
-  list_out="$(s3 list-object-versions --bucket "$b" --prefix "$k")" || list_rc=$?
-  if [ $list_rc -ne 0 ]; then
-    record_assertion "FAIL" "s3_absent" "list_error(rc=$list_rc)" "exit_0" "list-object-versions"
+  # 2. list_versions_strict
+  local list_json=""
+  local list_err=""
+  if ! list_versions_strict "$b" "$k" list_json list_err; then
+    record_assertion "FAIL" "s3_absent" "$list_err" "valid_listing" "$list_json"
     return 0
   fi
 
-  # Note: When an object is completely deleted/absent, AWS CLI outputs empty string (exit 0).
-  # When versions/markers exist, it outputs JSON.
-  local list_clean
-  list_clean="$(echo "$list_out" | tr -d '[:space:]')"
-  local match_count=0
-  if [ -n "$list_clean" ]; then
-    if ! echo "$list_out" | jq -e . >/dev/null 2>&1; then
-      record_assertion "FAIL" "s3_absent" "list_error" "valid_json" "list-object-versions"
-      return 0
-    fi
+  # 3. Match count via single jq query
+  local match_count
+  local jq_rc=0
+  match_count="$(jq -re --arg k "$k" --arg v "$ver" --argjson data_only "$data_only" '
+    ([(.Versions // [])[] | select(.Key == $k and (if $v == "-" then true elif $v == "null" then .VersionId == "null" else .VersionId == $v end))] | length) +
+    (if $data_only == 1 then 0 else ([(.DeleteMarkers // [])[] | select(.Key == $k and (if $v == "-" then true elif $v == "null" then .VersionId == "null" else .VersionId == $v end))] | length) end)
+  ' "$list_json")" || jq_rc=$?
 
-    # 3. No element in Versions and DeleteMarkers has Key == <k> (exact comparison) and VersionId == <id> (for null: VersionId == "null")
-    local target_ver="$ver"
-    if [ "$target_ver" = "-" ]; then
-      target_ver=""
-    fi
-
-    if [ "$data_only" = "1" ]; then
-      match_count="$(echo "$list_out" | jq --arg k "$k" --arg v "$target_ver" '
-        [(.Versions // [])[] | select(.Key == $k and (if $v == "" then true else .VersionId == $v end))] | length
-      ' 2>/dev/null || echo 0)"
-    else
-      match_count="$(echo "$list_out" | jq --arg k "$k" --arg v "$target_ver" '
-        ([(.Versions // [])[] | select(.Key == $k and (if $v == "" then true else .VersionId == $v end))] | length) +
-        ([(.DeleteMarkers // [])[] | select(.Key == $k and (if $v == "" then true else .VersionId == $v end))] | length)
-      ' 2>/dev/null || echo 0)"
-    fi
+  if [ $jq_rc -ne 0 ]; then
+    record_assertion "FAIL" "s3_absent" "list_query_error" "query_success" "$list_json"
+    return 0
   fi
-  match_count="${match_count:-0}"
 
   if [ "$match_count" -eq 0 ]; then
     record_assertion "PASS" "s3_absent" "absent" "absent" "head_and_list"
   else
-    record_assertion "FAIL" "s3_absent" "present_in_list(count=$match_count)" "absent" "list-object-versions"
+    record_assertion "FAIL" "s3_absent" "present_in_list(count=$match_count)" "absent" "$list_json"
   fi
 }
 
@@ -2596,17 +2625,26 @@ assert_current_version() {
   local k="$2"
   local expected="$3"
 
-  local list_out
-  list_out="$(s3 list-object-versions --bucket "$b" --prefix "$k" 2>/dev/null || true)"
-  local actual=""
+  local list_json=""
+  local list_err=""
+  if ! list_versions_strict "$b" "$k" list_json list_err; then
+    record_assertion "FAIL" "current_version" "$list_err" "$expected" "$list_json"
+    return 0
+  fi
 
-  # Find entry with IsLatest == true in Versions or DeleteMarkers
-  local is_dm_latest
-  is_dm_latest="$(echo "$list_out" | jq -r '[((.DeleteMarkers // [])[] | select(.Key == "'"$k"'" and .IsLatest == true))] | length')"
-  if [ "$is_dm_latest" -gt 0 ]; then
-    actual="delete-marker"
-  else
-    actual="$(echo "$list_out" | jq -r '((.Versions // [])[] | select(.Key == "'"$k"'" and .IsLatest == true)) | .VersionId // empty')"
+  local actual=""
+  local jq_rc=0
+  actual="$(jq -re --arg k "$k" '
+    if any((.DeleteMarkers // [])[]; .Key == $k and .IsLatest == true) then
+      "delete-marker"
+    else
+      ([(.Versions // [])[] | select(.Key == $k and .IsLatest == true)][0].VersionId // "missing")
+    end
+  ' "$list_json")" || jq_rc=$?
+
+  if [ $jq_rc -ne 0 ]; then
+    record_assertion "FAIL" "current_version" "list_query_error" "$expected" "$list_json"
+    return 0
   fi
 
   if [ "$actual" = "$expected" ]; then
