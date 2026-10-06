@@ -710,7 +710,7 @@ bucket_force_delete() {
   local b="$1"
   local clean_timeout="${IT_CLEANUP_CMD_TIMEOUT_S:-120}"
 
-  if [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_SELFTEST_STUB_S3:-0}" != "1" ]; then
+  if [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_SELFTEST_STUB_S3:-0}" != "1" ] && [ "${CASE_ID:-}" != "SELF_CLEANUP_FAIL" ]; then
     echo "$b" >> "${IT_WS:-/tmp}/deleted_buckets"
     unregister_owned_bucket "$b"
     return 0
@@ -2165,6 +2165,7 @@ cleanup_case() {
       while read -r bucket || [ -n "$bucket" ]; do
         [ -z "$bucket" ] && continue
         echo "$bucket" >> "$edir/retained_buckets.txt"
+        echo "$bucket" >> "${IT_WS:-/tmp}/retained_buckets.txt"
         if [ "${IT_SELFTEST:-0}" != "1" ] && command -v aws >/dev/null 2>&1; then
           s3 list-object-versions --bucket "$bucket" > "$edir/bucket_${bucket}_versions.json" 2>&1 || true
         fi
@@ -2175,6 +2176,7 @@ cleanup_case() {
         [ -z "$bucket" ] && continue
         if ! bucket_force_delete "$bucket"; then
           echo "$bucket" >> "$edir/retained_buckets.txt"
+          echo "$bucket" >> "${IT_WS:-/tmp}/retained_buckets.txt"
           if [ "${IT_SELFTEST:-0}" != "1" ] && command -v aws >/dev/null 2>&1; then
             s3 list-object-versions --bucket "$bucket" > "$edir/bucket_${bucket}_versions.json" 2>&1 || true
           fi

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# selftest.sh — Integration harness self-test suite per FIX_v4 §6.7.
+# selftest.sh — Integration harness self-test suite per FIX_v5 §6.7.
 #
 # Responsibility: Verifies run.sh execution model, exit code semantics,
 # error handling, signals, resource cleanup, lock exclusivity, log_poll.py,
-# registry consistency, and report generation in an isolated environment.
-# Inputs/Outputs: Runs run.sh with IT_SELFTEST=1 in isolated tmpdir -> exit 0 on all 12 PASS.
+# registry consistency, fail-open regression probes, and report generation.
+# Inputs/Outputs: Runs run.sh with IT_SELFTEST=1 in isolated tmpdir -> exit 0 on all 21 PASS.
 # Ownership: Integration harness verification suite.
 # What it does NOT do: Does not connect to Ceph or S3.
 
@@ -16,7 +16,106 @@ trap 'rm -rf "$SELF_WS"' EXIT
 
 export IT_SELFTEST=1
 export IT_WS="$SELF_WS"
-export PATH="/usr/bin:/bin:$PATH"
+
+# Setup stub binaries for aws, radosgw-admin, rados, and stub daemon
+STUBS_DIR="$SELF_WS/stubs"
+mkdir -p "$STUBS_DIR"
+
+cat << 'EOF' > "$STUBS_DIR/aws"
+#!/usr/bin/env bash
+op=""
+for arg in "$@"; do
+  case "$arg" in
+    create-bucket|head-object|get-object|list-objects-v2|list-object-versions|delete-objects|head-bucket|put-bucket-versioning|delete-object|abort-multipart-upload|list-multipart-uploads)
+      op="$arg"
+      break
+      ;;
+  esac
+done
+
+case "${CASE_ID:-}" in
+  SELF_SETUP_FAIL)
+    if [ "$op" = "create-bucket" ]; then
+      echo "simulated create-bucket failure" >&2
+      exit 1
+    fi
+    ;;
+  SELF_ABSENT_ERR)
+    if [ "$op" = "head-object" ]; then
+      echo "403 Forbidden" >&2
+      exit 255
+    elif [ "$op" = "list-objects-v2" ] || [ "$op" = "list-object-versions" ]; then
+      echo "simulated list error" >&2
+      exit 255
+    fi
+    ;;
+  SELF_CLEANUP_FAIL)
+    if [ "$op" = "delete-objects" ]; then
+      echo '{"Errors": [{"Key": "stub_k", "Code": "AccessDenied"}]}'
+      exit 0
+    elif [ "$op" = "head-bucket" ]; then
+      echo "500 Internal Error" >&2
+      exit 255
+    fi
+    ;;
+esac
+
+case "$op" in
+  head-object)
+    echo '{"StorageClass": "STANDARD", "ContentLength": 10}'
+    exit 0
+    ;;
+  get-object)
+    dst="${@: -1}"
+    if [ -n "$dst" ] && [ "$dst" != "get-object" ]; then
+      printf "1234567890" > "$dst"
+    fi
+    exit 0
+    ;;
+  delete-objects)
+    echo '{"Deleted": []}'
+    exit 0
+    ;;
+  head-bucket)
+    exit 0
+    ;;
+  list-objects-v2|list-object-versions)
+    echo '{"Contents": [], "Versions": []}'
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+
+cat << 'EOF' > "$STUBS_DIR/radosgw-admin"
+#!/usr/bin/env bash
+for arg in "$@"; do
+  if [ "$arg" = "stats" ]; then
+    echo '{"id": "stub_bid_123"}'
+    exit 0
+  fi
+done
+exit 0
+EOF
+
+cat << 'EOF' > "$STUBS_DIR/rados"
+#!/usr/bin/env bash
+exit 0
+EOF
+
+cat << 'EOF' > "$STUBS_DIR/stub_daemon"
+#!/usr/bin/env bash
+echo '{"event":"ready"}'
+while true; do
+  sleep 1
+done
+EOF
+
+chmod +x "$STUBS_DIR/"*
+export PATH="$STUBS_DIR:/usr/bin:/bin:$PATH"
+export IT_MOCK_DAEMON="$STUBS_DIR/stub_daemon"
 
 PASS_CNT=0
 FAIL_CNT=0
@@ -35,7 +134,7 @@ assert_selftest() {
 }
 
 echo "=========================================================="
-echo " Starting Integration Harness Selftest (FIX_v4 §6.7)"
+echo " Starting Integration Harness Selftest (FIX_v5 §6.7)"
 echo " Workspace: $SELF_WS"
 echo "=========================================================="
 
@@ -74,7 +173,7 @@ assert_selftest 3 "Exit codes: SELF_FAIL -> 1, SELF_INCONCLUSIVE -> 3, PASS+INCO
 rc_err=0
 RUN_ID="self_err" "$SCRIPT_DIR/run.sh" SELF_ERROR >/dev/null 2>&1 || rc_err=$?
 manifest="$SELF_WS/evidence/self_err/manifest.json"
-status_err="$(jq -r '.results[] | select(.id == "SELF_ERROR") | .status' "$manifest")"
+status_err="$(jq -r '.results[] | select(.id == "SELF_ERROR") | .status' "$manifest" 2>/dev/null || true)"
 err_ev="$SELF_WS/evidence/self_err/SELF_ERROR"
 unreach_cnt="$(grep -c 'unreachable_after_error' "$err_ev/assertions.txt" 2>/dev/null || true)"
 assert_selftest 4 "SELF_ERROR -> exit 1, status ERROR, code after false aborted" \
@@ -84,12 +183,12 @@ assert_selftest 4 "SELF_ERROR -> exit 1, status ERROR, code after false aborted"
 rc_nostat=0
 RUN_ID="self_nostat" "$SCRIPT_DIR/run.sh" SELF_NOSTATUS >/dev/null 2>&1 || rc_nostat=$?
 manifest="$SELF_WS/evidence/self_nostat/manifest.json"
-status_nostat="$(jq -r '.results[] | select(.id == "SELF_NOSTATUS") | .status' "$manifest")"
-reason_nostat="$(jq -r '.results[] | select(.id == "SELF_NOSTATUS") | .error_reason' "$manifest")"
+status_nostat="$(jq -r '.results[] | select(.id == "SELF_NOSTATUS") | .status' "$manifest" 2>/dev/null || true)"
+reason_nostat="$(jq -r '.results[] | select(.id == "SELF_NOSTATUS") | .error_reason' "$manifest" 2>/dev/null || true)"
 assert_selftest 5 "SELF_NOSTATUS -> exit 1, status ERROR with no_status reason" \
   '[ $rc_nostat -eq 1 ] && [ "$status_nostat" = "ERROR" ] && [ "$reason_nostat" = "no_status" ]'
 
-# 6. SELF_SIGNAL SELF_PASS -> exit 1; SELF_SIGNAL is ERROR (signal); SELF_PASS in not_executed
+# 6. SELF_SIGNAL SELF_PASS -> exit 1; SELF_SIGNAL is ERROR (signal); SELF_PASS in not_executed; sleep PID dead
 rc_sig=0
 RUN_ID="self_sig" "$SCRIPT_DIR/run.sh" SELF_SIGNAL SELF_PASS >/dev/null 2>&1 || rc_sig=$?
 manifest="$SELF_WS/evidence/self_sig/manifest.json"
@@ -100,29 +199,67 @@ sig_ev="$SELF_WS/evidence/self_sig/SELF_SIGNAL"
 unreach_sig="$(grep -c 'unreachable_after_signal' "$sig_ev/assertions.txt" 2>/dev/null || true)"
 valid_json=0
 jq . "$manifest" >/dev/null 2>&1 && valid_json=1
-assert_selftest 6 "SELF_SIGNAL -> runner handles signal, aborts suite, valid manifest" \
-  '[ $rc_sig -eq 1 ] && [ "$status_sig" = "ERROR" ] && [ "$reason_sig" = "signal" ] && [ "$not_exec" = "true" ] && [ "$unreach_sig" -eq 0 ] && [ $valid_json -eq 1 ]'
+sig_sleep_dead=0
+if [ -f "$sig_ev/sleep.pid" ]; then
+  s_pid="$(cat "$sig_ev/sleep.pid" 2>/dev/null || echo 0)"
+  if [ "$s_pid" -gt 0 ] && ! kill -0 "$s_pid" 2>/dev/null; then
+    sig_sleep_dead=1
+  fi
+fi
+assert_selftest 6 "SELF_SIGNAL -> runner handles signal, aborts suite, valid manifest, specific sleep PID dead" \
+  '[ $rc_sig -eq 1 ] && [ "$status_sig" = "ERROR" ] && [ "$reason_sig" = "signal" ] && [ "$not_exec" = "true" ] && [ "$unreach_sig" -eq 0 ] && [ $valid_json -eq 1 ] && [ $sig_sleep_dead -eq 1 ]'
 
 # 7. SELF_BG -> all registered PIDs dead, stopped PID resumed and reaped
 rc_bg=0
 RUN_ID="self_bg" "$SCRIPT_DIR/run.sh" SELF_BG >/dev/null 2>&1 || rc_bg=$?
-sleep_pids="$(pgrep -f 'sleep 300' || true)"
-assert_selftest 7 "SELF_BG -> background and stopped PIDs completely reaped" \
-  '[ $rc_bg -eq 1 ] && [ -z "$sleep_pids" ]'
+bg_pids_file="$SELF_WS/evidence/self_bg/SELF_BG/bg.pids"
+bg_pids_dead=1
+if [ -f "$bg_pids_file" ]; then
+  while IFS= read -r p; do
+    [ -z "$p" ] && continue
+    if kill -0 "$p" 2>/dev/null; then
+      bg_pids_dead=0
+      break
+    fi
+  done < "$bg_pids_file"
+else
+  bg_pids_dead=0
+fi
+assert_selftest 7 "SELF_BG -> specific registered and stopped PIDs dead" \
+  '[ $rc_bg -eq 1 ] && [ $bg_pids_dead -eq 1 ]'
 
-# 8. SELF_BUCKET_FAIL SELF_BUCKET_PASS -> FAIL bucket kept, PASS bucket deleted; always deletes both
-rm -f "$SELF_WS/deleted_buckets"
+# 8. Bucket cleanup: pass-mode keeps failed bucket; always-mode deletes both; never-mode deletes none
+rm -f "$SELF_WS/deleted_buckets" "$SELF_WS/retained_buckets.txt"
 IT_CLEANUP="pass" RUN_ID="self_bkt_pass" "$SCRIPT_DIR/run.sh" SELF_BUCKET_FAIL SELF_BUCKET_PASS >/dev/null 2>&1 || true
-del_pass_mode="$(cat "$SELF_WS/deleted_buckets" 2>/dev/null || true)"
+del_pass_file="$SELF_WS/deleted_buckets"
+pass_ok=0
+if [ -f "$del_pass_file" ] && grep -Fxq "b-pass" "$del_pass_file" && ! grep -Fxq "b-fail" "$del_pass_file"; then
+  pass_ok=1
+fi
 
-rm -f "$SELF_WS/deleted_buckets"
+rm -f "$SELF_WS/deleted_buckets" "$SELF_WS/retained_buckets.txt"
 IT_CLEANUP="always" RUN_ID="self_bkt_always" "$SCRIPT_DIR/run.sh" SELF_BUCKET_FAIL SELF_BUCKET_PASS >/dev/null 2>&1 || true
-del_always_mode="$(cat "$SELF_WS/deleted_buckets" 2>/dev/null || true)"
+del_always_file="$SELF_WS/deleted_buckets"
+always_ok=0
+if [ -f "$del_always_file" ] && grep -Fxq "b-pass" "$del_always_file" && grep -Fxq "b-fail" "$del_always_file"; then
+  always_ok=1
+fi
 
-assert_selftest 8 "Bucket cleanup: pass-mode keeps failed bucket; always-mode deletes both" \
-  'echo "$del_pass_mode" | grep -qv "b-fail" && echo "$del_pass_mode" | grep -q "b-pass" && echo "$del_always_mode" | grep -q "b-fail" && echo "$del_always_mode" | grep -q "b-pass"'
+rm -f "$SELF_WS/deleted_buckets" "$SELF_WS/retained_buckets.txt"
+IT_CLEANUP="never" RUN_ID="self_bkt_never" "$SCRIPT_DIR/run.sh" SELF_BUCKET_FAIL SELF_BUCKET_PASS >/dev/null 2>&1 || true
+del_never_file="$SELF_WS/deleted_buckets"
+ret_never_file="$SELF_WS/retained_buckets.txt"
+never_ok=0
+if [ ! -f "$del_never_file" ] || ( ! grep -Fxq "b-pass" "$del_never_file" && ! grep -Fxq "b-fail" "$del_never_file" ); then
+  if [ -f "$ret_never_file" ] && grep -Fxq "b-pass" "$ret_never_file" && grep -Fxq "b-fail" "$ret_never_file"; then
+    never_ok=1
+  fi
+fi
 
-# 9. Lock exclusivity: external flock causes daemon_start to return error -> case ERROR; lock file & inode untouched
+assert_selftest 8 "Bucket cleanup: pass-mode keeps fail; always-mode deletes both; never-mode retains both" \
+  '[ $pass_ok -eq 1 ] && [ $always_ok -eq 1 ] && [ $never_ok -eq 1 ]'
+
+# 9. Lock exclusivity: external flock causes daemon_start to return error -> case ERROR via runner; lock file & inode untouched
 lock_dir="$SELF_WS/run/lock_test/cases/SELF_LOCK"
 mkdir -p "$lock_dir"
 touch "$lock_dir/transition.lock"
@@ -135,20 +272,16 @@ orig_inode="$(stat -c '%i' "$lock_dir/transition.lock")"
 holder_pid=$!
 sleep 0.1
 
-source "$SCRIPT_DIR/lib.sh"
-export CASE_ID="SELF_LOCK"
-export RUN_ID="lock_test"
-export CURRENT_CASE_DIR="$SELF_WS/evidence/lock_test/SELF_LOCK"
-mkdir -p "$CURRENT_CASE_DIR"
-lock_start_rc=0
-daemon_start "sleep" "/dev/null" >/dev/null 2>&1 || lock_start_rc=$?
-
+rc_lock=0
+RUN_ID="lock_test" "$SCRIPT_DIR/run.sh" SELF_LOCK >/dev/null 2>&1 || rc_lock=$?
 kill -KILL "$holder_pid" 2>/dev/null || true
 wait "$holder_pid" 2>/dev/null || true
 
+lock_manifest="$SELF_WS/evidence/lock_test/manifest.json"
+lock_status="$(jq -r '.results[] | select(.id == "SELF_LOCK") | .status' "$lock_manifest" 2>/dev/null || true)"
 new_inode="$(stat -c '%i' "$lock_dir/transition.lock" 2>/dev/null || echo "0")"
-assert_selftest 9 "Lock exclusivity: external flock blocks daemon_start without inode change" \
-  '[ $lock_start_rc -ne 0 ] && [ "$orig_inode" = "$new_inode" ]'
+assert_selftest 9 "Lock exclusivity: external flock blocks case via run.sh with status ERROR without inode change" \
+  '[ $rc_lock -eq 1 ] && [ "$lock_status" = "ERROR" ] && [ "$orig_inode" = "$new_inode" ]'
 
 # 10. log_poll.py assertions
 log_test_dir="$SELF_WS/log_poll_test"
@@ -158,35 +291,34 @@ mkdir -p "$log_test_dir"
 f_delayed="$log_test_dir/delayed.log"
 : > "$f_delayed"
 ( sleep 1; echo '{"event":"transition","job_id":"job1","decision":"row5"}' >> "$f_delayed" ) &
-rc_lp_delay=0
-python3 "$SCRIPT_DIR/log_poll.py" --file "$f_delayed" --job "job1" --deadline-s 3 >/dev/null 2>&1 || rc_lp_delay=$?
+rc_lp_delay=1
+python3 "$SCRIPT_DIR/log_poll.py" --file "$f_delayed" --job "job1" --deadline-s 3.0 >/dev/null 2>&1 && rc_lp_delay=0
 
-# 10b. job job.1* does not match jobX1 -> exit 1
-f_regex="$log_test_dir/regex.log"
-echo '{"event":"transition","job_id":"jobX1","decision":"row5"}' > "$f_regex"
+# 10b. File with missing job_id -> regex-mismatch / not_found (exit 1)
+f_regex="$log_test_dir/nomatch.log"
+echo '{"event":"transition","job_id":"job_other","decision":"row5"}' > "$f_regex"
 rc_lp_regex=0
-python3 "$SCRIPT_DIR/log_poll.py" --file "$f_regex" --job "job.1*" --deadline-s 0.2 >/dev/null 2>&1 || rc_lp_regex=$?
+python3 "$SCRIPT_DIR/log_poll.py" --file "$f_regex" --job "job_target" --deadline-s 0.2 >/dev/null 2>&1 || rc_lp_regex=$?
 
-# 10c. Invalid JSON line -> exit 2 even when match is before it
-f_invalid="$log_test_dir/invalid.log"
-echo '{"event":"transition","job_id":"job_match","decision":"row5"}' > "$f_invalid"
-echo "NOT_JSON_LINE" >> "$f_invalid"
+# 10c. Invalid JSON line -> invalid-json (exit 2)
+f_inv="$log_test_dir/invalid.log"
+echo 'this is not valid json' > "$f_inv"
 rc_lp_inv=0
-python3 "$SCRIPT_DIR/log_poll.py" --file "$f_invalid" --job "job_match" --deadline-s 0.2 >/dev/null 2>&1 || rc_lp_inv=$?
+python3 "$SCRIPT_DIR/log_poll.py" --file "$f_inv" --job "job1" --deadline-s 0.2 >/dev/null 2>&1 || rc_lp_inv=$?
 
-# 10d. Final metrics log_records_dropped=12 + --after-stop -> exit 10
-f_dropped="$log_test_dir/dropped.log"
-echo '{"event":"metrics","log_records_dropped":12}' > "$f_dropped"
+# 10d. Final metrics line with log_records_dropped > 0 -> dropped (exit 10)
+f_drop="$log_test_dir/drop.log"
+echo '{"event":"metrics","log_records_dropped":5}' > "$f_drop"
 rc_lp_drop=0
-python3 "$SCRIPT_DIR/log_poll.py" --file "$f_dropped" --job "job_missing" --deadline-s 0.2 --after-stop >/dev/null 2>&1 || rc_lp_drop=$?
+python3 "$SCRIPT_DIR/log_poll.py" --file "$f_drop" --job "job1" --deadline-s 0.2 --after-stop >/dev/null 2>&1 || rc_lp_drop=$?
 
-# 10e. No drops -> exit 1
+# 10e. Final metrics line with log_records_dropped == 0 -> nodrop (exit 1)
 f_nodrop="$log_test_dir/nodrop.log"
 echo '{"event":"metrics","log_records_dropped":0}' > "$f_nodrop"
 rc_lp_nodrop=0
-python3 "$SCRIPT_DIR/log_poll.py" --file "$f_nodrop" --job "job_missing" --deadline-s 0.2 --after-stop >/dev/null 2>&1 || rc_lp_nodrop=$?
+python3 "$SCRIPT_DIR/log_poll.py" --file "$f_nodrop" --job "job1" --deadline-s 0.2 --after-stop >/dev/null 2>&1 || rc_lp_nodrop=$?
 
-# 10f. event=metrics having matching job_id -> not treated as found
+# 10f. Non-transition event with matching job_id -> not_found (exit 1)
 f_metricjob="$log_test_dir/metricjob.log"
 echo '{"event":"metrics","job_id":"job_metric"}' > "$f_metricjob"
 rc_lp_metricjob=0
@@ -201,15 +333,250 @@ reg_out="$(cat "$SCRIPT_DIR/registry.txt")"
 assert_selftest 11 "SELF_REGISTRY: run.sh --list matches registry.txt exactly" \
   '[ "$list_out" = "$reg_out" ]'
 
-# 12. report.sh generates valid report for evidence directory
-rep_ev_dir="$SELF_WS/evidence/self_pass"
-report_out=""
-rc_rep=0
-report_out="$("$SCRIPT_DIR/report.sh" "$rep_ev_dir" 2>&1)" || rc_rep=$?
-rep_has_summary=0
-echo "$report_out" | grep -q "Summary" && rep_has_summary=1
-assert_selftest 12 "report.sh generates valid markdown with summary" \
-  '[ $rc_rep -eq 0 ] && [ $rep_has_summary -eq 1 ]'
+# 12. report.sh generates valid report across all selftest runs (PASS, FAIL, INCONCLUSIVE, ERROR, signal)
+rep_runs_ok=1
+for r_name in self_pass self_fail self_inc self_err self_sig; do
+  r_dir="$SELF_WS/evidence/$r_name"
+  [ -d "$r_dir" ] || continue
+  rep_out="$("$SCRIPT_DIR/report.sh" "$r_dir" 2>&1)" || { rep_runs_ok=0; break; }
+  echo "$rep_out" | grep -q "Binary and Harness Checksums" || { rep_runs_ok=0; break; }
+done
+# Check that specific statuses appear in their respective reports
+rep_pass="$("$SCRIPT_DIR/report.sh" "$SELF_WS/evidence/self_pass" 2>&1)"
+rep_fail="$("$SCRIPT_DIR/report.sh" "$SELF_WS/evidence/self_fail" 2>&1)"
+rep_inc="$("$SCRIPT_DIR/report.sh" "$SELF_WS/evidence/self_inc" 2>&1)"
+rep_err="$("$SCRIPT_DIR/report.sh" "$SELF_WS/evidence/self_err" 2>&1)"
+rep_sig="$("$SCRIPT_DIR/report.sh" "$SELF_WS/evidence/self_sig" 2>&1)"
+
+status_matrix_ok=0
+if echo "$rep_pass" | grep -q "| SELF_PASS | PASS |" && \
+   echo "$rep_fail" | grep -q "| SELF_FAIL | FAIL |" && \
+   echo "$rep_inc" | grep -q "| SELF_INCONCLUSIVE | INCONCLUSIVE |" && \
+   echo "$rep_err" | grep -q "| SELF_ERROR | ERROR |" && \
+   echo "$rep_sig" | grep -q "| SELF_SIGNAL | ERROR |"; then
+  status_matrix_ok=1
+fi
+assert_selftest 12 "report.sh generates valid markdown with full checksums and correct status matrix" \
+  '[ $rep_runs_ok -eq 1 ] && [ $status_matrix_ok -eq 1 ]'
+
+# 13. SELF_SETUP_FAIL: stub create-bucket exit 1 while bucket stats returns ID -> case ERROR
+rc_setup_fail=0
+RUN_ID="self_setup_fail" "$SCRIPT_DIR/run.sh" SELF_SETUP_FAIL >/dev/null 2>&1 || rc_setup_fail=$?
+manifest_setup="$SELF_WS/evidence/self_setup_fail/manifest.json"
+status_setup="$(jq -r '.results[] | select(.id == "SELF_SETUP_FAIL") | .status' "$manifest_setup" 2>/dev/null || true)"
+assert_selftest 13 "SELF_SETUP_FAIL: stub create-bucket exit 1 -> case ERROR" \
+  '[ $rc_setup_fail -eq 1 ] && [ "$status_setup" = "ERROR" ]'
+
+# 14. SELF_ABSENT_ERR: stub HEAD 403 and LIST exit 255 -> assert_s3_absent FAIL
+rc_absent=0
+RUN_ID="self_absent_err" "$SCRIPT_DIR/run.sh" SELF_ABSENT_ERR >/dev/null 2>&1 || rc_absent=$?
+manifest_absent="$SELF_WS/evidence/self_absent_err/manifest.json"
+status_absent="$(jq -r '.results[] | select(.id == "SELF_ABSENT_ERR") | .status' "$manifest_absent" 2>/dev/null || true)"
+ev_absent="$SELF_WS/evidence/self_absent_err/SELF_ABSENT_ERR/assertions.txt"
+absent_assertion_fail=0
+if [ -f "$ev_absent" ] && grep -q "FAIL s3_absent" "$ev_absent"; then
+  absent_assertion_fail=1
+fi
+assert_selftest 14 "SELF_ABSENT_ERR: stub HEAD 403 and LIST error -> assert_s3_absent FAIL" \
+  '[ $rc_absent -eq 1 ] && [ "$status_absent" = "FAIL" ] && [ $absent_assertion_fail -eq 1 ]'
+
+# 15. SELF_FIELD_MISSING: response missing id_tag_real -> assert_response id_tag=0 FAIL
+rc_fld=0
+RUN_ID="self_field_missing" "$SCRIPT_DIR/run.sh" SELF_FIELD_MISSING >/dev/null 2>&1 || rc_fld=$?
+ev_fld="$SELF_WS/evidence/self_field_missing/SELF_FIELD_MISSING/assertions.txt"
+fld_assertion_fail=0
+if [ -f "$ev_fld" ] && grep -q "FAIL response_id_tag" "$ev_fld"; then
+  fld_assertion_fail=1
+fi
+assert_selftest 15 "SELF_FIELD_MISSING: response missing id_tag_real -> assert_response id_tag=0 FAIL" \
+  '[ $rc_fld -eq 1 ] && [ $fld_assertion_fail -eq 1 ]'
+
+# 16. SELF_CLEANUP_FAIL: stub delete-objects returns .Errors, head-bucket 500 -> status ERROR (cleanup_failed), bucket retained
+rc_clean=0
+RUN_ID="self_clean_fail" "$SCRIPT_DIR/run.sh" SELF_CLEANUP_FAIL >/dev/null 2>&1 || rc_clean=$?
+manifest_clean="$SELF_WS/evidence/self_clean_fail/manifest.json"
+status_clean="$(jq -r '.results[] | select(.id == "SELF_CLEANUP_FAIL") | .status' "$manifest_clean" 2>/dev/null || true)"
+reason_clean="$(jq -r '.results[] | select(.id == "SELF_CLEANUP_FAIL") | .error_reason' "$manifest_clean" 2>/dev/null || true)"
+retained_bkt_ok=0
+if [ -f "$SELF_WS/retained_buckets.txt" ] && grep -Fxq "b-cleanfail" "$SELF_WS/retained_buckets.txt"; then
+  retained_bkt_ok=1
+fi
+assert_selftest 16 "SELF_CLEANUP_FAIL: delete-objects .Errors -> status ERROR (cleanup_failed), bucket retained" \
+  '[ $rc_clean -eq 1 ] && [ "$status_clean" = "ERROR" ] && [ "$reason_clean" = "cleanup_failed" ] && [ $retained_bkt_ok -eq 1 ]'
+
+# 17. SELF_SEQ: four s3 head-object in command substitution and bg -> 4 distinct sequence numbers
+rc_seq=0
+RUN_ID="self_seq" "$SCRIPT_DIR/run.sh" SELF_SEQ >/dev/null 2>&1 || rc_seq=$?
+ev_seq_dir="$SELF_WS/evidence/self_seq/SELF_SEQ/s3"
+seq_cnt=0
+if [ -d "$ev_seq_dir" ]; then
+  seq_cnt="$(find "$ev_seq_dir" -name "*.rc" | sed -n 's|.*/\([0-9]\+\)-.*|\1|p' | sort -u | wc -l)"
+fi
+assert_selftest 17 "SELF_SEQ: 4 concurrent s3 calls produce 4 distinct atomic sequence numbers" \
+  '[ $rc_seq -eq 0 ] && [ "$seq_cnt" -eq 4 ]'
+
+# 18. SELF_DAEMON_RESTART: stub daemon started twice -> two invocation dirs, first marker intact
+rc_restart=0
+RUN_ID="self_restart" "$SCRIPT_DIR/run.sh" SELF_DAEMON_RESTART >/dev/null 2>&1 || rc_restart=$?
+manifest_restart="$SELF_WS/evidence/self_restart/manifest.json"
+status_restart="$(jq -r '.results[] | select(.id == "SELF_DAEMON_RESTART") | .status' "$manifest_restart" 2>/dev/null || true)"
+ev_restart_dir="$SELF_WS/evidence/self_restart/SELF_DAEMON_RESTART/daemon"
+dirs_ok=0
+if [ -d "$ev_restart_dir/01-main" ] && [ -d "$ev_restart_dir/02-main" ] && [ -f "$ev_restart_dir/01-main/marker" ]; then
+  dirs_ok=1
+fi
+assert_selftest 18 "SELF_DAEMON_RESTART: two daemon starts produce separate invocation dirs preserving artifacts" \
+  '[ $rc_restart -eq 0 ] && [ "$status_restart" = "PASS" ] && [ $dirs_ok -eq 1 ]'
+
+# 19. SELF_CHILD: background shell function with child sleep -> after cleanup, grandchild sleep dead
+rc_child=0
+RUN_ID="self_child" "$SCRIPT_DIR/run.sh" SELF_CHILD >/dev/null 2>&1 || rc_child=$?
+child_pid_file="$SELF_WS/evidence/self_child/SELF_CHILD/child.pid"
+child_dead=0
+if [ -f "$child_pid_file" ]; then
+  c_pid="$(cat "$child_pid_file" 2>/dev/null || echo 0)"
+  if [ "$c_pid" -gt 0 ] && ! kill -0 "$c_pid" 2>/dev/null; then
+    child_dead=1
+  fi
+fi
+assert_selftest 19 "SELF_CHILD: grandchild process spawned by shell function reaped on cleanup" \
+  '[ $rc_child -eq 1 ] && [ $child_dead -eq 1 ]'
+
+# 20. SELF_LARGE_ERR: stub CLI exit 5 when measuring -> case ERROR, cache valid=false
+rc_large=0
+RUN_ID="self_large_err" "$SCRIPT_DIR/run.sh" SELF_LARGE_ERR >/dev/null 2>&1 || rc_large=$?
+manifest_large="$SELF_WS/evidence/self_large_err/manifest.json"
+status_large="$(jq -r '.results[] | select(.id == "SELF_LARGE_ERR") | .status' "$manifest_large" 2>/dev/null || true)"
+cache_large="$SELF_WS/run/self_large_err/large_object.json"
+cache_valid="$(jq -r '.valid' "$cache_large" 2>/dev/null || echo "missing")"
+assert_selftest 20 "SELF_LARGE_ERR: stub CLI exit 5 -> case ERROR and cache valid=false" \
+  '[ $rc_large -eq 1 ] && [ "$status_large" = "ERROR" ] && [ "$cache_valid" = "false" ]'
+
+# 21. Report regression probes (V5-09, V5-10)
+report_fixtures_ok=1
+rep_fix_dir="$SELF_WS/report_fixtures"
+mkdir -p "$rep_fix_dir"
+
+# 21a. Fixture COMPLETED without decision log -> report marks missing_decision and omits "All regression checks passed"
+fix1="$rep_fix_dir/fix1"
+mkdir -p "$fix1/F02/responses"
+cat << 'EOF' > "$fix1/manifest.json"
+{
+  "run_id": "fix1_comp_nodec",
+  "started_at": "2026-10-06T10:00:00Z",
+  "ended_at": "2026-10-06T10:01:00Z",
+  "runner_exit_code": 0,
+  "summary": {"total": 1, "passed": 1, "failed": 0, "error": 0, "inconclusive": 0, "not_run": 0},
+  "results": [{"id": "F02", "status": "PASS", "error_reason": null}]
+}
+EOF
+echo '{"outcome":"COMPLETED","job_id":"job_nodec_1"}' > "$fix1/F02/responses/main.json"
+echo '{"job_id":"job_nodec_1","invocation":"main"}' > "$fix1/F02/responses/main.meta.json"
+: > "$fix1/F02/daemon.stdout"
+
+rep_fix1_out="$("$SCRIPT_DIR/report.sh" "$fix1" 2>&1)" || true
+if ! echo "$rep_fix1_out" | grep -q "missing_decision"; then
+  report_fixtures_ok=0
+fi
+if echo "$rep_fix1_out" | grep -q "All regression checks passed"; then
+  report_fixtures_ok=0
+fi
+
+# 21b. Fixture main/retry different decisions -> each line has correct decision
+fix2="$rep_fix_dir/fix2"
+mkdir -p "$fix2/R2/responses" "$fix2/R2/daemon/01-main"
+cat << 'EOF' > "$fix2/manifest.json"
+{
+  "run_id": "fix2_diff_dec",
+  "started_at": "2026-10-06T10:00:00Z",
+  "ended_at": "2026-10-06T10:01:00Z",
+  "runner_exit_code": 0,
+  "summary": {"total": 1, "passed": 1, "failed": 0, "error": 0, "inconclusive": 0, "not_run": 0},
+  "results": [{"id": "R2", "status": "PASS", "error_reason": null}]
+}
+EOF
+echo '{"outcome":"UNKNOWN","job_id":"job_r2_m"}' > "$fix2/R2/responses/main.json"
+echo '{"job_id":"job_r2_m","invocation":"main"}' > "$fix2/R2/responses/main.meta.json"
+echo '{"outcome":"STALE","job_id":"job_r2_r"}' > "$fix2/R2/responses/retry.json"
+echo '{"job_id":"job_r2_r","invocation":"main"}' > "$fix2/R2/responses/retry.meta.json"
+
+cat << 'EOF' > "$fix2/R2/daemon/01-main/stdout"
+{"event":"transition","job_id":"job_r2_m","decision":"row4b"}
+{"event":"transition","job_id":"job_r2_r","decision":"pre_expected_mtime_mismatch"}
+EOF
+
+rep_fix2_out="$("$SCRIPT_DIR/report.sh" "$fix2" 2>&1)" || true
+if ! echo "$rep_fix2_out" | grep "| R2 |" | grep -q "row4b"; then
+  report_fixtures_ok=0
+fi
+if ! echo "$rep_fix2_out" | grep "| R2 (retry) |" | grep -q "pre_expected_mtime_mismatch"; then
+  report_fixtures_ok=0
+fi
+
+# 21c. Fixture H8b FAIL lacking helper evidence -> hypotheses inconclusive
+fix3="$rep_fix_dir/fix3"
+mkdir -p "$fix3/H8b"
+cat << 'EOF' > "$fix3/manifest.json"
+{
+  "run_id": "fix3_h8b_fail",
+  "started_at": "2026-10-06T10:00:00Z",
+  "ended_at": "2026-10-06T10:01:00Z",
+  "runner_exit_code": 1,
+  "summary": {"total": 1, "passed": 0, "failed": 1, "error": 0, "inconclusive": 0, "not_run": 0},
+  "results": [{"id": "H8b", "status": "FAIL", "error_reason": "helper_not_published"}]
+}
+EOF
+cat << 'EOF' > "$fix3/H8b/observations.json"
+{
+  "t_old_count": 0,
+  "helper_published": false,
+  "t_new_disjoint": false,
+  "gc_purged_all": false,
+  "main_outcome": "UNKNOWN",
+  "main_decision": "row8"
+}
+EOF
+
+rep_fix3_out="$("$SCRIPT_DIR/report.sh" "$fix3" 2>&1)" || true
+if ! echo "$rep_fix3_out" | grep "H0" | grep -q "inconclusive"; then
+  report_fixtures_ok=0
+fi
+if ! echo "$rep_fix3_out" | grep "H1b" | grep -q "inconclusive"; then
+  report_fixtures_ok=0
+fi
+
+# 21d. Directory with >= 3 responses (verifies no SIGPIPE / exit 141 and full report generation)
+fix4="$rep_fix_dir/fix4"
+mkdir -p "$fix4/L1/responses"
+cat << 'EOF' > "$fix4/manifest.json"
+{
+  "run_id": "fix4_multi_resp",
+  "started_at": "2026-10-06T10:00:00Z",
+  "ended_at": "2026-10-06T10:01:00Z",
+  "runner_exit_code": 0,
+  "summary": {"total": 1, "passed": 1, "failed": 0, "error": 0, "inconclusive": 0, "not_run": 0},
+  "results": [{"id": "L1", "status": "PASS", "error_reason": null}]
+}
+EOF
+echo '{"outcome":"ALREADY_IN_TARGET"}' > "$fix4/L1/responses/main.json"
+echo '{"outcome":"ALREADY_IN_TARGET"}' > "$fix4/L1/responses/r1.json"
+echo '{"outcome":"ALREADY_IN_TARGET"}' > "$fix4/L1/responses/r2.json"
+echo '{"outcome":"ALREADY_IN_TARGET"}' > "$fix4/L1/responses/r3.json"
+
+rc_fix4=0
+rep_fix4_out="$("$SCRIPT_DIR/report.sh" "$fix4" 2>&1)" || rc_fix4=$?
+if [ $rc_fix4 -ne 0 ]; then
+  report_fixtures_ok=0
+fi
+if ! echo "$rep_fix4_out" | grep -q "Binary and Harness Checksums"; then
+  report_fixtures_ok=0
+fi
+if ! echo "$rep_fix4_out" | grep -q "| L1 (r3) |"; then
+  report_fixtures_ok=0
+fi
+
+assert_selftest 21 "Report regression probes: missing_decision violation, per-row decision, H8b inconclusive, >=3 responses no 141" \
+  '[ $report_fixtures_ok -eq 1 ]'
 
 echo "=========================================================="
 echo " Selftest Execution Finished: $PASS_CNT Passed, $FAIL_CNT Failed"

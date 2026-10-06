@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# selftest_cases.sh — Stub cases for runner and harness self-validation per FIX_v4 §6.7.
+# selftest_cases.sh — Stub cases for runner and harness self-validation per FIX_v5 §6.7.
 #
 # Responsibility: Provides simulated test cases exercising pass, fail, error,
-# signal, timeout, background PID management, and bucket cleanup branches.
+# signal, timeout, background PID management, bucket cleanup, and regression probes.
 # Inputs/Outputs: Called by run.sh under IT_SELFTEST=1 -> outputs to $CURRENT_CASE_DIR.
 # Ownership: Integration harness self-test suite.
 # What it does NOT do: Does not make Ceph or S3 calls.
@@ -20,6 +20,15 @@ SELFTEST_CASES=(
   SELF_BUCKET_FAIL
   SELF_BUCKET_PASS
   SELF_LOG
+  SELF_LOCK
+  SELF_SETUP_FAIL
+  SELF_ABSENT_ERR
+  SELF_FIELD_MISSING
+  SELF_CLEANUP_FAIL
+  SELF_SEQ
+  SELF_DAEMON_RESTART
+  SELF_CHILD
+  SELF_LARGE_ERR
 )
 
 case_SELF_PASS() {
@@ -48,6 +57,7 @@ case_SELF_SIGNAL() {
   sleep 300 &
   local bg_pid=$!
   register_bg_pid "$bg_pid"
+  echo "$bg_pid" > "$CURRENT_CASE_DIR/sleep.pid"
 
   if [ -n "${IT_RUNNER_PID:-}" ]; then
     kill -TERM "$IT_RUNNER_PID"
@@ -60,12 +70,14 @@ case_SELF_BG() {
   sleep 300 &
   local bg1=$!
   register_bg_pid "$bg1"
+  echo "$bg1" >> "$CURRENT_CASE_DIR/bg.pids"
 
   sleep 300 &
   local bg2=$!
   register_bg_pid "$bg2"
   kill -STOP "$bg2"
   register_stopped_pid "$bg2"
+  echo "$bg2" >> "$CURRENT_CASE_DIR/bg.pids"
 
   false
 }
@@ -89,4 +101,79 @@ case_SELF_LOG() {
   register_bg_pid $!
 
   assert_decision "job_selftest_log" "row5" "$out_file"
+}
+
+case_SELF_LOCK() {
+  local mock_daemon="${IT_MOCK_DAEMON:-sleep}"
+  daemon_start "$mock_daemon" "/dev/null"
+}
+
+case_SELF_SETUP_FAIL() {
+  local m_b m_bid
+  bucket_new none m_b m_bid
+}
+
+case_SELF_ABSENT_ERR() {
+  assert_s3_absent "stub_bucket" "stub_key"
+}
+
+case_SELF_FIELD_MISSING() {
+  local resp_dir="$CURRENT_CASE_DIR/responses"
+  mkdir -p "$resp_dir"
+  echo '{"outcome":"ALREADY_IN_TARGET","error_code":0}' > "$resp_dir/main.json"
+  assert_response "$resp_dir/main.json" "id_tag=0"
+}
+
+case_SELF_CLEANUP_FAIL() {
+  register_owned_bucket "b-cleanfail"
+  record_assertion "PASS" "cleanup_probe" "1" "1" "selftest"
+}
+
+case_SELF_SEQ() {
+  ( s3 head-object --bucket b --key k1 ) &
+  local p1=$!
+  ( s3 head-object --bucket b --key k2 ) &
+  local p2=$!
+  local v3 v4
+  v3="$(s3 head-object --bucket b --key k3)"
+  v4="$(s3 head-object --bucket b --key k4)"
+  wait "$p1" "$p2"
+  record_assertion "PASS" "seq_test" "1" "1" "selftest"
+}
+
+case_SELF_DAEMON_RESTART() {
+  local mock_daemon="${IT_MOCK_DAEMON:-sleep}"
+  daemon_start --label "main" "$mock_daemon" "/dev/null"
+  touch "$CURRENT_CASE_DIR/daemon/01-main/marker"
+  daemon_stop
+  daemon_start --label "main" "$mock_daemon" "/dev/null"
+  daemon_stop
+  if [ -d "$CURRENT_CASE_DIR/daemon/01-main" ] && [ -d "$CURRENT_CASE_DIR/daemon/02-main" ] && [ -f "$CURRENT_CASE_DIR/daemon/01-main/marker" ]; then
+    record_assertion "PASS" "daemon_restart" "1" "1" "selftest"
+  else
+    record_assertion "FAIL" "daemon_restart" "0" "1" "selftest"
+  fi
+}
+
+case_SELF_CHILD() {
+  child_worker() {
+    sleep 300
+  }
+  child_worker &
+  local worker_pid=$!
+  register_bg_pid "$worker_pid"
+  sleep 0.1
+  local child_sleep_pid
+  child_sleep_pid="$(pgrep -P "$worker_pid" | head -n1 || true)"
+  if [ -n "$child_sleep_pid" ]; then
+    echo "$child_sleep_pid" > "$CURRENT_CASE_DIR/child.pid"
+  fi
+  false
+}
+
+case_SELF_LARGE_ERR() {
+  local rd="$(case_run_dir)"
+  mkdir -p "$rd"
+  python3 -c "import socket; s=socket.socket(socket.AF_UNIX); s.bind('$rd/transition.sock')"
+  IT_SELFTEST_LARGE_ERR=1 large_object_ensure
 }
