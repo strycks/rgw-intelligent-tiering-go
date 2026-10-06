@@ -1787,6 +1787,101 @@ verify_copy_overlap() {
   return 0
 }
 
+fill_log_records() {
+  local inv_id="$1"
+  local b="$2"
+  local bid="$3"
+  shift 3
+  local name="${!#}"
+  local concurrency="${@: $#-1:1}"
+  local count="${@: $#-2:1}"
+  local -a objs=("${@: 1: $#-3}")
+  if [ "${#objs[@]}" -eq 1 ]; then
+    local raw_objs="${objs[0]}"
+    IFS=', ' read -r -a objs <<< "$raw_objs"
+  fi
+
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local ramp_dir="$base_dir/ramp"
+  local cmd_dir="$base_dir/commands"
+  mkdir -p "$ramp_dir" "$cmd_dir"
+
+  local input_file="$ramp_dir/${name}.input.jsonl"
+  local summary_file="$ramp_dir/${name}.summary.json"
+
+  python3 -c "
+import json, sys
+count = int(sys.argv[1])
+b = sys.argv[2]
+bid = sys.argv[3]
+target = sys.argv[4]
+out_f = sys.argv[5]
+objs = sys.argv[6:]
+with open(out_f, 'w') as f:
+    for i in range(count):
+        obj = objs[i % len(objs)]
+        row = {'tenant': '', 'bucket': b, 'bucket_id': bid, 'object': obj, 'version_id': '', 'target': target}
+        f.write(json.dumps(row) + '\n')
+" "$count" "$b" "$bid" "$COLD_CLASS" "$input_file" "${objs[@]}"
+
+  local sock="$(case_run_dir)/transition.sock"
+  if [ ! -S "$sock" ] && [ -n "${CURRENT_DAEMON_INV_DIR:-}" ] && [ -S "$CURRENT_DAEMON_INV_DIR/transition.sock" ]; then
+    sock="$CURRENT_DAEMON_INV_DIR/transition.sock"
+  fi
+
+  local seq_str
+  seq_str="$(next_seq)"
+  local cmd_file="$cmd_dir/${seq_str}-ramp.cmd"
+  local out_file="$cmd_dir/${seq_str}-ramp.out"
+  local err_file="$cmd_dir/${seq_str}-ramp.err"
+  local rc_file="$cmd_dir/${seq_str}-ramp.rc"
+
+  local cmd=("$RAMP_BIN" --socket "$sock" --input "$input_file" --concurrency "$concurrency" --timeout 30s --summary-json "$summary_file")
+  echo "${cmd[*]}" > "$cmd_file"
+
+  local rc=0
+  "${cmd[@]}" > "$out_file" 2> "$err_file" || rc=$?
+  echo "$rc" > "$rc_file"
+
+  if [ $rc -ne 0 ]; then
+    case_error "ramp_failed"
+    return 1
+  fi
+
+  if [ ! -f "$summary_file" ]; then
+    record_assertion "FAIL" "fill_unexpected" "missing_summary" "summary_file" "$summary_file"
+    return 1
+  fi
+
+  local assert_ok=1
+  local attempts
+  attempts="$(jq -r '.transition_attempts // 0' "$summary_file" 2>/dev/null || echo 0)"
+  if [ "$attempts" -lt "$count" ]; then
+    assert_ok=0
+  fi
+
+  local te_sum
+  te_sum="$(jq -r '(.transport_errors // {}) | [to_entries[].value] | add // 0' "$summary_file" 2>/dev/null || echo 0)"
+  if [ "$te_sum" -ne 0 ]; then
+    assert_ok=0
+  fi
+
+  local bad_outcomes
+  bad_outcomes="$(jq -r '(.transition_attempts_by_outcome // {}) | keys - ["ALREADY_IN_TARGET", "BUSY"] | length' "$summary_file" 2>/dev/null || echo 1)"
+  if [ "$bad_outcomes" -ne 0 ]; then
+    assert_ok=0
+  fi
+
+  if [ $assert_ok -eq 1 ]; then
+    record_assertion "PASS" "fill_summary_valid" "valid" "valid" "$summary_file"
+  else
+    record_assertion "FAIL" "fill_unexpected" "invalid" "valid" "$summary_file"
+    return 1
+  fi
+
+  return 0
+}
+
 obj_stat() {
   local b=""
   local k=""

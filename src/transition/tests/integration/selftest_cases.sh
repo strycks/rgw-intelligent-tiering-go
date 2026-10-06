@@ -32,6 +32,7 @@ SELFTEST_CASES=(
   SELF_LARGE_OK
   SELF_ASYNC_TIMING
   SELF_F20_NODROP
+  SELF_L3_FIXTURE
   SELF_CLEANUP_BOUNDED
 )
 
@@ -277,4 +278,60 @@ case_SELF_F20_NODROP() {
   else
     record_assertion "FAIL" "shutdown_forced_or_dropped" "missing" "logged" "$main_stdout"
   fi
+}
+
+case_SELF_L3_FIXTURE() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg" "shutdown_grace_ms=1000"
+  daemon_start --stdout-fifo "$DAEMON_BIN" "$cfg" "main"
+
+  local inv_dir
+  inv_dir="$(cat "$(case_run_dir)/last_inv_dir")"
+  local reader_pid
+  reader_pid="$(cat "$inv_dir/fifo_reader.pid")"
+  local fifo_path="$inv_dir/stdout.fifo"
+
+  # Stop reader when FIFO is empty (no writes were made to pipe)
+  kill -STOP "$reader_pid"
+  register_stopped_pid "$reader_pid"
+
+  # Check wchan - stub daemon sleep loop won't be blocked in pipe_write
+  local wchan_file="$CURRENT_CASE_DIR/wchan_tasks.txt"
+  : > "$wchan_file"
+  for sf in /proc/"$DAEMON_PID"/task/*/wchan; do
+    [ -f "$sf" ] || continue
+    cat "$sf" >> "$wchan_file"
+    echo "" >> "$wchan_file"
+  done
+
+  local blocked_proven=0
+  if grep -E -q 'pipe_write|pipe_wait_writable' "$wchan_file" 2>/dev/null; then
+    blocked_proven=1
+  fi
+  local fionread=0
+  fionread="$(python3 -c "
+import fcntl, os, termios, array
+try:
+    fd = os.open('$fifo_path', os.O_RDONLY | os.O_NONBLOCK)
+    buf = array.array('i', [0])
+    fcntl.ioctl(fd, termios.FIONREAD, buf)
+    os.close(fd)
+    print(buf[0])
+except Exception:
+    print(0)
+" 2>/dev/null || echo 0)"
+  if [ "$fionread" -ge 65536 ]; then
+    blocked_proven=1
+  fi
+
+  if [ $blocked_proven -ne 1 ]; then
+    kill -CONT "$reader_pid" 2>/dev/null || true
+    unregister_stopped_pid "$reader_pid"
+    mark_inconclusive "writer_not_blocked"
+    daemon_stop
+    return 0
+  fi
+
+  record_assertion "PASS" "l3_fixture" "blocked" "blocked" "$wchan_file"
+  daemon_stop
 }

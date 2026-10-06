@@ -136,11 +136,12 @@ case_T1() {
 case_L1() {
   CASE_ALLOW_LOG_DROP=1
   local cfg="$CURRENT_CASE_DIR/config.json"
-  it_config "$cfg"
+  it_config "$cfg" "worker_threads=4"
 
   daemon_start --stdout-fifo "$DAEMON_BIN" "$cfg"
   local inv_dir
   inv_dir="$(cat "$(case_run_dir)/last_inv_dir")"
+  local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
   local reader_pid
   reader_pid="$(cat "$inv_dir/fifo_reader.pid")"
   local fifo_path="$inv_dir/stdout.fifo"
@@ -183,7 +184,8 @@ with open('$inv_dir/stdout', 'rb') as f:
     lines = f.readlines()
 total_bytes = sum(len(l) for l in lines)
 print(max(1, total_bytes // max(1, len(lines))))
-")"
+" 2>/dev/null || echo 100)"
+  [ -z "$avg_line_len" ] || [ "$avg_line_len" -le 0 ] && avg_line_len=100
   echo "avg_line_len=$avg_line_len" >> "$CURRENT_CASE_DIR/pipe_size.txt"
 
   # 2. Stop reader
@@ -192,14 +194,16 @@ print(max(1, total_bytes // max(1, len(lines))))
 
   # Target requests to fill: 4096 + pipe_size / avg_line_len + 20%
   local fill_reqs
-  fill_reqs="$(python3 -c "import math; sz = $pipe_size; l = $avg_line_len; print(int((4096 + sz / l) * 1.2))")"
+  fill_reqs="$(python3 -c "import math; sz = $pipe_size; l = $avg_line_len; print(math.ceil((4096 + sz / l) * 1.2))")"
   echo "fill_reqs=$fill_reqs" >> "$CURRENT_CASE_DIR/pipe_size.txt"
 
-  # Send requests to saturate pipe
-  for i in $(seq 1 "$fill_reqs"); do
-    local idx=$(( (i % n_objs) + 1 ))
-    cli_transition "$b" "$bid" "obj-l1-$idx" "$COLD_CLASS" "" "" "fill" >/dev/null 2>&1 || true
+  local -a l1_objs=()
+  for i in $(seq 1 $n_objs); do
+    l1_objs+=("obj-l1-$i")
   done
+
+  # Send requests to saturate pipe via ramp per §8.1
+  fill_log_records "$inv_id" "$b" "$bid" "${l1_objs[@]}" "$fill_reqs" 3 "l1_fill"
 
   # 3. Prove writer blocked: check wchan contains pipe_write/pipe_wait_writable OR FIONREAD >= pipe_size
   local blocked_proven=0
@@ -315,11 +319,12 @@ except Exception:
 case_L2() {
   CASE_ALLOW_LOG_DROP=1
   local cfg="$CURRENT_CASE_DIR/config.json"
-  it_config "$cfg" "shutdown_grace_ms=2000"
+  it_config "$cfg" "worker_threads=4" "shutdown_grace_ms=2000"
 
   daemon_start --stdout-fifo "$DAEMON_BIN" "$cfg"
   local inv_dir
   inv_dir="$(cat "$(case_run_dir)/last_inv_dir")"
+  local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
   local reader_pid
   reader_pid="$(cat "$inv_dir/fifo_reader.pid")"
   local fifo_path="$inv_dir/stdout.fifo"
@@ -348,13 +353,11 @@ print(max(1, total_bytes // max(1, len(lines))))
 
   # Target requests to fill: 4096 + pipe_size / avg_line_len + 20%
   local fill_reqs
-  fill_reqs="$(python3 -c "import math; sz = $pipe_size; l = $avg_line_len; print(int((4096 + sz / l) * 1.2))")"
+  fill_reqs="$(python3 -c "import math; sz = $pipe_size; l = $avg_line_len; print(math.ceil((4096 + sz / l) * 1.2))")"
   echo "fill_reqs=$fill_reqs" >> "$CURRENT_CASE_DIR/pipe_size.txt"
 
-  # Saturate pipe
-  for i in $(seq 1 "$fill_reqs"); do
-    cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "fill" >/dev/null 2>&1 || true
-  done
+  # Saturate pipe via ramp per §8.1
+  fill_log_records "$inv_id" "$b" "$bid" "$k" "$fill_reqs" 3 "l2_fill"
 
   # Prove writer blocked
   local blocked_proven=0
@@ -422,9 +425,12 @@ except Exception:
 }
 
 case_L3() {
-  local size_mib="" duration_ns=""
+  CASE_ALLOW_LOG_DROP=1
+
+  # 1. large_object_prepare (§6)
+  local selected_mib="" sample_dur_ns=""
   local prep_rc=0
-  large_object_prepare size_mib duration_ns || prep_rc=$?
+  large_object_prepare selected_mib sample_dur_ns || prep_rc=$?
   if [ $prep_rc -eq 3 ]; then
     mark_inconclusive "copy_under_5s"
     return 0
@@ -432,67 +438,293 @@ case_L3() {
     case_error "large_object_measure_failed"
     return 1
   fi
-  local dur_s=$(( duration_ns / 1000000000 ))
 
-  CASE_ALLOW_LOG_DROP=1
+  # L3 size = smallest doubling of selected_mib (<= IT_LARGE_MAX_MIB)
+  # whose duration, estimated linearly from the chosen sample, is >= 90 s.
+  local max_mib="${IT_LARGE_MAX_MIB:-4096}"
+  local calc_json
+  calc_json="$(python3 -c "
+import json, sys
+sel_mib = int(sys.argv[1])
+sample_dur_ns = int(sys.argv[2])
+max_mib = int(sys.argv[3])
+target_ns = 90 * 1_000_000_000
+
+rate = sample_dur_ns / float(sel_mib) # ns per MiB
+cur_mib = sel_mib
+found = False
+chosen_mib = cur_mib
+est_dur_ns = int(cur_mib * rate)
+
+while cur_mib <= max_mib:
+    est = int(cur_mib * rate)
+    if est >= target_ns:
+        chosen_mib = cur_mib
+        est_dur_ns = est
+        found = True
+        break
+    cur_mib *= 2
+
+res = {
+    'selected_mib': sel_mib,
+    'sample_duration_ns': sample_dur_ns,
+    'max_mib': max_mib,
+    'rate_ns_per_mib': rate,
+    'found': found,
+    'chosen_mib': chosen_mib if found else None,
+    'est_duration_ns': est_dur_ns if found else None
+}
+print(json.dumps(res))
+" "$selected_mib" "$sample_dur_ns" "$max_mib")"
+
+  echo "$calc_json" > "$CURRENT_CASE_DIR/l3_size_calc.json"
+  local calc_found chosen_mib est_dur_ns
+  calc_found="$(jq -r '.found' <<< "$calc_json")"
+  if [ "$calc_found" != "true" ]; then
+    mark_inconclusive "copy_too_short_for_fill"
+    return 0
+  fi
+  chosen_mib="$(jq -r '.chosen_mib' <<< "$calc_json")"
+  est_dur_ns="$(jq -r '.est_duration_ns' <<< "$calc_json")"
+
+  # 2. daemon_start --stdout-fifo (main). The reader is running.
   local cfg="$CURRENT_CASE_DIR/config.json"
   it_config "$cfg" "worker_threads=4" "metrics_interval_ms=1000" "shutdown_grace_ms=1000"
 
-  daemon_start --stdout-fifo "$DAEMON_BIN" "$cfg"
+  daemon_start --stdout-fifo "$DAEMON_BIN" "$cfg" "main"
   local inv_dir
   inv_dir="$(cat "$(case_run_dir)/last_inv_dir")"
+  local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
   local reader_pid
   reader_pid="$(cat "$inv_dir/fifo_reader.pid")"
   local fifo_path="$inv_dir/stdout.fifo"
 
   bucket_new none b bid
+  local -a init_objs=()
+  for i in $(seq 1 20); do
+    local oi="obj-l3-init-$i"
+    init_objs+=("$oi")
+    echo "content-l3-$i" | s3 put-object --bucket "$b" --key "$oi" --body /dev/stdin >/dev/null
+    cli_transition "$b" "$bid" "$oi" "$COLD_CLASS" "" "" "init_$i" >/dev/null 2>&1
+  done
+
+  local pipe_size
+  pipe_size="$(python3 -c "import fcntl, os; fd = os.open('$fifo_path', os.O_RDONLY | os.O_NONBLOCK); print(fcntl.fcntl(fd, 1032)); os.close(fd)")"
+  local avg_line_len
+  avg_line_len="$(python3 -c "
+with open('$inv_dir/stdout', 'rb') as f:
+    lines = f.readlines()
+total_bytes = sum(len(l) for l in lines)
+print(max(1, total_bytes // max(1, len(lines))))
+" 2>/dev/null || echo 100)"
+  [ -z "$avg_line_len" ] || [ "$avg_line_len" -le 0 ] && avg_line_len=100
+
+  # 3. PUT a large object (recorder), main request in the background (§7.1, named main)
   local k="obj-l3-large"
   local tmp_f="$CURRENT_CASE_DIR/large_l3.bin"
-  dd if=/dev/urandom of="$tmp_f" bs=1M count="$size_mib" status=none
-  aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
+  dd if=/dev/urandom of="$tmp_f" bs=1M count="$chosen_mib" status=none
+  s3 put-object --bucket "$b" --key "$k" --body "$tmp_f" >/dev/null
   rm -f "$tmp_f"
 
-  # Stop reader
-  kill -STOP "$reader_pid"
-  register_stopped_pid "$reader_pid"
-
-  # Large copy in background per §6.6
   local pid_main=""
-  local timing_main=""
-  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main_trans" pid_main timing_main
+  cli_transition_async "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" pid_main
 
-  # Prove copy in progress per (1)-(2) §6.6
-  if ! poll_copy_in_progress "$timing_main" "$dur_s"; then
-    kill -CONT "$reader_pid" 2>/dev/null || true
-    unregister_stopped_pid "$reader_pid"
-    kill -9 "$pid_main" 2>/dev/null || true
+  # 4. poll_copy_in_progress while the reader is running. Not satisfied -> INCONCLUSIVE per §7.2
+  if ! poll_copy_in_progress "main" "$est_dur_ns" "$inv_id"; then
+    cancel_transition_async "main"
     daemon_stop
     mark_inconclusive "copy_in_progress_not_proven"
     return 0
   fi
 
-  local t_start
-  t_start="$(date +%s)"
-  daemon_stop "SIGTERM" 10
-  local t_end
-  t_end="$(date +%s)"
-  local elapsed=$((t_end - t_start))
+  # 5. kill -STOP the reader (register in stopped_pids), write t_reader_stopped_ns
+  local t_reader_stopped_ns
+  t_reader_stopped_ns="$(date +%s%N)"
+  kill -STOP "$reader_pid"
+  register_stopped_pid "$reader_pid"
+
+  # 6. fill_log_records (§8.1, concurrency 3)
+  local fill_start_ns
+  fill_start_ns="$(date +%s%N)"
+  local fill_reqs
+  fill_reqs="$(python3 -c "import math; sz = $pipe_size; l = $avg_line_len; print(math.ceil((4096 + sz / l) * 1.2))")"
+  fill_log_records "$inv_id" "$b" "$bid" "${init_objs[@]}" "$fill_reqs" 3 "l3_fill"
+  local fill_end_ns
+  fill_end_ns="$(date +%s%N)"
+
+  # 7. Prove the writer is stuck: wchan of every task (saved verbatim) contains pipe_write or pipe_wait_writable, or FIONREAD >= pipe_size.
+  local blocked_proven=0
+  local wchan_file="$CURRENT_CASE_DIR/wchan_tasks.txt"
+  : > "$wchan_file"
+  for sf in /proc/"$DAEMON_PID"/task/*/wchan; do
+    [ -f "$sf" ] || continue
+    cat "$sf" >> "$wchan_file"
+    echo "" >> "$wchan_file"
+  done
+  if grep -E -q 'pipe_write|pipe_wait_writable' "$wchan_file" 2>/dev/null; then
+    blocked_proven=1
+  fi
+  local fionread=0
+  fionread="$(python3 -c "
+import fcntl, os, termios, array
+try:
+    fd = os.open('$fifo_path', os.O_RDONLY | os.O_NONBLOCK)
+    buf = array.array('i', [0])
+    fcntl.ioctl(fd, termios.FIONREAD, buf)
+    os.close(fd)
+    print(buf[0])
+except Exception:
+    print(0)
+" 2>/dev/null || echo 0)"
+  echo "fionread=$fionread pipe_size=$pipe_size" >> "$CURRENT_CASE_DIR/pipe_size.txt"
+  if [ "$fionread" -ge "$pipe_size" ]; then
+    blocked_proven=1
+  fi
+
+  if [ $blocked_proven -ne 1 ]; then
+    kill -CONT "$reader_pid" 2>/dev/null || true
+    unregister_stopped_pid "$reader_pid"
+    cancel_transition_async "main"
+    daemon_stop
+    mark_inconclusive "writer_not_blocked"
+    return 0
+  fi
+  record_assertion "PASS" "l3_writer_blocked" "blocked" "blocked" "$wchan_file"
+
+  # 8. Right before SIGTERM: the CLI PID of the main request is alive and main.rc does not exist yet; write t_action_ns (action fill_and_sigterm)
+  local cli_pid
+  cli_pid="$(cat "$CURRENT_CASE_DIR/responses/main.cli_pid" 2>/dev/null || echo 0)"
+  if [ -f "$CURRENT_CASE_DIR/responses/main.rc" ] || ! kill -0 "$cli_pid" 2>/dev/null; then
+    kill -CONT "$reader_pid" 2>/dev/null || true
+    unregister_stopped_pid "$reader_pid"
+    daemon_stop
+    mark_inconclusive "completed_before_action"
+    return 0
+  fi
+  timing_record_action "fill_and_sigterm"
+
+  # 9. SIGTERM through daemon_stop with deadline grace + 10 s; measure elapsed in ns. Then SIGCONT the reader, wait for reader EOF (deadline 10 s).
+  local t_stop_start_ns
+  t_stop_start_ns="$(date +%s%N)"
+  daemon_stop "SIGTERM" 11
+  local t_stop_end_ns
+  t_stop_end_ns="$(date +%s%N)"
+  local elapsed_ns=$(( t_stop_end_ns - t_stop_start_ns ))
 
   kill -CONT "$reader_pid" 2>/dev/null || true
   unregister_stopped_pid "$reader_pid"
+
+  # Wait for reader EOF (deadline 10s)
+  local r_wait=0
+  while kill -0 "$reader_pid" 2>/dev/null && [ $r_wait -lt 100 ]; do
+    sleep 0.1
+    r_wait=$((r_wait + 1))
+  done
+  unregister_bg_pid "$reader_pid"
+
   wait "$pid_main" 2>/dev/null || true
   unregister_bg_pid "$pid_main"
 
+  # 10. Assert (only after 4, 7, 8 all pass):
+  # exit code invocation main = 3
   local exit_code=""
-  exit_code="$(daemon_exit_code "01-main")" || case_error "daemon_exit_code_missing"
-  assert_cli_exit "$exit_code" "3"
-
-  # elapsed <= grace(1s) + 10s + 2s = 13s
-  if [ "$elapsed" -le 13 ]; then
-    record_assertion "PASS" "l3_elapsed_within_budget" "${elapsed}s" "<=13s" "timing"
+  exit_code="$(daemon_exit_code "$inv_id")" || case_error "daemon_exit_code_missing"
+  if [ "$exit_code" = "3" ]; then
+    record_assertion "PASS" "l3_daemon_exit_code_3" "$exit_code" "3" "$inv_dir/exit_code"
   else
-    record_assertion "FAIL" "l3_elapsed_within_budget" "${elapsed}s" "<=13s" "timing"
+    record_assertion "FAIL" "l3_daemon_exit_code_3" "$exit_code" "3" "$inv_dir/exit_code"
   fi
+
+  # elapsed <= grace + 10 s + 2 s = 13 s (13_000_000_000 ns)
+  local max_elapsed_ns=13000000000
+  if [ "$elapsed_ns" -le "$max_elapsed_ns" ]; then
+    record_assertion "PASS" "l3_elapsed_within_budget" "$elapsed_ns" "<=$max_elapsed_ns" "timing"
+  else
+    record_assertion "FAIL" "l3_elapsed_within_budget" "$elapsed_ns" "<=$max_elapsed_ns" "timing"
+  fi
+
+  # stdout after drain has shutdown_forced with inflight >= 1
+  local stdout_file="$inv_dir/stdout"
+  local forced_inflight=0
+  if [ -f "$stdout_file" ]; then
+    forced_inflight="$(python3 -c "
+import json, sys
+inf = 0
+found = False
+with open(sys.argv[1], 'r', errors='replace') as f:
+    for line in f:
+        line = line.strip()
+        if not line: continue
+        try:
+            d = json.loads(line)
+            if d.get('event') == 'shutdown_forced':
+                inf = d.get('inflight', 0)
+                found = True
+        except Exception:
+            pass
+if found and inf >= 1:
+    print(inf)
+else:
+    print(0)
+" "$stdout_file" 2>/dev/null || echo 0)"
+  fi
+  if [ "$forced_inflight" -ge 1 ]; then
+    record_assertion "PASS" "l3_shutdown_forced_inflight" "$forced_inflight" ">=1" "$stdout_file"
+  else
+    record_assertion "FAIL" "l3_shutdown_forced_inflight" "$forced_inflight" ">=1" "$stdout_file"
+  fi
+
+  # overlap per §7.3 is correct
+  local ov_rc=0
+  verify_copy_overlap "main" || ov_rc=$?
+  if [ $ov_rc -eq 3 ]; then
+    return 0
+  elif [ $ov_rc -ne 0 ]; then
+    return 1
+  fi
+
+  # log_poll.py --check-file does not return 2
+  local chk_rc=0
+  python3 "$SCRIPT_DIR/log_poll.py" --check-file "$stdout_file" || chk_rc=$?
+  if [ $chk_rc -ne 2 ]; then
+    record_assertion "PASS" "l3_log_poll_check_file" "$chk_rc" "!=2" "$stdout_file"
+  else
+    record_assertion "FAIL" "l3_log_poll_check_file" "$chk_rc" "!=2" "$stdout_file"
+  fi
+
+  # 11. Save l3_timeline.json
+  local proof_m_line=""
+  if [ -f "$CURRENT_CASE_DIR/timing.json" ]; then
+    proof_m_line="$(jq -r '.proof.metrics_line // empty' "$CURRENT_CASE_DIR/timing.json" 2>/dev/null || echo "")"
+  fi
+  local t_send_ns t_recv_ns t_action_ns
+  t_send_ns="$(jq -r '.t_send_ns // 0' "$CURRENT_CASE_DIR/responses/main.meta.json" 2>/dev/null || echo 0)"
+  t_recv_ns="$(jq -r '.t_recv_ns // 0' "$CURRENT_CASE_DIR/responses/main.meta.json" 2>/dev/null || echo 0)"
+  t_action_ns="$(jq -r '.t_action_ns // 0' "$CURRENT_CASE_DIR/timing.json" 2>/dev/null || echo 0)"
+
+  jq -n \
+    --argjson send "$t_send_ns" \
+    --arg proof "$proof_m_line" \
+    --argjson r_stop "$t_reader_stopped_ns" \
+    --argjson f_start "$fill_start_ns" \
+    --argjson f_end "$fill_end_ns" \
+    --arg blk "$wchan_file" \
+    --argjson act "$t_action_ns" \
+    --argjson recv "$t_recv_ns" \
+    --argjson elapsed "$elapsed_ns" \
+    --arg ec "$exit_code" \
+    '{
+      t_send_ns: $send,
+      proof_metrics_line: $proof,
+      t_reader_stopped_ns: $r_stop,
+      fill_start_ns: $f_start,
+      fill_end_ns: $f_end,
+      blocked_proof_path: $blk,
+      t_action_ns: $act,
+      t_recv_ns: $recv,
+      elapsed_ns: $elapsed,
+      exit_code: $ec
+    }' > "$CURRENT_CASE_DIR/l3_timeline.json"
 }
 
 case_S1() {

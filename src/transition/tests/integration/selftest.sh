@@ -244,11 +244,45 @@ fi
 exit 0
 EOF
 
+cat << 'EOF' > "$STUBS_DIR/rgw-tier-transition-ramp"
+#!/usr/bin/env bash
+input_file=""
+summary_file=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --input) input_file="$2"; shift 2 ;;
+    --summary-json) summary_file="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+cnt=10
+if [ -f "$input_file" ]; then
+  cnt=$(wc -l < "$input_file")
+fi
+[ "$cnt" -lt 1 ] && cnt=1
+
+if [ -n "$summary_file" ]; then
+  cat << JSON > "$summary_file"
+{
+  "items_total": $cnt,
+  "transition_attempts": $cnt,
+  "transition_attempts_by_outcome": {
+    "ALREADY_IN_TARGET": $cnt
+  },
+  "transport_errors": {}
+}
+JSON
+fi
+exit 0
+EOF
+
 chmod +x "$STUBS_DIR/"*
 export PATH="$STUBS_DIR:/usr/bin:/bin:$PATH"
 export IT_MOCK_DAEMON="$STUBS_DIR/stub_daemon"
 export DAEMON_BIN="$STUBS_DIR/stub_daemon"
 export CLI_BIN="$STUBS_DIR/rgw-tier-transition-cli"
+export RAMP_BIN="$STUBS_DIR/rgw-tier-transition-ramp"
 
 PASS_CNT=0
 FAIL_CNT=0
@@ -862,6 +896,20 @@ status_p25="$(jq -r '.results[] | select(.id == "SELF_F20_NODROP") | .status' "$
 
 assert_selftest 25 "F20 drop: metrics log_records_dropped:0, no shutdown_forced -> FAIL" \
   '[ $rc_p25 -eq 1 ] && [ "$status_p25" = "FAIL" ]'
+
+# 26. L3 fixture: reader stops while the FIFO is empty, wchan has no pipe_write -> INCONCLUSIVE writer_not_blocked, not PASS (FIX_v6 §15 Probe 26)
+rc_p26=0
+RUN_ID="self_l3_fixture" "$SCRIPT_DIR/run.sh" SELF_L3_FIXTURE >/dev/null 2>&1 || rc_p26=$?
+manifest_p26="$SELF_WS/evidence/self_l3_fixture/manifest.json"
+status_p26="$(jq -r '.results[] | select(.id == "SELF_L3_FIXTURE") | .status' "$manifest_p26" 2>/dev/null || true)"
+ev_p26="$SELF_WS/evidence/self_l3_fixture/SELF_L3_FIXTURE/assertions.txt"
+p26_inc_ok=0
+if [ -f "$ev_p26" ] && grep -q "writer_not_blocked" "$ev_p26"; then
+  p26_inc_ok=1
+fi
+
+assert_selftest 26 "L3 fixture: reader stops while the FIFO is empty, wchan has no pipe_write -> INCONCLUSIVE writer_not_blocked, not PASS" \
+  '[ "$status_p26" = "INCONCLUSIVE" ] && [ "$status_p26" != "PASS" ] && [ $p26_inc_ok -eq 1 ]'
 
 # 31. Cleanup: stub LIST retained hangs; stub ceph osd metadata hangs; mode never; restart with a different grace (FIX_v6 §15 Probe 31)
 touch "$SELF_WS/ceph.conf"
