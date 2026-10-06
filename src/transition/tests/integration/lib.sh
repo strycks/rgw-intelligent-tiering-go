@@ -844,6 +844,7 @@ cli_discover() {
   local obj="$3"
   local ver="${4:-}"
   local resp_name="${5:-discover}"
+  local timeout="${6:-}"
 
   local seq_str
   seq_str="$(next_seq)"
@@ -867,6 +868,9 @@ cli_discover() {
   local cmd=("$CLI_BIN" --socket "$sock" --op discover --bucket "$b" --bucket-id "$bid" --object "$obj")
   if [ -n "$ver" ]; then
     cmd+=(--version-id "$ver")
+  fi
+  if [ -n "$timeout" ]; then
+    cmd+=(--timeout "$timeout")
   fi
 
   local cmd_str="${cmd[*]}"

@@ -611,7 +611,7 @@ case_F18() {
   # Burst 5 DISCOVER in parallel
   local burst_pids=()
   for i in $(seq 1 5); do
-    cli_discover "$b" "$bid" "$k" "" "burst_$i" || true &
+    cli_discover "$b" "$bid" "$k" "" "burst_$i" "3s" || true &
     local bpid=$!
     register_bg_pid "$bpid"
     burst_pids+=("$bpid")

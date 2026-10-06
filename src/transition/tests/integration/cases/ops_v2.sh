@@ -188,7 +188,7 @@ print(max(1, total_bytes // max(1, len(lines))))
   # Send requests to saturate pipe
   for i in $(seq 1 "$fill_reqs"); do
     local idx=$(( (i % n_objs) + 1 ))
-    cli_transition "$b" "$bid" "obj-l1-$idx" "$COLD_CLASS" "" "" "fill_$i" >/dev/null 2>&1 || true
+    cli_transition "$b" "$bid" "obj-l1-$idx" "$COLD_CLASS" "" "" "fill" >/dev/null 2>&1 || true
   done
 
   # 3. Prove writer blocked: check wchan contains pipe_write/pipe_wait_writable OR FIONREAD >= pipe_size
@@ -237,12 +237,14 @@ except Exception:
     local t0
     t0="$(date +%s%N)"
     local s_rc=0
-    cli_transition "$b" "$bid" "obj-l1-$i" "$COLD_CLASS" "" "" "stuck_$i" || s_rc=$?
+    local rname="stuck_$i"
+    [ "$i" -eq 1 ] && rname="main"
+    cli_transition "$b" "$bid" "obj-l1-$i" "$COLD_CLASS" "" "" "$rname" || s_rc=$?
     local t1
     t1="$(date +%s%N)"
     stuck_latencies+=($(( t1 - t0 )))
 
-    local s_resp="$CURRENT_CASE_DIR/responses/stuck_$i.json"
+    local s_resp="$CURRENT_CASE_DIR/responses/$rname.json"
     local s_out
     s_out="$(jq -r '.outcome // empty' "$s_resp" 2>/dev/null || true)"
     if [ "$s_rc" -ne 0 ] || [ "$s_out" != "ALREADY_IN_TARGET" ]; then
@@ -314,7 +316,7 @@ case_L2() {
   bucket_new none b bid
   local k="obj-l2"
   echo "content-l2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "init"
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main"
 
   local pipe_size
   pipe_size="$(python3 -c "import fcntl, os; fd = os.open('$fifo_path', os.O_RDONLY | os.O_NONBLOCK); print(fcntl.fcntl(fd, 1032)); os.close(fd)")"
@@ -340,7 +342,7 @@ print(max(1, total_bytes // max(1, len(lines))))
 
   # Saturate pipe
   for i in $(seq 1 "$fill_reqs"); do
-    cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "fill_$i" >/dev/null 2>&1 || true
+    cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "fill" >/dev/null 2>&1 || true
   done
 
   # Prove writer blocked

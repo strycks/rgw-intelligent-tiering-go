@@ -221,6 +221,9 @@ case_H8a() {
   local mtime_head_before
   mtime_head_before="$(head_json "$b" "$k" | jq -r .LastModified)"
 
+  # Save tail stat before delete to tail_stat_before.txt
+  cp "$CURRENT_CASE_DIR/tail_stats/${selected_oid}.txt" "$CURRENT_CASE_DIR/tail_stat_before.txt" 2>/dev/null || true
+
   # Delete selected tail oid
   local rm_rc=0
   rados_tool -p "$tail_pool" rm "$selected_oid" > "$CURRENT_CASE_DIR/tail_rm.txt" 2>&1 || rm_rc=$?
@@ -229,18 +232,19 @@ case_H8a() {
   # Stat after rm must fail with ENOENT (No such file or directory)
   local stat_after_out=""
   local stat_after_rc=0
-  stat_after_out="$(rados_tool -p "$tail_pool" stat "$selected_oid" 2>&1 || stat_after_rc=$?)"
+  stat_after_out="$(rados_tool -p "$tail_pool" stat "$selected_oid" 2>&1)" || stat_after_rc=$?
+  echo "$stat_after_out" > "$CURRENT_CASE_DIR/tail_stat_after.txt"
   if [ $stat_after_rc -eq 0 ]; then
-    mark_error "stat_after_rm_error: object still exists after rm"
+    record_assertion "FAIL" "tail_stat_after_enoent" "exists" "ENOENT" "$CURRENT_CASE_DIR/tail_stat_after.txt"
     daemon_stop
     return 0
   fi
   if ! echo "$stat_after_out" | grep -qi "No such file or directory"; then
-    mark_error "stat_after_rm_error: error does not contain 'No such file or directory': $stat_after_out"
+    record_assertion "FAIL" "tail_stat_after_enoent" "$stat_after_out" "No such file or directory" "$CURRENT_CASE_DIR/tail_stat_after.txt"
     daemon_stop
     return 0
   fi
-  record_assertion "PASS" "tail_stat_after_enoent" "ENOENT" "ENOENT" "$CURRENT_CASE_DIR/tail_rm.txt"
+  record_assertion "PASS" "tail_stat_after_enoent" "ENOENT" "ENOENT" "$CURRENT_CASE_DIR/tail_stat_after.txt"
 
   # Execute transition expected G1 -> must return UNKNOWN row8
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" || true
@@ -450,12 +454,12 @@ case_H8b() {
     for oid in "${t_old_oids[@]}"; do
       local s_out=""
       local s_code=0
-      s_out="$(rados_tool -p "$tail_pool" stat "$oid" 2>&1 || s_code=$?)"
+      s_out="$(rados_tool -p "$tail_pool" stat "$oid" 2>&1)" || s_code=$?
       if [ $s_code -eq 0 ]; then
         return 1 # still exists
       fi
       if ! echo "$s_out" | grep -qi "No such file or directory"; then
-        mark_error "stat_after_gc_error: unexpected error: $s_out"
+        record_assertion "FAIL" "stat_after_gc_error" "$s_out" "No such file or directory" "$CURRENT_CASE_DIR/gc_process.log"
         return 2
       fi
     done
