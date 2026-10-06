@@ -173,18 +173,18 @@ Requires CMake 3.18+, GCC/Clang with C++20 support. Three build profiles are sup
 
 Test harness supporting deterministic dispatching, per-case subshell isolation, strict resource tracking, and trap cleanup:
 
+- **Test Cluster Environment**: Single-OSD BlueStore vstart cluster file-backed on `/scratch` (filesystem label `tier-scratch`), deployed via `src/transition/tests/integration/vstart_bluestore.sh`. Cluster data, sockets, logs, and Ceph configuration reside under `/scratch/vstart`.
 - **Registry & Test Selection**: Test cases are listed in exact dependency order in `registry.txt` (61 cases per FIX_v4 §7: C1, C2, G1, F01–F15, F16, F18–F21, N1, N1t, N2–N7, A1–A3, R0–R6, R2x, R3x, T1, L1–L3, S1, H8a, H8b, SP1–SP4, X01–X06). Note: `F17` maps to `T1`.
 - **Exit Codes**:
   - `0`: All executed test cases passed (`PASS`).
-  - `1`: One or more cases failed (`FAIL` or `ERROR`), or fatal execution error.
-  - `2`: Bad invocation arguments, invalid case ID, or environment validation failure.
-  - `3`: No failures, but one or more cases were `INCONCLUSIVE`.
-  - `130` / `143`: Aborted by SIGINT or SIGTERM.
+  - `1`: One or more cases failed (`FAIL` or `ERROR`), fatal execution error, or runner aborted by signal (`SIGINT`/`SIGTERM`).
+  - `2`: Bad invocation arguments, invalid case ID, missing `IT_SOURCE_REV`, or environment validation failure.
+  - `3`: No failures or errors, but one or more cases were `INCONCLUSIVE` or `NOT_RUN`.
 - **Environment Controls**:
-  - `RUN_ID`: Unique run identifier (defaults to `$(date -u +%Y%m%d-%H%M%SZ)-$$`).
+  - `RUN_ID`: Unique run identifier (defaults to `$(date -u +%Y%m%d_%H%M%S)_$RANDOM`).
   - `IT_WS`: Integration workspace directory containing sockets, logs, and evidence (`$IT_WS/evidence/$RUN_ID`).
-  - `IT_CLEANUP`: Cleanup mode for S3 buckets created during test runs: `always` (delete all created buckets, default), `pass` (delete only buckets for PASS cases, preserving FAIL/ERROR buckets for post-mortem), `never` (leave all buckets).
-  - `IT_CASE_TIMEOUT_S`: Per-case execution timeout in seconds (default 300s).
+  - `IT_CLEANUP`: Cleanup mode for S3 buckets created during test runs: `pass` (delete only buckets for PASS cases, preserving FAIL/ERROR buckets for post-mortem, default), `always` (delete all created buckets), `never` (leave all buckets).
+  - `IT_CASE_TIMEOUT_S`: Per-case execution timeout in seconds (default 3600s).
   - `IT_SELFTEST`: Run harness in standalone self-test mode without Ceph or AWS CLI (`IT_SELFTEST=1`).
   - `HELPER_BIN`: Path to `rgw-tier-helper-smoke` binary (required for H8b).
 - **Run all registry test cases**:
@@ -199,7 +199,7 @@ Test harness supporting deterministic dispatching, per-case subshell isolation, 
   ```bash
   src/transition/tests/integration/run.sh --list
   ```
-- **Run standalone harness self-test (12 assertions, no Ceph cluster required)**:
+- **Run standalone harness self-test (21 assertions, no Ceph cluster required)**:
   ```bash
   src/transition/tests/integration/selftest.sh
   ```
@@ -207,7 +207,7 @@ Test harness supporting deterministic dispatching, per-case subshell isolation, 
   ```bash
   src/transition/tests/integration/report.sh "$IT_WS/evidence/$RUN_ID" > report.md
   ```
-- **Evidence Packaging**: Every run records per-case logs, S3 commands, response outputs, and daemon stdout/stderr under `$IT_WS/evidence/$RUN_ID/cases/<CASE_ID>/`. The entire run is packaged into a tarball and archived for validation review.
+- **Evidence Packaging**: Every run records per-case runtime state under `$IT_WS/run/$RUN_ID/cases/<CASE_ID>/` and evidence under `$IT_WS/evidence/$RUN_ID/<CASE_ID>/`. Daemon restarts produce separate invocation directories under `$IT_WS/evidence/$RUN_ID/<CASE_ID>/daemon/<NN>-<label>/`. The entire run is packaged into a tarball and archived for validation review.
 
 ### 3. Ceph Injection Build (`build-host`)
 
@@ -361,9 +361,7 @@ rgw-tier-transition-ramp \
 *(See `docs/PLANS/transition/VALIDATION_v2.md` for full FIX_v2 validation evidence and harness results).*
 
 ### 1. Concurrency Ramp Benchmark
-*(Note: measured with the pre-FIX-05 ramp; `Objects/sec` counted responses, not completed objects; p50/p95/p99 are per-attempt latencies)*
-
-Measurements conducted on `build-host` using `rgw-tier-transition-ramp` with `--discover-first` across 64 KiB objects on a single-OSD Reef v18.2.5 MemStore cluster:
+Historical measurements conducted on `build-host` using `rgw-tier-transition-ramp` with `--discover-first` across 64 KiB objects on a single-OSD Reef v18.2.5 cluster (historical baseline; current integration suite executes on BlueStore over `/scratch`):
 
 | Concurrency / Workers | Objects/sec | Throughput | p50 (ms) | p95 (ms) | p99 (ms) | Daemon RSS (KiB) | Slow Ops | Outcomes |
 |---|---|---|---|---|---|---|---|---|
