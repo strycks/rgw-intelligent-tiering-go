@@ -294,18 +294,6 @@ case_H8b() {
     helper_published=false
     helper_reason="helper_bin_missing"
   else
-    local seq_str
-    seq_str="$(next_seq)"
-    local cmd_dir="$CURRENT_CASE_DIR/commands"
-    mkdir -p "$cmd_dir"
-    local helper_cmd="$cmd_dir/${seq_str}-helper.cmd"
-    local helper_out="$cmd_dir/${seq_str}-helper.out"
-    local helper_err="$cmd_dir/${seq_str}-helper.err"
-    local helper_rc="$cmd_dir/${seq_str}-helper.rc"
-    local h_sha
-    h_sha="$(sha256sum "$HELPER_BIN" 2>/dev/null | awk '{print $1}' || echo "unknown")"
-    echo "$HELPER_BIN (sha256=$h_sha) RGW_TIER_BUCKET=$b RGW_TIER_OBJECT=$k" > "$helper_cmd"
-
     local h_rc=0
     (
       export CEPH_CONF="${CEPH_CONF:-/etc/ceph/ceph.conf}"
@@ -317,11 +305,14 @@ case_H8b() {
       export RGW_TIER_STORAGE_CLASS="STANDARD"
       export RGW_TIER_EXPECTED_MTIME_NS="$g1"
       export RGW_TIER_OLH_EPOCH="$epoch"
-      "$HELPER_BIN" --conf "${CEPH_CONF:-/etc/ceph/ceph.conf}" --name "${DAEMON_ID:-client.rgw}" --keyring "${DAEMON_KEYRING:-}" > "$helper_out" 2> "$helper_err"
+      record_cmd "helper" -- "$HELPER_BIN" --conf "${CEPH_CONF:-/etc/ceph/ceph.conf}" --name "${DAEMON_ID:-client.rgw}" --keyring "${DAEMON_KEYRING:-}"
     ) || h_rc=$?
-    echo "$h_rc" > "$helper_rc"
-    cp "$helper_out" "$CURRENT_CASE_DIR/helper.stdout" 2>/dev/null || true
-    cp "$helper_err" "$CURRENT_CASE_DIR/helper.stderr" 2>/dev/null || true
+    local h_out_f
+    h_out_f="$(ls -t "$CURRENT_CASE_DIR/commands"/*-helper.out 2>/dev/null | head -n1 || true)"
+    local h_err_f
+    h_err_f="$(ls -t "$CURRENT_CASE_DIR/commands"/*-helper.err 2>/dev/null | head -n1 || true)"
+    [ -f "$h_out_f" ] && cp "$h_out_f" "$CURRENT_CASE_DIR/helper.stdout" 2>/dev/null || true
+    [ -f "$h_err_f" ] && cp "$h_err_f" "$CURRENT_CASE_DIR/helper.stderr" 2>/dev/null || true
 
     if [ $h_rc -ne 0 ]; then
       helper_published=false

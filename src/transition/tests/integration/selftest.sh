@@ -908,7 +908,7 @@ mkdir -p "$rep_fix_dir"
 
 # 21a. Fixture COMPLETED without decision log -> report marks missing_decision and omits "All regression checks passed"
 fix1="$rep_fix_dir/fix1"
-mkdir -p "$fix1/F02/responses"
+mkdir -p "$fix1/F02/responses" "$fix1/F02/daemon/01-main"
 cat << 'EOF' > "$fix1/manifest.json"
 {
   "run_id": "fix1_comp_nodec",
@@ -920,8 +920,8 @@ cat << 'EOF' > "$fix1/manifest.json"
 }
 EOF
 echo '{"outcome":"COMPLETED","job_id":"job_nodec_1"}' > "$fix1/F02/responses/main.json"
-echo '{"job_id":"job_nodec_1","invocation":"main"}' > "$fix1/F02/responses/main.meta.json"
-: > "$fix1/F02/daemon.stdout"
+echo '{"job_id":"job_nodec_1","invocation":"main","invocation_id":"01-main"}' > "$fix1/F02/responses/main.meta.json"
+: > "$fix1/F02/daemon/01-main/stdout"
 
 rep_fix1_out="$("$SCRIPT_DIR/report.sh" "$fix1" 2>&1)" || true
 if ! echo "$rep_fix1_out" | grep -q "missing_decision"; then
@@ -945,9 +945,9 @@ cat << 'EOF' > "$fix2/manifest.json"
 }
 EOF
 echo '{"outcome":"UNKNOWN","job_id":"job_r2_m"}' > "$fix2/R2/responses/main.json"
-echo '{"job_id":"job_r2_m","invocation":"main"}' > "$fix2/R2/responses/main.meta.json"
+echo '{"job_id":"job_r2_m","invocation":"main","invocation_id":"01-main"}' > "$fix2/R2/responses/main.meta.json"
 echo '{"outcome":"STALE","job_id":"job_r2_r"}' > "$fix2/R2/responses/retry.json"
-echo '{"job_id":"job_r2_r","invocation":"main"}' > "$fix2/R2/responses/retry.meta.json"
+echo '{"job_id":"job_r2_r","invocation":"main","invocation_id":"01-main"}' > "$fix2/R2/responses/retry.meta.json"
 
 cat << 'EOF' > "$fix2/R2/daemon/01-main/stdout"
 {"event":"transition","job_id":"job_r2_m","decision":"row4b"}
@@ -1287,6 +1287,134 @@ fi
 
 assert_selftest 28 "H8b: mtime_diff (INC), md5_mismatch (INC), gc_err (ERR), resp_empty (FAIL), COMPLETED (INC), STALE (INC+retry), missing_stderr (FAIL)" \
   '[ $p28_ok -eq 1 ]'
+
+# 29. Report identity: key 'a' vs 'aa'; key with metachar 'a.b*[x]'; 'null' vs version ID; two generations of the same key; restart with the same label + repeated job ID in two invocations (FIX_v6 §15 Probe 29)
+p29_run_dir="$SELF_WS/evidence/p29_run"
+mkdir -p "$p29_run_dir"
+cat <<'EOF' > "$p29_run_dir/manifest.json"
+{
+  "run_id": "p29_run",
+  "ceph_version": "18.2.5",
+  "objectstore": "bluestore",
+  "scratch_device": "/dev/sdX",
+  "runner_exit_code": 0,
+  "results": [
+    {"id": "P29", "status": "PASS", "error_reason": null}
+  ],
+  "not_executed": []
+}
+EOF
+
+p29_case_dir="$p29_run_dir/P29"
+mkdir -p "$p29_case_dir/responses" "$p29_case_dir/daemon/01-main" "$p29_case_dir/daemon/02-main"
+
+# 1. Responses and metas:
+# (a) key "a" vs "aa"
+cat <<'EOF' > "$p29_case_dir/responses/resp_a.json"
+{"outcome": "COMPLETED", "job_id": "job_a", "mtime_ns": "100"}
+EOF
+cat <<'EOF' > "$p29_case_dir/responses/resp_a.meta.json"
+{"invocation": "main", "invocation_id": "01-main", "job_id": "job_a", "bucket": "b1", "key": "a", "version": "", "op": "transition", "t_send_ns": 1, "t_recv_ns": 2, "cli_rc": 0}
+EOF
+
+cat <<'EOF' > "$p29_case_dir/responses/resp_aa.json"
+{"outcome": "COMPLETED", "job_id": "job_aa", "mtime_ns": "100"}
+EOF
+cat <<'EOF' > "$p29_case_dir/responses/resp_aa.meta.json"
+{"invocation": "main", "invocation_id": "01-main", "job_id": "job_aa", "bucket": "b1", "key": "aa", "version": "", "op": "transition", "t_send_ns": 1, "t_recv_ns": 2, "cli_rc": 0}
+EOF
+
+# (b) key with metachar "a.b*[x]"
+cat <<'EOF' > "$p29_case_dir/responses/resp_meta.json"
+{"outcome": "COMPLETED", "job_id": "job_meta", "mtime_ns": "100"}
+EOF
+cat <<'EOF' > "$p29_case_dir/responses/resp_meta.meta.json"
+{"invocation": "main", "invocation_id": "01-main", "job_id": "job_meta", "bucket": "b1", "key": "a.b*[x]", "version": "", "op": "transition", "t_send_ns": 1, "t_recv_ns": 2, "cli_rc": 0}
+EOF
+
+# (c) null vs version ID
+cat <<'EOF' > "$p29_case_dir/responses/resp_null.json"
+{"outcome": "COMPLETED", "job_id": "job_null", "mtime_ns": "100"}
+EOF
+cat <<'EOF' > "$p29_case_dir/responses/resp_null.meta.json"
+{"invocation": "main", "invocation_id": "01-main", "job_id": "job_null", "bucket": "b1", "key": "obj_v", "version": "null", "op": "transition", "t_send_ns": 1, "t_recv_ns": 2, "cli_rc": 0}
+EOF
+
+cat <<'EOF' > "$p29_case_dir/responses/resp_v1.json"
+{"outcome": "COMPLETED", "job_id": "job_v1", "mtime_ns": "100"}
+EOF
+cat <<'EOF' > "$p29_case_dir/responses/resp_v1.meta.json"
+{"invocation": "main", "invocation_id": "01-main", "job_id": "job_v1", "bucket": "b1", "key": "obj_v", "version": "v1", "op": "transition", "t_send_ns": 1, "t_recv_ns": 2, "cli_rc": 0}
+EOF
+
+# (d) two generations same key: response for gen_obj
+cat <<'EOF' > "$p29_case_dir/responses/resp_gen.json"
+{"outcome": "COMPLETED", "job_id": "job_gen", "mtime_ns": "100"}
+EOF
+cat <<'EOF' > "$p29_case_dir/responses/resp_gen.meta.json"
+{"invocation": "main", "invocation_id": "01-main", "job_id": "job_gen", "bucket": "b1", "key": "gen_obj", "version": "", "op": "transition", "t_send_ns": 1, "t_recv_ns": 2, "cli_rc": 0}
+EOF
+
+# (e) restart same label + repeated job ID in two invocations
+cat <<'EOF' > "$p29_case_dir/responses/resp_inv1.json"
+{"outcome": "COMPLETED", "job_id": "dup_job", "mtime_ns": "100"}
+EOF
+cat <<'EOF' > "$p29_case_dir/responses/resp_inv1.meta.json"
+{"invocation": "main", "invocation_id": "01-main", "job_id": "dup_job", "bucket": "b1", "key": "k_inv1", "version": "", "op": "transition", "t_send_ns": 1, "t_recv_ns": 2, "cli_rc": 0}
+EOF
+
+cat <<'EOF' > "$p29_case_dir/responses/resp_inv2.json"
+{"outcome": "COMPLETED", "job_id": "dup_job", "mtime_ns": "100"}
+EOF
+cat <<'EOF' > "$p29_case_dir/responses/resp_inv2.meta.json"
+{"invocation": "main", "invocation_id": "02-main", "job_id": "dup_job", "bucket": "b1", "key": "k_inv2", "version": "", "op": "transition", "t_send_ns": 1, "t_recv_ns": 2, "cli_rc": 0}
+EOF
+
+# (f) missing invocation and missing S3
+cat <<'EOF' > "$p29_case_dir/responses/resp_missing.json"
+{"outcome": "COMPLETED", "job_id": "job_missing", "mtime_ns": "100"}
+EOF
+cat <<'EOF' > "$p29_case_dir/responses/resp_missing.meta.json"
+{"invocation": "main", "job_id": "job_missing", "bucket": "b1", "key": "missing_obj", "version": "", "op": "transition", "t_send_ns": 1, "t_recv_ns": 2, "cli_rc": 0}
+EOF
+
+# 2. Daemon logs:
+echo '{"event": "transition", "job_id": "dup_job", "decision": "row1"}' > "$p29_case_dir/daemon/01-main/stdout"
+echo '{"event": "transition", "job_id": "dup_job", "decision": "row5"}' > "$p29_case_dir/daemon/02-main/stdout"
+
+# 3. s3_assertions.jsonl
+cat <<'EOF' > "$p29_case_dir/s3_assertions.jsonl"
+{"seq": "0001", "label": "s3_object", "bucket": "b1", "key": "a", "version": "-", "phase": "final", "status": "PASS", "actual": "STANDARD/md5_a", "expected": "STANDARD/md5_a"}
+{"seq": "0002", "label": "s3_object", "bucket": "b1", "key": "aa", "version": "-", "phase": "final", "status": "PASS", "actual": "COLD/md5_aa", "expected": "COLD/md5_aa"}
+{"seq": "0003", "label": "s3_object", "bucket": "b1", "key": "a.b*[x]", "version": "-", "phase": "final", "status": "PASS", "actual": "COLD/md5_meta", "expected": "COLD/md5_meta"}
+{"seq": "0004", "label": "s3_object", "bucket": "b1", "key": "aXb1x", "version": "-", "phase": "final", "status": "PASS", "actual": "STANDARD/md5_regex_match", "expected": "STANDARD/md5_regex_match"}
+{"seq": "0005", "label": "s3_object", "bucket": "b1", "key": "obj_v", "version": "null", "phase": "final", "status": "PASS", "actual": "STANDARD/md5_null", "expected": "STANDARD/md5_null"}
+{"seq": "0006", "label": "s3_object", "bucket": "b1", "key": "obj_v", "version": "v1", "phase": "final", "status": "PASS", "actual": "COLD/md5_v1", "expected": "COLD/md5_v1"}
+{"seq": "0007", "label": "s3_object", "bucket": "b1", "key": "gen_obj", "version": "-", "phase": "final", "status": "PASS", "actual": "STANDARD/gen1", "expected": "STANDARD/gen1"}
+{"seq": "0008", "label": "s3_object", "bucket": "b1", "key": "gen_obj", "version": "-", "phase": "final", "status": "PASS", "actual": "COLD/gen2", "expected": "COLD/gen2"}
+EOF
+
+report_p29="$("$SCRIPT_DIR/report.sh" "$p29_run_dir")"
+
+p29_ok=0
+has_a="$(echo "$report_p29" | grep 'resp_a' | grep -F '| a: STANDARD/md5_a |' || true)"
+has_aa="$(echo "$report_p29" | grep 'resp_aa' | grep -F '| aa: COLD/md5_aa |' || true)"
+has_meta="$(echo "$report_p29" | grep 'resp_meta' | grep -F '| a.b*[x]: COLD/md5_meta |' || true)"
+has_null="$(echo "$report_p29" | grep 'resp_null' | grep -F '| obj_v(null): STANDARD/md5_null |' || true)"
+has_v1="$(echo "$report_p29" | grep 'resp_v1' | grep -F '| obj_v(v1): COLD/md5_v1 |' || true)"
+has_gen="$(echo "$report_p29" | grep 'resp_gen' | grep -F '| gen_obj: COLD/gen2 |' || true)"
+has_inv1="$(echo "$report_p29" | grep 'resp_inv1' | grep -F '| row1 |' || true)"
+has_inv2="$(echo "$report_p29" | grep 'resp_inv2' | grep -F '| row5 |' || true)"
+has_missing="$(echo "$report_p29" | grep 'resp_missing' | grep -F '| missing_invocation |' | grep -F '| missing |' || true)"
+
+if [ -n "$has_a" ] && [ -n "$has_aa" ] && [ -n "$has_meta" ] && \
+   [ -n "$has_null" ] && [ -n "$has_v1" ] && [ -n "$has_gen" ] && \
+   [ -n "$has_inv1" ] && [ -n "$has_inv2" ] && [ -n "$has_missing" ]; then
+  p29_ok=1
+fi
+
+assert_selftest 29 "Report identity: key a vs aa; metachar a.b*[x]; null vs version ID; two generations; restart dup job ID" \
+  '[ $p29_ok -eq 1 ]'
 
 # 31. Cleanup: stub LIST retained hangs; stub ceph osd metadata hangs; mode never; restart with a different grace (FIX_v6 §15 Probe 31)
 touch "$SELF_WS/ceph.conf"

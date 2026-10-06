@@ -216,7 +216,8 @@ case_X03() {
   # 1. Missing config file -> exit 2 and stderr contains 'failed to open config file'
   local rc1=0
   local err1="$CURRENT_CASE_DIR/x03_missing.err"
-  "$bin" --config "$CURRENT_CASE_DIR/nonexistent.json" >/dev/null 2> "$err1" || rc1=$?
+  record_cmd "x03_missing" -- "$bin" --config "$CURRENT_CASE_DIR/nonexistent.json" || rc1=$?
+  [ -f "${CURRENT_CASE_DIR}/commands"/*-x03_missing.err ] && cp "$(ls -t "${CURRENT_CASE_DIR}/commands"/*-x03_missing.err | head -n1)" "$err1" 2>/dev/null || true
   assert_cli_exit "$rc1" "2"
   if grep -q "failed to open config file" "$err1"; then
     record_assertion "PASS" "x03_missing_stderr_matched" "matched" "failed to open config file" "$err1"
@@ -234,7 +235,8 @@ case_X03() {
   echo "NOT_JSON" > "$bad_json"
   local rc2=0
   local err2="$CURRENT_CASE_DIR/x03_badjson.err"
-  "$bin" --config "$bad_json" >/dev/null 2> "$err2" || rc2=$?
+  record_cmd "x03_badjson" -- "$bin" --config "$bad_json" || rc2=$?
+  [ -f "${CURRENT_CASE_DIR}/commands"/*-x03_badjson.err ] && cp "$(ls -t "${CURRENT_CASE_DIR}/commands"/*-x03_badjson.err | head -n1)" "$err2" 2>/dev/null || true
   assert_cli_exit "$rc2" "2"
   if grep -q "expected '{' at start of JSON object" "$err2"; then
     record_assertion "PASS" "x03_badjson_stderr_matched" "matched" "expected '{' at start of JSON object" "$err2"
@@ -250,7 +252,8 @@ case_X03() {
   # 3. Unknown CLI flag -> exit 2 and stderr contains 'Usage: rgw-tier-transitiond'
   local rc3=0
   local err3="$CURRENT_CASE_DIR/x03_flag.err"
-  "$bin" --invalid-flag-xyz >/dev/null 2> "$err3" || rc3=$?
+  record_cmd "x03_flag" -- "$bin" --invalid-flag-xyz || rc3=$?
+  [ -f "${CURRENT_CASE_DIR}/commands"/*-x03_flag.err ] && cp "$(ls -t "${CURRENT_CASE_DIR}/commands"/*-x03_flag.err | head -n1)" "$err3" 2>/dev/null || true
   assert_cli_exit "$rc3" "2"
   if grep -q "Usage: rgw-tier-transitiond --config <absolute-path-to-config.json>" "$err3"; then
     record_assertion "PASS" "x03_flag_stderr_matched" "matched" "Usage: rgw-tier-transitiond" "$err3"
@@ -271,7 +274,8 @@ case_X03() {
     request_read_timeout_ms=100000000
   local rc4=0
   local err4="$CURRENT_CASE_DIR/x03_range.err"
-  "$bin" --config "$cfg_range" >/dev/null 2> "$err4" || rc4=$?
+  record_cmd "x03_range" -- "$bin" --config "$cfg_range" || rc4=$?
+  [ -f "${CURRENT_CASE_DIR}/commands"/*-x03_range.err ] && cp "$(ls -t "${CURRENT_CASE_DIR}/commands"/*-x03_range.err | head -n1)" "$err4" 2>/dev/null || true
   assert_cli_exit "$rc4" "2"
   if grep -q "invalid request_read_timeout_ms: must be between 100 and 600000" "$err4"; then
     record_assertion "PASS" "x03_range_stderr_matched" "matched" "invalid request_read_timeout_ms" "$err4"

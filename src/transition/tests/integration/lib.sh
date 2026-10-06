@@ -20,7 +20,6 @@ INCONCLUSIVE_REASON=""
 NOT_RUN_REASON=""
 CASE_STATUS="UNSET"
 CURRENT_DAEMON_INVOCATION="main"
-obj_stat_count=0
 
 # Per-case run directory
 case_run_dir() {
@@ -223,6 +222,42 @@ s3() {
   if [ -f "$err_file" ] && [ -s "$err_file" ]; then
     cat "$err_file" >&2
   fi
+  return "$rc"
+}
+
+record_cmd() {
+  local op="$1"
+  shift
+  if [ "${1:-}" = "--" ]; then
+    shift
+  fi
+
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local cmd_dir="$base_dir/commands"
+  mkdir -p "$cmd_dir"
+
+  local seq_str
+  seq_str="$(next_seq)"
+  local safe_op
+  safe_op="$(echo "$op" | tr ' /' '--' | tr -cd 'a-zA-Z0-9_-')"
+  [ -z "$safe_op" ] && safe_op="cmd"
+
+  local cmd_file="$cmd_dir/${seq_str}-${safe_op}.cmd"
+  local out_file="$cmd_dir/${seq_str}-${safe_op}.out"
+  local err_file="$cmd_dir/${seq_str}-${safe_op}.err"
+  local rc_file="$cmd_dir/${seq_str}-${safe_op}.rc"
+
+  local cmd_record="$*"
+  echo "$cmd_record" > "$cmd_file"
+
+  local rc=0
+  "$@" > "$out_file" 2> "$err_file" || rc=$?
+  echo "$rc" > "$rc_file"
+
+  if [ -f "$base_dir/commands.txt" ] || [ -n "${CURRENT_CASE_DIR:-}" ]; then
+    echo "$seq_str [rc=$rc] $cmd_record" >> "$base_dir/commands.txt"
+  fi
+
   return "$rc"
 }
 
@@ -1026,6 +1061,11 @@ cli_discover() {
   local meta_path="$resp_dir/${resp_name}.meta.json"
   local exit_path="$resp_dir/${resp_name}.exit"
 
+  if [ -e "$out_path" ]; then
+    case_error "duplicate_response_name"
+    return 1
+  fi
+
   local cmd_file="$cmd_dir/${seq_str}-${op}.cmd"
   local cmd_out="$cmd_dir/${seq_str}-${op}.out"
   local cmd_err="$cmd_dir/${seq_str}-${op}.err"
@@ -1063,16 +1103,20 @@ cli_discover() {
     job_id="$(jq -r '.job_id // empty' "$out_path" 2>/dev/null || echo "")"
   fi
 
-  local inv="${CURRENT_DAEMON_INVOCATION:-main}"
+  local inv_label="${CURRENT_DAEMON_INVOCATION:-main}"
+  local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
   jq -n \
-    --arg inv "$inv" \
+    --arg inv "$inv_label" \
+    --arg inv_id "$inv_id" \
     --arg job "$job_id" \
+    --arg b "$b" \
     --arg key "$obj" \
     --arg ver "${ver:-}" \
+    --arg op "discover" \
     --arg send "$t_send_ns" \
     --arg recv "$t_recv_ns" \
     --argjson rc "$code" \
-    '{invocation: $inv, job_id: $job, key: $key, version: $ver, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
+    '{invocation: $inv, invocation_id: $inv_id, job_id: $job, bucket: $b, key: $key, version: $ver, op: $op, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
     > "$meta_path"
 
   return "$code"
@@ -1102,6 +1146,11 @@ cli_transition() {
   local out_path="$resp_dir/${resp_name}.json"
   local meta_path="$resp_dir/${resp_name}.meta.json"
   local exit_path="$resp_dir/${resp_name}.exit"
+
+  if [ -e "$out_path" ]; then
+    case_error "duplicate_response_name"
+    return 1
+  fi
 
   local cmd_file="$cmd_dir/${seq_str}-${op}.cmd"
   local cmd_out="$cmd_dir/${seq_str}-${op}.out"
@@ -1143,16 +1192,20 @@ cli_transition() {
     job_id="$(jq -r '.job_id // empty' "$out_path" 2>/dev/null || echo "")"
   fi
 
-  local inv="${CURRENT_DAEMON_INVOCATION:-main}"
+  local inv_label="${CURRENT_DAEMON_INVOCATION:-main}"
+  local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
   jq -n \
-    --arg inv "$inv" \
+    --arg inv "$inv_label" \
+    --arg inv_id "$inv_id" \
     --arg job "$job_id" \
+    --arg b "$b" \
     --arg key "$obj" \
     --arg ver "${ver:-}" \
+    --arg op "transition" \
     --arg send "$t_send_ns" \
     --arg recv "$t_recv_ns" \
     --argjson rc "$code" \
-    '{invocation: $inv, job_id: $job, key: $key, version: $ver, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
+    '{invocation: $inv, invocation_id: $inv_id, job_id: $job, bucket: $b, key: $key, version: $ver, op: $op, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
     > "$meta_path"
 
   return "$code"
@@ -2100,28 +2153,15 @@ get_proven_tail_set() {
 }
 
 obj_stat() {
-  local b=""
-  local k=""
-  local label=""
-
-  if [ "$#" -ge 3 ]; then
-    b="$1"
-    k="$2"
-    label="$3"
-  elif [ "$#" -eq 2 ]; then
-    b="$1"
-    k="$2"
-    if [ "${obj_stat_count:-0}" -eq 0 ]; then
-      label="before"
-    else
-      label="after"
-    fi
-  elif [ "$#" -eq 1 ]; then
-    label="$1"
-    b="${b:-}"
-    k="${k:-}"
+  if [ "$#" -lt 4 ]; then
+    echo "ERROR: obj_stat requires 4 arguments: <bucket> <key> <version|-> <label>" >&2
+    case_error "obj_stat_args_invalid"
+    return 1
   fi
-  obj_stat_count=$((obj_stat_count + 1))
+  local b="$1"
+  local k="$2"
+  local ver="$3"
+  local label="$4"
 
   local seq_str
   seq_str="$(next_seq)"
@@ -2131,22 +2171,40 @@ obj_stat() {
 
   local out_file="$stat_dir/${seq_str}-${label}.json"
   local err_file="$stat_dir/${seq_str}-${label}.err"
+  local index_file="$stat_dir/index.jsonl"
+
+  local cmd=(radmin object stat --bucket "$b" --object "$k")
+  if [ "$ver" != "-" ] && [ -n "$ver" ]; then
+    cmd+=(--object-version "$ver")
+  fi
 
   local rc=0
-  if [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_STUB_CEPH:-0}" != "1" ] && ! command -v "${CEPH_BIN:-/usr/bin}/radosgw-admin" >/dev/null 2>&1 && ! command -v radosgw-admin >/dev/null 2>&1; then
-    echo "{}" > "$out_file"
-    : > "$err_file"
+  local stat_out=""
+  stat_out="$("${cmd[@]}" 2>"$err_file")" || rc=$?
+
+  local recorded_rc=0
+  if [ $rc -eq 0 ]; then
+    echo "$stat_out" > "$out_file"
+    recorded_rc=0
   else
-    local stat_out
-    stat_out="$(radmin object stat --bucket "$b" --object "$k" 2>"$err_file")" || rc=$?
-    if [ $rc -eq 0 ]; then
-      echo "$stat_out" > "$out_file"
+    if grep -qi -E "No such file or directory|ENOENT|not found" "$err_file" 2>/dev/null; then
+      recorded_rc=2
     else
-      echo "ERROR: radmin object stat failed for $b/$k (rc=$rc)" >&2
-      cat "$err_file" >&2
-      return "$rc"
+      recorded_rc=1
     fi
+    echo "{}" > "$out_file"
   fi
+
+  local idx_line
+  idx_line="$(jq -nc \
+    --arg seq "$seq_str" \
+    --arg label "$label" \
+    --arg bucket "$b" \
+    --arg key "$k" \
+    --arg version "$ver" \
+    --argjson rc "$recorded_rc" \
+    '{seq: $seq, label: $label, bucket: $bucket, key: $key, version: $version, rc: $rc}')"
+  echo "$idx_line" >> "$index_file"
 
   # Maintain backward-compatible stat.json
   cp "$out_file" "$base_dir/stat.json" 2>/dev/null || true
@@ -2155,7 +2213,7 @@ obj_stat() {
   if [ -f "$out_file" ]; then
     cat "$out_file"
   fi
-  return "$rc"
+  return "$recorded_rc"
 }
 
 # Assertions per FIX_v4 §6.6 and FIX_v5 §6.4
@@ -2174,6 +2232,38 @@ record_assertion() {
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     CASE_STATUS="FAIL"
+  fi
+}
+
+record_s3_assertion() {
+  local status="$1"
+  local label="$2"
+  local b="$3"
+  local k="$4"
+  local ver="$5"
+  local phase="$6"
+  local actual="$7"
+  local expected="$8"
+  local evidence="${9:-}"
+
+  record_assertion "$status" "$label" "$actual" "$expected" "$evidence"
+
+  if [ -n "${CURRENT_CASE_DIR:-}" ]; then
+    local seq_str
+    seq_str="$(next_seq)"
+    local line
+    line="$(jq -nc \
+      --arg seq "$seq_str" \
+      --arg label "$label" \
+      --arg bucket "$b" \
+      --arg key "$k" \
+      --arg version "$ver" \
+      --arg phase "$phase" \
+      --arg status "$status" \
+      --arg actual "$actual" \
+      --arg expected "$expected" \
+      '{seq: $seq, label: $label, bucket: $bucket, key: $key, version: $version, phase: $phase, status: $status, actual: $actual, expected: $expected}')"
+    echo "$line" >> "$CURRENT_CASE_DIR/s3_assertions.jsonl"
   fi
 }
 
@@ -2430,6 +2520,7 @@ assert_s3_object() {
   local ver="-"
   local expected_class=""
   local expected_md5=""
+  local phase="final"
 
   while [ $# -gt 0 ]; do
     local pair="$1"
@@ -2440,8 +2531,10 @@ assert_s3_object() {
       version) ver="$pv" ;;
       class) expected_class="$pv" ;;
       md5) expected_md5="$pv" ;;
+      phase) phase="$pv" ;;
     esac
   done
+  [ -z "$ver" ] && ver="-"
 
   # Verify class via head-object
   local head_args=(head-object --bucket "$b" --key "$k")
@@ -2451,55 +2544,105 @@ assert_s3_object() {
   local head_out=""
   local head_rc=0
   head_out="$(s3 "${head_args[@]}")" || head_rc=$?
+
+  local class_pass=1
+  local actual_class=""
   if [ $head_rc -ne 0 ] || ! echo "$head_out" | jq -e . >/dev/null 2>&1; then
-    record_assertion "FAIL" "s3_class" "head_error(rc=$head_rc)" "$expected_class" "head-object key=$k version=$ver"
-    return 0
+    actual_class="head_error(rc=$head_rc)"
+    class_pass=0
+  else
+    actual_class="$(echo "$head_out" | jq -r '.StorageClass // "STANDARD"')"
+    if [ "$actual_class" != "$expected_class" ]; then
+      class_pass=0
+    fi
   fi
 
-  local actual_class
-  actual_class="$(echo "$head_out" | jq -r '.StorageClass // "STANDARD"')"
-  if [ "$actual_class" = "$expected_class" ]; then
+  # Verify MD5 via GET (only if expected_md5 is provided)
+  local md5_pass=1
+  local actual_md5=""
+  if [ -n "$expected_md5" ]; then
+    if [ $class_pass -eq 1 ]; then
+      local content_length
+      content_length="$(echo "$head_out" | jq -r '.ContentLength // -1')"
+
+      local tmp_dir="${TMPDIR:-/tmp}"
+      local tmp_file
+      tmp_file="$(mktemp "$tmp_dir/get_obj.XXXXXX")"
+      local get_args=(get-object --bucket "$b" --key "$k")
+      if [ "$ver" != "-" ] && [ -n "$ver" ]; then
+        get_args+=(--version-id "$ver")
+      fi
+      get_args+=("$tmp_file")
+
+      local get_rc=0
+      s3 "${get_args[@]}" >/dev/null 2>&1 || get_rc=$?
+
+      if [ $get_rc -eq 0 ] && [ -f "$tmp_file" ]; then
+        local actual_size
+        actual_size="$(stat -c %s "$tmp_file" 2>/dev/null || echo -1)"
+        if [ "$actual_size" -eq "$content_length" ]; then
+          actual_md5="$(md5sum "$tmp_file" | cut -d' ' -f1)"
+        else
+          actual_md5="size_mismatch($actual_size!=$content_length)"
+        fi
+      else
+        actual_md5="get_error(rc=$get_rc)"
+      fi
+      rm -f "$tmp_file"
+
+      if [ "$actual_md5" != "$expected_md5" ]; then
+        md5_pass=0
+      fi
+    else
+      actual_md5="skipped_head_failed"
+      md5_pass=0
+    fi
+  fi
+
+  if [ $class_pass -eq 1 ]; then
     record_assertion "PASS" "s3_class" "$actual_class" "$expected_class" "head-object key=$k version=$ver"
   else
     record_assertion "FAIL" "s3_class" "$actual_class" "$expected_class" "head-object key=$k version=$ver"
   fi
 
-  # Verify MD5 via GET (only if expected_md5 is provided)
   if [ -n "$expected_md5" ]; then
-    local content_length
-    content_length="$(echo "$head_out" | jq -r '.ContentLength // -1')"
-
-    local tmp_dir="${TMPDIR:-/tmp}"
-    local tmp_file
-    tmp_file="$(mktemp "$tmp_dir/get_obj.XXXXXX")"
-    local get_args=(get-object --bucket "$b" --key "$k")
-    if [ "$ver" != "-" ] && [ -n "$ver" ]; then
-      get_args+=(--version-id "$ver")
-    fi
-    get_args+=("$tmp_file")
-
-    local get_rc=0
-    s3 "${get_args[@]}" >/dev/null 2>&1 || get_rc=$?
-
-    local actual_md5=""
-    if [ $get_rc -eq 0 ] && [ -f "$tmp_file" ]; then
-      local actual_size
-      actual_size="$(stat -c %s "$tmp_file" 2>/dev/null || echo -1)"
-      if [ "$actual_size" -eq "$content_length" ]; then
-        actual_md5="$(md5sum "$tmp_file" | cut -d' ' -f1)"
-      else
-        actual_md5="size_mismatch($actual_size!=$content_length)"
-      fi
-    else
-      actual_md5="get_error(rc=$get_rc)"
-    fi
-    rm -f "$tmp_file"
-
-    if [ "$actual_md5" = "$expected_md5" ]; then
+    if [ $md5_pass -eq 1 ]; then
       record_assertion "PASS" "s3_md5" "$actual_md5" "$expected_md5" "get-object key=$k version=$ver"
     else
       record_assertion "FAIL" "s3_md5" "$actual_md5" "$expected_md5" "get-object key=$k version=$ver"
     fi
+  fi
+
+  local s3_status="PASS"
+  if [ $class_pass -ne 1 ] || [ $md5_pass -ne 1 ]; then
+    s3_status="FAIL"
+  fi
+  local s3_actual
+  local s3_expected
+  if [ -n "$expected_md5" ]; then
+    s3_actual="${actual_class}/${actual_md5}"
+    s3_expected="${expected_class}/${expected_md5}"
+  else
+    s3_actual="${actual_class}/-"
+    s3_expected="${expected_class}/-"
+  fi
+
+  if [ -n "${CURRENT_CASE_DIR:-}" ]; then
+    local seq_str
+    seq_str="$(next_seq)"
+    local line
+    line="$(jq -nc \
+      --arg seq "$seq_str" \
+      --arg label "s3_object" \
+      --arg bucket "$b" \
+      --arg key "$k" \
+      --arg version "$ver" \
+      --arg phase "$phase" \
+      --arg status "$s3_status" \
+      --arg actual "$s3_actual" \
+      --arg expected "$s3_expected" \
+      '{seq: $seq, label: $label, bucket: $bucket, key: $key, version: $version, phase: $phase, status: $status, actual: $actual, expected: $expected}')"
+    echo "$line" >> "$CURRENT_CASE_DIR/s3_assertions.jsonl"
   fi
 }
 
@@ -2557,6 +2700,7 @@ assert_s3_absent() {
 
   local ver="-"
   local data_only=0
+  local phase="final"
   while [ $# -gt 0 ]; do
     local pair="$1"
     shift
@@ -2565,8 +2709,10 @@ assert_s3_absent() {
     case "$pk" in
       version) ver="$pv" ;;
       data_only) data_only="$pv" ;;
+      phase) phase="$pv" ;;
     esac
   done
+  [ -z "$ver" ] && ver="-"
 
   if [ "${CASE_ID:-}" = "N6" ]; then
     data_only=1
@@ -2583,12 +2729,12 @@ assert_s3_absent() {
   head_err="$({ s3 "${head_args[@]}" >/dev/null; } 2>&1)" || head_rc=$?
 
   if [ $head_rc -eq 0 ]; then
-    record_assertion "FAIL" "s3_absent" "present_in_head" "absent" "head-object"
+    record_s3_assertion "FAIL" "s3_absent" "$b" "$k" "$ver" "$phase" "present_in_head" "absent" "head-object"
     return 0
   fi
 
   if ! echo "$head_err" | grep -q -E '\(404\)|Not Found'; then
-    record_assertion "FAIL" "s3_absent" "head_error" "404" "head-object:$head_err"
+    record_s3_assertion "FAIL" "s3_absent" "$b" "$k" "$ver" "$phase" "head_error" "404" "head-object:$head_err"
     return 0
   fi
 
@@ -2596,7 +2742,7 @@ assert_s3_absent() {
   local list_json=""
   local list_err=""
   if ! list_versions_strict "$b" "$k" list_json list_err; then
-    record_assertion "FAIL" "s3_absent" "$list_err" "valid_listing" "$list_json"
+    record_s3_assertion "FAIL" "s3_absent" "$b" "$k" "$ver" "$phase" "$list_err" "valid_listing" "$list_json"
     return 0
   fi
 
@@ -2609,14 +2755,14 @@ assert_s3_absent() {
   ' "$list_json")" || jq_rc=$?
 
   if [ $jq_rc -ne 0 ]; then
-    record_assertion "FAIL" "s3_absent" "list_query_error" "query_success" "$list_json"
+    record_s3_assertion "FAIL" "s3_absent" "$b" "$k" "$ver" "$phase" "list_query_error" "query_success" "$list_json"
     return 0
   fi
 
   if [ "$match_count" -eq 0 ]; then
-    record_assertion "PASS" "s3_absent" "absent" "absent" "head_and_list"
+    record_s3_assertion "PASS" "s3_absent" "$b" "$k" "$ver" "$phase" "absent" "absent" "head_and_list"
   else
-    record_assertion "FAIL" "s3_absent" "present_in_list(count=$match_count)" "absent" "$list_json"
+    record_s3_assertion "FAIL" "s3_absent" "$b" "$k" "$ver" "$phase" "present_in_list(count=$match_count)" "absent" "$list_json"
   fi
 }
 
@@ -2624,11 +2770,16 @@ assert_current_version() {
   local b="$1"
   local k="$2"
   local expected="$3"
+  local phase="${4:-final}"
+  if [[ "$phase" == phase=* ]]; then
+    phase="${phase#phase=}"
+  fi
+  [ -z "$phase" ] && phase="final"
 
   local list_json=""
   local list_err=""
   if ! list_versions_strict "$b" "$k" list_json list_err; then
-    record_assertion "FAIL" "current_version" "$list_err" "$expected" "$list_json"
+    record_s3_assertion "FAIL" "current_version" "$b" "$k" "-" "$phase" "$list_err" "$expected" "$list_json"
     return 0
   fi
 
@@ -2643,14 +2794,14 @@ assert_current_version() {
   ' "$list_json")" || jq_rc=$?
 
   if [ $jq_rc -ne 0 ]; then
-    record_assertion "FAIL" "current_version" "list_query_error" "$expected" "$list_json"
+    record_s3_assertion "FAIL" "current_version" "$b" "$k" "-" "$phase" "list_query_error" "$expected" "$list_json"
     return 0
   fi
 
   if [ "$actual" = "$expected" ]; then
-    record_assertion "PASS" "current_version" "$actual" "$expected" "list-object-versions"
+    record_s3_assertion "PASS" "current_version" "$b" "$k" "-" "$phase" "$actual" "$expected" "list-object-versions"
   else
-    record_assertion "FAIL" "current_version" "$actual" "$expected" "list-object-versions"
+    record_s3_assertion "FAIL" "current_version" "$b" "$k" "-" "$phase" "$actual" "$expected" "list-object-versions"
   fi
 }
 
@@ -2698,7 +2849,6 @@ case_begin() {
   CASE_STATUS="UNSET"
   CASE_ALLOW_LOG_DROP=0
   CURRENT_DAEMON_INVOCATION="main"
-  obj_stat_count=0
 }
 
 case_end() {

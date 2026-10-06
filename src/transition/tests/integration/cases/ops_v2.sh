@@ -34,30 +34,29 @@ case_T1() {
   local c1
   c1="$(md5sum "$tmp_f" | cut -d' ' -f1)"
   echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
-  aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
+  s3 put-object --bucket "$b" --key "$k" --body "$tmp_f" >/dev/null
   rm -f "$tmp_f"
 
-  # Pre-set Job ID per FIX_v5 §7.2
+  # Pre-set Job ID per FIX_v5 §7.2 and FIX_v6 §11.2
   local t1_job_id="job_t1_$(date +%s%N)"
   local cli_exit_code=0
   local cli_err="$CURRENT_CASE_DIR/t1_cli.err"
-  local t1_sock="$(case_run_dir)/transition.sock"
-  local t_send_ns
-  t_send_ns="$(date +%s%N)"
-  echo "$t1_job_id" > "$CURRENT_CASE_DIR/responses/t1_initial.job_id"
-  echo "$t_send_ns" > "$CURRENT_CASE_DIR/responses/t1_initial.t_send"
 
-  "$CLI_BIN" --socket "$t1_sock" --op transition --bucket "$b" --bucket-id "$bid" --object "$k" --target "$COLD_CLASS" --job-id "$t1_job_id" --timeout 1s > "$resp_initial" 2> "$cli_err" || cli_exit_code=$?
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" "$t1_job_id" "1s" || cli_exit_code=$?
   assert_cli_exit "$cli_exit_code" "5"
 
-  if grep -qi "context deadline exceeded" "$cli_err"; then
+  local last_err=""
+  last_err="$(ls -t "$CURRENT_CASE_DIR/commands"/*-transition.err 2>/dev/null | head -n1 || true)"
+  [ -f "$last_err" ] && cp "$last_err" "$cli_err" 2>/dev/null || true
+
+  if grep -qi "context deadline exceeded" "$cli_err" 2>/dev/null; then
     record_assertion "PASS" "cli_deadline_exceeded" "matched" "matched" "$cli_err"
   else
     record_assertion "FAIL" "cli_deadline_exceeded" "missing" "context deadline exceeded" "$cli_err"
   fi
 
   # Prove copy in progress before first poll per §7.4
-  if ! poll_copy_in_progress "t1_initial" "$duration_ns"; then
+  if ! poll_copy_in_progress "main" "$duration_ns"; then
     mark_inconclusive "copy_not_in_progress"
     daemon_stop
     return 0
@@ -65,22 +64,18 @@ case_T1() {
 
   timing_record_action "poll_start"
 
-  # Poll every 500ms, save all responses + timestamps, saw BUSY >= 1
+  # Poll every 500ms via cli_transition, save all responses, saw BUSY >= 1
   local saw_busy=0
   local saw_completed_early=0
   local final_outcome=""
-  mkdir -p "$CURRENT_CASE_DIR/t1_polls"
 
   local max_iters=$(( dur_s * 3 ))
   [ "$max_iters" -lt 80 ] && max_iters=80
   for iter in $(seq 1 "$max_iters"); do
     sleep 0.5
-    local poll_t
-    poll_t="$(date +%s%N)"
-    local poll_file="$CURRENT_CASE_DIR/t1_polls/poll_${iter}.json"
     local poll_rc=0
-    "$CLI_BIN" --socket "$t1_sock" --op transition --bucket "$b" --bucket-id "$bid" --object "$k" --target "$COLD_CLASS" > "$poll_file" 2>/dev/null || poll_rc=$?
-    echo "t_recv=$poll_t rc=$poll_rc" > "$CURRENT_CASE_DIR/t1_polls/poll_${iter}.meta"
+    cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "poll_${iter}" || poll_rc=$?
+    local poll_file="$CURRENT_CASE_DIR/responses/poll_${iter}.json"
     local o
     o="$(jq -r '.outcome // empty' "$poll_file" 2>/dev/null || true)"
     if [ "$o" = "BUSY" ]; then

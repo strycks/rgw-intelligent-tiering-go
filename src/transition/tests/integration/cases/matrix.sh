@@ -20,7 +20,7 @@ case_F01() {
   local c1
   c1="$(md5_of "$b" "$k")"
   echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
-  obj_stat "$b" "$k"
+  obj_stat "$b" "$k" "-" "before"
 
   cli_discover "$b" "$bid" "$k" "" "main"
   local resp="$CURRENT_CASE_DIR/responses/main.json"
@@ -31,6 +31,7 @@ case_F01() {
   echo "$g1" > "$CURRENT_CASE_DIR/G1.txt"
 
   assert_s3_object "$b" "$k" version=- class="STANDARD" md5="$c1"
+  obj_stat "$b" "$k" "-" "after"
   daemon_stop
 }
 
@@ -50,13 +51,14 @@ case_F02() {
   local g1
   g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/discover.json")"
 
-  obj_stat "$b" "$k"
+  obj_stat "$b" "$k" "-" "before"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main"
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED" error_code=0 present=1 id_tag=1 current=1 storage_class="$COLD_CLASS" mtime_ns="$g1"
-  assert_decision "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
 
   assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
+  obj_stat "$b" "$k" "-" "after"
   daemon_stop
 }
 
@@ -80,7 +82,7 @@ case_F03() {
     cold_before="$(rados_tool -p "$COLD_POOL" ls 2>/dev/null | wc -l)"
   fi
 
-  obj_stat "$b" "$k"
+  obj_stat "$b" "$k" "-" "before"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main"
   local resp="$CURRENT_CASE_DIR/responses/main.json"
 
@@ -91,8 +93,9 @@ case_F03() {
   fi
 
   assert_response "$resp" outcome="ALREADY_IN_TARGET" error_code=0 present=1 id_tag=1 current=1 storage_class="$COLD_CLASS"
-  assert_decision "$(jq -r .job_id "$resp")" "pre_already_in_target"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "pre_already_in_target"
   assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
+  obj_stat "$b" "$k" "-" "after"
   daemon_stop
 }
 
@@ -115,12 +118,13 @@ case_F04() {
   c2="$(md5_of "$b" "$k")"
   echo "c2 $c2" > "$CURRENT_CASE_DIR/md5.txt"
 
-  obj_stat "$b" "$k"
+  obj_stat "$b" "$k" "-" "before"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" || true
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="STALE" error_code=-125
-  assert_decision "$(jq -r .job_id "$resp")" "pre_expected_mtime_mismatch"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "pre_expected_mtime_mismatch"
   assert_s3_object "$b" "$k" version=- class="STANDARD" md5="$c2"
+  obj_stat "$b" "$k" "-" "after"
   daemon_stop
 }
 
@@ -137,13 +141,14 @@ case_F05() {
   echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
 
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "init"
-  obj_stat "$b" "$k"
+  obj_stat "$b" "$k" "-" "before"
 
   cli_transition "$b" "$bid" "$k" "STANDARD" "" "" "main"
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED" error_code=0
-  assert_decision "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
   assert_s3_object "$b" "$k" version=- class="STANDARD" md5="$c1"
+  obj_stat "$b" "$k" "-" "after"
   daemon_stop
 }
 
@@ -168,15 +173,16 @@ case_F06() {
   echo "c1 $c1" >> "$CURRENT_CASE_DIR/md5.txt"
   echo "c2 $c2" >> "$CURRENT_CASE_DIR/md5.txt"
 
-  obj_stat "$b" "$k"
+  obj_stat "$b" "$k" "$v1" "before"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "" "main"
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED" error_code=0
-  assert_decision "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
 
   assert_s3_object "$b" "$k" version="$v1" class="$COLD_CLASS" md5="$c1"
   assert_s3_object "$b" "$k" version="$v2" class="STANDARD" md5="$c2"
   assert_current_version "$b" "$k" "$v2"
+  obj_stat "$b" "$k" "$v1" "after"
   daemon_stop
 }
 
@@ -192,14 +198,15 @@ case_F07() {
   c1="$(md5_of "$b" "$k" "null")"
   echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
 
-  obj_stat "$b" "$k"
+  obj_stat "$b" "$k" "null" "before"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "null" "" "main"
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED" error_code=0
-  assert_decision "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
 
   assert_s3_object "$b" "$k" version="null" class="$COLD_CLASS" md5="$c1"
   assert_current_version "$b" "$k" "null"
+  obj_stat "$b" "$k" "null" "after"
   daemon_stop
 }
 
@@ -218,17 +225,18 @@ case_F08() {
   s3 put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled >/dev/null
   echo "content-f08-v2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
-  obj_stat "$b" "$k"
+  obj_stat "$b" "$k" "null" "before"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "null" "" "main" || true
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="UNSUPPORTED" error_code=-95
-  assert_decision "$(jq -r .job_id "$resp")" "pre_null_noncurrent"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "pre_null_noncurrent"
 
   assert_s3_object "$b" "$k" version="null" class="STANDARD" md5="$c1"
 
   local cur_v
   cur_v="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '((.Versions // [])[] | select(.IsLatest == true)) | .VersionId')"
   assert_current_version "$b" "$k" "$cur_v"
+  obj_stat "$b" "$k" "null" "after"
 
   daemon_stop
 }
@@ -409,7 +417,8 @@ case_F15() {
 
   local t_start
   t_start="$(date +%s)"
-  cat "$tmp_keys" | xargs -n 1 -P 16 -I {} aws --endpoint-url "$S3_ENDPOINT" s3api put-object --bucket "$b" --key "{}" --body "$tmp_keys" >/dev/null
+  export -f s3 next_seq case_run_dir
+  cat "$tmp_keys" | xargs -n 1 -P 16 -I {} bash -c 's3 put-object --bucket "$1" --key "$2" --body "$3" >/dev/null' _ "$b" "{}" "$tmp_keys"
   local t_end
   t_end="$(date +%s)"
   echo "Creation of 1500 keys took $((t_end - t_start))s" >> "$CURRENT_CASE_DIR/commands.txt"
@@ -503,7 +512,7 @@ case_F16() {
   local c1
   c1="$(md5sum "$tmp_f" | cut -d' ' -f1)"
   echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
-  aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
+  s3 put-object --bucket "$b" --key "$k" --body "$tmp_f" >/dev/null
   rm -f "$tmp_f"
 
   # Launch A in background per §7.1
@@ -575,7 +584,7 @@ case_F18() {
   local c1
   c1="$(md5sum "$tmp_f" | cut -d' ' -f1)"
   echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
-  aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
+  s3 put-object --bucket "$b" --key "$k" --body "$tmp_f" >/dev/null
   rm -f "$tmp_f"
 
   # Start main request async per §7.1
@@ -733,7 +742,7 @@ case_F19() {
   local c1
   c1="$(md5sum "$tmp_f" | cut -d' ' -f1)"
   echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
-  aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
+  s3 put-object --bucket "$b" --key "$k" --body "$tmp_f" >/dev/null
   rm -f "$tmp_f"
 
   # Async transition per §7.1
@@ -817,7 +826,7 @@ case_F20() {
   local c1
   c1="$(md5sum "$tmp_f" | cut -d' ' -f1)"
   echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
-  aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
+  s3 put-object --bucket "$b" --key "$k" --body "$tmp_f" >/dev/null
   rm -f "$tmp_f"
 
   # Async transition per §7.1
@@ -895,10 +904,11 @@ case_F21() {
   local inode_before
   inode_before="$(stat -c '%i' "$sock_f" 2>/dev/null || echo "0")"
 
-  # Start daemon B with same lock_path
+  # Start daemon B with same lock_path via record_cmd
   local b_code=0
   local b_err="$CURRENT_CASE_DIR/daemon_b.stderr"
-  "$DAEMON_BIN" --config "$cfg" >/dev/null 2> "$b_err" || b_code=$?
+  record_cmd "daemon_b" -- "$DAEMON_BIN" --config "$cfg" || b_code=$?
+  [ -f "${CURRENT_CASE_DIR}/commands"/*-daemon_b.err ] && cp "$(ls -t "${CURRENT_CASE_DIR}/commands"/*-daemon_b.err | head -n1)" "$b_err" 2>/dev/null || true
 
   assert_cli_exit "$b_code" "1"
 

@@ -62,53 +62,48 @@ get_decision_from_log() {
 # Helper to find S3 class and MD5 tied to key and version
 get_s3_info() {
   local c_dir="$1"
-  local target_key="$2"
-  local target_ver="$3"
-  local assertions_f="$c_dir/assertions.txt"
+  local target_bucket="$2"
+  local target_key="$3"
+  local target_ver="$4"
+  local jsonl_f="$c_dir/s3_assertions.jsonl"
 
-  if [ ! -f "$assertions_f" ]; then
-    echo "-"
+  if [ -z "$target_key" ] || [ ! -f "$jsonl_f" ]; then
+    echo "missing"
     return 0
   fi
 
-  local sc_val=""
-  local md5_val=""
+  local match_ver="$target_ver"
+  [ -z "$match_ver" ] && match_ver="-"
 
-  if [ -n "$target_key" ]; then
-    if [ -n "$target_ver" ] && [ "$target_ver" != "-" ] && [ "$target_ver" != "null" ]; then
-      sc_val="$(grep ' s3_class ' "$assertions_f" 2>/dev/null | grep "key=$target_key" | grep "version=$target_ver" | tail -n1 | sed -n 's/.*actual=<\([^>]*\)>.*/\1/p' || true)"
-      md5_val="$(grep ' s3_md5 ' "$assertions_f" 2>/dev/null | grep "key=$target_key" | grep "version=$target_ver" | tail -n1 | sed -n 's/.*actual=<\([^>]*\)>.*/\1/p' || true)"
+  local matched_actual
+  matched_actual="$(jq -R -r \
+    --arg b "$target_bucket" \
+    --arg k "$target_key" \
+    --arg v "$match_ver" '
+    fromjson? |
+    select(
+      type == "object" and
+      .key == $k and
+      .version == $v and
+      (if $b != "" and has("bucket") and .bucket != "" then .bucket == $b else true end)
+    )
+  ' "$jsonl_f" 2>/dev/null | jq -s -r '
+    if length == 0 then
+      "missing"
     else
-      sc_val="$(grep ' s3_class ' "$assertions_f" 2>/dev/null | grep "key=$target_key" | tail -n1 | sed -n 's/.*actual=<\([^>]*\)>.*/\1/p' || true)"
-      md5_val="$(grep ' s3_md5 ' "$assertions_f" 2>/dev/null | grep "key=$target_key" | tail -n1 | sed -n 's/.*actual=<\([^>]*\)>.*/\1/p' || true)"
-    fi
+      (sort_by(.seq) | last).actual // "missing"
+    end
+  ')"
+
+  if [ -z "$matched_actual" ] || [ "$matched_actual" = "missing" ]; then
+    echo "missing"
+    return 0
   fi
 
-  # Fallback for assertions without key= tags (e.g. legacy or minimal test assertions)
-  if [ -z "$sc_val" ] && [ -z "$md5_val" ]; then
-    sc_val="$(grep -E ' (s3_class|s3_class_recorded) actual=<' "$assertions_f" 2>/dev/null | head -n1 | sed -n 's/.*actual=<\([^>]*\)>.*/\1/p' || true)"
-    md5_val="$(grep ' s3_md5 actual=<' "$assertions_f" 2>/dev/null | head -n1 | sed -n 's/.*actual=<\([^>]*\)>.*/\1/p' || true)"
-  fi
-
-  if [ -z "$sc_val" ] && [ -z "$md5_val" ]; then
-    if [ -f "$c_dir/md5.txt" ]; then
-      md5_val="$(head -n1 "$c_dir/md5.txt" 2>/dev/null | awk '{print $2}' || true)"
-    fi
-  fi
-
-  if [ -n "$sc_val" ] || [ -n "$md5_val" ]; then
-    local pair="${sc_val:-"-"}/${md5_val:-"-"}"
-    if [ -n "$target_key" ]; then
-      if [ -n "$target_ver" ] && [ "$target_ver" != "-" ] && [ "$target_ver" != "null" ]; then
-        echo "${target_key}(${target_ver}): ${pair}"
-      else
-        echo "${target_key}: ${pair}"
-      fi
-    else
-      echo "$pair"
-    fi
+  if [ "$match_ver" != "-" ]; then
+    echo "${target_key}(${match_ver}): ${matched_actual}"
   else
-    echo "-"
+    echo "${target_key}: ${matched_actual}"
   fi
 }
 
@@ -177,30 +172,47 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
     flags="$p_val/$id_val/$cur_val"
     mtime_str="$(jq -r '.mtime_ns // "-"' "$main_resp_file")"
 
-    # Find job_id, invocation, key, version from main.meta.json
+    # Find job_id, invocation_id, bucket, key, version from main.meta.json
     main_meta="$c_dir/responses/main.meta.json"
     jid=""
-    inv="main"
+    inv_id=""
+    m_bucket=""
     m_key=""
     m_ver=""
     if [ -f "$main_meta" ]; then
       jid="$(jq -r '.job_id // empty' "$main_meta" 2>/dev/null || true)"
-      inv="$(jq -r '.invocation // "main"' "$main_meta" 2>/dev/null || true)"
+      inv_id="$(jq -r '.invocation_id // empty' "$main_meta" 2>/dev/null || true)"
+      m_bucket="$(jq -r '.bucket // empty' "$main_meta" 2>/dev/null || true)"
       m_key="$(jq -r '.key // empty' "$main_meta" 2>/dev/null || true)"
       m_ver="$(jq -r '.version // empty' "$main_meta" 2>/dev/null || true)"
     fi
     [ -z "$jid" ] && jid="$(jq -r '.job_id // empty' "$main_resp_file" 2>/dev/null || true)"
 
-    # Look up decision from log
-    out_stdout="$(find_invocation_stdout "$c_dir" "$inv")"
-    decision="$(get_decision_from_log "$out_stdout" "$jid")"
-    if [ "$outcome" = "COMPLETED" ] && [ -z "$decision" ]; then
-      decision="missing_decision"
+    # Look up decision from log: join by invocation_id + job_id
+    decision=""
+    if [ -z "$inv_id" ]; then
+      decision="missing_invocation"
+    else
+      out_stdout="$c_dir/daemon/$inv_id/stdout"
+      if [ ! -f "$out_stdout" ]; then
+        if [ "$outcome" = "COMPLETED" ]; then
+          decision="missing_decision"
+        else
+          decision="missing"
+        fi
+      else
+        decision="$(get_decision_from_log "$out_stdout" "$jid")"
+        if [ "$outcome" = "COMPLETED" ] && [ -z "$decision" ]; then
+          decision="missing_decision"
+        fi
+        if [ -z "$decision" ]; then
+          decision="missing"
+        fi
+      fi
     fi
-    [ -z "$decision" ] && decision="-"
 
     # Look up S3 info
-    s3_info="$(get_s3_info "$c_dir" "$m_key" "$m_ver")"
+    s3_info="$(get_s3_info "$c_dir" "$m_bucket" "$m_key" "$m_ver")"
 
     printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | [%s](%s) |\n" \
       "$cid" "$cstatus" "$cerr" "$outcome" "$err_code" "$decision" "$flags" "$mtime_str" "$s3_info" "$cid" "$ev_rel"
@@ -233,25 +245,42 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
     # Meta for secondary response
     s_meta="$c_dir/responses/${r_base}.meta.json"
     s_jid=""
-    s_inv="main"
+    s_inv_id=""
+    s_bucket=""
     s_key=""
     s_ver=""
     if [ -f "$s_meta" ]; then
       s_jid="$(jq -r '.job_id // empty' "$s_meta" 2>/dev/null || true)"
-      s_inv="$(jq -r '.invocation // "main"' "$s_meta" 2>/dev/null || true)"
+      s_inv_id="$(jq -r '.invocation_id // empty' "$s_meta" 2>/dev/null || true)"
+      s_bucket="$(jq -r '.bucket // empty' "$s_meta" 2>/dev/null || true)"
       s_key="$(jq -r '.key // empty' "$s_meta" 2>/dev/null || true)"
       s_ver="$(jq -r '.version // empty' "$s_meta" 2>/dev/null || true)"
     fi
     [ -z "$s_jid" ] && s_jid="$(jq -r '.job_id // empty' "$rf" 2>/dev/null || true)"
 
-    s_stdout="$(find_invocation_stdout "$c_dir" "$s_inv")"
-    s_dec="$(get_decision_from_log "$s_stdout" "$s_jid")"
-    if [ "$s_out" = "COMPLETED" ] && [ -z "$s_dec" ]; then
-      s_dec="missing_decision"
+    s_dec=""
+    if [ -z "$s_inv_id" ]; then
+      s_dec="missing_invocation"
+    else
+      s_stdout="$c_dir/daemon/$s_inv_id/stdout"
+      if [ ! -f "$s_stdout" ]; then
+        if [ "$s_out" = "COMPLETED" ]; then
+          s_dec="missing_decision"
+        else
+          s_dec="missing"
+        fi
+      else
+        s_dec="$(get_decision_from_log "$s_stdout" "$s_jid")"
+        if [ "$s_out" = "COMPLETED" ] && [ -z "$s_dec" ]; then
+          s_dec="missing_decision"
+        fi
+        if [ -z "$s_dec" ]; then
+          s_dec="missing"
+        fi
+      fi
     fi
-    [ -z "$s_dec" ] && s_dec="-"
 
-    s_s3="$(get_s3_info "$c_dir" "$s_key" "$s_ver")"
+    s_s3="$(get_s3_info "$c_dir" "$s_bucket" "$s_key" "$s_ver")"
 
     printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | [%s](%s) |\n" \
       "$cid ($r_base)" "$cstatus" "-" "$s_out" "$s_err" "$s_dec" "$s_flags" "$s_mtime" "$s_s3" "$cid" "$ev_rel"
