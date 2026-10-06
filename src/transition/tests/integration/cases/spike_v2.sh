@@ -44,7 +44,7 @@ case_SP1() {
   export RGW_TIER_TRANSITIOND_TEST_NULL_RAW_HEAD_PROBE=1
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-sp1"
   echo "content-sp1-null" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -63,7 +63,7 @@ case_SP2() {
   export RGW_TIER_TRANSITIOND_TEST_NULL_RAW_HEAD_PROBE=1
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-sp2"
   echo "content-sp2-null" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -82,7 +82,7 @@ case_SP3() {
   export RGW_TIER_TRANSITIOND_TEST_NULL_RAW_HEAD_PROBE=1
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-sp3"
   echo "content-sp3-null" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -103,7 +103,7 @@ case_SP4() {
   export RGW_TIER_TRANSITIOND_TEST_NULL_RAW_HEAD_PROBE=1
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-sp4"
   echo "content-sp4-null" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 

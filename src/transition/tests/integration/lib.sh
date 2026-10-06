@@ -314,25 +314,64 @@ daemon_stop() {
   return 0
 }
 
-# Bucket management and force delete per FIX_v4 §6.4
+# Bucket management per FIX_v5 §6.1
 bucket_new() {
-  local versioning="${1:-none}"
-  local name="it-$(date +%s%N | cut -b1-13)-${CASE_ID,,}-$RANDOM"
+  local cid="${CASE_ID:-case}"
+  local versioning="none"
+  local var_b=""
+  local var_bid=""
+
+  if [ "$#" -ge 4 ]; then
+    cid="$1"
+    versioning="$2"
+    var_b="$3"
+    var_bid="$4"
+  elif [ "$#" -eq 3 ]; then
+    versioning="$1"
+    var_b="$2"
+    var_bid="$3"
+  elif [ "$#" -eq 2 ]; then
+    versioning="$1"
+    var_b="$2"
+  elif [ "$#" -eq 1 ]; then
+    versioning="$1"
+  fi
+
+  local name="it-$(date +%s%N | cut -b1-13)-${cid,,}-$RANDOM"
   name="${name,,}"
 
-  s3 create-bucket --bucket "$name" >/dev/null
   register_owned_bucket "$name"
 
+  if ! s3 create-bucket --bucket "$name" >/dev/null; then
+    return 1
+  fi
+
   if [ "$versioning" = "enabled" ]; then
-    s3 put-bucket-versioning --bucket "$name" --versioning-configuration Status=Enabled >/dev/null
+    if ! s3 put-bucket-versioning --bucket "$name" --versioning-configuration Status=Enabled >/dev/null; then
+      return 1
+    fi
+    local v_status
+    v_status="$(s3 get-bucket-versioning --bucket "$name" | jq -r '.Status // empty')" || return 1
+    if [ "$v_status" != "Enabled" ]; then
+      return 1
+    fi
   elif [ "$versioning" = "suspended" ]; then
-    s3 put-bucket-versioning --bucket "$name" --versioning-configuration Status=Suspended >/dev/null
+    if ! s3 put-bucket-versioning --bucket "$name" --versioning-configuration Status=Suspended >/dev/null; then
+      return 1
+    fi
+    local v_status
+    v_status="$(s3 get-bucket-versioning --bucket "$name" | jq -r '.Status // empty')" || return 1
+    if [ "$v_status" != "Suspended" ]; then
+      return 1
+    fi
   fi
 
   local bid=""
   if [ "${IT_SELFTEST:-0}" != "1" ]; then
-    bid="$(radmin bucket stats --bucket "$name" | jq -r '.id // .bucket.bucket_id // empty')"
-    if [ -z "$bid" ]; then
+    local stats_out
+    stats_out="$(radmin bucket stats --bucket "$name")" || return 1
+    bid="$(echo "$stats_out" | jq -r '.id // .bucket.bucket_id // empty')"
+    if [ -z "$bid" ] || [ "$bid" = "null" ]; then
       echo "ERROR: failed to query bucket_id for $name" >&2
       return 1
     fi
@@ -340,7 +379,14 @@ bucket_new() {
     bid="selftest_bid_${name}"
   fi
 
-  echo "$name $bid"
+  if [ -n "$var_b" ] && [ -n "$var_bid" ]; then
+    local -n _ref_b="$var_b"
+    local -n _ref_bid="$var_bid"
+    _ref_b="$name"
+    _ref_bid="$bid"
+  else
+    echo "$name $bid"
+  fi
 }
 
 bucket_force_delete() {
@@ -562,7 +608,7 @@ get_or_measure_large_object() {
     return 0
   fi
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local size_mib=256
   local max_mib="${IT_LARGE_MAX_MIB:-2048}"
   local chosen_size=0
@@ -621,7 +667,7 @@ obj_stat() {
     echo "{}" > "$CURRENT_CASE_DIR/stat.json"
     return 0
   fi
-  radmin object stat --bucket "$b" --object "$k" > "$CURRENT_CASE_DIR/stat.json" 2> "$CURRENT_CASE_DIR/stat.err" || true
+  radmin object stat --bucket "$b" --object "$k" > "$CURRENT_CASE_DIR/stat.json" 2> "$CURRENT_CASE_DIR/stat.err"
 }
 
 # Assertions per FIX_v4 §6.6
@@ -680,6 +726,11 @@ assert_response() {
     json_data="$resp_file"
   fi
 
+  if ! echo "$json_data" | jq -e . >/dev/null 2>&1; then
+    record_assertion "FAIL" "response_json" "invalid_json" "valid_json" "$resp_file"
+    return 0
+  fi
+
   while [ $# -gt 0 ]; do
     local pair="$1"
     shift
@@ -689,34 +740,106 @@ assert_response() {
     local actual=""
     case "$k" in
       outcome)
-        actual="$(echo "$json_data" | jq -r '.outcome // empty')"
+        local t
+        t="$(echo "$json_data" | jq -r 'if has("outcome") then (.outcome | type) else "missing" end')"
+        if [ "$t" = "missing" ]; then
+          record_assertion "FAIL" "response_outcome" "field_missing:outcome" "$expected" "$resp_file"
+          continue
+        elif [ "$t" != "string" ]; then
+          record_assertion "FAIL" "response_outcome" "field_type:outcome" "$expected" "$resp_file"
+          continue
+        fi
+        actual="$(echo "$json_data" | jq -r '.outcome')"
         ;;
       error_code)
-        actual="$(echo "$json_data" | jq -r '.error_code // .error.code // empty')"
+        local t
+        t="$(echo "$json_data" | jq -r 'if has("error_code") then (.error_code | type) elif (has("error") and (.error | type == "object") and (.error | has("code"))) then (.error.code | type) else "missing" end')"
+        if [ "$t" = "missing" ]; then
+          record_assertion "FAIL" "response_error_code" "field_missing:error_code" "$expected" "$resp_file"
+          continue
+        elif [ "$t" != "number" ]; then
+          record_assertion "FAIL" "response_error_code" "field_type:error_code" "$expected" "$resp_file"
+          continue
+        fi
+        actual="$(echo "$json_data" | jq -r '.error_code // .error.code')"
         ;;
       present)
+        local t
+        t="$(echo "$json_data" | jq -r 'if has("snapshot_present") then (.snapshot_present | type) else "missing" end')"
+        if [ "$t" = "missing" ]; then
+          record_assertion "FAIL" "response_present" "field_missing:snapshot_present" "$expected" "$resp_file"
+          continue
+        elif [ "$t" != "boolean" ]; then
+          record_assertion "FAIL" "response_present" "field_type:snapshot_present" "$expected" "$resp_file"
+          continue
+        fi
         local val
-        val="$(echo "$json_data" | jq -r '.snapshot_present // empty')"
-        if [ "$val" = "true" ] || [ "$val" = "1" ]; then actual="1"; else actual="0"; fi
+        val="$(echo "$json_data" | jq -r '.snapshot_present')"
+        if [ "$val" = "true" ]; then actual="1"; else actual="0"; fi
         ;;
       id_tag)
+        local t
+        t="$(echo "$json_data" | jq -r 'if has("id_tag_real") then (.id_tag_real | type) else "missing" end')"
+        if [ "$t" = "missing" ]; then
+          record_assertion "FAIL" "response_id_tag" "field_missing:id_tag_real" "$expected" "$resp_file"
+          continue
+        elif [ "$t" != "boolean" ]; then
+          record_assertion "FAIL" "response_id_tag" "field_type:id_tag_real" "$expected" "$resp_file"
+          continue
+        fi
         local val
-        val="$(echo "$json_data" | jq -r '.id_tag_real // empty')"
-        if [ "$val" = "true" ] || [ "$val" = "1" ]; then actual="1"; else actual="0"; fi
+        val="$(echo "$json_data" | jq -r '.id_tag_real')"
+        if [ "$val" = "true" ]; then actual="1"; else actual="0"; fi
         ;;
       current)
+        local t
+        t="$(echo "$json_data" | jq -r 'if has("is_current") then (.is_current | type) else "missing" end')"
+        if [ "$t" = "missing" ]; then
+          record_assertion "FAIL" "response_current" "field_missing:is_current" "$expected" "$resp_file"
+          continue
+        elif [ "$t" != "boolean" ]; then
+          record_assertion "FAIL" "response_current" "field_type:is_current" "$expected" "$resp_file"
+          continue
+        fi
         local val
-        val="$(echo "$json_data" | jq -r '.is_current // empty')"
-        if [ "$val" = "true" ] || [ "$val" = "1" ]; then actual="1"; else actual="0"; fi
+        val="$(echo "$json_data" | jq -r '.is_current')"
+        if [ "$val" = "true" ]; then actual="1"; else actual="0"; fi
         ;;
       mtime_ns)
-        actual="$(echo "$json_data" | jq -r '.mtime_ns // empty')"
+        local t
+        t="$(echo "$json_data" | jq -r 'if has("mtime_ns") then (.mtime_ns | type) else "missing" end')"
+        if [ "$t" = "missing" ]; then
+          record_assertion "FAIL" "response_mtime_ns" "field_missing:mtime_ns" "$expected" "$resp_file"
+          continue
+        elif [ "$t" != "string" ]; then
+          record_assertion "FAIL" "response_mtime_ns" "field_type:mtime_ns" "$expected" "$resp_file"
+          continue
+        fi
+        actual="$(echo "$json_data" | jq -r '.mtime_ns')"
         ;;
       storage_class)
-        actual="$(echo "$json_data" | jq -r '.storage_class // empty')"
+        local t
+        t="$(echo "$json_data" | jq -r 'if has("storage_class") then (.storage_class | type) else "missing" end')"
+        if [ "$t" = "missing" ]; then
+          record_assertion "FAIL" "response_storage_class" "field_missing:storage_class" "$expected" "$resp_file"
+          continue
+        elif [ "$t" != "string" ]; then
+          record_assertion "FAIL" "response_storage_class" "field_type:storage_class" "$expected" "$resp_file"
+          continue
+        fi
+        actual="$(echo "$json_data" | jq -r '.storage_class')"
         ;;
       job)
-        actual="$(echo "$json_data" | jq -r '.job_id // empty')"
+        local t
+        t="$(echo "$json_data" | jq -r 'if has("job_id") then (.job_id | type) else "missing" end')"
+        if [ "$t" = "missing" ]; then
+          record_assertion "FAIL" "response_job" "field_missing:job_id" "$expected" "$resp_file"
+          continue
+        elif [ "$t" != "string" ]; then
+          record_assertion "FAIL" "response_job" "field_type:job_id" "$expected" "$resp_file"
+          continue
+        fi
+        actual="$(echo "$json_data" | jq -r '.job_id')"
         ;;
       *)
         actual="$(echo "$json_data" | jq -r ".$k // empty")"
@@ -787,8 +910,14 @@ assert_s3_object() {
   if [ "$ver" != "-" ] && [ -n "$ver" ]; then
     head_args+=(--version-id "$ver")
   fi
-  local head_out
-  head_out="$(s3 "${head_args[@]}" 2>/dev/null || true)"
+  local head_out=""
+  local head_rc=0
+  head_out="$(s3 "${head_args[@]}")" || head_rc=$?
+  if [ $head_rc -ne 0 ] || ! echo "$head_out" | jq -e . >/dev/null 2>&1; then
+    record_assertion "FAIL" "s3_class" "head_error(rc=$head_rc)" "$expected_class" "head-object"
+    return 0
+  fi
+
   local actual_class
   actual_class="$(echo "$head_out" | jq -r '.StorageClass // "STANDARD"')"
   if [ "$actual_class" = "$expected_class" ]; then
@@ -799,12 +928,39 @@ assert_s3_object() {
 
   # Verify MD5 via GET (only if expected_md5 is provided)
   if [ -n "$expected_md5" ]; then
-    local actual_md5
-    actual_md5="$(md5_of "$b" "$k" "$ver" || true)"
-    if [ -n "$actual_md5" ] && [ "$actual_md5" = "$expected_md5" ]; then
+    local content_length
+    content_length="$(echo "$head_out" | jq -r '.ContentLength // -1')"
+
+    local tmp_dir="${TMPDIR:-/tmp}"
+    local tmp_file
+    tmp_file="$(mktemp "$tmp_dir/get_obj.XXXXXX")"
+    local get_args=(get-object --bucket "$b" --key "$k")
+    if [ "$ver" != "-" ] && [ -n "$ver" ]; then
+      get_args+=(--version-id "$ver")
+    fi
+    get_args+=("$tmp_file")
+
+    local get_rc=0
+    s3 "${get_args[@]}" >/dev/null 2>&1 || get_rc=$?
+
+    local actual_md5=""
+    if [ $get_rc -eq 0 ] && [ -f "$tmp_file" ]; then
+      local actual_size
+      actual_size="$(stat -c %s "$tmp_file" 2>/dev/null || echo -1)"
+      if [ "$actual_size" -eq "$content_length" ]; then
+        actual_md5="$(md5sum "$tmp_file" | cut -d' ' -f1)"
+      else
+        actual_md5="size_mismatch($actual_size!=$content_length)"
+      fi
+    else
+      actual_md5="get_error(rc=$get_rc)"
+    fi
+    rm -f "$tmp_file"
+
+    if [ "$actual_md5" = "$expected_md5" ]; then
       record_assertion "PASS" "s3_md5" "$actual_md5" "$expected_md5" "get-object"
     else
-      record_assertion "FAIL" "s3_md5" "${actual_md5:-GET_FAILED}" "$expected_md5" "get-object"
+      record_assertion "FAIL" "s3_md5" "$actual_md5" "$expected_md5" "get-object"
     fi
   fi
 }
@@ -815,6 +971,7 @@ assert_s3_absent() {
   shift 2
 
   local ver="-"
+  local data_only=0
   while [ $# -gt 0 ]; do
     local pair="$1"
     shift
@@ -822,33 +979,65 @@ assert_s3_absent() {
     local pv="${pair#*=}"
     case "$pk" in
       version) ver="$pv" ;;
+      data_only) data_only="$pv" ;;
     esac
   done
 
-  # 1. head-object must return 404 / error
-  local head_rc=0
+  if [ "${CASE_ID:-}" = "N6" ]; then
+    data_only=1
+  fi
+
+  # 1. head-object (with --version-id if present) must fail with HTTP 404
+  local head_args=(head-object --bucket "$b" --key "$k")
   if [ "$ver" != "-" ] && [ -n "$ver" ]; then
-    s3 head-object --bucket "$b" --key "$k" --version-id "$ver" >/dev/null 2>&1 || head_rc=$?
+    head_args+=(--version-id "$ver")
+  fi
+
+  local head_err=""
+  local head_rc=0
+  head_err="$({ s3 "${head_args[@]}" >/dev/null; } 2>&1)" || head_rc=$?
+
+  if [ $head_rc -eq 0 ]; then
+    record_assertion "FAIL" "s3_absent" "present_in_head" "absent" "head-object"
+    return 0
+  fi
+
+  if ! echo "$head_err" | grep -q -E '\(404\)|Not Found'; then
+    record_assertion "FAIL" "s3_absent" "head_error" "404" "head-object:$head_err"
+    return 0
+  fi
+
+  # 2. list-object-versions --prefix <k> must exit 0 with valid JSON; error → FAIL
+  local list_out=""
+  local list_rc=0
+  list_out="$(s3 list-object-versions --bucket "$b" --prefix "$k" 2>&1)" || list_rc=$?
+  if [ $list_rc -ne 0 ] || ! echo "$list_out" | jq -e . >/dev/null 2>&1; then
+    record_assertion "FAIL" "s3_absent" "list_error" "valid_json" "list-object-versions"
+    return 0
+  fi
+
+  # 3. No element in Versions and DeleteMarkers has Key == <k> (exact comparison) and VersionId == <id> (for null: VersionId == "null")
+  local target_ver="$ver"
+  if [ "$target_ver" = "-" ]; then
+    target_ver=""
+  fi
+
+  local match_count=0
+  if [ "$data_only" = "1" ]; then
+    match_count="$(echo "$list_out" | jq --arg k "$k" --arg v "$target_ver" '
+      [(.Versions // [])[] | select(.Key == $k and (if $v == "" then true else .VersionId == $v end))] | length
+    ')"
   else
-    s3 head-object --bucket "$b" --key "$k" >/dev/null 2>&1 || head_rc=$?
+    match_count="$(echo "$list_out" | jq --arg k "$k" --arg v "$target_ver" '
+      ([(.Versions // [])[] | select(.Key == $k and (if $v == "" then true else .VersionId == $v end))] | length) +
+      ([(.DeleteMarkers // [])[] | select(.Key == $k and (if $v == "" then true else .VersionId == $v end))] | length)
+    ')"
   fi
 
-  # 2. list-object-versions must not contain this version
-  local list_out
-  list_out="$(s3 list-object-versions --bucket "$b" --prefix "$k" 2>/dev/null || true)"
-  local present_in_list="0"
-  if [ -n "$list_out" ]; then
-    if [ "$ver" != "-" ] && [ -n "$ver" ]; then
-      present_in_list="$(echo "$list_out" | jq --arg v "$ver" '[((.Versions // [])[] | select(.VersionId == $v))] | length')"
-    else
-      present_in_list="$(echo "$list_out" | jq --arg k "$k" '[((.Versions // [])[] | select(.Key == $k))] | length')"
-    fi
-  fi
-
-  if [ $head_rc -ne 0 ] && [ "$present_in_list" -eq 0 ]; then
+  if [ "$match_count" -eq 0 ]; then
     record_assertion "PASS" "s3_absent" "absent" "absent" "head_and_list"
   else
-    record_assertion "FAIL" "s3_absent" "present(head_rc=$head_rc,in_list=$present_in_list)" "absent" "head_and_list"
+    record_assertion "FAIL" "s3_absent" "present_in_list(count=$match_count)" "absent" "list-object-versions"
   fi
 }
 

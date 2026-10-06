@@ -35,7 +35,7 @@ EOF
 
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-c1"
   echo "content-c1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1_md5
@@ -160,7 +160,7 @@ case_G1() {
 
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-g1"
   echo "content-g1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1_md5

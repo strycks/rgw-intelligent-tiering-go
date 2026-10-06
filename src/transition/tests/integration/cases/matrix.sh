@@ -14,7 +14,7 @@ case_F01() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f01"
   echo "content-f01" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -39,7 +39,7 @@ case_F02() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f02"
   echo "content-f02" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -65,7 +65,7 @@ case_F03() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f03"
   echo "content-f03" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -101,7 +101,7 @@ case_F04() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f04"
   echo "content-f04-g1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -129,7 +129,7 @@ case_F05() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f05"
   echo "content-f05" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -152,7 +152,7 @@ case_F06() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new enabled)"
+  bucket_new enabled b bid
   local k="obj-f06"
   echo "content-f06-v1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local v1
@@ -185,7 +185,7 @@ case_F07() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new suspended)"
+  bucket_new suspended b bid
   local k="obj-f07"
   echo "content-f07" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -208,7 +208,7 @@ case_F08() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new suspended)"
+  bucket_new suspended b bid
   local k="obj-f08"
   echo "content-f08-null" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -233,7 +233,7 @@ case_F09a() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new suspended)"
+  bucket_new suspended b bid
   local k="obj-f09a"
   echo "content-f09a" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
@@ -252,7 +252,7 @@ case_F09b() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f09b"
   echo "content-f09b-null" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -280,7 +280,7 @@ case_F10() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new enabled)"
+  bucket_new enabled b bid
   local k="obj-f10"
   echo "content-f10" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local v1
@@ -302,7 +302,7 @@ case_F11() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f11"
   echo "content-f11" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -318,7 +318,7 @@ case_F12() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f12"
   echo "content-f12" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -339,7 +339,7 @@ case_F13() {
   it_config "$cfg" "allowed_placement_ids=[\"forbidden-placement\"]"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f13"
   echo "content-f13" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -360,7 +360,7 @@ case_F14() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f14-zero"
   echo -n "" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -390,7 +390,7 @@ case_F15() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
 
   # Create prefix siblings
   for name in "a" "a0" "a/b" "aa"; do
@@ -472,7 +472,7 @@ case_F16() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f16-large"
 
   local tmp_f="$CURRENT_CASE_DIR/large_f16.bin"
@@ -543,7 +543,7 @@ case_F18() {
   it_config "$cfg" "worker_threads=1" "accept_queue_capacity=1"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f18-large"
   local tmp_f="$CURRENT_CASE_DIR/large_f18.bin"
   dd if=/dev/urandom of="$tmp_f" bs=1M count="$size_mib" status=none
@@ -613,7 +613,7 @@ case_F19() {
   it_config "$cfg" "shutdown_grace_ms=30000"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f19-large"
   local tmp_f="$CURRENT_CASE_DIR/large_f19.bin"
   dd if=/dev/urandom of="$tmp_f" bs=1M count="$size_mib" status=none
@@ -675,7 +675,7 @@ case_F20() {
   it_config "$cfg" "shutdown_grace_ms=1000"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f20-large"
   local tmp_f="$CURRENT_CASE_DIR/large_f20.bin"
   dd if=/dev/urandom of="$tmp_f" bs=1M count="$size_mib" status=none
@@ -737,7 +737,7 @@ case_F21() {
     record_assertion "FAIL" "daemon_b_lock_error_logged" "missing" "logged" "$b_err"
   fi
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-f21"
   echo "content-f21" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 

@@ -70,7 +70,7 @@ case_T1() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local info_file
   info_file="$(get_or_measure_large_object)"
   cp "$info_file" "$CURRENT_CASE_DIR/large_object.json" 2>/dev/null || true
@@ -165,7 +165,7 @@ case_L1() {
 
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-l1"
   echo "content-l1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "init"
@@ -235,7 +235,7 @@ case_L2() {
 
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-l2"
   echo "content-l2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "init"
@@ -301,7 +301,7 @@ case_L3() {
 
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-l3-large"
   local tmp_f="$CURRENT_CASE_DIR/large_l3.bin"
   dd if=/dev/urandom of="$tmp_f" bs=1M count="$size_mib" status=none
@@ -345,7 +345,7 @@ case_S1() {
   it_config "$cfg" "request_read_timeout_ms=1000"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-s1"
   echo "content-s1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 

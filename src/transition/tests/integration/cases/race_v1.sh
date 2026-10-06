@@ -14,7 +14,7 @@ case_R0() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-r0"
   echo "content-r0" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -49,7 +49,7 @@ case_R1() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-r1"
   echo "content-r1-g1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -91,7 +91,7 @@ case_R2() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-r2"
   echo "content-r2-g1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -133,7 +133,7 @@ case_R3() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new suspended)"
+  bucket_new suspended b bid
   local k="obj-r3"
   echo "content-r3-g1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -175,7 +175,7 @@ case_R4() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new enabled)"
+  bucket_new enabled b bid
   local k="obj-r4"
   echo "content-r4-v1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local v1
@@ -221,7 +221,7 @@ case_R5() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new enabled)"
+  bucket_new enabled b bid
   local k="obj-r5"
   echo "content-r5-v1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local v1
@@ -256,7 +256,7 @@ case_R6() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-r6"
   echo "content-r6" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -290,7 +290,7 @@ case_R2x() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new enabled)"
+  bucket_new enabled b bid
   local k="obj-r2x"
   echo "content-r2x-v1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local v1
@@ -336,7 +336,7 @@ case_R3x() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new enabled)"
+  bucket_new enabled b bid
   local k="obj-r3x"
   echo "content-r3x-v1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local v1

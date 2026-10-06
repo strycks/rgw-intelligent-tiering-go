@@ -14,7 +14,7 @@ case_A1() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-a1"
   echo "content-a1-g1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -51,7 +51,7 @@ case_A2() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new suspended)"
+  bucket_new suspended b bid
   local k="obj-a2"
   echo "content-a2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -77,7 +77,7 @@ case_A3() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-a3"
   echo "content-a3" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1

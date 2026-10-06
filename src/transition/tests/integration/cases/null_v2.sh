@@ -14,7 +14,7 @@ case_N1() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-n1"
   echo "content-n1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -38,7 +38,7 @@ case_N1t() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-n1t"
   echo "content-n1t" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -62,7 +62,7 @@ case_N2() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new suspended)"
+  bucket_new suspended b bid
   local k="obj-n2"
   echo "content-n2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -102,7 +102,7 @@ case_N3() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new suspended)"
+  bucket_new suspended b bid
   local k="obj-n3"
   echo "content-n3" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -135,7 +135,7 @@ case_N4() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new suspended)"
+  bucket_new suspended b bid
   local k="obj-n4"
   echo "content-n4" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -185,7 +185,7 @@ case_N5() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new suspended)"
+  bucket_new suspended b bid
   local k="obj-n5"
   echo "content-n5-null" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   s3 put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled >/dev/null
@@ -209,7 +209,7 @@ case_N6() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new suspended)"
+  bucket_new suspended b bid
   local k="obj-n6"
   echo "content-n6" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -233,7 +233,7 @@ case_N7() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-n7"
   echo "content-n7" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 

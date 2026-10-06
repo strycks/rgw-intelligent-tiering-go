@@ -14,7 +14,7 @@ case_H8a() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-h8a-64m"
 
   # 64 MiB object
@@ -148,7 +148,7 @@ case_H8b() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-h8b-64m"
 
   local tmp_f="$CURRENT_CASE_DIR/h8b_64m.bin"

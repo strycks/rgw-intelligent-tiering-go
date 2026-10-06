@@ -14,7 +14,7 @@ case_X01() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-x01"
   echo "content-x01" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -72,7 +72,7 @@ case_X02() {
   it_config "$cfg"
   daemon_start "$DAEMON_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-x02"
   echo "content-x02" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
@@ -228,7 +228,7 @@ case_X05() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-x05"
   echo "content-x05" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c1
@@ -264,7 +264,7 @@ case_X06() {
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
 
-  read -r b bid <<< "$(bucket_new none)"
+  bucket_new none b bid
   local k="obj-x06"
   echo "content-x06-g1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
