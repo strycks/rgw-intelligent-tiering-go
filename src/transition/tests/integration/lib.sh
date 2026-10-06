@@ -195,7 +195,11 @@ s3() {
     : > "$err_file"
     echo 0 > "$rc_file"
   else
-    aws --endpoint-url "${S3_ENDPOINT:-http://localhost:8000}" s3api "${args[@]}" > "$out_file" 2> "$err_file" || rc=$?
+    if [ -n "${S3_TIMEOUT:-}" ]; then
+      timeout "$S3_TIMEOUT" aws --endpoint-url "${S3_ENDPOINT:-http://localhost:8000}" s3api "${args[@]}" > "$out_file" 2> "$err_file" || rc=$?
+    else
+      aws --endpoint-url "${S3_ENDPOINT:-http://localhost:8000}" s3api "${args[@]}" > "$out_file" 2> "$err_file" || rc=$?
+    fi
     echo "$rc" > "$rc_file"
   fi
 
@@ -720,7 +724,7 @@ bucket_force_delete() {
   local key_marker=""
   local ver_marker=""
   while true; do
-    local list_cmd=(s3 list-object-versions --bucket "$b" --max-keys 1000 --no-paginate)
+    local list_cmd=(list-object-versions --bucket "$b" --max-keys 1000 --no-paginate)
     if [ -n "$key_marker" ]; then
       list_cmd+=(--key-marker "$key_marker")
     fi
@@ -730,7 +734,7 @@ bucket_force_delete() {
 
     local resp=""
     local list_rc=0
-    resp="$(timeout "$clean_timeout" "${list_cmd[@]}" 2>&1)" || list_rc=$?
+    resp="$(S3_TIMEOUT="$clean_timeout" s3 "${list_cmd[@]}" 2>&1)" || list_rc=$?
     if [ $list_rc -ne 0 ] || ! echo "$resp" | jq -e . >/dev/null 2>&1; then
       echo "ERROR: list-object-versions failed or invalid JSON for bucket $b (rc=$list_rc)" >&2
       return 1
@@ -744,7 +748,7 @@ bucket_force_delete() {
     if [ "$count" -gt 0 ]; then
       local del_out=""
       local del_rc=0
-      del_out="$(timeout "$clean_timeout" s3 delete-objects --bucket "$b" --delete "$del_payload" 2>&1)" || del_rc=$?
+      del_out="$(S3_TIMEOUT="$clean_timeout" s3 delete-objects --bucket "$b" --delete "$del_payload" 2>&1)" || del_rc=$?
       if [ $del_rc -ne 0 ] || ! echo "$del_out" | jq -e . >/dev/null 2>&1; then
         echo "ERROR: delete-objects failed (rc=$del_rc) for bucket $b" >&2
         return 1
@@ -773,7 +777,7 @@ bucket_force_delete() {
   # Abort in-progress multipart uploads
   local mp_list=""
   local mp_rc=0
-  mp_list="$(timeout "$clean_timeout" s3 list-multipart-uploads --bucket "$b" 2>&1)" || mp_rc=$?
+  mp_list="$(S3_TIMEOUT="$clean_timeout" s3 list-multipart-uploads --bucket "$b" 2>&1)" || mp_rc=$?
   if [ $mp_rc -ne 0 ] || ! echo "$mp_list" | jq -e . >/dev/null 2>&1; then
     echo "ERROR: list-multipart-uploads failed for bucket $b" >&2
     return 1
@@ -782,7 +786,7 @@ bucket_force_delete() {
   uploads="$(echo "$mp_list" | jq -r '(.Uploads // [])[] | "\(.Key) \(.UploadId)"')"
   while read -r mp_k mp_id || [ -n "$mp_id" ]; do
     [ -z "$mp_id" ] && continue
-    if ! timeout "$clean_timeout" s3 abort-multipart-upload --bucket "$b" --key "$mp_k" --upload-id "$mp_id" >/dev/null 2>&1; then
+    if ! S3_TIMEOUT="$clean_timeout" s3 abort-multipart-upload --bucket "$b" --key "$mp_k" --upload-id "$mp_id" >/dev/null 2>&1; then
       echo "ERROR: abort-multipart-upload failed for $mp_k" >&2
       return 1
     fi
@@ -790,7 +794,7 @@ bucket_force_delete() {
 
   # Delete bucket
   local del_rc=0
-  timeout "$clean_timeout" s3 delete-bucket --bucket "$b" >/dev/null 2>&1 || del_rc=$?
+  S3_TIMEOUT="$clean_timeout" s3 delete-bucket --bucket "$b" >/dev/null 2>&1 || del_rc=$?
   if [ $del_rc -ne 0 ]; then
     echo "ERROR: delete-bucket failed for $b (rc=$del_rc)" >&2
     return 1
@@ -799,7 +803,7 @@ bucket_force_delete() {
   # Verify 404 via head-bucket
   local head_err=""
   local head_rc=0
-  head_err="$({ timeout "$clean_timeout" s3 head-bucket --bucket "$b" >/dev/null; } 2>&1)" || head_rc=$?
+  head_err="$({ S3_TIMEOUT="$clean_timeout" s3 head-bucket --bucket "$b" >/dev/null; } 2>&1)" || head_rc=$?
   if [ $head_rc -eq 0 ]; then
     echo "ERROR: head-bucket succeeded after delete-bucket on $b" >&2
     return 1
