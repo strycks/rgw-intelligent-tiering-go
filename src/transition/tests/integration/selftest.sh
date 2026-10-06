@@ -26,7 +26,7 @@ cat << 'EOF' > "$STUBS_DIR/aws"
 op=""
 for arg in "$@"; do
   case "$arg" in
-    create-bucket|head-object|get-object|list-objects-v2|list-object-versions|delete-objects|head-bucket|put-bucket-versioning|delete-object|abort-multipart-upload|list-multipart-uploads|put-object)
+    create-bucket|head-object|get-object|list-objects-v2|list-object-versions|delete-objects|head-bucket|put-bucket-versioning|delete-object|abort-multipart-upload|list-multipart-uploads|put-object|create-multipart-upload|upload-part|complete-multipart-upload)
       op="$arg"
       break
       ;;
@@ -74,7 +74,11 @@ case "$op" in
   get-object)
     dst="${@: -1}"
     if [ -n "$dst" ] && [ "$dst" != "get-object" ]; then
-      printf "1234567890" > "$dst"
+      if [ "${STUB_H8B_MODE:-}" = "md5_mismatch" ] && [[ "$dst" == *"h8b_verify"* ]]; then
+        printf "corrupted_md5_content" > "$dst"
+      else
+        printf "1234567890" > "$dst"
+      fi
     fi
     exit 0
     ;;
@@ -87,6 +91,18 @@ case "$op" in
     ;;
   put-object)
     echo '{"ETag": "\"stub-etag\""}'
+    exit 0
+    ;;
+  create-multipart-upload)
+    echo '{"UploadId": "stub_upload_id_h8b"}'
+    exit 0
+    ;;
+  upload-part)
+    echo '{"ETag": "\"stub_part_etag\""}'
+    exit 0
+    ;;
+  complete-multipart-upload)
+    echo '{"ETag": "\"stub_complete_etag\""}'
     exit 0
     ;;
   delete-objects)
@@ -108,17 +124,109 @@ EOF
 
 cat << 'EOF' > "$STUBS_DIR/radosgw-admin"
 #!/usr/bin/env bash
+cmd=""
+subcmd=""
 for arg in "$@"; do
-  if [ "$arg" = "stats" ]; then
-    echo '{"id": "stub_bid_123"}'
+  case "$arg" in
+    stats|zone|object|bucket|gc)
+      if [ -z "$cmd" ]; then
+        cmd="$arg"
+      fi
+      ;;
+    get|stat|radoslist|process|list)
+      subcmd="$arg"
+      ;;
+  esac
+done
+
+if [ "$cmd" = "stats" ]; then
+  echo '{"id": "stub_bid_123"}'
+  exit 0
+fi
+
+if [ "$cmd" = "zone" ] && [ "$subcmd" = "get" ]; then
+  echo '{"placement_pools":[{"key":"default-placement","val":{"storage_classes":{"STANDARD":{"data_pool":"default.rgw.buckets.data"}}}},{"key":"COLD","val":{"storage_classes":{"COLD":{"data_pool":"cold.rgw.buckets.data"}}}}]}'
+  exit 0
+fi
+
+if [ "$cmd" = "object" ] && [ "$subcmd" = "stat" ]; then
+  if [ -n "${STUB_OBJECT_STAT_FILE:-}" ] && [ -f "$STUB_OBJECT_STAT_FILE" ]; then
+    cat "$STUB_OBJECT_STAT_FILE"
     exit 0
   fi
-done
+  base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  if [ -f "$base_dir/helper.stdout" ]; then
+    echo '{"accounted_size":67108864,"manifest":{"head_size":16777216,"rules":[{"val":{"stripe_max_size":16777216}}],"prefix":"atomic_new_prefix","tail_placement":{"bucket":{"marker":"stub_marker"},"placement_rule":"default-placement"}}}'
+  else
+    echo '{"accounted_size":67108864,"manifest":{"head_size":0,"rules":[{"val":{"stripe_max_size":16777216}}],"prefix":"obj-h8b-64m.stub_upload_id_h8b","tail_placement":{"bucket":{"marker":"stub_marker"},"placement_rule":"default-placement"}}}'
+  fi
+  exit 0
+fi
+
+if [ "$cmd" = "bucket" ] && [ "$subcmd" = "radoslist" ]; then
+  if [ -n "${STUB_RADOSLIST_FILE:-}" ] && [ -f "$STUB_RADOSLIST_FILE" ]; then
+    cat "$STUB_RADOSLIST_FILE"
+    exit 0
+  fi
+  base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  if [ -f "$base_dir/helper.stdout" ]; then
+    cat << RL
+stub_marker_obj-h8b-64m
+stub_marker__shadow_atomic_new_prefix1
+stub_marker__shadow_atomic_new_prefix2
+stub_marker__shadow_atomic_new_prefix3
+RL
+  else
+    cat << RL
+stub_marker_obj-h8b-64m
+stub_marker__multipart_obj-h8b-64m.stub_upload_id_h8b.1
+stub_marker__multipart_obj-h8b-64m.stub_upload_id_h8b.2
+stub_marker__multipart_obj-h8b-64m.stub_upload_id_h8b.3
+stub_marker__multipart_obj-h8b-64m.stub_upload_id_h8b.4
+RL
+  fi
+  exit 0
+fi
+
+if [ "$cmd" = "gc" ] && [ "$subcmd" = "process" ]; then
+  if [ "${STUB_H8B_MODE:-}" = "gc_err" ]; then
+    echo "simulated gc process failure" >&2
+    exit 1
+  fi
+  base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  touch "$base_dir/gc_done.flag"
+  exit 0
+fi
+
 exit 0
 EOF
 
 cat << 'EOF' > "$STUBS_DIR/rados"
 #!/usr/bin/env bash
+op=""
+for arg in "$@"; do
+  case "$arg" in
+    stat|rm|ls) op="$arg"; break ;;
+  esac
+done
+
+if [ "$op" = "rm" ]; then
+  if [ -n "${STUB_RADOS_RM_FILE:-}" ]; then
+    echo "$*" >> "$STUB_RADOS_RM_FILE"
+  fi
+  exit 0
+fi
+
+if [ "$op" = "stat" ]; then
+  base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  if [ -f "$base_dir/gc_done.flag" ]; then
+    echo "No such file or directory" >&2
+    exit 2
+  fi
+  echo "oid stat ok"
+  exit 0
+fi
+
 exit 0
 EOF
 
@@ -178,7 +286,15 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$op" = "discover" ]; then
-  echo "{\"outcome\":\"DISCOVERED\",\"job_id\":\"job_disc_${RANDOM}\"}"
+  mtime="1700000000000000000"
+  if [ "${STUB_H8B_MODE:-}" = "mtime_diff" ]; then
+    if [ -n "${CURRENT_CASE_DIR:-}" ] && [ -f "$CURRENT_CASE_DIR/responses/disc.json" ]; then
+      mtime="9999999999999999999"
+    elif [ -n "$sock" ] && [ -f "$(dirname "$sock")/responses/disc.json" ]; then
+      mtime="9999999999999999999"
+    fi
+  fi
+  echo "{\"outcome\":\"DISCOVERED\",\"job_id\":\"job_disc_${RANDOM}\",\"mtime_ns\":\"$mtime\",\"storage_class\":\"STANDARD\"}"
   exit 0
 fi
 
@@ -214,6 +330,16 @@ if [ "$op" = "transition" ]; then
       else
         if [ -n "$sock" ]; then
           rd="$(dirname "$sock")"
+          if [ -d "$rd/pause" ] && [ -f "$rd/pause/pretransition.arm" ]; then
+            touch "$rd/pause/pretransition.reached"
+            while [ ! -f "$rd/pause/pretransition.release" ]; do
+              sleep 0.05
+            done
+          fi
+        fi
+
+        if [ -n "$sock" ]; then
+          rd="$(dirname "$sock")"
           if [ -f "$rd/last_inv_dir" ]; then
             inv_dir="$(cat "$rd/last_inv_dir")"
             if [ -d "$inv_dir" ]; then
@@ -223,7 +349,56 @@ if [ "$op" = "transition" ]; then
             fi
           fi
         fi
-        sleep 0.8
+        if [ "$obj" != "obj-h8b-64m" ]; then
+          sleep 0.8
+        else
+          sleep 0.05
+        fi
+      fi
+
+      h8b_mode="${STUB_H8B_MODE:-}"
+      if [ -n "$h8b_mode" ] && [ "$obj" = "obj-h8b-64m" ]; then
+        if [ -n "$sock" ]; then
+          rd="$(dirname "$sock")"
+          if [ -f "$rd/last_inv_dir" ]; then
+            inv_dir="$(cat "$rd/last_inv_dir")"
+            if [ -d "$inv_dir" ]; then
+              case "$h8b_mode" in
+                resp_empty)
+                  echo "{}"
+                  exit 0
+                  ;;
+                completed)
+                  echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"row5\"}" >> "$inv_dir/stdout"
+                  echo "{\"outcome\":\"COMPLETED\",\"job_id\":\"${job_id:-job_stub}\"}"
+                  exit 0
+                  ;;
+                stale)
+                  echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"row1\"}" >> "$inv_dir/stdout"
+                  echo "{\"outcome\":\"STALE\",\"job_id\":\"${job_id:-job_stub}\"}"
+                  exit 0
+                  ;;
+                missing_stderr)
+                  echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"row8\"}" >> "$inv_dir/stdout"
+                  echo "{\"outcome\":\"UNKNOWN\",\"error_code\":-2,\"job_id\":\"${job_id:-job_stub}\",\"mtime_ns\":\"1700000000000000000\",\"storage_class\":\"STANDARD\"}"
+                  exit 0
+                  ;;
+                *)
+                  if [ "${job_id:-}" = "job_retry"* ] || [ -f "$rd/responses/main.json" ]; then
+                    echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"row5\"}" >> "$inv_dir/stdout"
+                    echo "{\"outcome\":\"COMPLETED\",\"job_id\":\"${job_id:-job_stub}\"}"
+                    exit 0
+                  else
+                    echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"row8\"}" >> "$inv_dir/stdout"
+                    echo "fail to read object data, ret = -2" >> "$inv_dir/stderr"
+                    echo "{\"outcome\":\"UNKNOWN\",\"error_code\":-2,\"job_id\":\"${job_id:-job_stub}\",\"mtime_ns\":\"1700000000000000000\",\"storage_class\":\"STANDARD\"}"
+                    exit 0
+                  fi
+                  ;;
+              esac
+            fi
+          fi
+        fi
       fi
 
       if [ -n "$sock" ]; then
@@ -277,12 +452,23 @@ fi
 exit 0
 EOF
 
+cat << 'EOF' > "$STUBS_DIR/rgw-tier-helper"
+#!/usr/bin/env bash
+echo "SUCCESS_OR_LATE_STALE"
+exit 0
+EOF
+
 chmod +x "$STUBS_DIR/"*
 export PATH="$STUBS_DIR:/usr/bin:/bin:$PATH"
+export CEPH_BIN="$STUBS_DIR"
+export CEPH_CONF="$SELF_WS/ceph.conf"
+touch "$SELF_WS/ceph.conf"
 export IT_MOCK_DAEMON="$STUBS_DIR/stub_daemon"
 export DAEMON_BIN="$STUBS_DIR/stub_daemon"
+export DAEMON_TESTHOOKS_BIN="$STUBS_DIR/stub_daemon"
 export CLI_BIN="$STUBS_DIR/rgw-tier-transition-cli"
 export RAMP_BIN="$STUBS_DIR/rgw-tier-transition-ramp"
+export HELPER_BIN="$STUBS_DIR/rgw-tier-helper"
 
 PASS_CNT=0
 FAIL_CNT=0
@@ -910,6 +1096,146 @@ fi
 
 assert_selftest 26 "L3 fixture: reader stops while the FIFO is empty, wchan has no pipe_write -> INCONCLUSIVE writer_not_blocked, not PASS" \
   '[ "$status_p26" = "INCONCLUSIVE" ] && [ "$status_p26" != "PASS" ] && [ $p26_inc_ok -eq 1 ]'
+
+# 27. Tail grammar: (a) different prefix with the same marker/count; (b) oid without a numeric suffix; (c) head oid mixed in; (d) missing manifest field; (e) multipart P ≠ <key>.<upload_id>; (f) multipart head_size ≠ 0 (FIX_v6 §15 Probe 27)
+p27_rm_file="$SELF_WS/p27_rados_rm.txt"
+rm -f "$p27_rm_file"
+p27_fix_dir="$SELF_WS/p27_fixtures"
+mkdir -p "$p27_fix_dir"
+
+p27_ok=0
+(
+  source "$SCRIPT_DIR/lib.sh"
+  export STUB_RADOS_RM_FILE="$p27_rm_file"
+  export CURRENT_CASE_DIR="$p27_fix_dir"
+
+  base_stat='{"accounted_size":67108864,"manifest":{"head_size":4194304,"rules":[{"val":{"stripe_max_size":4194304}}],"prefix":"test_pfx","tail_placement":{"bucket":{"marker":"test_mkr"},"placement_rule":"default-placement"}}}'
+
+  # (a) different prefix with the same marker/count:
+  echo "$base_stat" > "$p27_fix_dir/stat_a.json"
+  cat << RL > "$p27_fix_dir/radoslist_a.txt"
+test_mkr_obj_a
+test_mkr__shadow_OTHER_PFX1
+test_mkr__shadow_OTHER_PFX2
+RL
+  export STUB_OBJECT_STAT_FILE="$p27_fix_dir/stat_a.json"
+  export STUB_RADOSLIST_FILE="$p27_fix_dir/radoslist_a.txt"
+  rc_a=0
+  out_a="$(get_proven_tail_set "b" "obj_a" atomic 0 0 "" "" "" "" "" "a" 2>&1)" || rc_a=$?
+
+  # (b) oid without a numeric suffix:
+  echo "$base_stat" > "$p27_fix_dir/stat_b.json"
+  cat << RL > "$p27_fix_dir/radoslist_b.txt"
+test_mkr_obj_b
+test_mkr__shadow_test_pfx_nonnumeric
+RL
+  export STUB_OBJECT_STAT_FILE="$p27_fix_dir/stat_b.json"
+  export STUB_RADOSLIST_FILE="$p27_fix_dir/radoslist_b.txt"
+  rc_b=0
+  out_b="$(get_proven_tail_set "b" "obj_b" atomic 0 0 "" "" "" "" "" "b" 2>&1)" || rc_b=$?
+
+  # (c) head oid mixed in:
+  echo "$base_stat" > "$p27_fix_dir/stat_c.json"
+  cat << RL > "$p27_fix_dir/radoslist_c.txt"
+test_mkr_obj_c
+test_mkr_other_obj
+test_mkr__shadow_test_pfx1
+RL
+  export STUB_OBJECT_STAT_FILE="$p27_fix_dir/stat_c.json"
+  export STUB_RADOSLIST_FILE="$p27_fix_dir/radoslist_c.txt"
+  rc_c=0
+  out_c="$(get_proven_tail_set "b" "obj_c" atomic 0 0 "" "" "" "" "" "c" 2>&1)" || rc_c=$?
+
+  # (d) missing manifest field:
+  echo '{"accounted_size":67108864,"manifest":{"prefix":"test_pfx"}}' > "$p27_fix_dir/stat_d.json"
+  export STUB_OBJECT_STAT_FILE="$p27_fix_dir/stat_d.json"
+  export STUB_RADOSLIST_FILE="$p27_fix_dir/radoslist_a.txt"
+  rc_d=0
+  out_d="$(get_proven_tail_set "b" "obj_d" atomic 0 0 "" "" "" "" "" "d" 2>&1)" || rc_d=$?
+
+  # (e) multipart P != <key>.<upload_id>:
+  echo '{"accounted_size":67108864,"manifest":{"head_size":0,"rules":[{"val":{"stripe_max_size":16777216}}],"prefix":"wrong_prefix","tail_placement":{"bucket":{"marker":"test_mkr"},"placement_rule":"default-placement"}}}' > "$p27_fix_dir/stat_e.json"
+  export STUB_OBJECT_STAT_FILE="$p27_fix_dir/stat_e.json"
+  export STUB_RADOSLIST_FILE="$p27_fix_dir/radoslist_a.txt"
+  rc_e=0
+  out_e="$(get_proven_tail_set "b" "obj_e" multipart 4 16777216 "up123" "" "" "" "" "e" 2>&1)" || rc_e=$?
+
+  # (f) multipart head_size != 0:
+  echo '{"accounted_size":67108864,"manifest":{"head_size":4096,"rules":[{"val":{"stripe_max_size":16777216}}],"prefix":"obj_f.up123","tail_placement":{"bucket":{"marker":"test_mkr"},"placement_rule":"default-placement"}}}' > "$p27_fix_dir/stat_f.json"
+  export STUB_OBJECT_STAT_FILE="$p27_fix_dir/stat_f.json"
+  export STUB_RADOSLIST_FILE="$p27_fix_dir/radoslist_a.txt"
+  rc_f=0
+  out_f="$(get_proven_tail_set "b" "obj_f" multipart 4 16777216 "up123" "" "" "" "" "f" 2>&1)" || rc_f=$?
+
+  if [ $rc_a -ne 0 ] && [[ "$out_a" == *"tail_not_proven"* ]] && \
+     [ $rc_b -ne 0 ] && [[ "$out_b" == *"tail_not_proven"* ]] && \
+     [ $rc_c -ne 0 ] && [[ "$out_c" == *"tail_not_proven"* ]] && \
+     [ $rc_d -ne 0 ] && [[ "$out_d" == *"tail_not_proven"* ]] && \
+     [ $rc_e -ne 0 ] && [[ "$out_e" == *"tail_not_proven"* ]] && \
+     [ $rc_f -ne 0 ] && [[ "$out_f" == *"tail_not_proven"* ]]; then
+    exit 0
+  fi
+  exit 1
+) && p27_ok=1 || p27_ok=0
+
+p27_rm_called=0
+[ -f "$p27_rm_file" ] && [ -s "$p27_rm_file" ] && p27_rm_called=1
+
+assert_selftest 27 "Tail grammar: (a)-(f) return tail_not_proven, stub rados rm is not called" \
+  '[ $p27_ok -eq 1 ] && [ $p27_rm_called -eq 0 ]'
+
+# 28. H8b: helper rc0 but mtime differs from G1; helper rc0 with a different md5; GC rc != 0; response {}; main COMPLETED; main STALE; missing stderr line in the expected branch (FIX_v6 §15 Probe 28)
+
+# (1) helper rc0 but mtime differs from G1 -> INCONCLUSIVE
+rc_p28_1=0
+STUB_H8B_MODE="mtime_diff" RUN_ID="p28_1" "$SCRIPT_DIR/run.sh" SELF_H8B >/dev/null 2>&1 || rc_p28_1=$?
+stat_p28_1="$(jq -r '.results[] | select(.id == "SELF_H8B") | .status' "$SELF_WS/evidence/p28_1/manifest.json" 2>/dev/null || true)"
+
+# (2) helper rc0 with a different md5 -> INCONCLUSIVE
+rc_p28_2=0
+STUB_H8B_MODE="md5_mismatch" RUN_ID="p28_2" "$SCRIPT_DIR/run.sh" SELF_H8B >/dev/null 2>&1 || rc_p28_2=$?
+stat_p28_2="$(jq -r '.results[] | select(.id == "SELF_H8B") | .status' "$SELF_WS/evidence/p28_2/manifest.json" 2>/dev/null || true)"
+
+# (3) GC rc != 0 -> ERROR
+rc_p28_3=0
+STUB_H8B_MODE="gc_err" RUN_ID="p28_3" "$SCRIPT_DIR/run.sh" SELF_H8B >"$SELF_WS/p28_3.log" 2>&1 || rc_p28_3=$?
+stat_p28_3="$(jq -r '.results[] | select(.id == "SELF_H8B") | .status' "$SELF_WS/evidence/p28_3/manifest.json" 2>/dev/null || true)"
+
+# (4) response {} -> FAIL
+rc_p28_4=0
+STUB_H8B_MODE="resp_empty" RUN_ID="p28_4" "$SCRIPT_DIR/run.sh" SELF_H8B >/dev/null 2>&1 || rc_p28_4=$?
+stat_p28_4="$(jq -r '.results[] | select(.id == "SELF_H8B") | .status' "$SELF_WS/evidence/p28_4/manifest.json" 2>/dev/null || true)"
+
+# (5) main COMPLETED -> INCONCLUSIVE (not a class FAIL)
+rc_p28_5=0
+STUB_H8B_MODE="completed" RUN_ID="p28_5" "$SCRIPT_DIR/run.sh" SELF_H8B >/dev/null 2>&1 || rc_p28_5=$?
+stat_p28_5="$(jq -r '.results[] | select(.id == "SELF_H8B") | .status' "$SELF_WS/evidence/p28_5/manifest.json" 2>/dev/null || true)"
+
+# (6) main STALE -> INCONCLUSIVE with retry.json
+rc_p28_6=0
+STUB_H8B_MODE="stale" RUN_ID="p28_6" "$SCRIPT_DIR/run.sh" SELF_H8B >/dev/null 2>&1 || rc_p28_6=$?
+stat_p28_6="$(jq -r '.results[] | select(.id == "SELF_H8B") | .status' "$SELF_WS/evidence/p28_6/manifest.json" 2>/dev/null || true)"
+has_retry_p28_6=0
+[ -f "$SELF_WS/evidence/p28_6/SELF_H8B/responses/retry.json" ] && has_retry_p28_6=1
+
+# (7) missing stderr line in the expected branch -> FAIL
+rc_p28_7=0
+STUB_H8B_MODE="missing_stderr" RUN_ID="p28_7" "$SCRIPT_DIR/run.sh" SELF_H8B >/dev/null 2>&1 || rc_p28_7=$?
+stat_p28_7="$(jq -r '.results[] | select(.id == "SELF_H8B") | .status' "$SELF_WS/evidence/p28_7/manifest.json" 2>/dev/null || true)"
+
+p28_ok=0
+if [ "$stat_p28_1" = "INCONCLUSIVE" ] && \
+   [ "$stat_p28_2" = "INCONCLUSIVE" ] && \
+   [ "$stat_p28_3" = "ERROR" ] && \
+   [ "$stat_p28_4" = "FAIL" ] && \
+   [ "$stat_p28_5" = "INCONCLUSIVE" ] && \
+   [ "$stat_p28_6" = "INCONCLUSIVE" ] && [ $has_retry_p28_6 -eq 1 ] && \
+   [ "$stat_p28_7" = "FAIL" ]; then
+  p28_ok=1
+fi
+
+assert_selftest 28 "H8b: mtime_diff (INC), md5_mismatch (INC), gc_err (ERR), resp_empty (FAIL), COMPLETED (INC), STALE (INC+retry), missing_stderr (FAIL)" \
+  '[ $p28_ok -eq 1 ]'
 
 # 31. Cleanup: stub LIST retained hangs; stub ceph osd metadata hangs; mode never; restart with a different grace (FIX_v6 §15 Probe 31)
 touch "$SELF_WS/ceph.conf"

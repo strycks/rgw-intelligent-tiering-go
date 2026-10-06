@@ -34,6 +34,7 @@ SELFTEST_CASES=(
   SELF_F20_NODROP
   SELF_L3_FIXTURE
   SELF_CLEANUP_BOUNDED
+  SELF_H8B
 )
 
 case_SELF_PASS() {
@@ -334,4 +335,9 @@ except Exception:
 
   record_assertion "PASS" "l3_fixture" "blocked" "blocked" "$wchan_file"
   daemon_stop
+}
+
+case_SELF_H8B() {
+  source "$SCRIPT_DIR/cases/gc_races.sh"
+  case_H8b
 }

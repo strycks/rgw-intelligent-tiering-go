@@ -1882,6 +1882,223 @@ with open(out_f, 'w') as f:
   return 0
 }
 
+get_proven_tail_set() {
+  local b="$1"
+  local k="$2"
+  local layout="$3"
+  local expected_parts="${4:-0}"
+  local part_size="${5:-0}"
+  local upload_id="${6:-}"
+  local var_pool="$7"
+  local var_prefix="$8"
+  local var_oids="$9"
+  local var_selected="${10}"
+  local label="${11:-default}"
+
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local stat_file="$base_dir/object_stat_${label}.json"
+  local radoslist_file="$base_dir/radoslist_${label}.txt"
+  local manifest_fields_file="$base_dir/manifest_fields_${label}.json"
+  local tail_stats_dir="$base_dir/tail_stats_${label}"
+  mkdir -p "$tail_stats_dir"
+
+  # 1. object stat
+  local stat_out=""
+  local stat_rc=0
+  stat_out="$(radmin object stat --bucket "$b" --object "$k" 2>/dev/null)" || stat_rc=$?
+  if [ $stat_rc -ne 0 ] || ! echo "$stat_out" | jq -e . >/dev/null 2>&1; then
+    echo "tail_not_proven: object stat failed or invalid JSON (rc=$stat_rc)" >&2
+    return 1
+  fi
+  echo "$stat_out" > "$stat_file"
+
+  # Read and save actual field paths into manifest_fields_<label>.json
+  local obj_size head_size stripe_size prefix tail_marker prule
+  obj_size="$(jq -r '.accounted_size // .size // empty' "$stat_file")"
+  head_size="$(jq -r '.manifest.head_size // empty' "$stat_file")"
+  stripe_size="$(jq -r '.manifest.rules[0].val.stripe_max_size // .manifest.stripe_max_size // .manifest.begin_iter.stripe_size // empty' "$stat_file")"
+  prefix="$(jq -r '.manifest.prefix // empty' "$stat_file")"
+  tail_marker="$(jq -r '.manifest.tail_placement.bucket.marker // .manifest.tail_bucket.marker // .manifest.tail_placement.bucket_marker // empty' "$stat_file")"
+  prule="$(jq -r '.manifest.tail_placement.placement_rule // "default-placement"' "$stat_file")"
+
+  if [ -z "$obj_size" ] || [ -z "$head_size" ] || [ -z "$stripe_size" ] || [ -z "$prefix" ] || [ -z "$tail_marker" ]; then
+    echo "tail_not_proven: missing required manifest fields in object stat" >&2
+    return 1
+  fi
+
+  # Resolve pool from zone placement without hardcoded fallback
+  local zone_out=""
+  local zone_rc=0
+  zone_out="$(radmin zone get 2>/dev/null)" || zone_rc=$?
+  if [ $zone_rc -ne 0 ] || ! echo "$zone_out" | jq -e . >/dev/null 2>&1; then
+    echo "tail_not_proven: radmin zone get failed or invalid JSON (rc=$zone_rc)" >&2
+    return 1
+  fi
+  local pool=""
+  pool="$(echo "$zone_out" | jq -r --arg r "$prule" '.placement_pools[] | select(.key == $r) | .val.storage_classes.STANDARD.data_pool // .val.data_pool // empty' 2>/dev/null || true)"
+  if [ -z "$pool" ] || [ "$pool" = "null" ]; then
+    echo "tail_not_proven: could not resolve tail pool from zone placement for rule $prule" >&2
+    return 1
+  fi
+
+  jq -n \
+    --arg obj_size "$obj_size" \
+    --arg head_size "$head_size" \
+    --arg stripe_size "$stripe_size" \
+    --arg prefix "$prefix" \
+    --arg tail_marker "$tail_marker" \
+    --arg placement_rule "$prule" \
+    --arg pool "$pool" \
+    '{obj_size: $obj_size, head_size: $head_size, stripe_size: $stripe_size, prefix: $prefix, tail_marker: $tail_marker, placement_rule: $placement_rule, resolved_pool: $pool}' \
+    > "$manifest_fields_file"
+
+  # Layout validation
+  if [ "$layout" = "multipart" ]; then
+    local expected_mp_prefix="${k}.${upload_id}"
+    if [ "$prefix" != "$expected_mp_prefix" ] || [ "$head_size" -ne 0 ]; then
+      echo "tail_not_proven: multipart prefix ($prefix != $expected_mp_prefix) or head_size ($head_size != 0)" >&2
+      return 1
+    fi
+  fi
+
+  # 2. bucket radoslist
+  local radoslist_out=""
+  local radoslist_rc=0
+  radoslist_out="$(radmin bucket radoslist --bucket "$b" 2>/dev/null)" || radoslist_rc=$?
+  if [ $radoslist_rc -ne 0 ]; then
+    echo "tail_not_proven: bucket radoslist failed (rc=$radoslist_rc)" >&2
+    return 1
+  fi
+  echo "$radoslist_out" > "$radoslist_file"
+
+  local head_oid="${tail_marker}_${k}"
+  local tail_set=()
+
+  # Grammar check per §9.1
+  # M = tail_marker, P = prefix
+  if [ "$layout" = "atomic" ]; then
+    local shadow_pfx="${tail_marker}__shadow_${prefix}"
+    while IFS= read -r line; do
+      [ -z "$line" ] && continue
+      if [ "$line" = "$head_oid" ]; then
+        continue # exclude head oid
+      fi
+      if [[ "$line" == "$shadow_pfx"* ]]; then
+        local s="${line#"$shadow_pfx"}"
+        if [[ "$s" =~ ^[1-9][0-9]*$ ]]; then
+          tail_set+=("$line")
+        else
+          echo "tail_not_proven: atomic shadow suffix '$s' invalid in oid $line" >&2
+          return 1
+        fi
+      else
+        echo "tail_not_proven: oid '$line' does not match atomic grammar or head" >&2
+        return 1
+      fi
+    done < "$radoslist_file"
+
+    local exp_count
+    exp_count="$(python3 -c "import math; print(math.ceil(($obj_size - $head_size) / float($stripe_size)))")"
+    if [ "${#tail_set[@]}" -ne "$exp_count" ] || [ "$exp_count" -le 0 ]; then
+      echo "tail_not_proven: atomic tail count ${#tail_set[@]} != expected $exp_count" >&2
+      return 1
+    fi
+
+  elif [ "$layout" = "multipart" ]; then
+    while IFS= read -r line; do
+      [ -z "$line" ] && continue
+      if [ "$line" = "$head_oid" ]; then
+        continue # exclude head oid
+      fi
+      local matched=0
+      # Check M__multipart_P.<n> where n in 1..expected_parts
+      local mp_base="${tail_marker}__multipart_${prefix}."
+      local sh_base="${tail_marker}__shadow_${prefix}."
+      if [[ "$line" == "$mp_base"* ]]; then
+        local n="${line#"$mp_base"}"
+        if [[ "$n" =~ ^[1-9][0-9]*$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "$expected_parts" ]; then
+          matched=1
+          tail_set+=("$line")
+        fi
+      elif [[ "$line" == "$sh_base"* ]]; then
+        # Format: M__shadow_P.<n>_<s>
+        local rest="${line#"$sh_base"}"
+        if [[ "$rest" =~ ^([1-9][0-9]*)_([1-9][0-9]*)$ ]]; then
+          local n="${BASH_REMATCH[1]}"
+          local s="${BASH_REMATCH[2]}"
+          if [ "$n" -ge 1 ] && [ "$n" -le "$expected_parts" ]; then
+            matched=1
+            tail_set+=("$line")
+          fi
+        fi
+      fi
+      if [ $matched -ne 1 ]; then
+        echo "tail_not_proven: multipart oid '$line' does not match grammar" >&2
+        return 1
+      fi
+    done < "$radoslist_file"
+
+    local exp_count
+    exp_count="$(python3 -c "import math; parts = int('$expected_parts'); psize = int('$part_size'); stripe = int('$stripe_size'); print(parts * math.ceil(psize / float(stripe)))")"
+    if [ "${#tail_set[@]}" -ne "$exp_count" ] || [ "$exp_count" -le 0 ]; then
+      echo "tail_not_proven: multipart tail count ${#tail_set[@]} != expected $exp_count" >&2
+      return 1
+    fi
+  else
+    echo "tail_not_proven: unsupported layout '$layout'" >&2
+    return 1
+  fi
+
+  # Stat every oid in pool
+  for oid in "${tail_set[@]}"; do
+    local s_rc=0
+    rados_tool -p "$pool" stat "$oid" > "$tail_stats_dir/${oid}.txt" 2>&1 || s_rc=$?
+    if [ $s_rc -ne 0 ]; then
+      echo "tail_not_proven: rados stat failed on tail oid $oid (rc=$s_rc)" >&2
+      return 1
+    fi
+  done
+
+  # Select oid (H8a only, atomic: smallest s >= 2)
+  local sel_oid=""
+  if [ "$layout" = "atomic" ]; then
+    local sel_num=999999999
+    for oid in "${tail_set[@]}"; do
+      local s="${oid#"$shadow_pfx"}"
+      if [[ "$s" =~ ^[1-9][0-9]*$ ]]; then
+        if [ "$s" -ge 2 ] && [ "$s" -lt "$sel_num" ]; then
+          sel_num="$s"
+          sel_oid="$oid"
+        fi
+      fi
+    done
+    if [ -z "$sel_oid" ]; then
+      echo "tail_not_proven: no atomic oid with s >= 2" >&2
+      return 1
+    fi
+    echo "selected_oid=$sel_oid suffix=$sel_num reason=smallest_numeric_suffix_ge_2" > "$base_dir/selected_tail_oid_${label}.txt"
+  fi
+
+  if [ -n "$var_pool" ]; then
+    local -n _ref_pool="$var_pool"
+    _ref_pool="$pool"
+  fi
+  if [ -n "$var_prefix" ]; then
+    local -n _ref_prefix="$var_prefix"
+    _ref_prefix="$prefix"
+  fi
+  if [ -n "$var_oids" ]; then
+    local -n _ref_oids="$var_oids"
+    _ref_oids=("${tail_set[@]}")
+  fi
+  if [ -n "$var_selected" ]; then
+    local -n _ref_selected="$var_selected"
+    _ref_selected="$sel_oid"
+  fi
+
+  return 0
+}
+
 obj_stat() {
   local b=""
   local k=""
