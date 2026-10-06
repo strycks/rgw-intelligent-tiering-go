@@ -71,17 +71,17 @@ EOF
 
   # Query admin socket config get for each option
   local asok="$(case_run_dir)/transition.asok"
-  if [ -S "$asok" ] && [ -x "$CEPH_BIN/ceph" ]; then
+  if [ -S "$asok" ] && [ -x "${CEPH_BIN:-/usr/bin}/ceph" ]; then
     local asok_cache
-    asok_cache="$("$CEPH_BIN/ceph" --admin-daemon "$asok" config get rgw_cache_enabled 2>/dev/null | jq -r '.rgw_cache_enabled // empty')"
+    asok_cache="$(ceph_tool --admin-daemon "$asok" config get rgw_cache_enabled 2>/dev/null | jq -r '.rgw_cache_enabled // empty')"
     assert_eq "asok_rgw_cache_enabled" "$asok_cache" "false"
 
     local asok_osd
-    asok_osd="$("$CEPH_BIN/ceph" --admin-daemon "$asok" config get rados_osd_op_timeout 2>/dev/null | jq -r '.rados_osd_op_timeout // empty')"
+    asok_osd="$(ceph_tool --admin-daemon "$asok" config get rados_osd_op_timeout 2>/dev/null | jq -r '.rados_osd_op_timeout // empty')"
     assert_eq "asok_rados_osd_op_timeout" "${asok_osd%%.*}" "0"
 
     local asok_mon
-    asok_mon="$("$CEPH_BIN/ceph" --admin-daemon "$asok" config get rados_mon_op_timeout 2>/dev/null | jq -r '.rados_mon_op_timeout // empty')"
+    asok_mon="$(ceph_tool --admin-daemon "$asok" config get rados_mon_op_timeout 2>/dev/null | jq -r '.rados_mon_op_timeout // empty')"
     assert_eq "asok_rados_mon_op_timeout" "${asok_mon%%.*}" "0"
   else
     record_assertion "FAIL" "asok_query" "socket_unavailable" "socket_available" "$asok"
@@ -141,13 +141,13 @@ EOF
   fi
 
   local asok="$(case_run_dir)/transition.asok"
-  if [ -S "$asok" ] && [ -x "$CEPH_BIN/ceph" ]; then
+  if [ -S "$asok" ] && [ -x "${CEPH_BIN:-/usr/bin}/ceph" ]; then
     local asok_osd
-    asok_osd="$("$CEPH_BIN/ceph" --admin-daemon "$asok" config get rados_osd_op_timeout 2>/dev/null | jq -r '.rados_osd_op_timeout // empty')"
+    asok_osd="$(ceph_tool --admin-daemon "$asok" config get rados_osd_op_timeout 2>/dev/null | jq -r '.rados_osd_op_timeout // empty')"
     assert_eq "asok_c2_rados_osd_op_timeout" "${asok_osd%%.*}" "7"
 
     local asok_mon
-    asok_mon="$("$CEPH_BIN/ceph" --admin-daemon "$asok" config get rados_mon_op_timeout 2>/dev/null | jq -r '.rados_mon_op_timeout // empty')"
+    asok_mon="$(ceph_tool --admin-daemon "$asok" config get rados_mon_op_timeout 2>/dev/null | jq -r '.rados_mon_op_timeout // empty')"
     assert_eq "asok_c2_rados_mon_op_timeout" "${asok_mon%%.*}" "9"
   fi
 
@@ -226,11 +226,20 @@ case_G1() {
 
   # Baseline v2 verification
   local v2_bin="${IT_WS:-/tmp}/rgw-tier-transitiond.v2"
+  if [ ! -f "$v2_bin" ] || [ ! -x "$v2_bin" ]; then
+    for cand in /tmp/transitiond-v4.*/bin/rgw-tier-transitiond.v2 /tmp/transitiond-v4.*/rgw-tier-transitiond.v2 /tmp/transitiond-v3.*/bin/rgw-tier-transitiond.v2 /tmp/transitiond-v3.*/rgw-tier-transitiond.v2; do
+      if [ -x "$cand" ]; then
+        cp "$cand" "$v2_bin"
+        echo "$cand $(sha256sum "$cand" | awk '{print $1}')" >> "$CURRENT_CASE_DIR/assertions.txt"
+        break
+      fi
+    done
+  fi
   if [ -f "$v2_bin" ] && [ -x "$v2_bin" ]; then
     echo "Running G1 baseline check with v2 binary..." >> "$CURRENT_CASE_DIR/assertions.txt"
     local b_cfg="$CURRENT_CASE_DIR/config_baseline.json"
     it_config "$b_cfg"
-    daemon_start "$v2_bin" "$b_cfg"
+    daemon_start "$v2_bin" "$b_cfg" "baseline"
     local b_dpid="$DAEMON_PID"
     local b_sigmask_file="$CURRENT_CASE_DIR/sigmask_baseline.txt"
     : > "$b_sigmask_file"
@@ -243,6 +252,6 @@ case_G1() {
     daemon_stop SIGTERM
     record_assertion "PASS" "baseline_v2_sigmask_recorded" "recorded" "recorded" "$b_sigmask_file"
   else
-    mark_not_run "G1 baseline v2 binary not found at $v2_bin"
+    record_assertion "NOT_RUN" "baseline_v2" "missing_binary" "present" "$v2_bin"
   fi
 }

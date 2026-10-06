@@ -19,7 +19,8 @@ FAIL_COUNT=0
 INCONCLUSIVE_REASON=""
 NOT_RUN_REASON=""
 CASE_STATUS="UNSET"
-CASE_ALLOW_LOG_DROP=0
+CURRENT_DAEMON_INVOCATION="main"
+obj_stat_count=0
 
 # Per-case run directory
 case_run_dir() {
@@ -28,10 +29,36 @@ case_run_dir() {
   echo "$rd"
 }
 
+# Per-case atomic sequence generator per FIX_v5 §6.4
+next_seq() {
+  local rd
+  rd="$(case_run_dir)"
+  local seq_file="$rd/seq"
+  local lock_file="$rd/seq.lock"
+  (
+    flock -x 200
+    local n=1
+    if [ -f "$seq_file" ]; then
+      n="$(cat "$seq_file" 2>/dev/null || echo 0)"
+      n=$((n + 1))
+    fi
+    echo "$n" > "$seq_file"
+    printf "%04d\n" "$n"
+  ) 200>"$lock_file"
+}
+
 # Resource registration per case
 register_daemon_pid() {
   local pid="$1"
   echo "$pid" >> "$(case_run_dir)/daemon_pids"
+}
+
+unregister_daemon_pid() {
+  local pid="$1"
+  local f="$(case_run_dir)/daemon_pids"
+  if [ -f "$f" ]; then
+    sed -i "/^$pid$/d" "$f" 2>/dev/null || true
+  fi
 }
 
 register_bg_pid() {
@@ -127,15 +154,10 @@ check_env() {
   export HELPER_BIN="${HELPER_BIN:-}"
 }
 
-# S3 helper per FIX_v4 §6.6
-s3_cmd_seq=0
+# Command helpers with atomic sequence and evidence recording per FIX_v5 §6.4
 s3() {
-  if [ "${IT_SELFTEST:-0}" = "1" ]; then
-    return 0
-  fi
-  s3_cmd_seq=$((s3_cmd_seq + 1))
   local seq_str
-  seq_str="$(printf "%03d" "$s3_cmd_seq")"
+  seq_str="$(next_seq)"
   local op="${1:-op}"
 
   local args=()
@@ -150,15 +172,39 @@ s3() {
     fi
   done
 
-  local cmd_record="aws --endpoint-url $S3_ENDPOINT s3api ${args[*]}"
+  local safe_op
+  safe_op="$(echo "$op" | tr ' /' '--' | tr -cd 'a-zA-Z0-9_-')"
+  [ -z "$safe_op" ] && safe_op="op"
+
+  local cmd_record="aws --endpoint-url ${S3_ENDPOINT:-http://localhost:8000} s3api ${args[*]}"
   local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
   local s3_dir="$base_dir/s3"
-  mkdir -p "$s3_dir"
-  local out_file="$s3_dir/${seq_str}-${op}.json"
-  local err_file="$s3_dir/${seq_str}-${op}.err"
+  local cmd_dir="$base_dir/commands"
+  mkdir -p "$s3_dir" "$cmd_dir"
+
+  local cmd_file="$cmd_dir/${seq_str}-${safe_op}.cmd"
+  local out_file="$cmd_dir/${seq_str}-${safe_op}.out"
+  local err_file="$cmd_dir/${seq_str}-${safe_op}.err"
+  local rc_file="$cmd_dir/${seq_str}-${safe_op}.rc"
+
+  echo "$cmd_record" > "$cmd_file"
 
   local rc=0
-  aws --endpoint-url "$S3_ENDPOINT" s3api "${args[@]}" > "$out_file" 2> "$err_file" || rc=$?
+  if [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_STUB_AWS:-0}" != "1" ] && ! command -v aws >/dev/null 2>&1; then
+    : > "$out_file"
+    : > "$err_file"
+    echo 0 > "$rc_file"
+  else
+    aws --endpoint-url "${S3_ENDPOINT:-http://localhost:8000}" s3api "${args[@]}" > "$out_file" 2> "$err_file" || rc=$?
+    echo "$rc" > "$rc_file"
+  fi
+
+  cp "$cmd_file" "$s3_dir/${seq_str}-${safe_op}.cmd" 2>/dev/null || true
+  cp "$out_file" "$s3_dir/${seq_str}-${safe_op}.out" 2>/dev/null || true
+  cp "$out_file" "$s3_dir/${seq_str}-${safe_op}.json" 2>/dev/null || true
+  cp "$err_file" "$s3_dir/${seq_str}-${safe_op}.err" 2>/dev/null || true
+  echo "$rc" > "$s3_dir/${seq_str}-${safe_op}.rc"
+
   if [ -n "$tmp_body" ]; then
     rm -f "$tmp_body"
   fi
@@ -174,17 +220,155 @@ s3() {
 }
 
 radmin() {
-  if [ "${IT_SELFTEST:-0}" = "1" ]; then
-    return 0
+  local seq_str
+  seq_str="$(next_seq)"
+  local op="radmin"
+  if [ "$#" -ge 2 ]; then
+    op="${1}-${2}"
+  elif [ "$#" -ge 1 ]; then
+    op="${1}"
   fi
-  "$CEPH_BIN/radosgw-admin" --conf "$CEPH_CONF" "$@"
+  local safe_op
+  safe_op="$(echo "$op" | tr ' /' '--' | tr -cd 'a-zA-Z0-9_-')"
+  [ -z "$safe_op" ] && safe_op="radmin"
+
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local cmd_dir="$base_dir/commands"
+  mkdir -p "$cmd_dir"
+
+  local cmd_file="$cmd_dir/${seq_str}-${safe_op}.cmd"
+  local out_file="$cmd_dir/${seq_str}-${safe_op}.out"
+  local err_file="$cmd_dir/${seq_str}-${safe_op}.err"
+  local rc_file="$cmd_dir/${seq_str}-${safe_op}.rc"
+
+  local bin="${CEPH_BIN:-/usr/bin}/radosgw-admin"
+  if [ ! -x "$bin" ] && command -v radosgw-admin >/dev/null 2>&1; then
+    bin="radosgw-admin"
+  fi
+
+  local cmd_record="$bin --conf ${CEPH_CONF:-/etc/ceph/ceph.conf} $*"
+  echo "$cmd_record" > "$cmd_file"
+
+  local rc=0
+  if [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_STUB_CEPH:-0}" != "1" ] && ! command -v "$bin" >/dev/null 2>&1; then
+    : > "$out_file"
+    : > "$err_file"
+    echo 0 > "$rc_file"
+  else
+    "$bin" --conf "${CEPH_CONF:-/etc/ceph/ceph.conf}" "$@" > "$out_file" 2> "$err_file" || rc=$?
+    echo "$rc" > "$rc_file"
+  fi
+
+  if [ -f "$base_dir/commands.txt" ] || [ -n "${CURRENT_CASE_DIR:-}" ]; then
+    echo "$seq_str [rc=$rc] $cmd_record" >> "$base_dir/commands.txt"
+  fi
+
+  if [ -f "$out_file" ]; then
+    cat "$out_file"
+  fi
+  return "$rc"
 }
 
 rados_tool() {
-  if [ "${IT_SELFTEST:-0}" = "1" ]; then
-    return 0
+  local seq_str
+  seq_str="$(next_seq)"
+  local op="rados"
+  for arg in "$@"; do
+    if [[ "$arg" =~ ^(ls|stat|rm|get|put|cp)$ ]]; then
+      op="rados-$arg"
+      break
+    fi
+  done
+  local safe_op
+  safe_op="$(echo "$op" | tr ' /' '--' | tr -cd 'a-zA-Z0-9_-')"
+  [ -z "$safe_op" ] && safe_op="rados"
+
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local cmd_dir="$base_dir/commands"
+  mkdir -p "$cmd_dir"
+
+  local cmd_file="$cmd_dir/${seq_str}-${safe_op}.cmd"
+  local out_file="$cmd_dir/${seq_str}-${safe_op}.out"
+  local err_file="$cmd_dir/${seq_str}-${safe_op}.err"
+  local rc_file="$cmd_dir/${seq_str}-${safe_op}.rc"
+
+  local bin="${CEPH_BIN:-/usr/bin}/rados"
+  if [ ! -x "$bin" ] && command -v rados >/dev/null 2>&1; then
+    bin="rados"
   fi
-  "$CEPH_BIN/rados" --conf "$CEPH_CONF" "$@"
+
+  local cmd_record="$bin --conf ${CEPH_CONF:-/etc/ceph/ceph.conf} $*"
+  echo "$cmd_record" > "$cmd_file"
+
+  local rc=0
+  if [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_STUB_CEPH:-0}" != "1" ] && ! command -v "$bin" >/dev/null 2>&1; then
+    : > "$out_file"
+    : > "$err_file"
+    echo 0 > "$rc_file"
+  else
+    "$bin" --conf "${CEPH_CONF:-/etc/ceph/ceph.conf}" "$@" > "$out_file" 2> "$err_file" || rc=$?
+    echo "$rc" > "$rc_file"
+  fi
+
+  if [ -f "$base_dir/commands.txt" ] || [ -n "${CURRENT_CASE_DIR:-}" ]; then
+    echo "$seq_str [rc=$rc] $cmd_record" >> "$base_dir/commands.txt"
+  fi
+
+  if [ -f "$out_file" ]; then
+    cat "$out_file"
+  fi
+  return "$rc"
+}
+
+ceph_tool() {
+  local seq_str
+  seq_str="$(next_seq)"
+  local op="ceph"
+  for arg in "$@"; do
+    if [[ "$arg" =~ ^(status|health|config|daemon|admin-daemon)$ ]]; then
+      op="ceph-$arg"
+      break
+    fi
+  done
+  local safe_op
+  safe_op="$(echo "$op" | tr ' /' '--' | tr -cd 'a-zA-Z0-9_-')"
+  [ -z "$safe_op" ] && safe_op="ceph"
+
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local cmd_dir="$base_dir/commands"
+  mkdir -p "$cmd_dir"
+
+  local cmd_file="$cmd_dir/${seq_str}-${safe_op}.cmd"
+  local out_file="$cmd_dir/${seq_str}-${safe_op}.out"
+  local err_file="$cmd_dir/${seq_str}-${safe_op}.err"
+  local rc_file="$cmd_dir/${seq_str}-${safe_op}.rc"
+
+  local bin="${CEPH_BIN:-/usr/bin}/ceph"
+  if [ ! -x "$bin" ] && command -v ceph >/dev/null 2>&1; then
+    bin="ceph"
+  fi
+
+  local cmd_record="$bin --conf ${CEPH_CONF:-/etc/ceph/ceph.conf} $*"
+  echo "$cmd_record" > "$cmd_file"
+
+  local rc=0
+  if [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_STUB_CEPH:-0}" != "1" ] && ! command -v "$bin" >/dev/null 2>&1; then
+    : > "$out_file"
+    : > "$err_file"
+    echo 0 > "$rc_file"
+  else
+    "$bin" --conf "${CEPH_CONF:-/etc/ceph/ceph.conf}" "$@" > "$out_file" 2> "$err_file" || rc=$?
+    echo "$rc" > "$rc_file"
+  fi
+
+  if [ -f "$base_dir/commands.txt" ] || [ -n "${CURRENT_CASE_DIR:-}" ]; then
+    echo "$seq_str [rc=$rc] $cmd_record" >> "$base_dir/commands.txt"
+  fi
+
+  if [ -f "$out_file" ]; then
+    cat "$out_file"
+  fi
+  return "$rc"
 }
 
 # Config generator
@@ -239,9 +423,36 @@ it_config() {
 DAEMON_PID=""
 
 daemon_start() {
+  local use_fifo=0
+  local label=""
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --stdout-fifo)
+        use_fifo=1
+        shift
+        ;;
+      --label)
+        label="$2"
+        shift 2
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
   local bin="$1"
   local cfg="$2"
   shift 2
+
+  if [ -z "$label" ] && [ $# -gt 0 ]; then
+    label="$1"
+    shift
+  fi
+  if [ -z "$label" ]; then
+    label="main"
+  fi
 
   local rd
   rd="$(case_run_dir)"
@@ -256,19 +467,82 @@ daemon_start() {
     return 1
   fi
 
-  local out_file="${CURRENT_CASE_DIR:-/tmp}/daemon.stdout"
-  local err_file="${CURRENT_CASE_DIR:-/tmp}/daemon.stderr"
+  # Atomic invocation sequence per case
+  local inv_seq_file="$rd/daemon_inv_seq"
+  local inv_lock_file="$rd/daemon_inv_seq.lock"
+  local inv_num=1
+  (
+    flock -x 200
+    if [ -f "$inv_seq_file" ]; then
+      inv_num="$(cat "$inv_seq_file" 2>/dev/null || echo 0)"
+      inv_num=$((inv_num + 1))
+    fi
+    echo "$inv_num" > "$inv_seq_file"
+  ) 200>"$inv_lock_file"
+  local inv_num_str
+  inv_num_str="$(cat "$inv_seq_file" 2>/dev/null | xargs printf "%02d" || printf "%02d" "$inv_num")"
 
-  RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR="$pdir" "$@" "$bin" --config "$cfg" > "$out_file" 2> "$err_file" &
-  DAEMON_PID=$!
-  register_daemon_pid "$DAEMON_PID"
+  local inv_name="${inv_num_str}-${label}"
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local inv_dir="$base_dir/daemon/$inv_name"
+  mkdir -p "$inv_dir"
+
+  export CURRENT_DAEMON_INVOCATION="$label"
+  echo "$inv_dir" > "$rd/last_inv_dir"
+
+  if [ -f "$cfg" ]; then
+    cp "$cfg" "$inv_dir/config.json"
+  fi
+
+  local out_file="$inv_dir/stdout"
+  local err_file="$inv_dir/stderr"
+
+  if [ "$use_fifo" -eq 1 ]; then
+    local fifo_path="$inv_dir/stdout.fifo"
+    rm -f "$fifo_path"
+    mkfifo "$fifo_path"
+    cat "$fifo_path" > "$out_file" &
+    local reader_pid=$!
+    register_bg_pid "$reader_pid"
+    echo "$reader_pid" > "$inv_dir/fifo_reader.pid"
+
+    (
+      exec >"$fifo_path" 2>"$err_file"
+      RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR="$pdir" exec "$bin" --config "$cfg"
+    ) &
+    DAEMON_PID=$!
+    register_daemon_pid "$DAEMON_PID"
+    echo "$DAEMON_PID" > "$inv_dir/pid"
+
+    sleep 0.1
+    local fd1_target
+    fd1_target="$(readlink "/proc/$DAEMON_PID/fd/1" 2>/dev/null || echo "")"
+    if [ -z "$fd1_target" ] || [[ "$fd1_target" != *fifo* && "$fd1_target" != "$fifo_path" ]]; then
+      echo "ERROR: daemon fd 1 does not point to FIFO ($fd1_target)" >&2
+      return 1
+    fi
+  else
+    RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR="$pdir" "$@" "$bin" --config "$cfg" > "$out_file" 2> "$err_file" &
+    DAEMON_PID=$!
+    register_daemon_pid "$DAEMON_PID"
+    echo "$DAEMON_PID" > "$inv_dir/pid"
+  fi
+
+  # Maintain backward-compatible symlinks for legacy consumers
+  ln -sf "$out_file" "$base_dir/daemon.stdout" 2>/dev/null || true
+  ln -sf "$err_file" "$base_dir/daemon.stderr" 2>/dev/null || true
 
   # Wait up to 60s for "ready" event
   local waited=0
   while [ $waited -lt 600 ]; do
     if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
       echo "ERROR: daemon died prematurely during startup" >&2
-      wait "$DAEMON_PID" 2>/dev/null || true
+      local code=0
+      wait "$DAEMON_PID" 2>/dev/null || code=$?
+      echo "$code" > "$inv_dir/exit_code"
+      echo "$code" > "$base_dir/daemon.exit_code"
+      unregister_daemon_pid "$DAEMON_PID"
+      DAEMON_PID=""
       return 1
     fi
     if [ -f "$out_file" ] && grep -q '"event":"ready"' "$out_file" 2>/dev/null; then
@@ -281,6 +555,10 @@ daemon_start() {
   echo "ERROR: timed out waiting for daemon ready event" >&2
   kill -9 "$DAEMON_PID" 2>/dev/null || true
   wait "$DAEMON_PID" 2>/dev/null || true
+  echo 137 > "$inv_dir/exit_code"
+  echo 137 > "$base_dir/daemon.exit_code"
+  unregister_daemon_pid "$DAEMON_PID"
+  DAEMON_PID=""
   return 1
 }
 
@@ -323,9 +601,32 @@ daemon_stop() {
 
   local code=0
   wait "$dpid" 2>/dev/null || code=$?
+
+  local rd
+  rd="$(case_run_dir)"
+  local last_inv
+  last_inv="$(cat "$rd/last_inv_dir" 2>/dev/null || echo "")"
+  if [ -n "$last_inv" ] && [ -d "$last_inv" ]; then
+    echo "$code" > "$last_inv/exit_code"
+    if [ -f "$last_inv/fifo_reader.pid" ]; then
+      local rpid
+      rpid="$(cat "$last_inv/fifo_reader.pid" 2>/dev/null || true)"
+      if [ -n "$rpid" ]; then
+        local rwaited=0
+        while kill -0 "$rpid" 2>/dev/null && [ $rwaited -lt 20 ]; do
+          sleep 0.1
+          rwaited=$((rwaited + 1))
+        done
+        kill -KILL "$rpid" 2>/dev/null || true
+        wait "$rpid" 2>/dev/null || true
+        unregister_bg_pid "$rpid"
+      fi
+    fi
+  fi
   if [ -n "${CURRENT_CASE_DIR:-}" ]; then
     echo "$code" > "$CURRENT_CASE_DIR/daemon.exit_code"
   fi
+  unregister_daemon_pid "$dpid"
   DAEMON_PID=""
   return 0
 }
@@ -523,17 +824,64 @@ cli_discover() {
   local ver="${4:-}"
   local resp_name="${5:-discover}"
 
+  local seq_str
+  seq_str="$(next_seq)"
+  local op="cli-discover"
+
   local sock="$(case_run_dir)/transition.sock"
-  local out_path="$CURRENT_CASE_DIR/responses/${resp_name}.json"
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local resp_dir="$base_dir/responses"
+  local cmd_dir="$base_dir/commands"
+  mkdir -p "$resp_dir" "$cmd_dir"
+
+  local out_path="$resp_dir/${resp_name}.json"
+  local meta_path="$resp_dir/${resp_name}.meta.json"
+  local exit_path="$resp_dir/${resp_name}.exit"
+
+  local cmd_file="$cmd_dir/${seq_str}-${op}.cmd"
+  local cmd_out="$cmd_dir/${seq_str}-${op}.out"
+  local cmd_err="$cmd_dir/${seq_str}-${op}.err"
+  local cmd_rc="$cmd_dir/${seq_str}-${op}.rc"
+
   local cmd=("$CLI_BIN" --socket "$sock" --op discover --bucket "$b" --bucket-id "$bid" --object "$obj")
   if [ -n "$ver" ]; then
     cmd+=(--version-id "$ver")
   fi
 
-  echo "${cmd[*]}" >> "$CURRENT_CASE_DIR/commands.txt"
+  local cmd_str="${cmd[*]}"
+  echo "$cmd_str" > "$cmd_file"
+
+  local t_send_ns
+  t_send_ns="$(date +%s%N)"
   local code=0
-  "${cmd[@]}" > "$out_path" 2>> "$CURRENT_CASE_DIR/commands.txt" || code=$?
-  echo "$code" > "$CURRENT_CASE_DIR/responses/${resp_name}.exit"
+  "${cmd[@]}" > "$cmd_out" 2> "$cmd_err" || code=$?
+  local t_recv_ns
+  t_recv_ns="$(date +%s%N)"
+
+  echo "$code" > "$cmd_rc"
+  echo "$code" > "$exit_path"
+  cp "$cmd_out" "$out_path"
+
+  if [ -f "$base_dir/commands.txt" ]; then
+    echo "$seq_str [rc=$code] $cmd_str" >> "$base_dir/commands.txt"
+    cat "$cmd_err" >> "$base_dir/commands.txt"
+  fi
+
+  local job_id=""
+  if [ -f "$out_path" ]; then
+    job_id="$(jq -r '.job_id // empty' "$out_path" 2>/dev/null || echo "")"
+  fi
+
+  local inv="${CURRENT_DAEMON_INVOCATION:-main}"
+  jq -n \
+    --arg inv "$inv" \
+    --arg job "$job_id" \
+    --arg send "$t_send_ns" \
+    --arg recv "$t_recv_ns" \
+    --argjson rc "$code" \
+    '{invocation: $inv, job_id: $job, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
+    > "$meta_path"
+
   return "$code"
 }
 
@@ -546,9 +894,27 @@ cli_transition() {
   local exp_mtime="${6:-}"
   local resp_name="${7:-transition}"
   local timeout="${8:-30m}"
+  local custom_job_id="${9:-}"
+
+  local seq_str
+  seq_str="$(next_seq)"
+  local op="cli-transition"
 
   local sock="$(case_run_dir)/transition.sock"
-  local out_path="$CURRENT_CASE_DIR/responses/${resp_name}.json"
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local resp_dir="$base_dir/responses"
+  local cmd_dir="$base_dir/commands"
+  mkdir -p "$resp_dir" "$cmd_dir"
+
+  local out_path="$resp_dir/${resp_name}.json"
+  local meta_path="$resp_dir/${resp_name}.meta.json"
+  local exit_path="$resp_dir/${resp_name}.exit"
+
+  local cmd_file="$cmd_dir/${seq_str}-${op}.cmd"
+  local cmd_out="$cmd_dir/${seq_str}-${op}.out"
+  local cmd_err="$cmd_dir/${seq_str}-${op}.err"
+  local cmd_rc="$cmd_dir/${seq_str}-${op}.rc"
+
   local cmd=("$CLI_BIN" --socket "$sock" --op transition --bucket "$b" --bucket-id "$bid" --object "$obj" --target "$target" --timeout "$timeout")
   if [ -n "$ver" ]; then
     cmd+=(--version-id "$ver")
@@ -556,11 +922,44 @@ cli_transition() {
   if [ -n "$exp_mtime" ]; then
     cmd+=(--expected-mtime-ns "$exp_mtime")
   fi
+  if [ -n "$custom_job_id" ]; then
+    cmd+=(--job-id "$custom_job_id")
+  fi
 
-  echo "${cmd[*]}" >> "$CURRENT_CASE_DIR/commands.txt"
+  local cmd_str="${cmd[*]}"
+  echo "$cmd_str" > "$cmd_file"
+
+  local t_send_ns
+  t_send_ns="$(date +%s%N)"
   local code=0
-  "${cmd[@]}" > "$out_path" 2>> "$CURRENT_CASE_DIR/commands.txt" || code=$?
-  echo "$code" > "$CURRENT_CASE_DIR/responses/${resp_name}.exit"
+  "${cmd[@]}" > "$cmd_out" 2> "$cmd_err" || code=$?
+  local t_recv_ns
+  t_recv_ns="$(date +%s%N)"
+
+  echo "$code" > "$cmd_rc"
+  echo "$code" > "$exit_path"
+  cp "$cmd_out" "$out_path"
+
+  if [ -f "$base_dir/commands.txt" ]; then
+    echo "$seq_str [rc=$code] $cmd_str" >> "$base_dir/commands.txt"
+    cat "$cmd_err" >> "$base_dir/commands.txt"
+  fi
+
+  local job_id="$custom_job_id"
+  if [ -z "$job_id" ] && [ -f "$out_path" ]; then
+    job_id="$(jq -r '.job_id // empty' "$out_path" 2>/dev/null || echo "")"
+  fi
+
+  local inv="${CURRENT_DAEMON_INVOCATION:-main}"
+  jq -n \
+    --arg inv "$inv" \
+    --arg job "$job_id" \
+    --arg send "$t_send_ns" \
+    --arg recv "$t_recv_ns" \
+    --argjson rc "$code" \
+    '{invocation: $inv, job_id: $job, t_send_ns: ($send | tonumber), t_recv_ns: ($recv | tonumber), cli_rc: $rc}' \
+    > "$meta_path"
+
   return "$code"
 }
 
@@ -700,16 +1099,65 @@ get_or_measure_large_object() {
 }
 
 obj_stat() {
-  local b="$1"
-  local k="$2"
-  if [ "${IT_SELFTEST:-0}" = "1" ]; then
-    echo "{}" > "$CURRENT_CASE_DIR/stat.json"
-    return 0
+  local b=""
+  local k=""
+  local label=""
+
+  if [ "$#" -ge 3 ]; then
+    b="$1"
+    k="$2"
+    label="$3"
+  elif [ "$#" -eq 2 ]; then
+    b="$1"
+    k="$2"
+    if [ "${obj_stat_count:-0}" -eq 0 ]; then
+      label="before"
+    else
+      label="after"
+    fi
+  elif [ "$#" -eq 1 ]; then
+    label="$1"
+    b="${b:-}"
+    k="${k:-}"
   fi
-  radmin object stat --bucket "$b" --object "$k" > "$CURRENT_CASE_DIR/stat.json" 2> "$CURRENT_CASE_DIR/stat.err"
+  obj_stat_count=$((obj_stat_count + 1))
+
+  local seq_str
+  seq_str="$(next_seq)"
+  local base_dir="${CURRENT_CASE_DIR:-${IT_WS:-/tmp}}"
+  local stat_dir="$base_dir/stat"
+  mkdir -p "$stat_dir"
+
+  local out_file="$stat_dir/${seq_str}-${label}.json"
+  local err_file="$stat_dir/${seq_str}-${label}.err"
+
+  local rc=0
+  if [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_STUB_CEPH:-0}" != "1" ] && ! command -v "${CEPH_BIN:-/usr/bin}/radosgw-admin" >/dev/null 2>&1 && ! command -v radosgw-admin >/dev/null 2>&1; then
+    echo "{}" > "$out_file"
+    : > "$err_file"
+  else
+    local stat_out
+    stat_out="$(radmin object stat --bucket "$b" --object "$k" 2>"$err_file")" || rc=$?
+    if [ $rc -eq 0 ]; then
+      echo "$stat_out" > "$out_file"
+    else
+      echo "ERROR: radmin object stat failed for $b/$k (rc=$rc)" >&2
+      cat "$err_file" >&2
+      return "$rc"
+    fi
+  fi
+
+  # Maintain backward-compatible stat.json
+  cp "$out_file" "$base_dir/stat.json" 2>/dev/null || true
+  cp "$err_file" "$base_dir/stat.err" 2>/dev/null || true
+
+  if [ -f "$out_file" ]; then
+    cat "$out_file"
+  fi
+  return "$rc"
 }
 
-# Assertions per FIX_v4 §6.6
+# Assertions per FIX_v4 §6.6 and FIX_v5 §6.4
 record_assertion() {
   local status="$1"
   local label="$2"
@@ -720,6 +1168,8 @@ record_assertion() {
   echo "$status $label actual=<$actual> expected=<$expected> evidence=<$evidence>" >> "$CURRENT_CASE_DIR/assertions.txt"
   if [ "$status" = "PASS" ]; then
     PASS_COUNT=$((PASS_COUNT + 1))
+  elif [ "$status" = "NOT_RUN" ]; then
+    :
   else
     FAIL_COUNT=$((FAIL_COUNT + 1))
     CASE_STATUS="FAIL"
@@ -894,13 +1344,66 @@ assert_response() {
 }
 
 assert_decision() {
-  local job_id="$1"
-  local expected_decision="$2"
-  local daemon_out="${3:-$CURRENT_CASE_DIR/daemon.stdout}"
+  local invocation=""
+  local job_id=""
+  local expected_decision=""
+  local daemon_out=""
+
+  if [ "$#" -ge 3 ]; then
+    if [[ "$3" == *"/"* ]] || [[ "$3" == *".stdout" ]]; then
+      job_id="$1"
+      expected_decision="$2"
+      daemon_out="$3"
+      invocation="${CURRENT_DAEMON_INVOCATION:-main}"
+    else
+      invocation="$1"
+      job_id="$2"
+      expected_decision="$3"
+    fi
+  elif [ "$#" -eq 2 ]; then
+    job_id="$1"
+    expected_decision="$2"
+    invocation="${CURRENT_DAEMON_INVOCATION:-main}"
+  else
+    echo "ERROR: assert_decision requires at least 2 arguments" >&2
+    return 1
+  fi
+
+  local inv_dir=""
+  if [ -n "$invocation" ]; then
+    for cand in "$CURRENT_CASE_DIR/daemon/"*"-$invocation" "$CURRENT_CASE_DIR/daemon/$invocation"; do
+      if [ -d "$cand" ]; then
+        inv_dir="$cand"
+        break
+      fi
+    done
+  fi
+
+  if [ -z "$daemon_out" ]; then
+    if [ -n "$inv_dir" ] && [ -f "$inv_dir/stdout" ]; then
+      daemon_out="$inv_dir/stdout"
+    elif [ -f "$CURRENT_CASE_DIR/daemon.stdout" ]; then
+      daemon_out="$CURRENT_CASE_DIR/daemon.stdout"
+    else
+      daemon_out="$CURRENT_CASE_DIR/daemon/01-main/stdout"
+    fi
+  fi
+
+  local is_stopped=0
+  if [ -n "$inv_dir" ] && [ -f "$inv_dir/exit_code" ]; then
+    is_stopped=1
+  elif [ -f "$CURRENT_CASE_DIR/daemon.exit_code" ]; then
+    is_stopped=1
+  fi
+
+  local extra_flags=()
+  if [ "$is_stopped" -eq 1 ]; then
+    extra_flags+=(--after-stop)
+  fi
 
   local poll_out
   local rc=0
-  poll_out="$(python3 "$SCRIPT_DIR/log_poll.py" --file "$daemon_out" --job "$job_id" --deadline-s 5 --after-stop 2>&1)" || rc=$?
+  poll_out="$(python3 "$SCRIPT_DIR/log_poll.py" --file "$daemon_out" --job "$job_id" --deadline-s 5 "${extra_flags[@]}" 2>&1)" || rc=$?
 
   if [ $rc -eq 0 ]; then
     local actual_decision
@@ -1128,7 +1631,7 @@ case_begin() {
   export CASE_ID="$1"
   export CURRENT_CASE_DIR="${IT_WS:-/tmp}/evidence/${RUN_ID:-default}/$CASE_ID"
   rm -rf "$CURRENT_CASE_DIR"
-  mkdir -p "$CURRENT_CASE_DIR/responses" "$CURRENT_CASE_DIR/s3"
+  mkdir -p "$CURRENT_CASE_DIR/responses" "$CURRENT_CASE_DIR/s3" "$CURRENT_CASE_DIR/commands" "$CURRENT_CASE_DIR/stat" "$CURRENT_CASE_DIR/daemon"
   : > "$CURRENT_CASE_DIR/commands.txt"
   : > "$CURRENT_CASE_DIR/assertions.txt"
 
@@ -1140,6 +1643,7 @@ case_begin() {
   : > "$rd/stopped_pids"
   : > "$rd/armed_hooks"
   : > "$rd/owned_buckets"
+  rm -f "$rd/seq" "$rd/seq.lock" "$rd/daemon_inv_seq" "$rd/daemon_inv_seq.lock" "$rd/last_inv_dir"
 
   PASS_COUNT=0
   FAIL_COUNT=0
@@ -1147,6 +1651,8 @@ case_begin() {
   NOT_RUN_REASON=""
   CASE_STATUS="UNSET"
   CASE_ALLOW_LOG_DROP=0
+  CURRENT_DAEMON_INVOCATION="main"
+  obj_stat_count=0
 }
 
 case_end() {
@@ -1167,14 +1673,14 @@ case_end() {
   echo "$final_status" > "$CURRENT_CASE_DIR/status"
 }
 
-# Cleanup per case executed by runner
 # Cleanup per case executed by runner per FIX_v5 §6.3
 cleanup_case() {
   local cid="$1"
   local rd="${IT_WS:-/tmp}/run/${RUN_ID:-default}/cases/$cid"
   local edir="${IT_WS:-/tmp}/evidence/${RUN_ID:-default}/$cid"
   export CURRENT_CASE_DIR="$edir"
-  mkdir -p "$edir/s3"
+  export CASE_ID="$cid"
+  mkdir -p "$edir/s3" "$edir/commands"
   local clean_err=0
 
   local pgid=""

@@ -130,16 +130,25 @@ case_H8a() {
 
   # Baseline v2 check
   local v2_bin="${IT_WS:-/tmp}/rgw-tier-transitiond.v2"
+  if [ ! -f "$v2_bin" ] || [ ! -x "$v2_bin" ]; then
+    for cand in /tmp/transitiond-v4.*/bin/rgw-tier-transitiond.v2 /tmp/transitiond-v4.*/rgw-tier-transitiond.v2 /tmp/transitiond-v3.*/bin/rgw-tier-transitiond.v2 /tmp/transitiond-v3.*/rgw-tier-transitiond.v2; do
+      if [ -x "$cand" ]; then
+        cp "$cand" "$v2_bin"
+        echo "$cand $(sha256sum "$cand" | awk '{print $1}')" >> "$CURRENT_CASE_DIR/assertions.txt"
+        break
+      fi
+    done
+  fi
   if [ -f "$v2_bin" ] && [ -x "$v2_bin" ]; then
     echo "Running H8a baseline v2 check..." >> "$CURRENT_CASE_DIR/assertions.txt"
     local b_cfg="$CURRENT_CASE_DIR/config_baseline_h8a.json"
     it_config "$b_cfg"
-    daemon_start "$v2_bin" "$b_cfg"
+    daemon_start "$v2_bin" "$b_cfg" "baseline"
     cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "baseline_main" || true
     daemon_stop
     record_assertion "PASS" "baseline_v2_response_recorded" "recorded" "recorded" "$CURRENT_CASE_DIR/responses/baseline_main.json"
   else
-    mark_not_run "H8a baseline v2 binary not present at $v2_bin"
+    record_assertion "NOT_RUN" "baseline_v2" "missing_binary" "present" "$v2_bin"
   fi
 }
 
