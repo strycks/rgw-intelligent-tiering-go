@@ -715,7 +715,7 @@ bucket_new() {
 
 bucket_force_delete() {
   local b="$1"
-  local clean_timeout="${IT_CLEANUP_CMD_TIMEOUT_S:-120}"
+  local clean_timeout="${IT_CLEANUP_CMD_TIMEOUT_S:-300}"
 
   if [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_SELFTEST_STUB_S3:-0}" != "1" ] && [ "${CASE_ID:-}" != "SELF_CLEANUP_FAIL" ]; then
     echo "$b" >> "${IT_WS:-/tmp}/deleted_buckets"
@@ -749,20 +749,27 @@ bucket_force_delete() {
     count="$(echo "$del_payload" | jq '.Objects | length' 2>/dev/null || echo 0)"
     count="${count:-0}"
     if [ "$count" -gt 0 ]; then
-      local del_out=""
-      local del_rc=0
-      del_out="$(S3_TIMEOUT="$clean_timeout" s3 delete-objects --bucket "$b" --delete "$del_payload" 2>&1)" || del_rc=$?
-      if [ $del_rc -ne 0 ] || ! echo "$del_out" | jq -e . >/dev/null 2>&1; then
-        echo "ERROR: delete-objects failed (rc=$del_rc) for bucket $b" >&2
-        return 1
-      fi
-      local err_count=0
-      err_count="$(echo "$del_out" | jq '(.Errors // []) | length' 2>/dev/null || echo 0)"
-      err_count="${err_count:-0}"
-      if [ "$err_count" -gt 0 ]; then
-        echo "ERROR: delete-objects returned errors for bucket $b: $(echo "$del_out" | jq -c .Errors)" >&2
-        return 1
-      fi
+      local chunk_sz=250
+      local offset=0
+      while [ "$offset" -lt "$count" ]; do
+        local sub_payload
+        sub_payload="$(echo "$del_payload" | jq --argjson off "$offset" --argjson sz "$chunk_sz" '{Objects: .Objects[$off:($off + $sz)], Quiet: true}')"
+        local del_out=""
+        local del_rc=0
+        del_out="$(S3_TIMEOUT="$clean_timeout" s3 delete-objects --bucket "$b" --delete "$sub_payload" 2>&1)" || del_rc=$?
+        if [ $del_rc -ne 0 ] || ! echo "$del_out" | jq -e . >/dev/null 2>&1; then
+          echo "ERROR: delete-objects failed (rc=$del_rc) for bucket $b" >&2
+          return 1
+        fi
+        local err_count=0
+        err_count="$(echo "$del_out" | jq '(.Errors // []) | length' 2>/dev/null || echo 0)"
+        err_count="${err_count:-0}"
+        if [ "$err_count" -gt 0 ]; then
+          echo "ERROR: delete-objects returned errors for bucket $b: $(echo "$del_out" | jq -c .Errors)" >&2
+          return 1
+        fi
+        offset=$((offset + chunk_sz))
+      done
     fi
 
     local truncated
@@ -1062,14 +1069,6 @@ s3_mtime_to_ns() {
 
 # Large object measurement and copy proof helpers per FIX_v5 §6.5 and §6.6
 large_object_ensure() {
-  local rd="$(case_run_dir)"
-  local sock="$rd/transition.sock"
-  if [ ! -S "$sock" ]; then
-    echo "ERROR: daemon socket $sock not ready for large object measurement" >&2
-    echo "large_object_daemon_not_ready" > "$CURRENT_CASE_DIR/error_reason"
-    return 1
-  fi
-
   local cache_file="${IT_WS:-/tmp}/run/${RUN_ID:-default}/large_object.json"
   if [ -f "$cache_file" ]; then
     local is_valid
@@ -1080,6 +1079,14 @@ large_object_ensure() {
       cp "$cache_file" "$CURRENT_CASE_DIR/large_object.json"
       return 0
     fi
+  fi
+
+  local rd="$(case_run_dir)"
+  local sock="$rd/transition.sock"
+  if [ ! -S "$sock" ]; then
+    echo "ERROR: daemon socket $sock not ready for large object measurement" >&2
+    echo "large_object_daemon_not_ready" > "$CURRENT_CASE_DIR/error_reason"
+    return 1
   fi
 
   # Selftest simulation branch

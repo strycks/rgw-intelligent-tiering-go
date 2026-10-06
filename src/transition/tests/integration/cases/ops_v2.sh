@@ -321,8 +321,23 @@ case_L2() {
   kill -STOP "$reader_pid"
   register_stopped_pid "$reader_pid"
 
+  # Calculate avg_line_len from stdout
+  local avg_line_len
+  avg_line_len="$(python3 -c "
+with open('$inv_dir/stdout', 'rb') as f:
+    lines = f.readlines()
+total_bytes = sum(len(l) for l in lines)
+print(max(1, total_bytes // max(1, len(lines))))
+" 2>/dev/null || echo 100)"
+  [ -z "$avg_line_len" ] || [ "$avg_line_len" -le 0 ] && avg_line_len=100
+
+  # Target requests to fill: 4096 + pipe_size / avg_line_len + 20%
+  local fill_reqs
+  fill_reqs="$(python3 -c "import math; sz = $pipe_size; l = $avg_line_len; print(int((4096 + sz / l) * 1.2))")"
+  echo "fill_reqs=$fill_reqs" >> "$CURRENT_CASE_DIR/pipe_size.txt"
+
   # Saturate pipe
-  for i in $(seq 1 60); do
+  for i in $(seq 1 "$fill_reqs"); do
     cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "fill_$i" >/dev/null 2>&1 || true
   done
 
@@ -520,6 +535,21 @@ par_proc = subprocess.Popen([
     "--bucket", b, "--bucket-id", bid, "--object", k
 ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
+import threading
+t_done = None
+par_out = b""
+par_err = b""
+par_rc = -1
+
+def wait_par():
+    global t_done, par_out, par_err, par_rc
+    par_out, par_err = par_proc.communicate()
+    t_done = time.monotonic()
+    par_rc = par_proc.returncode
+
+th = threading.Thread(target=wait_par)
+th.start()
+
 # Drip remaining bytes slowly (1 byte every 150ms) to trigger 1000ms read timeout
 t_eof = None
 try:
@@ -546,10 +576,7 @@ if t_eof is None:
     t_eof = time.monotonic()
 
 s.close()
-
-par_out, par_err = par_proc.communicate()
-par_rc = par_proc.returncode
-t_done = time.monotonic()
+th.join()
 
 # Parse parallel client response
 par_json = {}
@@ -619,7 +646,7 @@ EOF
 
   # Assert delta requests_timed_out == 1
   local inv_out
-  inv_out="$(cat "$(case_run_dir)/last_inv_dir"/stdout 2>/dev/null || true)"
+  inv_out="$(cat "$CURRENT_CASE_DIR/daemon.stdout" 2>/dev/null || true)"
   local last_m
   last_m="$(grep '"event":"metrics"' <<< "$inv_out" | tail -n1 || true)"
   local timed_out=0

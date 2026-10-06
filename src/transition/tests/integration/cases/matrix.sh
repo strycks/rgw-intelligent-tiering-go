@@ -479,9 +479,14 @@ case_F15() {
 }
 
 case_F16() {
+  local cfg="$CURRENT_CASE_DIR/config.json"
+  it_config "$cfg" "metrics_interval_ms=1000"
+  daemon_start "$DAEMON_BIN" "$cfg"
+
   local info_file="$CURRENT_CASE_DIR/large_object.json"
   large_object_ensure || {
     mark_inconclusive "large_object_not_measured"
+    daemon_stop
     return 0
   }
   local size_mib
@@ -491,12 +496,9 @@ case_F16() {
   local dur_s=$(( sample_dur_ns / 1000000000 ))
   if [ "$dur_s" -lt 5 ]; then
     mark_inconclusive "Could not achieve >=5s copy duration (${dur_s}s for ${size_mib}MiB)"
+    daemon_stop
     return 0
   fi
-
-  local cfg="$CURRENT_CASE_DIR/config.json"
-  it_config "$cfg"
-  daemon_start "$DAEMON_BIN" "$cfg"
 
   bucket_new none b bid
   local k="obj-f16-large"
@@ -599,7 +601,7 @@ case_F18() {
   # Record overloaded metrics before burst
   local ov_before=0
   local d_out
-  d_out="$(cat "$(case_run_dir)/last_inv_dir"/stdout 2>/dev/null || true)"
+  d_out="$(cat "$CURRENT_CASE_DIR/daemon.stdout" 2>/dev/null || true)"
   local last_m
   last_m="$(grep '"event":"metrics"' <<< "$d_out" | tail -n1 || true)"
   if [ -n "$last_m" ]; then
@@ -662,7 +664,7 @@ case_F18() {
   # Metrics delta overloaded >= 1
   local ov_after=0
   local final_out
-  final_out="$(cat "$(case_run_dir)/last_inv_dir"/stdout 2>/dev/null || true)"
+  final_out="$(cat "$CURRENT_CASE_DIR/daemon.stdout" 2>/dev/null || true)"
   local final_m
   final_m="$(grep '"event":"metrics"' <<< "$final_out" | tail -n1 || true)"
   if [ -n "$final_m" ]; then

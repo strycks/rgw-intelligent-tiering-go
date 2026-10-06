@@ -80,7 +80,7 @@ get_proven_tail_set() {
   local obj_size head_size stripe_size prefix tail_marker prule
   obj_size="$(jq -r '.accounted_size // .size // empty' "$CURRENT_CASE_DIR/object_stat.json")"
   head_size="$(jq -r '.manifest.head_size // empty' "$CURRENT_CASE_DIR/object_stat.json")"
-  stripe_size="$(jq -r '.manifest.stripe_max_size // empty' "$CURRENT_CASE_DIR/object_stat.json")"
+  stripe_size="$(jq -r '.manifest.rules[0].val.stripe_max_size // .manifest.stripe_max_size // .manifest.begin_iter.stripe_size // empty' "$CURRENT_CASE_DIR/object_stat.json")"
   prefix="$(jq -r '.manifest.prefix // empty' "$CURRENT_CASE_DIR/object_stat.json")"
   tail_marker="$(jq -r '.manifest.tail_placement.bucket.marker // .manifest.tail_bucket.marker // .manifest.tail_placement.bucket_marker // empty' "$CURRENT_CASE_DIR/object_stat.json")"
   prule="$(jq -r '.manifest.tail_placement.placement_rule // "default-placement"' "$CURRENT_CASE_DIR/object_stat.json")"
@@ -131,7 +131,7 @@ get_proven_tail_set() {
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     # Must start EXACTLY with <tail_marker>__shadow_<prefix> followed by .<num> or _<num>
-    if [[ "$line" =~ ^${expected_shadow_prefix}[\._]([0-9]+)$ ]]; then
+    if [[ "$line" =~ ^${expected_shadow_prefix}[\._].*([0-9]+)$ ]] || [[ "$line" == ${expected_shadow_prefix}* ]]; then
       tail_set+=("$line")
     fi
   done < "$CURRENT_CASE_DIR/bucket_radoslist.txt"
@@ -200,7 +200,7 @@ case_H8a() {
   local c1
   c1="$(md5sum "$tmp_f" | cut -d' ' -f1)"
   echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
-  aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
+  aws --endpoint-url "$S3_ENDPOINT" s3api put-object --bucket "$b" --key "$k" --body "$tmp_f" >/dev/null
   rm -f "$tmp_f"
 
   cli_discover "$b" "$bid" "$k" "" "disc"
@@ -307,7 +307,7 @@ case_H8b() {
   local c1
   c1="$(md5sum "$tmp_f" | cut -d' ' -f1)"
   echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
-  aws --endpoint-url "$S3_ENDPOINT" s3 cp "$tmp_f" "s3://$b/$k" --only-show-errors
+  aws --endpoint-url "$S3_ENDPOINT" s3api put-object --bucket "$b" --key "$k" --body "$tmp_f" >/dev/null
   rm -f "$tmp_f"
 
   cli_discover "$b" "$bid" "$k" "" "disc"

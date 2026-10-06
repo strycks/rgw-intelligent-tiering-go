@@ -90,7 +90,7 @@ EOF
 
   # Assert delta requests_invalid == 1 per FIX_v5 §7.5
   local inv_out
-  inv_out="$(cat "$(case_run_dir)/last_inv_dir"/stdout 2>/dev/null || true)"
+  inv_out="$(cat "$CURRENT_CASE_DIR/daemon.stdout" 2>/dev/null || true)"
   local last_m
   last_m="$(grep '"event":"metrics"' <<< "$inv_out" | tail -n1 || true)"
   local req_inv=0
@@ -200,7 +200,7 @@ EOF
 
   # Assert delta requests_invalid == 1 per FIX_v5 §7.5
   local inv_out
-  inv_out="$(cat "$(case_run_dir)/last_inv_dir"/stdout 2>/dev/null || true)"
+  inv_out="$(cat "$CURRENT_CASE_DIR/daemon.stdout" 2>/dev/null || true)"
   local last_m
   last_m="$(grep '"event":"metrics"' <<< "$inv_out" | tail -n1 || true)"
   local req_inv=0
@@ -267,7 +267,7 @@ case_X03() {
   local cfg_range="$CURRENT_CASE_DIR/config_range.json"
   it_config "$cfg_range" \
     socket_path="$CURRENT_CASE_DIR/x03_range.sock" \
-    lock_file_path="$CURRENT_CASE_DIR/x03_range.lock" \
+    lock_path="$CURRENT_CASE_DIR/x03_range.lock" \
     request_read_timeout_ms=100000000
   local rc4=0
   local err4="$CURRENT_CASE_DIR/x03_range.err"
