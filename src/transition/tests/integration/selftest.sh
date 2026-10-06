@@ -58,6 +58,12 @@ case "${CASE_ID:-}" in
       exit 255
     fi
     ;;
+  SELF_CLEANUP_BOUNDED)
+    if [ "$op" = "list-object-versions" ]; then
+      sleep 5
+      exit 0
+    fi
+    ;;
 esac
 
 case "$op" in
@@ -105,8 +111,32 @@ cat << 'EOF' > "$STUBS_DIR/rados"
 exit 0
 EOF
 
+cat << 'EOF' > "$STUBS_DIR/ceph"
+#!/usr/bin/env bash
+if [ "${CASE_ID:-}" = "SELF_CLEANUP_BOUNDED" ]; then
+  for arg in "$@"; do
+    if [ "$arg" = "metadata" ]; then
+      sleep 5
+      exit 0
+    fi
+  done
+fi
+for arg in "$@"; do
+  if [ "$arg" = "--version" ]; then
+    echo "ceph version 18.2.5"
+    exit 0
+  elif [ "$arg" = "metadata" ]; then
+    echo '{"osd_objectstore": "bluestore"}'
+    exit 0
+  fi
+done
+exit 0
+EOF
+
+
 cat << 'EOF' > "$STUBS_DIR/stub_daemon"
 #!/usr/bin/env bash
+trap 'exit 0' TERM
 echo '{"event":"ready"}'
 while true; do
   sleep 1
@@ -134,7 +164,7 @@ assert_selftest() {
 }
 
 echo "=========================================================="
-echo " Starting Integration Harness Selftest (FIX_v5 §6.7)"
+echo " Starting Integration Harness Selftest (FIX_v6 §15)"
 echo " Workspace: $SELF_WS"
 echo "=========================================================="
 
@@ -577,6 +607,33 @@ fi
 
 assert_selftest 21 "Report regression probes: missing_decision violation, per-row decision, H8b inconclusive, >=3 responses no 141" \
   '[ $report_fixtures_ok -eq 1 ]'
+
+# 31. Cleanup: stub LIST retained hangs; stub ceph osd metadata hangs; mode never; restart with a different grace (FIX_v6 §15 Probe 31)
+touch "$SELF_WS/ceph.conf"
+rc_bounded=0
+CEPH_BIN="$STUBS_DIR" CEPH_CONF="$SELF_WS/ceph.conf" \
+  IT_CLEANUP="never" IT_CLEANUP_CMD_TIMEOUT_S=1 IT_MANIFEST_CMD_TIMEOUT_S=1 IT_SELFTEST_STUB_S3=1 \
+  RUN_ID="self_cleanup_bounded" "$SCRIPT_DIR/run.sh" SELF_CLEANUP_BOUNDED >/dev/null 2>&1 || rc_bounded=$?
+
+manifest_bounded="$SELF_WS/evidence/self_cleanup_bounded/manifest.json"
+retained_bounded="$SELF_WS/evidence/self_cleanup_bounded/SELF_CLEANUP_BOUNDED/retained_buckets.txt"
+objstore_bounded="$(jq -r '.objectstore' "$manifest_bounded" 2>/dev/null || echo "")"
+ec_first="$(cat "$SELF_WS/evidence/self_cleanup_bounded/SELF_CLEANUP_BOUNDED/daemon/01-first/exit_code" 2>/dev/null || echo "")"
+ec_second="$(cat "$SELF_WS/evidence/self_cleanup_bounded/SELF_CLEANUP_BOUNDED/daemon/02-second/exit_code" 2>/dev/null || echo "")"
+no_daemon_exit_file="$(test ! -f "$SELF_WS/evidence/self_cleanup_bounded/SELF_CLEANUP_BOUNDED/daemon.exit_code" && echo 1 || echo 0)"
+
+bounded_ok=0
+if [ -f "$manifest_bounded" ] && \
+   [[ "$objstore_bounded" == unknown* ]] && \
+   grep -q "retained_list_error" "$retained_bounded" 2>/dev/null && \
+   [ "$ec_first" = "0" ] && \
+   [ "$ec_second" != "127" ] && \
+   [ "$no_daemon_exit_file" -eq 1 ]; then
+  bounded_ok=1
+fi
+
+assert_selftest 31 "Cleanup: stub LIST retained hangs; stub ceph osd metadata hangs; mode never; restart with a different grace" \
+  '[ $bounded_ok -eq 1 ]'
 
 echo "=========================================================="
 echo " Selftest Execution Finished: $PASS_CNT Passed, $FAIL_CNT Failed"

@@ -395,12 +395,13 @@ except Exception:
   kill -CONT "$reader_pid" 2>/dev/null || true
   unregister_stopped_pid "$reader_pid"
 
-  local exit_code
-  exit_code="$(cat "$CURRENT_CASE_DIR/daemon.exit_code" 2>/dev/null || echo "1")"
+  local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
+  local exit_code=""
+  exit_code="$(daemon_exit_code "$inv_id")" || case_error "daemon_exit_code_missing"
   if [ "$exit_code" = "0" ] || [ "$exit_code" = "3" ]; then
-    record_assertion "PASS" "l2_exit_code" "$exit_code" "0_or_3" "daemon.exit_code"
+    record_assertion "PASS" "l2_exit_code" "$exit_code" "0_or_3" "daemon exit code"
   else
-    record_assertion "FAIL" "l2_exit_code" "$exit_code" "0_or_3" "daemon.exit_code"
+    record_assertion "FAIL" "l2_exit_code" "$exit_code" "0_or_3" "daemon exit code"
   fi
 
   # elapsed <= grace(2s) + 10s + 2s = 14s
@@ -476,8 +477,8 @@ case_L3() {
   wait "$pid_main" 2>/dev/null || true
   unregister_bg_pid "$pid_main"
 
-  local exit_code
-  exit_code="$(cat "$CURRENT_CASE_DIR/daemon.exit_code" 2>/dev/null || echo "0")"
+  local exit_code=""
+  exit_code="$(daemon_exit_code "01-main")" || case_error "daemon_exit_code_missing"
   assert_cli_exit "$exit_code" "3"
 
   # elapsed <= grace(1s) + 10s + 2s = 13s

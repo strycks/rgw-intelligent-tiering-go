@@ -730,6 +730,7 @@ case_F19() {
   local t_signal
   t_signal="$(date +%s%N)"
   echo "$t_signal" > "$CURRENT_CASE_DIR/t_signal.txt"
+  local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
   daemon_stop "SIGTERM" "$(( grace_s + 10 ))"
 
   wait "$pid_main" 2>/dev/null || true
@@ -739,8 +740,8 @@ case_F19() {
   assert_response "$resp" outcome="COMPLETED"
   assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
 
-  local exit_code
-  exit_code="$(cat "$CURRENT_CASE_DIR/daemon.exit_code" 2>/dev/null || echo "1")"
+  local exit_code=""
+  exit_code="$(daemon_exit_code "$inv_id")" || case_error "daemon_exit_code_missing"
   assert_cli_exit "$exit_code" "0"
 
   local stdout_f="$CURRENT_CASE_DIR/daemon.stdout"
@@ -814,12 +815,13 @@ case_F20() {
     return 0
   fi
 
+  local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
   daemon_stop "SIGTERM" 10
   wait "$pid_main" 2>/dev/null || true
   unregister_bg_pid "$pid_main"
 
-  local exit_code
-  exit_code="$(cat "$CURRENT_CASE_DIR/daemon.exit_code" 2>/dev/null || echo "0")"
+  local exit_code=""
+  exit_code="$(daemon_exit_code "$inv_id")" || case_error "daemon_exit_code_missing"
   assert_cli_exit "$exit_code" "3"
 
   local main_stdout="$CURRENT_CASE_DIR/daemon/01-main/stdout"

@@ -29,6 +29,7 @@ SELFTEST_CASES=(
   SELF_DAEMON_RESTART
   SELF_CHILD
   SELF_LARGE_ERR
+  SELF_CLEANUP_BOUNDED
 )
 
 case_SELF_PASS() {
@@ -176,4 +177,18 @@ case_SELF_LARGE_ERR() {
   mkdir -p "$rd"
   python3 -c "import socket; s=socket.socket(socket.AF_UNIX); s.bind('$rd/transition.sock')"
   IT_SELFTEST_LARGE_ERR=1 large_object_ensure
+}
+
+case_SELF_CLEANUP_BOUNDED() {
+  register_owned_bucket "b-retained-hang"
+  local mock_daemon="${IT_MOCK_DAEMON:-sleep}"
+  local cfg1="$CURRENT_CASE_DIR/config1.json"
+  echo '{"shutdown_grace_ms": 100}' > "$cfg1"
+  daemon_start --label "first" "$mock_daemon" "$cfg1"
+  daemon_stop
+
+  local cfg2="$CURRENT_CASE_DIR/config2.json"
+  echo '{"shutdown_grace_ms": 500}' > "$cfg2"
+  daemon_start --label "second" "$mock_daemon" "$cfg2"
+  # Daemon second is left running so runner cleanup_case must stop it
 }

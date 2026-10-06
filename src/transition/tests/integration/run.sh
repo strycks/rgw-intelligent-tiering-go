@@ -210,21 +210,33 @@ write_manifest() {
   local harness_json
   harness_json="$(compute_harness_json)"
 
+  local manifest_timeout="${IT_MANIFEST_CMD_TIMEOUT_S:-30}"
   local ceph_ver="unknown"
   if [ -n "${CEPH_BIN:-}" ] && [ -x "$CEPH_BIN/ceph" ]; then
-    ceph_ver="$("$CEPH_BIN/ceph" --version 2>/dev/null || echo "unknown")"
+    local cv_rc=0
+    ceph_ver="$(timeout "$manifest_timeout" "$CEPH_BIN/ceph" --version 2>/dev/null)" || cv_rc=$?
+    if [ $cv_rc -ne 0 ] || [ -z "$ceph_ver" ]; then
+      ceph_ver="unknown($cv_rc)"
+    fi
   fi
 
   local objectstore="unknown"
   if [ -n "${CEPH_BIN:-}" ] && [ -x "$CEPH_BIN/ceph" ] && [ -n "${CEPH_CONF:-}" ]; then
-    objectstore="$("$CEPH_BIN/ceph" -c "$CEPH_CONF" osd metadata 0 2>/dev/null | jq -r .osd_objectstore 2>/dev/null || echo "unknown")"
+    local os_rc=0
+    local os_out=""
+    os_out="$(timeout "$manifest_timeout" "$CEPH_BIN/ceph" -c "$CEPH_CONF" osd metadata 0 2>/dev/null)" || os_rc=$?
+    if [ $os_rc -eq 0 ]; then
+      objectstore="$(echo "$os_out" | jq -r .osd_objectstore 2>/dev/null || echo "unknown")"
+    else
+      objectstore="unknown($os_rc)"
+    fi
   fi
 
   local scratch_device="none"
-  if findmnt /scratch >/dev/null 2>&1; then
-    scratch_device="$(findmnt -n -o SOURCE,FSTYPE /scratch 2>/dev/null || echo "/scratch")"
+  if timeout 10 findmnt /scratch >/dev/null 2>&1; then
+    scratch_device="$(timeout 10 findmnt -n -o SOURCE,FSTYPE /scratch 2>/dev/null || echo "/scratch")"
   elif [ -b "/dev/sdX" ]; then
-    scratch_device="$(lsblk -n -o NAME,SIZE,FSTYPE,MOUNTPOINT /dev/sdX 2>/dev/null | tr -s ' ' || echo "/dev/sdX")"
+    scratch_device="$(timeout 10 lsblk -n -o NAME,SIZE,FSTYPE,MOUNTPOINT /dev/sdX 2>/dev/null | tr -s ' ' || echo "/dev/sdX")"
   fi
 
   local manifest_file="$EVIDENCE_DIR/manifest.json"
@@ -400,7 +412,9 @@ for c in "${SELECTED_CASES[@]}"; do
     echo "ERROR" > "$cdir/status"
   elif [ $sub_rc -ne 0 ]; then
     case_status="ERROR"
-    if [ -f "$cdir/error.txt" ]; then
+    if [ -f "$cdir/error_reason" ] && [ -s "$cdir/error_reason" ]; then
+      error_reason="$(cat "$cdir/error_reason")"
+    elif [ -f "$cdir/error.txt" ]; then
       error_reason="$(head -n1 "$cdir/error.txt")"
     else
       error_reason="exit_$sub_rc"

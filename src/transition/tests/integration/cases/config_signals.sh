@@ -277,10 +277,10 @@ case_G1() {
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="DISCOVERED" error_code=0 present=1 id_tag=1 current=1 storage_class="STANDARD"
 
-  # Send SIGTERM -> exit 0 with shutdown_clean in stdout
+  local inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
   daemon_stop SIGTERM
-  local exit_code="unknown"
-  [ -f "$CURRENT_CASE_DIR/daemon.exit_code" ] && exit_code="$(cat "$CURRENT_CASE_DIR/daemon.exit_code")"
+  local exit_code=""
+  exit_code="$(daemon_exit_code "$inv_id")" || case_error "daemon_exit_code_missing"
   assert_cli_exit "$exit_code" "0"
 
   local stdout_file="$CURRENT_CASE_DIR/daemon.stdout"

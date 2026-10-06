@@ -504,6 +504,8 @@ daemon_start() {
   mkdir -p "$inv_dir"
 
   export CURRENT_DAEMON_INVOCATION="$label"
+  export CURRENT_DAEMON_INV_ID="$inv_name"
+  export CURRENT_DAEMON_INV_DIR="$inv_dir"
   echo "$inv_dir" > "$rd/last_inv_dir"
 
   if [ -f "$cfg" ]; then
@@ -513,6 +515,7 @@ daemon_start() {
   local out_file="$inv_dir/stdout"
   local err_file="$inv_dir/stderr"
 
+  local launcher_pid=""
   if [ "$use_fifo" -eq 1 ]; then
     local fifo_path="$inv_dir/stdout.fifo"
     rm -f "$fifo_path"
@@ -524,12 +527,40 @@ daemon_start() {
 
     (
       exec >"$fifo_path" 2>"$err_file"
-      RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR="$pdir" exec "$bin" --config "$cfg"
+      RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR="$pdir" "$bin" --config "$cfg" &
+      dpid=$!
+      echo "$dpid" > "$inv_dir/pid"
+      rc=0; wait "$dpid" 2>/dev/null || rc=$?
+      echo "$rc" > "$inv_dir/exit_code.tmp" && mv "$inv_dir/exit_code.tmp" "$inv_dir/exit_code"
     ) &
-    DAEMON_PID=$!
-    register_daemon_pid "$DAEMON_PID"
-    echo "$DAEMON_PID" > "$inv_dir/pid"
+    launcher_pid=$!
+  else
+    (
+      RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR="$pdir" "$@" "$bin" --config "$cfg" > "$out_file" 2> "$err_file" &
+      dpid=$!
+      echo "$dpid" > "$inv_dir/pid"
+      rc=0; wait "$dpid" 2>/dev/null || rc=$?
+      echo "$rc" > "$inv_dir/exit_code.tmp" && mv "$inv_dir/exit_code.tmp" "$inv_dir/exit_code"
+    ) &
+    launcher_pid=$!
+  fi
 
+  local waited_pid=0
+  while [ ! -s "$inv_dir/pid" ] && [ $waited_pid -lt 50 ]; do
+    sleep 0.1
+    waited_pid=$((waited_pid + 1))
+  done
+  if [ ! -s "$inv_dir/pid" ]; then
+    echo "ERROR: daemon launcher failed to record daemon PID" >&2
+    kill -9 "$launcher_pid" 2>/dev/null || true
+    return 1
+  fi
+  DAEMON_PID="$(cat "$inv_dir/pid")"
+  register_daemon_pid "$DAEMON_PID"
+  register_bg_pid "$launcher_pid"
+  printf "%s\t%s\t%s\t%s\n" "$DAEMON_PID" "$launcher_pid" "$inv_name" "$inv_dir" >> "$rd/daemons.tsv"
+
+  if [ "$use_fifo" -eq 1 ]; then
     sleep 0.1
     local fd1_target
     fd1_target="$(readlink "/proc/$DAEMON_PID/fd/1" 2>/dev/null || echo "")"
@@ -537,26 +568,25 @@ daemon_start() {
       echo "ERROR: daemon fd 1 does not point to FIFO ($fd1_target)" >&2
       return 1
     fi
-  else
-    RGW_TIER_TRANSITIOND_TEST_PAUSE_DIR="$pdir" "$@" "$bin" --config "$cfg" > "$out_file" 2> "$err_file" &
-    DAEMON_PID=$!
-    register_daemon_pid "$DAEMON_PID"
-    echo "$DAEMON_PID" > "$inv_dir/pid"
   fi
 
-  # Maintain backward-compatible symlinks for legacy consumers
-  ln -sf "$out_file" "$base_dir/daemon.stdout" 2>/dev/null || true
-  ln -sf "$err_file" "$base_dir/daemon.stderr" 2>/dev/null || true
+  # Maintain backward-compatible relative symlinks
+  (cd "$base_dir" && ln -sf "daemon/$inv_name/stdout" daemon.stdout 2>/dev/null || true)
+  (cd "$base_dir" && ln -sf "daemon/$inv_name/stderr" daemon.stderr 2>/dev/null || true)
 
   # Wait up to 60s for "ready" event
   local waited=0
   while [ $waited -lt 600 ]; do
     if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
       echo "ERROR: daemon died prematurely during startup" >&2
-      local code=0
-      wait "$DAEMON_PID" 2>/dev/null || code=$?
-      echo "$code" > "$inv_dir/exit_code"
-      echo "$code" > "$base_dir/daemon.exit_code"
+      local waited_ec=0
+      while [ ! -f "$inv_dir/exit_code" ] && [ $waited_ec -lt 50 ]; do
+        sleep 0.1
+        waited_ec=$((waited_ec + 1))
+      done
+      if [ ! -f "$inv_dir/exit_code" ]; then
+        echo "unavailable" > "$inv_dir/exit_code.status"
+      fi
       unregister_daemon_pid "$DAEMON_PID"
       DAEMON_PID=""
       return 1
@@ -570,12 +600,66 @@ daemon_start() {
 
   echo "ERROR: timed out waiting for daemon ready event" >&2
   kill -9 "$DAEMON_PID" 2>/dev/null || true
-  wait "$DAEMON_PID" 2>/dev/null || true
-  echo 137 > "$inv_dir/exit_code"
-  echo 137 > "$base_dir/daemon.exit_code"
+  local waited_ec=0
+  while [ ! -f "$inv_dir/exit_code" ] && [ $waited_ec -lt 50 ]; do
+    sleep 0.1
+    waited_ec=$((waited_ec + 1))
+  done
+  if [ ! -f "$inv_dir/exit_code" ]; then
+    echo "unavailable" > "$inv_dir/exit_code.status"
+  fi
   unregister_daemon_pid "$DAEMON_PID"
   DAEMON_PID=""
   return 1
+}
+
+resolve_pending_decisions() {
+  local inv_id="$1"
+  local inv_dir="$2"
+  local pfile="${CURRENT_CASE_DIR:-}/pending_decisions.tsv"
+  if [ ! -f "$pfile" ]; then
+    return 0
+  fi
+
+  local daemon_out="$inv_dir/stdout"
+  local tmp_pfile="${pfile}.tmp.$$"
+  rm -f "$tmp_pfile"
+
+  while IFS=$'\t' read -r _pid _pjob _pdec || [ -n "$_pid" ]; do
+    [ -z "$_pjob" ] && continue
+    if [ "$_pid" = "$inv_id" ]; then
+      local poll_out
+      local rc=0
+      poll_out="$(python3 "$SCRIPT_DIR/log_poll.py" --file "$daemon_out" --job "$_pjob" --deadline-s 5 --after-stop 2>&1)" || rc=$?
+      if [ $rc -eq 0 ]; then
+        local actual_decision
+        actual_decision="$(echo "$poll_out" | jq -r '.decision // empty')"
+        if [ "$actual_decision" = "$_pdec" ]; then
+          record_assertion "PASS" "decision" "$actual_decision" "$_pdec" "$daemon_out"
+        else
+          record_assertion "FAIL" "decision" "$actual_decision" "$_pdec" "$daemon_out"
+        fi
+      elif [ $rc -eq 10 ]; then
+        if [ "${CASE_ALLOW_LOG_DROP:-0}" = "1" ]; then
+          mark_inconclusive "log record dropped"
+        else
+          record_assertion "FAIL" "decision" "dropped" "$_pdec" "$daemon_out"
+        fi
+      elif [ $rc -eq 2 ]; then
+        record_assertion "FAIL" "decision" "invalid_json" "$_pdec" "$daemon_out"
+      else
+        record_assertion "FAIL" "decision" "missing" "$_pdec" "$daemon_out"
+      fi
+    else
+      printf "%s\t%s\t%s\n" "$_pid" "$_pjob" "$_pdec" >> "$tmp_pfile"
+    fi
+  done < "$pfile"
+
+  if [ -f "$tmp_pfile" ]; then
+    mv "$tmp_pfile" "$pfile"
+  else
+    rm -f "$pfile"
+  fi
 }
 
 daemon_stop() {
@@ -586,27 +670,46 @@ daemon_stop() {
   fi
 
   local dpid="$DAEMON_PID"
+  local rd
+  rd="$(case_run_dir)"
+  local inv_id=""
+  local inv_dir=""
+  local launcher_pid=""
+
+  if [ -f "$rd/daemons.tsv" ]; then
+    while IFS=$'\t' read -r _dp _lp _id _dir || [ -n "$_dp" ]; do
+      if [ "$_dp" = "$dpid" ]; then
+        launcher_pid="$_lp"
+        inv_id="$_id"
+        inv_dir="$_dir"
+        break
+      fi
+    done < "$rd/daemons.tsv"
+  fi
+
+  if [ -z "$inv_dir" ]; then
+    inv_dir="${CURRENT_DAEMON_INV_DIR:-}"
+  fi
+  if [ -z "$inv_id" ]; then
+    inv_id="${CURRENT_DAEMON_INV_ID:-}"
+  fi
+
   local grace_ms=1000
   if [ -n "$custom_grace_s" ]; then
     grace_ms=$((custom_grace_s * 1000))
-  else
-    local cfg_candidate=""
-    for cand in "${CURRENT_CASE_DIR:-/tmp}"/daemon/*/config.json "${CURRENT_CASE_DIR:-/tmp}"/config.json; do
-      if [ -f "$cand" ]; then
-        cfg_candidate="$cand"
-        break
-      fi
-    done
-    if [ -n "$cfg_candidate" ]; then
-      grace_ms="$(jq -r '.shutdown_grace_ms // 1000' "$cfg_candidate" 2>/dev/null || echo 1000)"
-    fi
+  elif [ -n "$inv_dir" ] && [ -f "$inv_dir/config.json" ]; then
+    grace_ms="$(jq -r '.shutdown_grace_ms // 1000' "$inv_dir/config.json" 2>/dev/null || echo 1000)"
   fi
-  local max_iter=$(( (grace_ms + 10000) / 100 ))
+  local deadline_ms=$((grace_ms + 10000))
+  local max_iter=$(( (deadline_ms + 99) / 100 ))
 
   if kill -0 "$dpid" 2>/dev/null; then
     kill "-$sig" "$dpid" 2>/dev/null || true
     local waited=0
     while kill -0 "$dpid" 2>/dev/null && [ $waited -lt $max_iter ]; do
+      if [ -n "$inv_dir" ] && [ -f "$inv_dir/exit_code" ]; then
+        break
+      fi
       sleep 0.1
       waited=$((waited + 1))
     done
@@ -615,37 +718,91 @@ daemon_stop() {
     fi
   fi
 
-  local code=0
-  wait "$dpid" 2>/dev/null || code=$?
+  local waited_ec=0
+  while [ -n "$inv_dir" ] && [ ! -f "$inv_dir/exit_code" ] && [ $waited_ec -lt 50 ]; do
+    sleep 0.1
+    waited_ec=$((waited_ec + 1))
+  done
 
-  local rd
-  rd="$(case_run_dir)"
-  local last_inv
-  last_inv="$(cat "$rd/last_inv_dir" 2>/dev/null || echo "")"
-  if [ -n "$last_inv" ] && [ -d "$last_inv" ]; then
-    echo "$code" > "$last_inv/exit_code"
-    if [ -f "$last_inv/fifo_reader.pid" ]; then
-      local rpid
-      rpid="$(cat "$last_inv/fifo_reader.pid" 2>/dev/null || true)"
-      if [ -n "$rpid" ]; then
-        local rwaited=0
-        while kill -0 "$rpid" 2>/dev/null && [ $rwaited -lt 20 ]; do
-          sleep 0.1
-          rwaited=$((rwaited + 1))
-        done
-        kill -KILL "$rpid" 2>/dev/null || true
-        wait "$rpid" 2>/dev/null || true
-        unregister_bg_pid "$rpid"
-      fi
+  local stop_err=0
+  if [ -n "$inv_dir" ] && [ ! -f "$inv_dir/exit_code" ]; then
+    echo "unavailable" > "$inv_dir/exit_code.status"
+    stop_err=1
+  fi
+
+  if [ -n "$inv_dir" ] && [ -f "$inv_dir/fifo_reader.pid" ]; then
+    local rpid
+    rpid="$(cat "$inv_dir/fifo_reader.pid" 2>/dev/null || true)"
+    if [ -n "$rpid" ]; then
+      local rwaited=0
+      while kill -0 "$rpid" 2>/dev/null && [ $rwaited -lt 20 ]; do
+        sleep 0.1
+        rwaited=$((rwaited + 1))
+      done
+      kill -KILL "$rpid" 2>/dev/null || true
+      wait "$rpid" 2>/dev/null || true
+      unregister_bg_pid "$rpid"
     fi
   fi
-  if [ -n "${CURRENT_CASE_DIR:-}" ]; then
-    echo "$code" > "$CURRENT_CASE_DIR/daemon.exit_code"
+
+  if [ -n "$launcher_pid" ]; then
+    wait "$launcher_pid" 2>/dev/null || true
+    unregister_bg_pid "$launcher_pid"
   fi
   unregister_daemon_pid "$dpid"
   DAEMON_PID=""
+
+  if [ -n "$inv_dir" ] && [ -f "$inv_dir/stdout" ]; then
+    if [ -f "$SCRIPT_DIR/log_poll.py" ]; then
+      local chk_rc=0
+      python3 "$SCRIPT_DIR/log_poll.py" --check-file "$inv_dir/stdout" >/dev/null 2>&1 || chk_rc=$?
+      if [ $chk_rc -eq 2 ]; then
+        record_assertion "FAIL" "log_file_valid" "invalid_json" "valid" "$inv_dir/stdout"
+      elif [ $chk_rc -eq 10 ]; then
+        if [ "${CASE_ALLOW_LOG_DROP:-0}" = "1" ]; then
+          record_assertion "PASS" "log_file_valid" "dropped_allowed" "valid_or_dropped" "$inv_dir/stdout"
+        else
+          record_assertion "FAIL" "log_file_valid" "dropped" "valid" "$inv_dir/stdout"
+        fi
+      elif [ $chk_rc -eq 0 ]; then
+        record_assertion "PASS" "log_file_valid" "valid" "valid" "$inv_dir/stdout"
+      fi
+    fi
+  fi
+
+  if [ -n "$inv_id" ] && [ -f "${CURRENT_CASE_DIR:-}/pending_decisions.tsv" ]; then
+    resolve_pending_decisions "$inv_id" "$inv_dir"
+  fi
+
+  if [ $stop_err -ne 0 ]; then
+    return 1
+  fi
   return 0
 }
+
+daemon_exit_code() {
+  local target_inv="$1"
+  local edir="${CURRENT_CASE_DIR:-}"
+  if [ -z "$edir" ]; then
+    return 1
+  fi
+  local ec_file="$edir/daemon/$target_inv/exit_code"
+  if [ -f "$ec_file" ]; then
+    cat "$ec_file"
+    return 0
+  fi
+  return 1
+}
+
+case_error() {
+  local reason="$1"
+  if [ -n "${CURRENT_CASE_DIR:-}" ]; then
+    echo "$reason" > "$CURRENT_CASE_DIR/error_reason"
+    echo "ERROR" > "$CURRENT_CASE_DIR/status"
+  fi
+  exit 1
+}
+
 
 # Bucket management per FIX_v5 §6.1
 bucket_new() {
@@ -724,7 +881,7 @@ bucket_new() {
 
 bucket_force_delete() {
   local b="$1"
-  local clean_timeout="${IT_CLEANUP_CMD_TIMEOUT_S:-300}"
+  local clean_timeout="${IT_CLEANUP_CMD_TIMEOUT_S:-120}"
 
   if [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_SELFTEST_STUB_S3:-0}" != "1" ] && [ "${CASE_ID:-}" != "SELF_CLEANUP_FAIL" ]; then
     echo "$b" >> "${IT_WS:-/tmp}/deleted_buckets"
@@ -1737,7 +1894,7 @@ assert_response() {
 }
 
 assert_decision() {
-  local invocation=""
+  local inv_id=""
   local job_id=""
   local expected_decision=""
   local daemon_out=""
@@ -1747,46 +1904,38 @@ assert_decision() {
       job_id="$1"
       expected_decision="$2"
       daemon_out="$3"
-      invocation="${CURRENT_DAEMON_INVOCATION:-main}"
     else
-      invocation="$1"
+      inv_id="$1"
       job_id="$2"
       expected_decision="$3"
     fi
   elif [ "$#" -eq 2 ]; then
     job_id="$1"
     expected_decision="$2"
-    invocation="${CURRENT_DAEMON_INVOCATION:-main}"
+    inv_id="${CURRENT_DAEMON_INV_ID:-01-main}"
   else
     echo "ERROR: assert_decision requires at least 2 arguments" >&2
     return 1
   fi
 
-  local inv_dir=""
-  if [ -n "$invocation" ]; then
-    for cand in "$CURRENT_CASE_DIR/daemon/"*"-$invocation" "$CURRENT_CASE_DIR/daemon/$invocation"; do
-      if [ -d "$cand" ]; then
-        inv_dir="$cand"
-        break
-      fi
-    done
-  fi
-
   if [ -z "$daemon_out" ]; then
-    if [ -n "$inv_dir" ] && [ -f "$inv_dir/stdout" ]; then
-      daemon_out="$inv_dir/stdout"
-    elif [ -f "$CURRENT_CASE_DIR/daemon.stdout" ]; then
-      daemon_out="$CURRENT_CASE_DIR/daemon.stdout"
-    else
-      daemon_out="$CURRENT_CASE_DIR/daemon/01-main/stdout"
+    if [[ "$inv_id" != [0-9][0-9]-* ]]; then
+      if [ -n "${CURRENT_DAEMON_INV_ID:-}" ] && [[ "${CURRENT_DAEMON_INV_ID}" == [0-9][0-9]-"$inv_id" ]]; then
+        inv_id="${CURRENT_DAEMON_INV_ID}"
+      elif [ -d "$CURRENT_CASE_DIR/daemon/01-$inv_id" ]; then
+        inv_id="01-$inv_id"
+      fi
     fi
+    local inv_dir="$CURRENT_CASE_DIR/daemon/$inv_id"
+    daemon_out="$inv_dir/stdout"
   fi
 
   local is_stopped=0
-  if [ -n "$inv_dir" ] && [ -f "$inv_dir/exit_code" ]; then
-    is_stopped=1
-  elif [ -f "$CURRENT_CASE_DIR/daemon.exit_code" ]; then
-    is_stopped=1
+  if [ -n "$inv_id" ]; then
+    local inv_dir="$CURRENT_CASE_DIR/daemon/$inv_id"
+    if [ -f "$inv_dir/exit_code" ]; then
+      is_stopped=1
+    fi
   fi
 
   local extra_flags=()
@@ -1806,6 +1955,9 @@ assert_decision() {
     else
       record_assertion "FAIL" "decision" "$actual_decision" "$expected_decision" "$daemon_out"
     fi
+  elif [ "$is_stopped" -eq 0 ] && [ $rc -eq 1 ]; then
+    mkdir -p "${CURRENT_CASE_DIR:-}"
+    printf "%s\t%s\t%s\n" "$inv_id" "$job_id" "$expected_decision" >> "${CURRENT_CASE_DIR:-}/pending_decisions.tsv"
   elif [ $rc -eq 10 ]; then
     if [ "${CASE_ALLOW_LOG_DROP:-0}" = "1" ]; then
       mark_inconclusive "log record dropped"
@@ -2061,6 +2213,14 @@ case_begin() {
 }
 
 case_end() {
+  if [ -f "$CURRENT_CASE_DIR/pending_decisions.tsv" ]; then
+    while IFS=$'\t' read -r _pid _pjob _pdec || [ -n "$_pid" ]; do
+      [ -z "$_pjob" ] && continue
+      record_assertion "FAIL" "decision" "decision_unresolved" "$_pdec" "pending_decisions"
+    done < "$CURRENT_CASE_DIR/pending_decisions.tsv"
+    rm -f "$CURRENT_CASE_DIR/pending_decisions.tsv"
+  fi
+
   local final_status="ERROR"
   if [ "$FAIL_COUNT" -gt 0 ] || [ "$CASE_STATUS" = "FAIL" ]; then
     final_status="FAIL"
@@ -2078,7 +2238,7 @@ case_end() {
   echo "$final_status" > "$CURRENT_CASE_DIR/status"
 }
 
-# Cleanup per case executed by runner per FIX_v5 §6.3
+# Cleanup per case executed by runner per FIX_v5 §6.3 / FIX_v6 §5
 cleanup_case() {
   local cid="$1"
   local rd="${IT_WS:-/tmp}/run/${RUN_ID:-default}/cases/$cid"
@@ -2159,23 +2319,31 @@ cleanup_case() {
     fi
   fi
 
-  # 4. Stop daemon: TERM -> wait grace+10s of config case -> KILL
-  if [ -f "$rd/daemon_pids" ]; then
-    local grace_ms=1000
-    local cfg_candidate=""
-    for cand in "$edir"/daemon/*/config.json "$edir"/config.json; do
-      if [ -f "$cand" ]; then
-        cfg_candidate="$cand"
-        break
-      fi
-    done
-    if [ -n "$cfg_candidate" ]; then
-      grace_ms="$(jq -r '.shutdown_grace_ms // 1000' "$cfg_candidate" 2>/dev/null || echo 1000)"
+  # 4. Stop daemon: TERM -> wait grace+10s -> KILL (per FIX_v6 §5.1, §5.2)
+  if [ -f "$rd/daemon_pids" ] || [ -f "$rd/daemons.tsv" ]; then
+    declare -A dpid_to_inv_dir
+    if [ -f "$rd/daemons.tsv" ]; then
+      while IFS=$'\t' read -r _dp _lp _id _dir || [ -n "$_dp" ]; do
+        [ -n "$_dp" ] && dpid_to_inv_dir["$_dp"]="$_dir"
+      done < "$rd/daemons.tsv"
     fi
-    local max_wait_iters=$(( (grace_ms + 10000) / 100 ))
 
-    while read -r dpid || [ -n "$dpid" ]; do
+    local dpids_to_check=()
+    if [ -f "$rd/daemon_pids" ]; then
+      while read -r dpid || [ -n "$dpid" ]; do
+        [ -n "$dpid" ] && dpids_to_check+=("$dpid")
+      done < "$rd/daemon_pids"
+    fi
+
+    for dpid in "${dpids_to_check[@]}"; do
       [ -z "$dpid" ] && continue
+      local d_inv_dir="${dpid_to_inv_dir[$dpid]:-}"
+      local grace_ms=1000
+      if [ -n "$d_inv_dir" ] && [ -f "$d_inv_dir/config.json" ]; then
+        grace_ms="$(jq -r '.shutdown_grace_ms // 1000' "$d_inv_dir/config.json" 2>/dev/null || echo 1000)"
+      fi
+      local max_wait_iters=$(( (grace_ms + 10000) / 100 ))
+
       if kill -0 "$dpid" 2>/dev/null; then
         kill -TERM "$dpid" 2>/dev/null || true
         local dwaited=0
@@ -2185,22 +2353,21 @@ cleanup_case() {
         done
         if kill -0 "$dpid" 2>/dev/null; then
           kill -KILL "$dpid" 2>/dev/null || true
+          if [ -n "$d_inv_dir" ]; then
+            echo "killed_by_cleanup" > "$d_inv_dir/exit_code.status"
+          fi
         fi
-        local dcode=0
-        wait "$dpid" 2>/dev/null || dcode=$?
-        if [ ! -f "$edir/daemon.exit_code" ]; then
-          echo "$dcode" > "$edir/daemon.exit_code"
-        fi
+        # NOTE: Runner only signals/kills and checks kill -0; does NOT wait non-child PID, does NOT write exit_code
       fi
-    done < "$rd/daemon_pids"
+    done
 
     local remaining_daemon=()
-    while read -r dpid || [ -n "$dpid" ]; do
+    for dpid in "${dpids_to_check[@]}"; do
       [ -z "$dpid" ] && continue
       if kill -0 "$dpid" 2>/dev/null; then
         remaining_daemon+=("$dpid")
       fi
-    done < "$rd/daemon_pids"
+    done
     if [ ${#remaining_daemon[@]} -eq 0 ]; then
       rm -f "$rd/daemon_pids"
     else
@@ -2248,16 +2415,35 @@ cleanup_case() {
     cstatus="$(cat "$edir/status")"
   fi
 
+  local clean_timeout="${IT_CLEANUP_CMD_TIMEOUT_S:-120}"
+
   if [ -f "$rd/owned_buckets" ]; then
     if [ "$cleanup_mode" = "never" ] || { [ "$cleanup_mode" = "pass" ] && [ "$cstatus" != "PASS" ]; }; then
       # Retain buckets for evidence
       mkdir -p "$edir"
       while read -r bucket || [ -n "$bucket" ]; do
         [ -z "$bucket" ] && continue
-        echo "$bucket" >> "$edir/retained_buckets.txt"
-        echo "$bucket" >> "${IT_WS:-/tmp}/retained_buckets.txt"
+        local list_err=0
         if [ "${IT_SELFTEST:-0}" != "1" ] && command -v aws >/dev/null 2>&1; then
-          s3 list-object-versions --bucket "$bucket" > "$edir/bucket_${bucket}_versions.json" 2>&1 || true
+          local list_out
+          list_out="$(S3_TIMEOUT="$clean_timeout" s3 list-object-versions --bucket "$bucket" 2>&1)" || list_err=$?
+          if [ $list_err -eq 0 ]; then
+            echo "$list_out" > "$edir/bucket_${bucket}_versions.json"
+          fi
+        elif [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_SELFTEST_STUB_S3:-0}" = "1" ]; then
+          local list_out
+          list_out="$(S3_TIMEOUT="$clean_timeout" s3 list-object-versions --bucket "$bucket" 2>&1)" || list_err=$?
+          if [ $list_err -eq 0 ]; then
+            echo "$list_out" > "$edir/bucket_${bucket}_versions.json"
+          fi
+        fi
+        if [ $list_err -ne 0 ]; then
+          echo "$bucket retained_list_error" >> "$edir/retained_buckets.txt"
+          echo "$bucket retained_list_error" >> "${IT_WS:-/tmp}/retained_buckets.txt"
+          clean_err=1
+        else
+          echo "$bucket" >> "$edir/retained_buckets.txt"
+          echo "$bucket" >> "${IT_WS:-/tmp}/retained_buckets.txt"
         fi
       done < "$rd/owned_buckets"
     else
@@ -2265,10 +2451,26 @@ cleanup_case() {
       while read -r bucket || [ -n "$bucket" ]; do
         [ -z "$bucket" ] && continue
         if ! bucket_force_delete "$bucket"; then
-          echo "$bucket" >> "$edir/retained_buckets.txt"
-          echo "$bucket" >> "${IT_WS:-/tmp}/retained_buckets.txt"
+          local list_err=0
           if [ "${IT_SELFTEST:-0}" != "1" ] && command -v aws >/dev/null 2>&1; then
-            s3 list-object-versions --bucket "$bucket" > "$edir/bucket_${bucket}_versions.json" 2>&1 || true
+            local list_out
+            list_out="$(S3_TIMEOUT="$clean_timeout" s3 list-object-versions --bucket "$bucket" 2>&1)" || list_err=$?
+            if [ $list_err -eq 0 ]; then
+              echo "$list_out" > "$edir/bucket_${bucket}_versions.json"
+            fi
+          elif [ "${IT_SELFTEST:-0}" = "1" ] && [ "${IT_SELFTEST_STUB_S3:-0}" = "1" ]; then
+            local list_out
+            list_out="$(S3_TIMEOUT="$clean_timeout" s3 list-object-versions --bucket "$bucket" 2>&1)" || list_err=$?
+            if [ $list_err -eq 0 ]; then
+              echo "$list_out" > "$edir/bucket_${bucket}_versions.json"
+            fi
+          fi
+          if [ $list_err -ne 0 ]; then
+            echo "$bucket retained_list_error" >> "$edir/retained_buckets.txt"
+            echo "$bucket retained_list_error" >> "${IT_WS:-/tmp}/retained_buckets.txt"
+          else
+            echo "$bucket" >> "$edir/retained_buckets.txt"
+            echo "$bucket" >> "${IT_WS:-/tmp}/retained_buckets.txt"
           fi
           if [ "$cid" != "H8a" ]; then
             clean_err=1
