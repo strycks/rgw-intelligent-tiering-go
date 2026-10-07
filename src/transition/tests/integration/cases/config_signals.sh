@@ -9,23 +9,27 @@
 set -euo pipefail
 
 case_C1() {
-  local c1_dir="$CURRENT_CASE_DIR/c1"
-  mkdir -p "$c1_dir/log"
+  local c1_run_dir="$(case_run_dir)/c1"
+  mkdir -p "$c1_run_dir/log"
 
-  # Hostile ceph.conf copy with [client.<DAEMON_ID>] overrides
-  local hostile_conf="$c1_dir/ceph.conf"
+  # Hostile ceph.conf copy with [client.<DAEMON_ID>] overrides under case_run_dir
+  local hostile_conf="$c1_run_dir/ceph.conf"
   cp "$CEPH_CONF" "$hostile_conf"
-  cat <<EOF >> "$hostile_conf"
+
+  local c1_ev_dir="$CURRENT_CASE_DIR/c1"
+  mkdir -p "$c1_ev_dir"
+  cat <<EOF > "$c1_ev_dir/client-section.conf"
 
 [${DAEMON_ID}]
 log_to_file = true
-log_file = $c1_dir/log/daemon.log
+log_file = $c1_run_dir/log/daemon.log
 log_to_stderr = false
 err_to_stderr = false
 rgw_cache_enabled = true
 rados_osd_op_timeout = 30
 rados_mon_op_timeout = 30
 EOF
+  cat "$c1_ev_dir/client-section.conf" >> "$hostile_conf"
 
   local cfg="$CURRENT_CASE_DIR/config_c1.json"
   it_config "$cfg" \
@@ -102,35 +106,39 @@ EOF
     fi
   fi
 
-  # Verify no log file created in $c1_dir/log
+  # Verify no log file created in $c1_run_dir/log
   local log_cnt
-  log_cnt="$(find "$c1_dir/log" -type f | wc -l)"
+  log_cnt="$(find "$c1_run_dir/log" -type f | wc -l)"
   if [ "$log_cnt" -eq 0 ]; then
-    record_assertion "PASS" "no_log_file" "0" "0" "$c1_dir/log"
+    record_assertion "PASS" "no_log_file" "0" "0" "$c1_run_dir/log"
   else
-    record_assertion "FAIL" "no_log_file" "$log_cnt" "0" "$c1_dir/log"
+    record_assertion "FAIL" "no_log_file" "$log_cnt" "0" "$c1_run_dir/log"
   fi
 
   daemon_stop
 }
 
 case_C2() {
-  local c2_dir="$CURRENT_CASE_DIR/c2"
-  mkdir -p "$c2_dir/log"
+  local c2_run_dir="$(case_run_dir)/c2"
+  mkdir -p "$c2_run_dir/log"
 
-  local hostile_conf="$c2_dir/ceph.conf"
+  local hostile_conf="$c2_run_dir/ceph.conf"
   cp "$CEPH_CONF" "$hostile_conf"
-  cat <<EOF >> "$hostile_conf"
+
+  local c2_ev_dir="$CURRENT_CASE_DIR/c2"
+  mkdir -p "$c2_ev_dir"
+  cat <<EOF > "$c2_ev_dir/client-section.conf"
 
 [${DAEMON_ID}]
 log_to_file = true
-log_file = $c2_dir/log/daemon.log
+log_file = $c2_run_dir/log/daemon.log
 log_to_stderr = false
 err_to_stderr = false
 rgw_cache_enabled = true
 rados_osd_op_timeout = 30
 rados_mon_op_timeout = 30
 EOF
+  cat "$c2_ev_dir/client-section.conf" >> "$hostile_conf"
 
   local cfg="$CURRENT_CASE_DIR/config_c2.json"
   it_config "$cfg" \
@@ -188,13 +196,13 @@ EOF
     fi
   fi
 
-  # Verify no log file created in $c2_dir/log
+  # Verify no log file created in $c2_run_dir/log
   local log_cnt_c2
-  log_cnt_c2="$(find "$c2_dir/log" -type f | wc -l)"
+  log_cnt_c2="$(find "$c2_run_dir/log" -type f | wc -l)"
   if [ "$log_cnt_c2" -eq 0 ]; then
-    record_assertion "PASS" "c2_no_log_file" "0" "0" "$c2_dir/log"
+    record_assertion "PASS" "c2_no_log_file" "0" "0" "$c2_run_dir/log"
   else
-    record_assertion "FAIL" "c2_no_log_file" "$log_cnt_c2" "0" "$c2_dir/log"
+    record_assertion "FAIL" "c2_no_log_file" "$log_cnt_c2" "0" "$c2_run_dir/log"
   fi
 
   daemon_stop

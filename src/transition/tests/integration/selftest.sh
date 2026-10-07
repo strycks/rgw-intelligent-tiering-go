@@ -1638,6 +1638,66 @@ fi
 assert_selftest 32 "wire_decode.py: golden V3, V4 decode correctly; frame 13b, magic, reserved, payload_len, LP, flags bit 3, extra bytes raise ValueError" \
   '[ $p32_ok -eq 1 ]'
 
+# 33. package_evidence.sh: fixture has ceph.conf; absolute symlink; file contains a stub secret value (FIX_v6 §15 Probe 33)
+p33_ws="$(mktemp -d "$SELF_WS/p33_test.XXXXXX")"
+
+# Base clean fixture with manifest.json
+mkdir -p "$p33_ws/clean_run/P1"
+cat <<EOF > "$p33_ws/clean_run/manifest.json"
+{
+  "run_id": "clean_run",
+  "started_at": "2026-10-07T00:00:00Z",
+  "ended_at": "2026-10-07T00:01:00Z",
+  "source_revision": "test",
+  "ceph_version": "18.2.5",
+  "objectstore": "bluestore",
+  "scratch_device": "/scratch",
+  "runner_exit_code": 0,
+  "summary": {"total": 1, "passed": 1, "failed": 0, "error": 0, "inconclusive": 0, "not_run": 0},
+  "results": [{"id": "P1", "status": "PASS"}],
+  "not_executed": []
+}
+EOF
+echo "sample data" > "$p33_ws/clean_run/P1/data.txt"
+(cd "$p33_ws/clean_run/P1" && ln -s data.txt rel_link.txt)
+
+# (a) Fixture has ceph.conf -> exit 1, lists file
+mkdir -p "$p33_ws/ceph_run"
+cp -r "$p33_ws/clean_run/." "$p33_ws/ceph_run/"
+touch "$p33_ws/ceph_run/ceph.conf"
+rc_p33_ceph=0
+err_p33_ceph="$("$SCRIPT_DIR/package_evidence.sh" "$p33_ws/ceph_run" "$p33_ws/out_ceph" 2>&1)" || rc_p33_ceph=$?
+
+# (b) Fixture has absolute symlink -> exit 1, lists file
+mkdir -p "$p33_ws/sym_run/P1"
+cp -r "$p33_ws/clean_run/." "$p33_ws/sym_run/"
+ln -s /etc/hosts "$p33_ws/sym_run/P1/abs_link.txt"
+rc_p33_sym=0
+err_p33_sym="$("$SCRIPT_DIR/package_evidence.sh" "$p33_ws/sym_run" "$p33_ws/out_sym" 2>&1)" || rc_p33_sym=$?
+
+# (c) Fixture contains secret stub value -> exit 1, lists match
+mkdir -p "$p33_ws/sec_run/P1"
+cp -r "$p33_ws/clean_run/." "$p33_ws/sec_run/"
+echo "key = AQAA12345678901234567890==" > "$p33_ws/sec_run/P1/secret.txt"
+rc_p33_sec=0
+err_p33_sec="$("$SCRIPT_DIR/package_evidence.sh" "$p33_ws/sec_run" "$p33_ws/out_sec" 2>&1)" || rc_p33_sec=$?
+
+# (d) Clean fixture -> exit 0, package_verify.txt OK
+rc_p33_clean=0
+"$SCRIPT_DIR/package_evidence.sh" "$p33_ws/clean_run" "$p33_ws/out_clean" >/dev/null 2>&1 || rc_p33_clean=$?
+
+p33_ok=0
+if [ $rc_p33_ceph -eq 1 ] && echo "$err_p33_ceph" | grep -q "ceph.conf" && \
+   [ $rc_p33_sym -eq 1 ] && echo "$err_p33_sym" | grep -q "Absolute symlink" && \
+   [ $rc_p33_sec -eq 1 ] && echo "$err_p33_sec" | grep -q "secret scan failed" && \
+   [ $rc_p33_clean -eq 0 ] && [ -f "$p33_ws/out_clean/package_verify.txt" ] && \
+   grep -q "status=OK" "$p33_ws/out_clean/package_verify.txt"; then
+  p33_ok=1
+fi
+
+assert_selftest 33 "package_evidence.sh: fixture has ceph.conf; absolute symlink; secret stub exit 1; clean fixture exit 0, verify OK" \
+  '[ $p33_ok -eq 1 ]'
+
 echo "=========================================================="
 echo " Selftest Execution Finished: $PASS_CNT Passed, $FAIL_CNT Failed"
 echo "=========================================================="
