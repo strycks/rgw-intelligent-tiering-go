@@ -1,0 +1,903 @@
+// Package fullsim simulates the intelligent tiering agent with full schedule and event semantics.
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §4.1, §12
+// Key Invariant: A1: Calls agentsnap/ewma.Update, agentsnap/policy.Policy.Desired, NextEvalDay, Decide; N1..N13 schedule replication.
+// Boundary: Pure simulation over aggregate.Dataset; does not alter RADOS state or issue RPCs.
+
+package fullsim
+
+import (
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/ewma"
+	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
+	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
+	"github.com/strycks/rgw-tiering-algo/internal/cost"
+	"github.com/strycks/rgw-tiering-algo/internal/fast"
+	tp "github.com/strycks/rgw-tiering-transition/protocol"
+)
+
+// JobOutcome represents the result path of policy evaluation.
+type JobOutcome int
+
+const (
+	JobOutcomeRecalc JobOutcome = iota
+	JobOutcomeTransition
+	JobOutcomeK0
+	JobOutcomeTooSmall
+	JobOutcomeNoData
+)
+
+func (o JobOutcome) String() string {
+	switch o {
+	case JobOutcomeRecalc:
+		return "recalc"
+	case JobOutcomeTransition:
+		return "transition"
+	case JobOutcomeK0:
+		return "k0"
+	case JobOutcomeTooSmall:
+		return "too_small"
+	case JobOutcomeNoData:
+		return "no_data"
+	default:
+		return "unknown"
+	}
+}
+
+// State represents the durable RADOS tiering state for an individual object.
+type State struct {
+	LastEvalDay int64
+	LastCnt     int64
+	Score       float64
+}
+
+// JobResult details the outcome of an individual worker evaluation job.
+type JobResult struct {
+	Outcome      JobOutcome
+	NewTier      string
+	MovePair     string
+	MoveCost     float64
+	NextEvalDay  int64
+	EvaluatedDay int64
+	K            int64
+	Score        float64
+}
+
+// Candidate represents a policy parameter configuration to evaluate in Layer B.
+type Candidate struct {
+	Alpha              float64   `json:"alpha"`
+	Theta              []float64 `json:"theta"`
+	MinObjectSizeBytes int64     `json:"min_object_size_bytes"`
+	DeferDays          int64     `json:"defer_days"`
+	MaxEvalHorizonDays int64     `json:"max_eval_horizon_days"`
+}
+
+// SimulationConfig specifies the execution environment and dataset parameters.
+type SimulationConfig struct {
+	CostModel           *cost.Model
+	BasePolicy          policy.Policy
+	WarmupDays          int64
+	SplitDay            int64 // Train is [start+warmup, split), Test is [split, end)
+	InitialStorageClass string
+	Labels              map[string]string // ObjectID -> class
+	RecordDetails       bool              // If true, records fine-grained history for inspection
+}
+
+// WindowMetrics captures cost and operational metrics for an evaluation window.
+type WindowMetrics struct {
+	TotalCost       float64          `json:"total_cost"`
+	StorageCost     float64          `json:"storage_cost"`
+	AccessCost      float64          `json:"access_cost"`
+	MoveCost        float64          `json:"move_cost"`
+	EvalCost        float64          `json:"eval_cost"`
+	ColdAccessRatio []float64        `json:"cold_access_ratio"` // [j-1] for tier >= j, j = 1..T-1
+	MeanLatencyMs   float64          `json:"mean_latency_ms"`
+	Transitions     map[string]int64 `json:"transitions"`
+	EvalJobs        int64            `json:"eval_jobs"`
+	RatioToOPT      float64          `json:"ratio_to_opt"`
+}
+
+// JobPathCounts counts jobs by their execution path.
+type JobPathCounts struct {
+	Recalc     int64 `json:"recalc"`
+	Transition int64 `json:"transition"`
+	K0         int64 `json:"k0"`
+	TooSmall   int64 `json:"too_small"`
+}
+
+// ClassMetrics captures performance broken down by synthetic class.
+type ClassMetrics struct {
+	TotalCost       float64          `json:"total_cost"`
+	StorageCost     float64          `json:"storage_cost"`
+	AccessCost      float64          `json:"access_cost"`
+	MoveCost        float64          `json:"move_cost"`
+	EvalCost        float64          `json:"eval_cost"`
+	ColdAccessRatio []float64        `json:"cold_access_ratio"`
+	Transitions     map[string]int64 `json:"transitions"`
+}
+
+// CandidateResult records full evaluation metrics for a candidate.
+type CandidateResult struct {
+	Candidate             Candidate                `json:"candidate"`
+	Train                 WindowMetrics            `json:"train"`
+	Test                  WindowMetrics            `json:"test"`
+	JobsByPath            JobPathCounts            `json:"jobs_by_path"`
+	Transitions           map[string]int64         `json:"transitions"`
+	FinalTierDistribution map[string]float64       `json:"final_tier_distribution"`
+	ByClass               map[string]*ClassMetrics `json:"by_class,omitempty"`
+	ElapsedMs             int64                    `json:"elapsed_ms"`
+	DeltaCostTrain        float64                  `json:"delta_cost_train"` // Fast Layer A train - Layer B train
+	DeltaCostTest         float64                  `json:"delta_cost_test"`  // Fast Layer A test - Layer B test
+}
+
+// DetailedHistory holds day-by-day inspection state for testing.
+type DetailedHistory struct {
+	TierByDay    map[int32]map[int64]string  // objIndex -> day -> tier
+	ScoreByDay   map[int32]map[int64]float64 // objIndex -> day -> evaluated score
+	JobDays      map[int32][]int64           // objIndex -> days where job evaluated
+	KByDay       map[int32]map[int64]int64   // objIndex -> day -> k
+	NextDayByDay map[int32]map[int64]int64   // objIndex -> day -> nextEvalDay
+}
+
+// FullSimulationOutput represents the root JSON schema for full simulation.
+type FullSimulationOutput struct {
+	Schema     string            `json:"schema"`
+	Candidates []CandidateResult `json:"candidates"`
+}
+
+// EvaluateJob evaluates an object evaluation job against agent policy rules.
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §4.1 N5..N11
+// Agent source check:
+// - N5: agent worker.Process step 5 (noData)
+// - N6: agent worker.k0
+// - N7: agent worker.evaluateDiscovered
+// - N8: agent policy.Decide
+// - N9: agent policy.NextEvalDay
+// - N10: agent policy.Decide (too_small block)
+// - N11: agent worker.commit
+func EvaluateJob(
+	today int64,
+	objID string,
+	st *State,
+	curTier string,
+	curSize int64,
+	totEvents int64,
+	pol policy.Policy,
+	cm *cost.Model,
+	entries map[int64]map[int32]bool,
+	objIdx int32,
+) (JobResult, error) {
+	// N6: today == last_eval_day -> k0 branch (worker.k0)
+	if st != nil && st.LastEvalDay == today {
+		if totEvents > st.LastCnt {
+			// Insert hint for today (runs tomorrow at today + 1)
+			if entries[today] == nil {
+				entries[today] = make(map[int32]bool)
+			}
+			entries[today][objIdx] = true
+		}
+		return JobResult{
+			Outcome:      JobOutcomeK0,
+			NewTier:      curTier,
+			EvaluatedDay: today,
+			Score:        st.Score,
+			NextEvalDay:  -1,
+		}, nil
+	}
+
+	// N5: No state and tot == 0 -> noData (worker.Process step 5)
+	if st == nil && totEvents == 0 {
+		return JobResult{
+			Outcome:      JobOutcomeNoData,
+			NewTier:      curTier,
+			EvaluatedDay: today,
+			NextEvalDay:  -1,
+		}, nil
+	}
+
+	// N7: k = today - last_eval_day (first time k = 1, base = 0); delta = tot - last_cnt
+	var k int64
+	var base float64
+	var lastCnt int64
+	if st == nil {
+		k = 1
+		base = 0
+		lastCnt = 0
+	} else {
+		k = today - st.LastEvalDay
+		if k < 1 {
+			k = 1
+		}
+		base = st.Score
+		lastCnt = st.LastCnt
+	}
+
+	delta := totEvents - lastCnt
+	if delta < 0 {
+		delta = 0
+	}
+
+	// Invariant: A1: Every EWMA operation calls agentsnap/ewma.Update
+	score, err := ewma.Update(base, delta, k, pol.EWMAAlpha)
+	if err != nil {
+		return JobResult{}, fmt.Errorf("ewma update error: %w", err)
+	}
+
+	// N8: Decide(S, resp, key, today) (worker.evaluateDiscovered -> policy.Decide)
+	resp := tp.Response{
+		StorageClass:  curTier,
+		Size:          uint64(curSize),
+		SnapshotFlags: tp.SnapshotIsCurrent | tp.SnapshotIDTagReal,
+	}
+
+	// Invariant: A1: Every tier decision calls agentsnap/policy.Policy.Decide
+	dec, err := pol.Decide(score, resp, objID, today)
+	if err != nil {
+		return JobResult{}, fmt.Errorf("policy decide error: %w", err)
+	}
+
+	var outcome JobOutcome
+	var newTier = curTier
+	var movePair string
+	var moveCost float64
+	var next int64
+
+	if dec.Action == policy.ActionTransition {
+		outcome = JobOutcomeTransition
+		newTier = dec.Target
+		movePair = fmt.Sprintf("%s->%s", curTier, newTier)
+		moveCost = cm.MoveCost(curSize, curTier, newTier)
+
+		// N11: Transition COMPLETED -> next = NextEvalDay(S, want, today) (worker.commit)
+		// Invariant: A1: Every schedule calculation calls agentsnap/policy.Policy.NextEvalDay
+		next, err = pol.NextEvalDay(score, dec.WantTier, today)
+		if err != nil {
+			return JobResult{}, fmt.Errorf("next eval day error: %w", err)
+		}
+	} else {
+		next = dec.NextEvalDay
+		if dec.BlockedReason == "too_small" {
+			// N10: Blocked by too_small -> next = today + defer_days, no tier change
+			outcome = JobOutcomeTooSmall
+		} else {
+			// N9: cur == want -> next = NextEvalDay
+			outcome = JobOutcomeRecalc
+		}
+	}
+
+	if st != nil {
+		st.LastEvalDay = today
+		st.LastCnt = totEvents
+		st.Score = score
+	}
+
+	if next >= 0 {
+		if entries[next] == nil {
+			entries[next] = make(map[int32]bool)
+		}
+		entries[next][objIdx] = true
+	}
+
+	return JobResult{
+		Outcome:      outcome,
+		NewTier:      newTier,
+		MovePair:     movePair,
+		MoveCost:     moveCost,
+		NextEvalDay:  next,
+		EvaluatedDay: today,
+		K:            k,
+		Score:        score,
+	}, nil
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func minInt64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func closeResidenceInterval(
+	startDay, endDay int64,
+	tier string,
+	size int64,
+	cm *cost.Model,
+	trainStart, trainEnd int64,
+	testStart, testEnd int64,
+	trainMetrics *WindowMetrics,
+	testMetrics *WindowMetrics,
+	classTrainMetrics *ClassMetrics,
+	classTestMetrics *ClassMetrics,
+) {
+	if endDay <= startDay {
+		return
+	}
+	stRate := cm.StorageCost(size, tier)
+
+	// Train window
+	aTrain := maxInt64(startDay, trainStart)
+	bTrain := minInt64(endDay, trainEnd)
+	if bTrain > aTrain {
+		days := bTrain - aTrain
+		c := float64(days) * stRate
+		trainMetrics.StorageCost += c
+		trainMetrics.TotalCost += c
+		if classTrainMetrics != nil {
+			classTrainMetrics.StorageCost += c
+			classTrainMetrics.TotalCost += c
+		}
+	}
+
+	// Test window
+	aTest := maxInt64(startDay, testStart)
+	bTest := minInt64(endDay, testEnd)
+	if bTest > aTest {
+		days := bTest - aTest
+		c := float64(days) * stRate
+		testMetrics.StorageCost += c
+		testMetrics.TotalCost += c
+		if classTestMetrics != nil {
+			classTestMetrics.StorageCost += c
+			classTestMetrics.TotalCost += c
+		}
+	}
+}
+
+// BuildPolicy constructs a validated policy.Policy from BasePolicy and Candidate.
+func BuildPolicy(base policy.Policy, cand Candidate) (policy.Policy, error) {
+	p := base
+	p.EWMAAlpha = cand.Alpha
+	p.MinObjectSizeBytes = cand.MinObjectSizeBytes
+	if cand.DeferDays > 0 {
+		p.DeferDays = cand.DeferDays
+	}
+	if cand.MaxEvalHorizonDays > 0 {
+		p.MaxEvalHorizonDays = cand.MaxEvalHorizonDays
+	}
+
+	nTiers := len(p.Tiers)
+	if len(cand.Theta) == nTiers-1 {
+		for i := 0; i < nTiers-1; i++ {
+			p.Tiers[i].MinScore = cand.Theta[i]
+		}
+		p.Tiers[nTiers-1].MinScore = 0.0
+	} else if len(cand.Theta) == nTiers {
+		for i := 0; i < nTiers; i++ {
+			p.Tiers[i].MinScore = cand.Theta[i]
+		}
+	} else {
+		return policy.Policy{}, fmt.Errorf("cand theta length (%d) mismatch tier count (%d)", len(cand.Theta), nTiers)
+	}
+
+	if err := p.Validate(); err != nil {
+		return policy.Policy{}, fmt.Errorf("candidate policy invalid: %w", err)
+	}
+	return p, nil
+}
+
+type dayAccessItem struct {
+	objIdx int32
+	count  uint32
+}
+
+type daySizeItem struct {
+	objIdx  int32
+	newSize int64
+}
+
+// PreprocessedDataset indexes access events and size changes by day for efficient simulation.
+type PreprocessedDataset struct {
+	DayAccesses    map[int64][]dayAccessItem
+	DaySizeChanges map[int64][]daySizeItem
+}
+
+// Preprocess indexes the aggregate.Dataset by day.
+func Preprocess(ds *aggregate.Dataset) *PreprocessedDataset {
+	dayAccesses := make(map[int64][]dayAccessItem)
+	daySizes := make(map[int64][]daySizeItem)
+
+	for _, obj := range ds.Objects {
+		for _, acc := range obj.Accesses {
+			dayAccesses[acc.Day] = append(dayAccesses[acc.Day], dayAccessItem{
+				objIdx: obj.Index,
+				count:  acc.Count,
+			})
+		}
+		for _, sz := range obj.Sizes {
+			daySizes[sz.Day] = append(daySizes[sz.Day], daySizeItem{
+				objIdx:  obj.Index,
+				newSize: sz.SizeBytes,
+			})
+		}
+	}
+
+	return &PreprocessedDataset{
+		DayAccesses:    dayAccesses,
+		DaySizeChanges: daySizes,
+	}
+}
+
+// RunCandidate executes Layer B simulation for a single candidate.
+func RunCandidate(
+	ds *aggregate.Dataset,
+	pre *PreprocessedDataset,
+	cfg SimulationConfig,
+	cand Candidate,
+) (*CandidateResult, *DetailedHistory, error) {
+	startTimer := time.Now()
+
+	pol, err := BuildPolicy(cfg.BasePolicy, cand)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	nTiers := len(pol.Tiers)
+	initialStorageClass := cfg.InitialStorageClass
+	if initialStorageClass == "" {
+		initialStorageClass = pol.Tiers[0].StorageClass
+	}
+
+	numObjects := len(ds.Objects)
+	states := make([]*State, numObjects)
+	curTier := make([]string, numObjects)
+	curSize := make([]int64, numObjects)
+	resStart := make([]int64, numObjects)
+	cumulativeCnt := make([]int64, numObjects)
+
+	for i, obj := range ds.Objects {
+		curTier[i] = initialStorageClass
+		curSize[i] = obj.InitialSize
+		resStart[i] = obj.CreateDay
+	}
+
+	var history *DetailedHistory
+	if cfg.RecordDetails {
+		history = &DetailedHistory{
+			TierByDay:    make(map[int32]map[int64]string),
+			ScoreByDay:   make(map[int32]map[int64]float64),
+			JobDays:      make(map[int32][]int64),
+			KByDay:       make(map[int32]map[int64]int64),
+			NextDayByDay: make(map[int32]map[int64]int64),
+		}
+		for i := int32(0); i < int32(numObjects); i++ {
+			history.TierByDay[i] = make(map[int64]string)
+			history.ScoreByDay[i] = make(map[int64]float64)
+			history.KByDay[i] = make(map[int64]int64)
+			history.NextDayByDay[i] = make(map[int64]int64)
+		}
+	}
+
+	trainStart := ds.Config.StartDay + cfg.WarmupDays
+	trainEnd := cfg.SplitDay
+	testStart := cfg.SplitDay
+	testEnd := ds.Config.StartDay + ds.Config.NDays
+
+	trainMetrics := WindowMetrics{
+		Transitions:     make(map[string]int64),
+		ColdAccessRatio: make([]float64, nTiers-1),
+	}
+	testMetrics := WindowMetrics{
+		Transitions:     make(map[string]int64),
+		ColdAccessRatio: make([]float64, nTiers-1),
+	}
+	totalTransitions := make(map[string]int64)
+	var jobsByPath JobPathCounts
+
+	var totalYTrain, totalYTest int64
+	var latSumTrain, latSumTest float64
+	coldYTrain := make([]int64, nTiers)
+	coldYTest := make([]int64, nTiers)
+
+	byClassTrain := make(map[string]*ClassMetrics)
+	byClassTest := make(map[string]*ClassMetrics)
+	if len(cfg.Labels) > 0 {
+		for _, cls := range cfg.Labels {
+			if _, exists := byClassTrain[cls]; !exists {
+				byClassTrain[cls] = &ClassMetrics{
+					Transitions:     make(map[string]int64),
+					ColdAccessRatio: make([]float64, nTiers-1),
+				}
+				byClassTest[cls] = &ClassMetrics{
+					Transitions:     make(map[string]int64),
+					ColdAccessRatio: make([]float64, nTiers-1),
+				}
+			}
+		}
+	}
+
+	entries := make(map[int64]map[int32]bool)
+	evalCostPerJob := cfg.CostModel.Evaluation.PerJob
+
+	startDay := ds.Config.StartDay
+	endDay := ds.Config.StartDay + ds.Config.NDays
+
+	if pre == nil {
+		pre = Preprocess(ds)
+	}
+
+	for today := startDay; today < endDay; today++ {
+		// 1. due = union entries[D] with D <= today - 1 (N4); delete those entries
+		dueSet := make(map[int32]bool)
+		for d, objSet := range entries {
+			if d <= today-1 {
+				for objIdx := range objSet {
+					dueSet[objIdx] = true
+				}
+				delete(entries, d)
+			}
+		}
+
+		// Sort due objects deterministically by object index
+		var due []int32
+		if len(dueSet) > 0 {
+			due = make([]int32, 0, len(dueSet))
+			for idx := range dueSet {
+				due = append(due, idx)
+			}
+			sort.Slice(due, func(i, j int) bool { return due[i] < due[j] })
+		}
+
+		// 2. Evaluate each object in due
+		for _, objIdx := range due {
+			obj := ds.Objects[objIdx]
+			if today >= obj.EndDay {
+				continue // Object already deleted
+			}
+
+			st := states[objIdx]
+			res, err := EvaluateJob(
+				today,
+				obj.ID,
+				st,
+				curTier[objIdx],
+				curSize[objIdx],
+				cumulativeCnt[objIdx],
+				pol,
+				cfg.CostModel,
+				entries,
+				objIdx,
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			if states[objIdx] == nil && res.Outcome != JobOutcomeNoData {
+				states[objIdx] = &State{
+					LastEvalDay: today,
+					LastCnt:     cumulativeCnt[objIdx],
+					Score:       res.Score,
+				}
+			}
+
+			switch res.Outcome {
+			case JobOutcomeRecalc:
+				jobsByPath.Recalc++
+			case JobOutcomeTransition:
+				jobsByPath.Transition++
+			case JobOutcomeK0:
+				jobsByPath.K0++
+			case JobOutcomeTooSmall:
+				jobsByPath.TooSmall++
+			}
+
+			if history != nil && res.Outcome != JobOutcomeNoData {
+				history.JobDays[objIdx] = append(history.JobDays[objIdx], today)
+				history.ScoreByDay[objIdx][today] = res.Score
+				history.KByDay[objIdx][today] = res.K
+				history.NextDayByDay[objIdx][today] = res.NextEvalDay
+			}
+
+			// If transition occurred: close residence interval up to today, switch tier starting today
+			if res.Outcome == JobOutcomeTransition {
+				cls := cfg.Labels[obj.ID]
+				closeResidenceInterval(
+					resStart[objIdx],
+					today,
+					curTier[objIdx],
+					curSize[objIdx],
+					cfg.CostModel,
+					trainStart, trainEnd,
+					testStart, testEnd,
+					&trainMetrics, &testMetrics,
+					byClassTrain[cls], byClassTest[cls],
+				)
+				resStart[objIdx] = today
+				curTier[objIdx] = res.NewTier
+
+				totalTransitions[res.MovePair]++
+				if today >= trainStart && today < trainEnd {
+					trainMetrics.MoveCost += res.MoveCost
+					trainMetrics.TotalCost += res.MoveCost
+					trainMetrics.Transitions[res.MovePair]++
+					if byClassTrain[cls] != nil {
+						byClassTrain[cls].MoveCost += res.MoveCost
+						byClassTrain[cls].TotalCost += res.MoveCost
+						byClassTrain[cls].Transitions[res.MovePair]++
+					}
+				}
+				if today >= testStart && today < testEnd {
+					testMetrics.MoveCost += res.MoveCost
+					testMetrics.TotalCost += res.MoveCost
+					testMetrics.Transitions[res.MovePair]++
+					if byClassTest[cls] != nil {
+						byClassTest[cls].MoveCost += res.MoveCost
+						byClassTest[cls].TotalCost += res.MoveCost
+						byClassTest[cls].Transitions[res.MovePair]++
+					}
+				}
+			}
+
+			// Accumulate evaluation job cost
+			if res.Outcome != JobOutcomeNoData {
+				cls := cfg.Labels[obj.ID]
+				if today >= trainStart && today < trainEnd {
+					trainMetrics.EvalJobs++
+					trainMetrics.EvalCost += float64(evalCostPerJob)
+					trainMetrics.TotalCost += float64(evalCostPerJob)
+					if byClassTrain[cls] != nil {
+						byClassTrain[cls].EvalCost += float64(evalCostPerJob)
+						byClassTrain[cls].TotalCost += float64(evalCostPerJob)
+					}
+				}
+				if today >= testStart && today < testEnd {
+					testMetrics.EvalJobs++
+					testMetrics.EvalCost += float64(evalCostPerJob)
+					testMetrics.TotalCost += float64(evalCostPerJob)
+					if byClassTest[cls] != nil {
+						byClassTest[cls].EvalCost += float64(evalCostPerJob)
+						byClassTest[cls].TotalCost += float64(evalCostPerJob)
+					}
+				}
+			}
+		}
+
+		// 3. Process size changes on today
+		if sizeItems, ok := pre.DaySizeChanges[today]; ok {
+			for _, item := range sizeItems {
+				obj := ds.Objects[item.objIdx]
+				if today >= obj.CreateDay && today < obj.EndDay {
+					if item.newSize != curSize[item.objIdx] {
+						cls := cfg.Labels[obj.ID]
+						closeResidenceInterval(
+							resStart[item.objIdx],
+							today,
+							curTier[item.objIdx],
+							curSize[item.objIdx],
+							cfg.CostModel,
+							trainStart, trainEnd,
+							testStart, testEnd,
+							&trainMetrics, &testMetrics,
+							byClassTrain[cls], byClassTest[cls],
+						)
+						resStart[item.objIdx] = today
+						curSize[item.objIdx] = item.newSize
+					}
+				}
+			}
+		}
+
+		// Record daily tier history if requested
+		if history != nil {
+			for i := int32(0); i < int32(numObjects); i++ {
+				obj := ds.Objects[i]
+				if today >= obj.CreateDay && today < obj.EndDay {
+					history.TierByDay[i][today] = curTier[i]
+				}
+			}
+		}
+
+		// 4. Process access events on today: calculate access cost & trigger schedule hint (N3)
+		if accessItems, ok := pre.DayAccesses[today]; ok {
+			for _, item := range accessItems {
+				obj := ds.Objects[item.objIdx]
+				if today >= obj.CreateDay && today < obj.EndDay {
+					cumulativeCnt[item.objIdx] += int64(item.count)
+
+					// Access cost evaluated at today's active tier (post-transition)
+					tName := curTier[item.objIdx]
+					sBytes := curSize[item.objIdx]
+					acCost := cfg.CostModel.AccessCost(sBytes, tName, item.count)
+					tIdx := pol.TierOf(tName)
+					lat := float64(item.count) * float64(cfg.CostModel.Tiers[tName].LatencyMs)
+					cls := cfg.Labels[obj.ID]
+
+					if today >= trainStart && today < trainEnd {
+						trainMetrics.AccessCost += acCost
+						trainMetrics.TotalCost += acCost
+						totalYTrain += int64(item.count)
+						latSumTrain += lat
+						for j := 1; j < nTiers; j++ {
+							if tIdx >= j {
+								coldYTrain[j] += int64(item.count)
+							}
+						}
+						if byClassTrain[cls] != nil {
+							byClassTrain[cls].AccessCost += acCost
+							byClassTrain[cls].TotalCost += acCost
+						}
+					}
+					if today >= testStart && today < testEnd {
+						testMetrics.AccessCost += acCost
+						testMetrics.TotalCost += acCost
+						totalYTest += int64(item.count)
+						latSumTest += lat
+						for j := 1; j < nTiers; j++ {
+							if tIdx >= j {
+								coldYTest[j] += int64(item.count)
+							}
+						}
+						if byClassTest[cls] != nil {
+							byClassTest[cls].AccessCost += acCost
+							byClassTest[cls].TotalCost += acCost
+						}
+					}
+
+					// N3: Event of day d triggers schedule hint for day d
+					if entries[today] == nil {
+						entries[today] = make(map[int32]bool)
+					}
+					entries[today][item.objIdx] = true
+				}
+			}
+		}
+	}
+
+	// Close final residence interval for all objects up to their EndDay
+	for _, obj := range ds.Objects {
+		cls := cfg.Labels[obj.ID]
+		end := obj.EndDay
+		if end > endDay {
+			end = endDay
+		}
+		if end > resStart[obj.Index] {
+			closeResidenceInterval(
+				resStart[obj.Index],
+				end,
+				curTier[obj.Index],
+				curSize[obj.Index],
+				cfg.CostModel,
+				trainStart, trainEnd,
+				testStart, testEnd,
+				&trainMetrics, &testMetrics,
+				byClassTrain[cls], byClassTest[cls],
+			)
+		}
+	}
+
+	// Finalize summary metrics
+	if totalYTrain > 0 {
+		trainMetrics.MeanLatencyMs = latSumTrain / float64(totalYTrain)
+		for j := 1; j < nTiers; j++ {
+			trainMetrics.ColdAccessRatio[j-1] = float64(coldYTrain[j]) / float64(totalYTrain)
+		}
+	}
+	if totalYTest > 0 {
+		testMetrics.MeanLatencyMs = latSumTest / float64(totalYTest)
+		for j := 1; j < nTiers; j++ {
+			testMetrics.ColdAccessRatio[j-1] = float64(coldYTest[j]) / float64(totalYTest)
+		}
+	}
+
+	// Final tier distribution among living objects at end of trace
+	finalDistribution := make(map[string]float64)
+	var livingCount int64
+	for _, obj := range ds.Objects {
+		if obj.EndDay >= endDay {
+			livingCount++
+			finalDistribution[curTier[obj.Index]]++
+		}
+	}
+	if livingCount > 0 {
+		for k, v := range finalDistribution {
+			finalDistribution[k] = v / float64(livingCount)
+		}
+	}
+
+	// Compute fast Layer A costs to report delta (Layer A - Layer B)
+	deltaTrain, deltaTest := computeLayerADeltas(ds, cfg, cand, pol, trainMetrics.TotalCost, testMetrics.TotalCost)
+
+	byClassCombined := make(map[string]*ClassMetrics)
+	if len(cfg.Labels) > 0 {
+		for cls, tm := range byClassTrain {
+			byClassCombined[cls] = &ClassMetrics{
+				TotalCost:   tm.TotalCost + byClassTest[cls].TotalCost,
+				StorageCost: tm.StorageCost + byClassTest[cls].StorageCost,
+				AccessCost:  tm.AccessCost + byClassTest[cls].AccessCost,
+				MoveCost:    tm.MoveCost + byClassTest[cls].MoveCost,
+				EvalCost:    tm.EvalCost + byClassTest[cls].EvalCost,
+			}
+		}
+	}
+
+	res := &CandidateResult{
+		Candidate:             cand,
+		Train:                 trainMetrics,
+		Test:                  testMetrics,
+		JobsByPath:            jobsByPath,
+		Transitions:           totalTransitions,
+		FinalTierDistribution: finalDistribution,
+		ByClass:               byClassCombined,
+		ElapsedMs:             time.Since(startTimer).Milliseconds(),
+		DeltaCostTrain:        deltaTrain,
+		DeltaCostTest:         deltaTest,
+	}
+
+	return res, history, nil
+}
+
+func computeLayerADeltas(
+	ds *aggregate.Dataset,
+	cfg SimulationConfig,
+	cand Candidate,
+	pol policy.Policy,
+	layerBTrainCost, layerBTestCost float64,
+) (float64, float64) {
+	tierOrder := make([]string, len(pol.Tiers))
+	for i, t := range pol.Tiers {
+		tierOrder[i] = t.StorageClass
+	}
+	var allTrainRecs, allTestRecs []fast.Record
+	var allTrainTrans, allTestTrans []fast.TransitionRecord
+
+	for _, obj := range ds.Objects {
+		recsTrain, recsTest, transTrain, transTest := fast.ReplayObjectAlpha(
+			obj,
+			cand.Alpha,
+			ds.Config.StartDay,
+			cfg.WarmupDays,
+			cfg.SplitDay,
+			ds.Config.StartDay+ds.Config.NDays,
+			cand.MinObjectSizeBytes,
+		)
+		allTrainRecs = append(allTrainRecs, recsTrain...)
+		allTestRecs = append(allTestRecs, recsTest...)
+		allTrainTrans = append(allTrainTrans, transTrain...)
+		allTestTrans = append(allTestTrans, transTest...)
+	}
+
+	thetas := cand.Theta
+	if len(thetas) == len(tierOrder) {
+		thetas = thetas[:len(thetas)-1]
+	}
+
+	_, _, _, _, layerATrainCost, _, _ := fast.BruteForceMetrics(
+		allTrainRecs, allTrainTrans, thetas, cfg.CostModel, tierOrder,
+	)
+	_, _, _, _, layerATestCost, _, _ := fast.BruteForceMetrics(
+		allTestRecs, allTestTrans, thetas, cfg.CostModel, tierOrder,
+	)
+
+	return layerATrainCost - layerBTrainCost, layerATestCost - layerBTestCost
+}
+
+// Run executes Layer B simulation for a batch of candidates.
+func Run(
+	ds *aggregate.Dataset,
+	cfg SimulationConfig,
+	candidates []Candidate,
+) (*FullSimulationOutput, error) {
+	pre := Preprocess(ds)
+	results := make([]CandidateResult, 0, len(candidates))
+
+	for _, cand := range candidates {
+		res, _, err := RunCandidate(ds, pre, cfg, cand)
+		if err != nil {
+			return nil, fmt.Errorf("failed candidate (alpha=%.4f): %w", cand.Alpha, err)
+		}
+		results = append(results, *res)
+	}
+
+	return &FullSimulationOutput{
+		Schema:     "rgw-tiering-algo/fullsim/v1",
+		Candidates: results,
+	}, nil
+}

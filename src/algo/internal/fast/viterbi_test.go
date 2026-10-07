@@ -11,8 +11,11 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
+	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
 	"github.com/strycks/rgw-tiering-algo/internal/fast"
+	"github.com/strycks/rgw-tiering-algo/internal/fullsim"
 	"github.com/strycks/rgw-tiering-algo/internal/viterbi"
 )
 
@@ -60,6 +63,43 @@ func TestU_VIT_03(t *testing.T) {
 				if optCost > layerACost+1e-9 {
 					t.Fatalf("trace %d T=2 theta %.2f: OPT (%.6f) > Layer A (%.6f)", tr, th0, optCost, layerACost)
 				}
+
+				// Check Layer B full simulator
+				basePol := policy.Policy{
+					EWMAAlpha: alpha,
+					Tiers: []policy.Tier{
+						{StorageClass: tiers2[0], MinScore: th0},
+						{StorageClass: tiers2[1], MinScore: 0.0},
+					},
+					DeferDays:          1,
+					MaxEvalHorizonDays: 365,
+				}
+				ds := &aggregate.Dataset{
+					Objects: []*aggregate.Object{obj},
+					Config:  aggregate.Config{StartDay: 0, NDays: int64(numDays), DaySeconds: 86400},
+				}
+				cfg := fullsim.SimulationConfig{
+					CostModel:           cm,
+					BasePolicy:          basePol,
+					WarmupDays:          1,
+					SplitDay:            int64(numDays),
+					InitialStorageClass: tiers2[0],
+				}
+				cand := fullsim.Candidate{
+					Alpha:              alpha,
+					Theta:              []float64{th0, 0.0},
+					MinObjectSizeBytes: 0,
+					DeferDays:          1,
+					MaxEvalHorizonDays: 365,
+				}
+				resB, _, err := fullsim.RunCandidate(ds, nil, cfg, cand)
+				if err != nil {
+					t.Fatalf("Layer B run error: %v", err)
+				}
+				layerBCost := resB.Train.StorageCost + resB.Train.AccessCost + resB.Train.MoveCost
+				if optCost > layerBCost+1e-9 {
+					t.Fatalf("trace %d T=2 theta %.2f: OPT (%.6f) > Layer B (%.6f)", tr, th0, optCost, layerBCost)
+				}
 			}
 		} else {
 			for _, th0 := range thetas3_0 {
@@ -71,6 +111,44 @@ func TestU_VIT_03(t *testing.T) {
 					layerACost, _, _, _, _, _, _ := fast.BruteForceMetrics(recs, trans, th, cm, tierOrder)
 					if optCost > layerACost+1e-9 {
 						t.Fatalf("trace %d T=3 thetas (%.2f, %.2f): OPT (%.6f) > Layer A (%.6f)", tr, th0, th1, optCost, layerACost)
+					}
+
+					// Check Layer B full simulator
+					basePol := policy.Policy{
+						EWMAAlpha: alpha,
+						Tiers: []policy.Tier{
+							{StorageClass: tiers3[0], MinScore: th0},
+							{StorageClass: tiers3[1], MinScore: th1},
+							{StorageClass: tiers3[2], MinScore: 0.0},
+						},
+						DeferDays:          1,
+						MaxEvalHorizonDays: 365,
+					}
+					ds := &aggregate.Dataset{
+						Objects: []*aggregate.Object{obj},
+						Config:  aggregate.Config{StartDay: 0, NDays: int64(numDays), DaySeconds: 86400},
+					}
+					cfg := fullsim.SimulationConfig{
+						CostModel:           cm,
+						BasePolicy:          basePol,
+						WarmupDays:          1,
+						SplitDay:            int64(numDays),
+						InitialStorageClass: tiers3[0],
+					}
+					cand := fullsim.Candidate{
+						Alpha:              alpha,
+						Theta:              []float64{th0, th1, 0.0},
+						MinObjectSizeBytes: 0,
+						DeferDays:          1,
+						MaxEvalHorizonDays: 365,
+					}
+					resB, _, err := fullsim.RunCandidate(ds, nil, cfg, cand)
+					if err != nil {
+						t.Fatalf("Layer B run error: %v", err)
+					}
+					layerBCost := resB.Train.StorageCost + resB.Train.AccessCost + resB.Train.MoveCost
+					if optCost > layerBCost+1e-9 {
+						t.Fatalf("trace %d T=3 thetas (%.2f, %.2f): OPT (%.6f) > Layer B (%.6f)", tr, th0, th1, optCost, layerBCost)
 					}
 				}
 			}

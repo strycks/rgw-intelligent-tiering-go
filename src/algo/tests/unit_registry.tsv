@@ -41,7 +41,19 @@ U-SPLIT-02	internal/fast	TestU_SPLIT_02	Score continuity across train/test split
 U-SPLIT-03	internal/fast	TestU_SPLIT_03	Validation of split parameters mutual exclusivity
 U-VIT-01	internal/viterbi	TestU_VIT_01	Verification of note example DP cost table and traceback path
 U-VIT-02	internal/viterbi	TestU_VIT_02	Truncated horizon optimal cost verification
-U-VIT-03	internal/fast	TestU_VIT_03	Viterbi OPT cost lower bound holds against all Layer A candidates
+U-VIT-03	internal/fast	TestU_VIT_03	Viterbi OPT cost lower bound holds against all Layer A and Layer B candidates
 U-VIT-04	internal/viterbi	TestU_VIT_04	Agreement between Viterbi DP and brute-force path enumeration
 U-VIT-05	internal/viterbi	TestU_VIT_05	Mid-life window lower bound with free initial tier
+U-SIM-01	internal/fullsim	TestU_SIM_01	Schedule replication for single PUT without subsequent access
+U-SIM-02	internal/fullsim	TestU_SIM_02	Layer A demotion delay comparison with Layer B
+U-SIM-03	internal/fullsim	TestU_SIM_03	Promotion evaluation triggered by later access
+U-SIM-04	internal/fullsim	TestU_SIM_04	Small object transition block and defer schedule
+U-SIM-05	internal/fullsim	TestU_SIM_05	Consecutive daily access evaluation cadence
+U-SIM-06	internal/fullsim	TestU_SIM_06	Clamping of evaluation horizon to max horizon days
+U-SIM-07	internal/fullsim	TestU_SIM_07	Uncounted events exclusion from scheduling hints
+U-SIM-08	internal/fullsim	TestU_SIM_08	Deletion termination of object lifecycle and costs
+U-SIM-09	internal/fullsim	TestU_SIM_09	Deduplication of concurrent schedule entries and hints
+U-SIM-10	internal/fullsim	TestU_SIM_10	Multi-tier jump in Layer B vs stepwise demotion in Layer A
+U-SIM-11	internal/fullsim	TestU_SIM_11	Direct k0 branch evaluation and same-day hint insertion
+U-SIM-12	internal/fullsim	TestU_SIM_12	Evaluation job cost accounting when per_job cost is active
 U-REG-01	tests	TestU_REG_01	Two-way consistency between unit_registry.tsv and TestU_* test functions
