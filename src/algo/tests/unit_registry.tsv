@@ -8,4 +8,12 @@ U-TR-04	internal/trace	TestU_TR_04	Identical event streams for plain CSV and gzi
 U-AGG-01	internal/aggregate	TestU_AGG_01	Aggregation of counted/uncounted events and empty days
 U-AGG-02	internal/aggregate	TestU_AGG_02	Size changes, size persistence, DELETE end day, and PUT reuse
 U-AGG-03	internal/aggregate	TestU_AGG_03	Enforcement of max_objects limit
+U-GEN-01	internal/gen	TestU_GEN_01	Byte-identical determinism of synthetic trace generation
+U-GEN-02	internal/gen	TestU_GEN_02	Trace variation across different random seeds
+U-GEN-03	internal/gen	TestU_GEN_03	Statistical mean and variance validation of Poisson sampler
+U-GEN-04	internal/gen	TestU_GEN_04	Zipf access frequency regression slope adherence
+U-GEN-05	internal/gen	TestU_GEN_05	Periodic access phase and frequency constraints
+U-GEN-06	internal/gen	TestU_GEN_06	Burst multiplier scaling validation
+U-GEN-07	internal/gen	TestU_GEN_07	Object size bounds and lognormal median validation
+U-GEN-08	internal/gen	TestU_GEN_08	Canonical reader compatibility and creation event verification
 U-REG-01	tests	TestU_REG_01	Two-way consistency between unit_registry.tsv and TestU_* test functions
