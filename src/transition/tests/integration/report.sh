@@ -9,6 +9,7 @@
 # What it does NOT do: Does not run test cases or mutate evidence.
 
 set -euo pipefail
+export LC_ALL=C
 
 if [ $# -lt 1 ]; then
   echo "Usage: $0 <evidence_run_dir>" >&2
@@ -181,7 +182,7 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
       m_cli_rc="$(jq -r '.cli_rc // empty' "$main_meta" 2>/dev/null || true)"
     fi
 
-    if ! jq -e . "$main_resp_file" >/dev/null 2>&1; then
+    if [ ! -s "$main_resp_file" ] || ! jq -e . "$main_resp_file" >/dev/null 2>&1; then
       if [ -n "$m_cli_rc" ] && [ "$m_cli_rc" != "0" ]; then
         outcome="no_response(rc=$m_cli_rc)"
       else
@@ -264,7 +265,7 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
       s_cli_rc="$(jq -r '.cli_rc // empty' "$s_meta" 2>/dev/null || true)"
     fi
 
-    if ! jq -e . "$rf" >/dev/null 2>&1; then
+    if [ ! -s "$rf" ] || ! jq -e . "$rf" >/dev/null 2>&1; then
       if [ -n "$s_cli_rc" ] && [ "$s_cli_rc" != "0" ]; then
         s_out="no_response(rc=$s_cli_rc)"
       else
@@ -361,7 +362,7 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
       cli_rc="$(jq -r '.cli_rc // empty' "$meta_f" 2>/dev/null || true)"
     fi
 
-    if ! jq -e . "$rf" >/dev/null 2>&1; then
+    if [ ! -s "$rf" ] || ! jq -e . "$rf" >/dev/null 2>&1; then
       if [ -z "$cli_rc" ] || [ "$cli_rc" = "0" ]; then
         echo "- **VIOLATION:** Case \`$cid\` response \`$rf_base\` is empty or unparseable with cli_rc=0 (response_invalid)"
         regression_violations=$((regression_violations + 1))
@@ -395,7 +396,7 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
   shopt -u nullglob
 
   for rf in "${c_resp_files[@]}"; do
-    if jq -e . "$rf" >/dev/null 2>&1; then
+    if [ -s "$rf" ] && jq -e . "$rf" >/dev/null 2>&1; then
       out="$(jq -r '.outcome // empty' "$rf" 2>/dev/null || true)"
       if [ "$out" = "COMPLETED" ]; then
         rf_base="$(basename "$rf" .json)"
@@ -588,7 +589,7 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
   for rf in "${ramp_files[@]}"; do
     [ -f "$rf" ] || continue
     rf_base="$(basename "$rf")"
-    if jq -e . "$rf" >/dev/null 2>&1; then
+    if [ -s "$rf" ] && jq -e . "$rf" >/dev/null 2>&1; then
       disallowed_outcomes="$(python3 -c '
 import json, sys
 allowed = set(sys.argv[1:])

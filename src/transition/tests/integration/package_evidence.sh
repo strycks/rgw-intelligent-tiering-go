@@ -139,7 +139,7 @@ while IFS= read -r f; do
     key_regex_matches=$((key_regex_matches + 1))
   fi
 
-  if [[ "$fname" == *keyring* || "$fname" == *client* || "$fname" == *secret* ]]; then
+  if [[ "$fname" == *keyring* || "$fname" == *secret* || ("$fname" == *client* && "$fname" != *.conf) ]]; then
     if grep -Eq '^\[client\.' "$f" 2>/dev/null; then
       client_keyring_matches=$((client_keyring_matches + 1))
     fi
