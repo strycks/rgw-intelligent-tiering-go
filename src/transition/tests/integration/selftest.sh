@@ -1416,6 +1416,111 @@ fi
 assert_selftest 29 "Report identity: key a vs aa; metachar a.b*[x]; null vs version ID; two generations; restart dup job ID" \
   '[ $p29_ok -eq 1 ]'
 
+# 30. Report regression: forbidden decision in the first fill request (ramp summary outcome UNKNOWN); log has a broken JSON line after assertion found; decision appears only at shutdown (FIX_v6 §15 Probe 30)
+p30_run_dir="$SELF_WS/evidence/self_probe30"
+p30_case_dir="$p30_run_dir/P30_CASE"
+mkdir -p "$p30_case_dir/daemon/01-main" "$p30_case_dir/ramp" "$p30_case_dir/responses"
+
+# Part A: Decision appearing only at shutdown is resolved after stop
+sleep 30 &
+p30_dpid=$!
+echo "$p30_dpid" > "$p30_case_dir/daemon/01-main/pid"
+touch "$p30_case_dir/daemon/01-main/stdout" "$p30_case_dir/daemon/01-main/stderr"
+echo '{"shutdown_grace_ms": 1000}' > "$p30_case_dir/daemon/01-main/config.json"
+printf "%s\t%s\t%s\t%s\n" "$p30_dpid" "$p30_dpid" "01-main" "$p30_case_dir/daemon/01-main" > "$p30_case_dir/daemons.tsv"
+
+p30_had_pending=0
+(
+  source "$SCRIPT_DIR/lib.sh"
+  export CURRENT_CASE_DIR="$p30_case_dir"
+  export CURRENT_DAEMON_INV_ID="01-main"
+  export CURRENT_DAEMON_INVOCATION="main"
+  export CURRENT_DAEMON_INV_DIR="$p30_case_dir/daemon/01-main"
+  export DAEMON_PID="$p30_dpid"
+  REGISTERED_DAEMON_PIDS["$p30_dpid"]="$p30_dpid"
+
+  # Assert decision while daemon is running but before decision logged -> pending
+  assert_decision "01-main" "job_shutdown" "row5"
+)
+[ -f "$p30_case_dir/pending_decisions.tsv" ] && grep -q "job_shutdown" "$p30_case_dir/pending_decisions.tsv" && p30_had_pending=1
+
+# Decision appears at shutdown
+echo '{"event": "transition", "job_id": "job_shutdown", "decision": "row5"}' >> "$p30_case_dir/daemon/01-main/stdout"
+kill "$p30_dpid" 2>/dev/null || true
+wait "$p30_dpid" 2>/dev/null || true
+echo 0 > "$p30_case_dir/daemon/01-main/exit_code"
+
+# Resolve pending decisions
+(
+  source "$SCRIPT_DIR/lib.sh"
+  export CURRENT_CASE_DIR="$p30_case_dir"
+  export CURRENT_DAEMON_INV_ID="01-main"
+  export CURRENT_DAEMON_INVOCATION="main"
+  export CURRENT_DAEMON_INV_DIR="$p30_case_dir/daemon/01-main"
+  export DAEMON_PID="$p30_dpid"
+
+  resolve_pending_decisions "01-main" "$p30_case_dir/daemon/01-main"
+)
+
+p30_pending_resolved=0
+if [ $p30_had_pending -eq 1 ] && [ -f "$p30_case_dir/assertions.txt" ] && grep -q "PASS.*decision.*row5" "$p30_case_dir/assertions.txt" 2>/dev/null; then
+  if [ ! -f "$p30_case_dir/pending_decisions.tsv" ] || [ ! -s "$p30_case_dir/pending_decisions.tsv" ]; then
+    p30_pending_resolved=1
+  fi
+fi
+
+# Part B: Malformed log line AFTER assertion found + ramp summary with outcome UNKNOWN
+echo "THIS_IS_A_MALFORMED_JSON_LOG_LINE" >> "$p30_case_dir/daemon/01-main/stdout"
+
+cat <<'EOF' > "$p30_case_dir/ramp/fill.summary.json"
+{
+  "items_total": 1,
+  "transition_attempts": 1,
+  "items_by_final": {"UNKNOWN": 1},
+  "transition_attempts_by_outcome": {"UNKNOWN": 1}
+}
+EOF
+
+cat <<'EOF' > "$p30_case_dir/responses/main.json"
+{"outcome": "COMPLETED", "job_id": "job_shutdown"}
+EOF
+cat <<'EOF' > "$p30_case_dir/responses/main.meta.json"
+{"invocation": "main", "invocation_id": "01-main", "job_id": "job_shutdown", "bucket": "b1", "key": "k1", "version": "", "op": "transition", "t_send_ns": 1, "t_recv_ns": 2, "cli_rc": 0}
+EOF
+
+cat <<'EOF' > "$p30_run_dir/manifest.json"
+{
+  "run_id": "self_probe30",
+  "started_at": "2026-10-07T00:00:00Z",
+  "ended_at": "2026-10-07T00:01:00Z",
+  "source_revision": "test",
+  "ceph_version": "18.2.5",
+  "objectstore": "bluestore",
+  "scratch_device": "/scratch",
+  "runner_exit_code": 0,
+  "summary": {"total": 1, "passed": 1, "failed": 0, "error": 0, "inconclusive": 0, "not_run": 0},
+  "results": [{"id": "P30_CASE", "status": "PASS"}],
+  "not_executed": []
+}
+EOF
+
+report_p30="$("$SCRIPT_DIR/report.sh" "$p30_run_dir")"
+
+p30_violations_ok=0
+has_ramp_viol="$(echo "$report_p30" | grep -F "ramp summary" | grep -F "UNKNOWN" || true)"
+has_log_viol="$(echo "$report_p30" | grep -F "log_invalid" || true)"
+no_all_passed=0
+if ! echo "$report_p30" | grep -Fq "All regression checks passed"; then
+  no_all_passed=1
+fi
+
+if [ $p30_pending_resolved -eq 1 ] && [ -n "$has_ramp_viol" ] && [ -n "$has_log_viol" ] && [ $no_all_passed -eq 1 ]; then
+  p30_violations_ok=1
+fi
+
+assert_selftest 30 "Report regression: forbidden decision in the first fill request; broken JSON log; pending decision resolved after stop" \
+  '[ $p30_violations_ok -eq 1 ]'
+
 # 31. Cleanup: stub LIST retained hangs; stub ceph osd metadata hangs; mode never; restart with a different grace (FIX_v6 §15 Probe 31)
 touch "$SELF_WS/ceph.conf"
 rc_bounded=0
