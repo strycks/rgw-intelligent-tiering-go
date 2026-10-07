@@ -740,6 +740,14 @@ daemon_stop() {
 
   if kill -0 "$dpid" 2>/dev/null; then
     kill "-$sig" "$dpid" 2>/dev/null || true
+    if [ -n "$inv_dir" ] && [ -f "$inv_dir/fifo_reader.pid" ]; then
+      local rpid_cont
+      rpid_cont="$(cat "$inv_dir/fifo_reader.pid" 2>/dev/null || true)"
+      if [ -n "$rpid_cont" ] && [ -f "$rd/stopped_pids" ] && grep -Fxq "$rpid_cont" "$rd/stopped_pids" 2>/dev/null; then
+        kill -CONT "$rpid_cont" 2>/dev/null || true
+        unregister_stopped_pid "$rpid_cont"
+      fi
+    fi
     local waited=0
     while kill -0 "$dpid" 2>/dev/null && [ $waited -lt $max_iter ]; do
       if [ -n "$inv_dir" ] && [ -f "$inv_dir/exit_code" ]; then
