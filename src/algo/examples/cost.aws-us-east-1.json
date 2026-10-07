@@ -1,0 +1,94 @@
+{
+  "schema": "rgw-tiering-algo/cost/v1",
+  "example": true,
+  "source": "AWS S3 public pricing, us-east-1, accessed 2026-10-07; proxy only, not Ceph cost. Replace with pilot benchmark (docs/PLANS/benchmark/..., RUN_ID=...)",
+  "unit": "cu",
+  "unit_note": "1 cu = 0.00001 USD; storage converted from GB-month / 30 and rounded",
+  "media": {
+    "ssd": {
+      "io_per_gib": 100
+    },
+    "hdd": {
+      "io_per_gib": 1000
+    },
+    "hdd_archive": {
+      "io_per_gib": 3000
+    }
+  },
+  "tiers": {
+    "STANDARD": {
+      "ref_class": "S3 Standard",
+      "media": "ssd",
+      "ec_k": 2,
+      "ec_m": 1,
+      "storage_per_gib_day": 77,
+      "get_per_1000": 40,
+      "put_per_1000": 500,
+      "min_billable_bytes": 0,
+      "latency_ms": 10
+    },
+    "COLD": {
+      "ref_class": "S3 Standard-IA",
+      "media": "hdd",
+      "ec_k": 4,
+      "ec_m": 2,
+      "storage_per_gib_day": 42,
+      "get_per_1000": 100,
+      "put_per_1000": 1000,
+      "min_billable_bytes": 131072,
+      "latency_ms": 10
+    },
+    "GLACIER": {
+      "ref_class": "S3 Glacier Instant Retrieval",
+      "media": "hdd_archive",
+      "ec_k": 8,
+      "ec_m": 3,
+      "storage_per_gib_day": 13,
+      "get_per_1000": 1000,
+      "put_per_1000": 2000,
+      "min_billable_bytes": 131072,
+      "latency_ms": 10
+    }
+  },
+  "transitions": [
+    {
+      "from": "STANDARD",
+      "to": "COLD",
+      "kind": "lifecycle",
+      "per_1000": 1000
+    },
+    {
+      "from": "STANDARD",
+      "to": "GLACIER",
+      "kind": "lifecycle",
+      "per_1000": 2000
+    },
+    {
+      "from": "COLD",
+      "to": "GLACIER",
+      "kind": "lifecycle",
+      "per_1000": 2000
+    },
+    {
+      "from": "COLD",
+      "to": "STANDARD",
+      "kind": "copy",
+      "per_1000": 600
+    },
+    {
+      "from": "GLACIER",
+      "to": "STANDARD",
+      "kind": "copy",
+      "per_1000": 1500
+    },
+    {
+      "from": "GLACIER",
+      "to": "COLD",
+      "kind": "copy",
+      "per_1000": 2000
+    }
+  ],
+  "evaluation": {
+    "per_job": 0
+  }
+}

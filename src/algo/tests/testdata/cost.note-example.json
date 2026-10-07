@@ -1,0 +1,51 @@
+{
+  "schema": "rgw-tiering-algo/cost/v1",
+  "example": true,
+  "source": "Note example from docs/notes/2026-10-01_algo.md",
+  "unit": "cu",
+  "unit_note": "HOT 3/day; COLD 1/day + 4/access; move 5",
+  "media": {
+    "dummy": {
+      "io_per_gib": 0
+    }
+  },
+  "tiers": {
+    "HOT": {
+      "media": "dummy",
+      "ec_k": 1,
+      "ec_m": 0,
+      "storage_per_gib_day": 3,
+      "get_per_1000": 0,
+      "put_per_1000": 0,
+      "min_billable_bytes": 0,
+      "latency_ms": 10
+    },
+    "COLD": {
+      "media": "dummy",
+      "ec_k": 1,
+      "ec_m": 0,
+      "storage_per_gib_day": 1,
+      "get_per_1000": 4000,
+      "put_per_1000": 0,
+      "min_billable_bytes": 0,
+      "latency_ms": 10
+    }
+  },
+  "transitions": [
+    {
+      "from": "HOT",
+      "to": "COLD",
+      "kind": "lifecycle",
+      "per_1000": 5000
+    },
+    {
+      "from": "COLD",
+      "to": "HOT",
+      "kind": "copy",
+      "per_1000": 5000
+    }
+  ],
+  "evaluation": {
+    "per_job": 0
+  }
+}
