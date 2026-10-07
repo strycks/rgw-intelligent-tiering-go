@@ -1,0 +1,4 @@
+id	package	test_func	description
+U-SNAP-01	internal/agentsnap	TestU_SNAP_01	sha256 4 destination snapshot files match SNAPSHOT.json
+U-SNAP-02	internal/agentsnap	TestU_SNAP_02	sha256 4 source files in src/agent match SNAPSHOT.json
+U-REG-01	tests	TestU_REG_01	Two-way consistency between unit_registry.tsv and TestU_* test functions
