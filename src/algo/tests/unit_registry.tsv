@@ -56,4 +56,11 @@ U-SIM-09	internal/fullsim	TestU_SIM_09	Deduplication of concurrent schedule entr
 U-SIM-10	internal/fullsim	TestU_SIM_10	Multi-tier jump in Layer B vs stepwise demotion in Layer A
 U-SIM-11	internal/fullsim	TestU_SIM_11	Direct k0 branch evaluation and same-day hint insertion
 U-SIM-12	internal/fullsim	TestU_SIM_12	Evaluation job cost accounting when per_job cost is active
+U-CFG-01	internal/config	TestU_CFG_01	Fail-closed validation on invalid experiment configurations
+U-CFG-02	internal/report	TestU_CFG_02	Proposed policy generation and strict policy validation
+U-RPT-01	internal/report	TestU_RPT_01	Report generation from JSON artifacts and error on missing files
+U-RPT-02	internal/report	TestU_RPT_02	Top warning banner presence when cost model is marked as example
+U-RPT-03	internal/report	TestU_RPT_03	Interactive HTML report constraints and safe script JSON escaping
+U-RPT-04	internal/report	TestU_RPT_04	Downsampling reduction on HTML report size limit
+U-E2E-01	tests	TestU_E2E_01	Byte-identical determinism across repeated pipeline runs
 U-REG-01	tests	TestU_REG_01	Two-way consistency between unit_registry.tsv and TestU_* test functions

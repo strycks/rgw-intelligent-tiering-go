@@ -8,7 +8,6 @@ package fullsim
 import (
 	"fmt"
 	"sort"
-	"time"
 
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/ewma"
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
@@ -433,8 +432,6 @@ func RunCandidate(
 	cfg SimulationConfig,
 	cand Candidate,
 ) (*CandidateResult, *DetailedHistory, error) {
-	startTimer := time.Now()
-
 	pol, err := BuildPolicy(cfg.BasePolicy, cand)
 	if err != nil {
 		return nil, nil, err
@@ -826,7 +823,7 @@ func RunCandidate(
 		Transitions:           totalTransitions,
 		FinalTierDistribution: finalDistribution,
 		ByClass:               byClassCombined,
-		ElapsedMs:             time.Since(startTimer).Milliseconds(),
+		ElapsedMs:             0, // Invariant: A9: generation time is not written so output stays byte-identical
 		DeltaCostTrain:        deltaTrain,
 		DeltaCostTest:         deltaTest,
 	}
