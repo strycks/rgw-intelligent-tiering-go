@@ -1,4 +1,11 @@
 id	package	test_func	description
 U-SNAP-01	internal/agentsnap	TestU_SNAP_01	sha256 4 destination snapshot files match SNAPSHOT.json
 U-SNAP-02	internal/agentsnap	TestU_SNAP_02	sha256 4 source files in src/agent match SNAPSHOT.json
+U-TR-01	internal/trace	TestU_TR_01	Fail-closed trace parsing with line-numbered errors
+U-TR-02	internal/trace	TestU_TR_02	Counted and EndsLife predicate correctness
+U-TR-03	internal/trace	TestU_TR_03	UTC boundary and day duration calculations
+U-TR-04	internal/trace	TestU_TR_04	Identical event streams for plain CSV and gzip CSV
+U-AGG-01	internal/aggregate	TestU_AGG_01	Aggregation of counted/uncounted events and empty days
+U-AGG-02	internal/aggregate	TestU_AGG_02	Size changes, size persistence, DELETE end day, and PUT reuse
+U-AGG-03	internal/aggregate	TestU_AGG_03	Enforcement of max_objects limit
 U-REG-01	tests	TestU_REG_01	Two-way consistency between unit_registry.tsv and TestU_* test functions
