@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
@@ -28,6 +29,17 @@ type DefaultS3BucketChecker struct {
 
 func NewDefaultS3BucketChecker(client *s3.Client) *DefaultS3BucketChecker {
 	return &DefaultS3BucketChecker{client: client}
+}
+
+func DefaultS3Client(endpoint, region, ak, sk string) *s3.Client {
+	cfg := aws.Config{
+		Region: region,
+		Credentials: credentials.NewStaticCredentialsProvider(ak, sk, ""),
+	}
+	return s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(endpoint)
+		o.UsePathStyle = true
+	})
 }
 
 func (c *DefaultS3BucketChecker) IsBucketEmpty(ctx context.Context, bucket string) (bool, error) {

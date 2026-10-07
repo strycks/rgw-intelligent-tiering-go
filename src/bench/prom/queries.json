@@ -1,0 +1,98 @@
+[
+  {
+    "id": "pool_objects",
+    "expr": "ceph_pool_objects * on(pool_id) group_left(name) ceph_pool_metadata",
+    "unit": "objects",
+    "description": "Total objects per pool"
+  },
+  {
+    "id": "pool_stored",
+    "expr": "ceph_pool_stored * on(pool_id) group_left(name) ceph_pool_metadata",
+    "unit": "bytes",
+    "description": "Stored bytes per pool"
+  },
+  {
+    "id": "pool_rd_ops",
+    "expr": "rate(ceph_pool_rd[1m]) * on(pool_id) group_left(name) ceph_pool_metadata",
+    "unit": "ops/s",
+    "description": "Read ops per second per pool"
+  },
+  {
+    "id": "pool_wr_ops",
+    "expr": "rate(ceph_pool_wr[1m]) * on(pool_id) group_left(name) ceph_pool_metadata",
+    "unit": "ops/s",
+    "description": "Write ops per second per pool"
+  },
+  {
+    "id": "pool_rd_bytes",
+    "expr": "rate(ceph_pool_rd_bytes[1m]) * on(pool_id) group_left(name) ceph_pool_metadata",
+    "unit": "bytes/s",
+    "description": "Read bytes per second per pool"
+  },
+  {
+    "id": "pool_wr_bytes",
+    "expr": "rate(ceph_pool_wr_bytes[1m]) * on(pool_id) group_left(name) ceph_pool_metadata",
+    "unit": "bytes/s",
+    "description": "Write bytes per second per pool"
+  },
+  {
+    "id": "rgw_req",
+    "expr": "rate(ceph_rgw_req[1m])",
+    "unit": "ops/s",
+    "description": "RGW requests per second"
+  },
+  {
+    "id": "rgw_get_lat",
+    "expr": "rate(ceph_rgw_get_initial_lat_sum[1m]) / rate(ceph_rgw_get_initial_lat_count[1m])",
+    "unit": "s",
+    "description": "RGW GET initial latency"
+  },
+  {
+    "id": "rgw_put_lat",
+    "expr": "rate(ceph_rgw_put_initial_lat_sum[1m]) / rate(ceph_rgw_put_initial_lat_count[1m])",
+    "unit": "s",
+    "description": "RGW PUT initial latency"
+  },
+  {
+    "id": "osd_r_lat",
+    "expr": "rate(ceph_osd_op_r_latency_sum[1m]) / rate(ceph_osd_op_r_latency_count[1m])",
+    "unit": "s",
+    "description": "OSD read latency"
+  },
+  {
+    "id": "osd_w_lat",
+    "expr": "rate(ceph_osd_op_w_latency_sum[1m]) / rate(ceph_osd_op_w_latency_count[1m])",
+    "unit": "s",
+    "description": "OSD write latency"
+  },
+  {
+    "id": "osd_commit_lat",
+    "expr": "ceph_osd_commit_latency_ms",
+    "unit": "ms",
+    "description": "OSD commit latency ms"
+  },
+  {
+    "id": "health",
+    "expr": "ceph_health_status",
+    "unit": "status",
+    "description": "Ceph cluster health status (0=OK, 1=WARN, 2=ERR)"
+  },
+  {
+    "id": "node_cpu",
+    "expr": "1 - avg by(instance)(rate(node_cpu_seconds_total{mode=\"idle\"}[1m]))",
+    "unit": "ratio",
+    "description": "Node CPU utilization"
+  },
+  {
+    "id": "node_mem_avail",
+    "expr": "node_memory_MemAvailable_bytes",
+    "unit": "bytes",
+    "description": "Node memory available in bytes"
+  },
+  {
+    "id": "node_disk_util",
+    "expr": "rate(node_disk_io_time_seconds_total[1m])",
+    "unit": "ratio",
+    "description": "Node disk utilization"
+  }
+]
