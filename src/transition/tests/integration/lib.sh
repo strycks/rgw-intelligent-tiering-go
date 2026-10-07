@@ -2198,12 +2198,12 @@ obj_stat() {
   local idx_line
   idx_line="$(jq -nc \
     --arg seq "$seq_str" \
-    --arg label "$label" \
+    --arg lbl "$label" \
     --arg bucket "$b" \
     --arg key "$k" \
     --arg version "$ver" \
     --argjson rc "$recorded_rc" \
-    '{seq: $seq, label: $label, bucket: $bucket, key: $key, version: $version, rc: $rc}')"
+    '{"seq": $seq, "label": $lbl, "bucket": $bucket, "key": $key, "version": $version, "rc": $rc}')"
   echo "$idx_line" >> "$index_file"
 
   # Maintain backward-compatible stat.json
@@ -2254,7 +2254,7 @@ record_s3_assertion() {
     local line
     line="$(jq -nc \
       --arg seq "$seq_str" \
-      --arg label "$label" \
+      --arg lbl "$label" \
       --arg bucket "$b" \
       --arg key "$k" \
       --arg version "$ver" \
@@ -2262,7 +2262,7 @@ record_s3_assertion() {
       --arg status "$status" \
       --arg actual "$actual" \
       --arg expected "$expected" \
-      '{seq: $seq, label: $label, bucket: $bucket, key: $key, version: $version, phase: $phase, status: $status, actual: $actual, expected: $expected}')"
+      '{"seq": $seq, "label": $lbl, "bucket": $bucket, "key": $key, "version": $version, "phase": $phase, "status": $status, "actual": $actual, "expected": $expected}')"
     echo "$line" >> "$CURRENT_CASE_DIR/s3_assertions.jsonl"
   fi
 }
@@ -2633,7 +2633,7 @@ assert_s3_object() {
     local line
     line="$(jq -nc \
       --arg seq "$seq_str" \
-      --arg label "s3_object" \
+      --arg lbl "s3_object" \
       --arg bucket "$b" \
       --arg key "$k" \
       --arg version "$ver" \
@@ -2641,7 +2641,7 @@ assert_s3_object() {
       --arg status "$s3_status" \
       --arg actual "$s3_actual" \
       --arg expected "$s3_expected" \
-      '{seq: $seq, label: $label, bucket: $bucket, key: $key, version: $version, phase: $phase, status: $status, actual: $actual, expected: $expected}')"
+      '{"seq": $seq, "label": $lbl, "bucket": $bucket, "key": $key, "version": $version, "phase": $phase, "status": $status, "actual": $actual, "expected": $expected}')"
     echo "$line" >> "$CURRENT_CASE_DIR/s3_assertions.jsonl"
   fi
 }
