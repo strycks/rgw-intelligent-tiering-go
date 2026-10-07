@@ -1304,18 +1304,18 @@ large_object_prepare() {
     cache_run_id="$(jq -r '.run_id // empty' "$cache_file" 2>/dev/null || echo "")"
     if [ "$is_valid" = "true" ] && [ "$cache_run_id" = "${RUN_ID:-default}" ]; then
       cp "$cache_file" "$CURRENT_CASE_DIR/large_object.json"
-      local sel_mib
-      sel_mib="$(jq -r '.selected_mib // empty' "$cache_file" 2>/dev/null || echo "")"
-      if [ -z "$sel_mib" ] || [ "$sel_mib" = "null" ]; then
+      local _lop_hit_mib
+      _lop_hit_mib="$(jq -r '.selected_mib // empty' "$cache_file" 2>/dev/null || echo "")"
+      if [ -z "$_lop_hit_mib" ] || [ "$_lop_hit_mib" = "null" ]; then
         return 3
       fi
-      local sel_dur
-      sel_dur="$(jq -r --argjson m "$sel_mib" '(.samples[] | select(.size_mib == $m)).duration_ns // empty' "$cache_file" 2>/dev/null || echo "")"
-      if [ -z "$sel_dur" ] || [ "$sel_dur" = "null" ]; then
+      local _lop_hit_dur
+      _lop_hit_dur="$(jq -r --argjson m "$_lop_hit_mib" '(.samples[] | select(.size_mib == $m)).duration_ns // empty' "$cache_file" 2>/dev/null || echo "")"
+      if [ -z "$_lop_hit_dur" ] || [ "$_lop_hit_dur" = "null" ]; then
         return 1
       fi
-      printf -v "$_var_mib" "%s" "$sel_mib"
-      printf -v "$_var_dur" "%s" "$sel_dur"
+      printf -v "$_var_mib" "%s" "$_lop_hit_mib"
+      printf -v "$_var_dur" "%s" "$_lop_hit_dur"
       return 0
     fi
   fi
@@ -1367,71 +1367,71 @@ large_object_prepare() {
     return 1
   fi
 
-  local size_mib=256
-  local max_mib="${IT_LARGE_MAX_MIB:-2048}"
-  local samples=()
-  local selected_mib="null"
-  local selected_duration_ns="null"
-  local reason="none"
-  local measure_err=0
+  local _lop_cur_mib=256
+  local _lop_max_mib="${IT_LARGE_MAX_MIB:-2048}"
+  local _lop_samples=()
+  local _lop_selected_mib="null"
+  local _lop_selected_dur="null"
+  local _lop_reason="none"
+  local _lop_measure_err=0
 
-  while [ "$size_mib" -le "$max_mib" ]; do
+  while [ "$_lop_cur_mib" -le "$_lop_max_mib" ]; do
     local vstart_dir="${VSTART_DEST:-/scratch/vstart}"
     local df_vstart
     df_vstart="$(df -B1 --output=avail "$vstart_dir" 2>/dev/null | tail -n1 | tr -d '[:space:]')"
     local df_ws
     df_ws="$(df -B1 --output=avail "${IT_WS:-/tmp}" 2>/dev/null | tail -n1 | tr -d '[:space:]')"
-    local needed_bytes=$(( size_mib * 1024 * 1024 * 3 ))
+    local needed_bytes=$(( _lop_cur_mib * 1024 * 1024 * 3 ))
 
     if [ -n "$df_vstart" ] && [ "$df_vstart" -lt "$needed_bytes" ]; then
-      reason="insufficient_disk_space_vstart"
+      _lop_reason="insufficient_disk_space_vstart"
       break
     fi
     if [ -n "$df_ws" ] && [ "$df_ws" -lt "$needed_bytes" ]; then
-      reason="insufficient_disk_space_ws"
+      _lop_reason="insufficient_disk_space_ws"
       break
     fi
 
-    local k="measure-obj-$size_mib"
+    local k="measure-obj-$_lop_cur_mib"
     local tmp_dir="${TMPDIR:-/tmp}"
-    local tmp_f="$tmp_dir/measure_${size_mib}.bin"
-    head -c "$((size_mib * 1024 * 1024))" /dev/urandom > "$tmp_f"
+    local tmp_f="$tmp_dir/measure_${_lop_cur_mib}.bin"
+    head -c "$((_lop_cur_mib * 1024 * 1024))" /dev/urandom > "$tmp_f"
 
     local put_rc=0
     s3 put-object --bucket "$m_b" --key "$k" --body "$tmp_f" >/dev/null 2>&1 || put_rc=$?
     rm -f "$tmp_f"
     if [ $put_rc -ne 0 ]; then
-      reason="put_object_failed(rc=$put_rc)"
-      measure_err=1
+      _lop_reason="put_object_failed(rc=$put_rc)"
+      _lop_measure_err=1
       break
     fi
 
     local disc_rc=0
-    cli_discover "$m_b" "$m_bid" "$k" "" "measure_disc_${size_mib}" >/dev/null 2>&1 || disc_rc=$?
+    cli_discover "$m_b" "$m_bid" "$k" "" "measure_disc_${_lop_cur_mib}" >/dev/null 2>&1 || disc_rc=$?
     local disc_outcome=""
-    if [ -f "$CURRENT_CASE_DIR/responses/measure_disc_${size_mib}.json" ]; then
-      disc_outcome="$(jq -r '.outcome // empty' "$CURRENT_CASE_DIR/responses/measure_disc_${size_mib}.json" 2>/dev/null || echo "")"
+    if [ -f "$CURRENT_CASE_DIR/responses/measure_disc_${_lop_cur_mib}.json" ]; then
+      disc_outcome="$(jq -r '.outcome // empty' "$CURRENT_CASE_DIR/responses/measure_disc_${_lop_cur_mib}.json" 2>/dev/null || echo "")"
     fi
     if [ $disc_rc -ne 0 ] || [ "$disc_outcome" != "DISCOVERED" ]; then
-      reason="discover_failed(rc=$disc_rc,outcome=$disc_outcome)"
-      measure_err=1
+      _lop_reason="discover_failed(rc=$disc_rc,outcome=$disc_outcome)"
+      _lop_measure_err=1
       break
     fi
 
-    local trans_job="measure_job_${size_mib}_$(date +%s%N)_$RANDOM"
+    local trans_job="measure_job_${_lop_cur_mib}_$(date +%s%N)_$RANDOM"
     local trans_rc=0
-    cli_transition "$m_b" "$m_bid" "$k" "$COLD_CLASS" "" "" "measure_trans_${size_mib}" "600s" "$trans_job" >/dev/null 2>&1 || trans_rc=$?
+    cli_transition "$m_b" "$m_bid" "$k" "$COLD_CLASS" "" "" "measure_trans_${_lop_cur_mib}" "600s" "$trans_job" >/dev/null 2>&1 || trans_rc=$?
 
-    local meta_file="$CURRENT_CASE_DIR/responses/measure_trans_${size_mib}.meta.json"
-    local duration_ns=0
+    local meta_file="$CURRENT_CASE_DIR/responses/measure_trans_${_lop_cur_mib}.meta.json"
+    local _lop_dur_ns=0
     if [ -f "$meta_file" ]; then
       local t_send t_recv
       t_send="$(jq -r '.t_send_ns // 0' "$meta_file" 2>/dev/null || echo 0)"
       t_recv="$(jq -r '.t_recv_ns // 0' "$meta_file" 2>/dev/null || echo 0)"
-      duration_ns=$(( t_recv - t_send ))
+      _lop_dur_ns=$(( t_recv - t_send ))
     fi
 
-    local trans_resp="$CURRENT_CASE_DIR/responses/measure_trans_${size_mib}.json"
+    local trans_resp="$CURRENT_CASE_DIR/responses/measure_trans_${_lop_cur_mib}.json"
     local trans_outcome=""
     if [ -f "$trans_resp" ]; then
       trans_outcome="$(jq -r '.outcome // empty' "$trans_resp" 2>/dev/null || echo "")"
@@ -1446,16 +1446,16 @@ large_object_prepare() {
     fi
 
     if [ $trans_rc -ne 0 ] || [ "$trans_outcome" != "COMPLETED" ] || [ "$decision_found" != "row5" ]; then
-      reason="sample_validation_failed(rc=$trans_rc,outcome=$trans_outcome,decision=$decision_found)"
-      measure_err=1
+      _lop_reason="sample_validation_failed(rc=$trans_rc,outcome=$trans_outcome,decision=$decision_found)"
+      _lop_measure_err=1
       s3 delete-object --bucket "$m_b" --key "$k" >/dev/null 2>&1 || true
       break
     fi
 
     local sample_json
     sample_json="$(jq -n \
-      --argjson size "$size_mib" \
-      --argjson dur "$duration_ns" \
+      --argjson size "$_lop_cur_mib" \
+      --argjson dur "$_lop_dur_ns" \
       --argjson rc "$trans_rc" \
       --arg out "$trans_outcome" \
       --arg dec "$decision_found" \
@@ -1463,49 +1463,49 @@ large_object_prepare() {
       --arg df_v "${df_vstart:-0}" \
       --arg df_w "${df_ws:-0}" \
       '{size_mib: $size, duration_ns: $dur, cli_rc: $rc, outcome: $out, decision: $dec, job_id: $job, df_avail_vstart: ($df_v | tonumber), df_avail_ws: ($df_w | tonumber)}')"
-    samples+=("$sample_json")
+    _lop_samples+=("$sample_json")
 
     local del_rc=0
     s3 delete-object --bucket "$m_b" --key "$k" >/dev/null 2>&1 || del_rc=$?
     if [ $del_rc -ne 0 ]; then
-      reason="delete_object_failed(rc=$del_rc)"
-      measure_err=1
+      _lop_reason="delete_object_failed(rc=$del_rc)"
+      _lop_measure_err=1
       break
     fi
 
-    if [ "$duration_ns" -ge 5000000000 ]; then
-      selected_mib="$size_mib"
-      selected_duration_ns="$duration_ns"
-      reason="sample_reached_threshold"
+    if [ "$_lop_dur_ns" -ge 5000000000 ]; then
+      _lop_selected_mib="$_lop_cur_mib"
+      _lop_selected_dur="$_lop_dur_ns"
+      _lop_reason="sample_reached_threshold"
       break
     fi
 
-    size_mib=$((size_mib * 2))
+    _lop_cur_mib=$((_lop_cur_mib * 2))
   done
 
   local force_del_rc=0
   bucket_force_delete "$m_b" || force_del_rc=$?
   if [ $force_del_rc -ne 0 ]; then
-    reason="bucket_cleanup_failed"
-    measure_err=1
+    _lop_reason="bucket_cleanup_failed"
+    _lop_measure_err=1
   fi
 
   daemon_stop
   local d_ec=""
   d_ec="$(daemon_exit_code "$inv_measure_id" 2>/dev/null || echo "")"
   if [ "$d_ec" != "0" ]; then
-    reason="daemon_measure_exit_nonzero($d_ec)"
-    measure_err=1
+    _lop_reason="daemon_measure_exit_nonzero($d_ec)"
+    _lop_measure_err=1
   fi
 
   local is_valid=true
-  if [ $measure_err -ne 0 ]; then
+  if [ $_lop_measure_err -ne 0 ]; then
     is_valid=false
   fi
 
   local samples_array="[]"
-  if [ ${#samples[@]} -gt 0 ]; then
-    samples_array="$(printf "%s\n" "${samples[@]}" | jq -s .)"
+  if [ ${#_lop_samples[@]} -gt 0 ]; then
+    samples_array="$(printf "%s\n" "${_lop_samples[@]}" | jq -s .)"
   fi
 
   local cache_dir
@@ -1518,10 +1518,10 @@ large_object_prepare() {
     --arg inv "measure" \
     --arg inv_id "$inv_measure_id" \
     --argjson samples "$samples_array" \
-    --argjson selected "$selected_mib" \
-    --argjson sel_dur "$selected_duration_ns" \
+    --argjson selected "$_lop_selected_mib" \
+    --argjson sel_dur "$_lop_selected_dur" \
     --argjson valid "$is_valid" \
-    --arg reason "$reason" \
+    --arg reason "$_lop_reason" \
     '{run_id: $run, measured_by: $cid, invocation: $inv, invocation_id: $inv_id, samples: $samples, selected_mib: $selected, selected_duration_ns: $sel_dur, valid: $valid, reason: $reason}' \
     > "$cache_file"
 
@@ -1531,12 +1531,12 @@ large_object_prepare() {
     return 1
   fi
 
-  if [ "$selected_mib" = "null" ] || [ -z "$selected_mib" ]; then
+  if [ "$_lop_selected_mib" = "null" ] || [ -z "$_lop_selected_mib" ]; then
     return 3
   fi
 
-  printf -v "$_var_mib" "%s" "$selected_mib"
-  printf -v "$_var_dur" "%s" "$selected_duration_ns"
+  printf -v "$_var_mib" "%s" "$_lop_selected_mib"
+  printf -v "$_var_dur" "%s" "$_lop_selected_dur"
   return 0
 }
 
