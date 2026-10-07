@@ -20,8 +20,28 @@ U-COST-01	internal/cost	TestU_COST_01	Fail-closed validation on invalid cost mod
 U-COST-02	internal/cost	TestU_COST_02	Cost evaluation formulas with minimum billable bytes
 U-COST-03	internal/cost	TestU_COST_03	Payback period table generation from reference AWS pricing
 U-COST-04	internal/cost	TestU_COST_04	Cost model property checks on reference pricing models
+U-EW-01	internal/fast	TestU_EW_01	Daily discrete replay matches direct EWMA updates
+U-EW-02	internal/fast	TestU_EW_02	Daily step with Y=0 matches lazy jump with k=gap
+U-EW-03	internal/fast	TestU_EW_03	UTC boundary event timestamps produce distinct daily EWMA steps
+U-SW-01	internal/fast	TestU_SW_01	Agreement between 1D fast cost and brute force evaluation
+U-SW-02	internal/fast	TestU_SW_02	1D difference array move cost matches brute force transition counts
+U-SW-03	internal/fast	TestU_SW_03	2D difference array cost matches brute force evaluation
+U-SW-04	internal/fast	TestU_SW_04	Score exactly matching threshold assigned to hotter tier
+U-SW-05	internal/fast	TestU_SW_05	Fast budget constraints evaluation matches brute force
+U-SW-06	internal/fast	TestU_SW_06	Coordinate descent candidate consistency and monotonicity
+U-SW-07	internal/fast	TestU_SW_07	Coordinate descent optimum bounded by 2D exhaustive grid
+U-SW-08	internal/fast	TestU_SW_08	Objects below minimum size remain in initial tier without tiering cost
+U-SW-09	internal/fast	TestU_SW_09	Handling when no candidate satisfies constraints
+U-PLOT-01	internal/fast	TestU_PLOT_01	Grid cell metrics in plot files match brute force evaluation
+U-PLOT-02	internal/fast	TestU_PLOT_02	Histogram total count and bin boundary properties
+U-PLOT-03	internal/fast	TestU_PLOT_03	Alpha grid test ratio matches brute force evaluation of theta star
+U-PLOT-04	internal/fast	TestU_PLOT_04	Grid downsampling preserves best candidates and baseline thresholds
+U-SPLIT-01	internal/fast	TestU_SPLIT_01	Window cost additivity between warmup, train, and test
+U-SPLIT-02	internal/fast	TestU_SPLIT_02	Score continuity across train/test split boundary
+U-SPLIT-03	internal/fast	TestU_SPLIT_03	Validation of split parameters mutual exclusivity
 U-VIT-01	internal/viterbi	TestU_VIT_01	Verification of note example DP cost table and traceback path
 U-VIT-02	internal/viterbi	TestU_VIT_02	Truncated horizon optimal cost verification
+U-VIT-03	internal/fast	TestU_VIT_03	Viterbi OPT cost lower bound holds against all Layer A candidates
 U-VIT-04	internal/viterbi	TestU_VIT_04	Agreement between Viterbi DP and brute-force path enumeration
 U-VIT-05	internal/viterbi	TestU_VIT_05	Mid-life window lower bound with free initial tier
 U-REG-01	tests	TestU_REG_01	Two-way consistency between unit_registry.tsv and TestU_* test functions
