@@ -67,6 +67,7 @@ Copy `env.example` to an unversioned environment file (or source `/scratch/vstar
 | `CLI_BIN` | Path to `rgw-tier-transition-cli` | `/scratch/it/bin/rgw-tier-transition-cli` |
 | `RAMP_BIN` | Path to `rgw-tier-transition-ramp` | `/scratch/it/bin/rgw-tier-transition-ramp` |
 | `IT_CLEANUP` | S3 cleanup mode: `pass` (default), `always`, `never` | `pass` |
+| `IT_CLEANUP_CMD_TIMEOUT_S` | Timeout in seconds for cleanup commands | `120` |
 | `IT_CASE_TIMEOUT_S` | Per-case execution timeout in seconds | `3600` |
 | `IT_SELFTEST` | Set to 1 to run harness standalone self-tests without Ceph | `0` |
 | `S3_ENDPOINT` | RGW endpoint URL | `http://127.0.0.1:8000` |
@@ -100,7 +101,12 @@ Generate markdown summary report from run evidence:
 ./report.sh "$IT_WS/evidence/$RUN_ID" > report.md
 ```
 
-Run harness self-test (21 verification assertions without Ceph/S3):
+Package run evidence into a standalone, sanitized archive:
+```bash
+./package_evidence.sh "$IT_WS/evidence/$RUN_ID" "$OUT_DIR"
+```
+
+Run harness self-test (33 verification assertions without Ceph/S3):
 ```bash
 ./selftest.sh
 ```
@@ -108,9 +114,10 @@ Run harness self-test (21 verification assertions without Ceph/S3):
 ## Special Test Considerations & Operational Warnings
 
 - **H8a RADOS Deletion Warning**: Case `H8a` intentionally deletes a secondary tail data chunk from the RADOS pool via `rados -c "$CEPH_CONF" -p <pool> rm` to simulate missing tail corruption (Row 8). **NEVER execute H8a on a production, staging, or shared Ceph cluster**. It is strictly confined to dedicated, disposable vstart test clusters.
-- **H8b Concurrent Helper & GC**: Case `H8b` creates a 64 MiB object with a single `s3api put-object`, pauses the transition at the `pretransition` hook, runs `rgw-tier-helper-smoke` to rewrite the object STANDARD→STANDARD with the discovered mtime, triggers Ceph GC (`radosgw-admin gc process --include-all`), then releases the hook and records the transition outcome.
-- **L1 LogSink Non-Blocking & Backpressure**: Case `L1` connects daemon stdout to a FIFO (`daemon/<NN>-<label>/stdout.fifo`) drained by a registered `cat` reader. It measures a baseline p95 over 20 sequential TRANSITION calls on already-COLD objects, sends `SIGSTOP` to the reader, then sends `int((4096 + pipe_size / avg_line_len) * 1.2)` requests (several thousand in practice) to fill the ring and the pipe. It requires proof that the writer is blocked (`wchan` or `FIONREAD`), checks that the stuck-phase p95 is at most 2× the baseline, and after `SIGCONT` and stop requires `log_records_dropped > 0`.
-- **Large Objects**: `H8a` and `H8b` use 64 MiB objects. `F16`, `F18`, `F19`, `F20`, `T1` and `L3` use the size selected by `large_object_ensure`: starting at 256 MiB and doubling up to `IT_LARGE_MAX_MIB` (default 2048) until one copy takes at least 5 s. Each sample needs 3× its size free on both the `VSTART_DEST` and `IT_WS` filesystems.
+- **H8b Concurrent Helper & GC**: Case `H8b` creates a 64 MiB multipart object (16 MiB × 4 parts), pauses the transition at the `pretransition` hook, runs `rgw-tier-helper-smoke` to rewrite the object STANDARD→STANDARD with the discovered mtime, triggers Ceph GC (`radosgw-admin gc process --include-all`), then releases the hook and records the transition outcome with post-check validation.
+- **L1 / L2 LogSink Non-Blocking & Backpressure**: Cases `L1` and `L2` connect daemon stdout to a FIFO drained by a registered background reader. Baseline p95 is measured across transition calls on already-COLD objects. The buffer and pipe are filled via `rgw-tier-transition-ramp` after sending `SIGSTOP` to the reader. Requires proof that the writer is blocked (`wchan` or `FIONREAD`), checks that p95 remains bounded, and after `SIGCONT` and stop requires `log_records_dropped > 0`.
+- **L3 Execution Order & In-Progress Copy Proof**: Case `L3` launches the daemon with FIFO stdout and an active reader, dispatches a transition for a large object, polls daemon metrics from the same invocation until `busy_workers >= 1` and `inflight >= 1` (proving the copy is actively running), then sends `SIGSTOP` to the reader to build backpressure during the large copy, verifying the daemon completes without crash or deadlock.
+- **Large Objects**: Large object size calibration is measured in a dedicated invocation `measure` before the case's `main` invocation (starting at 256 MiB and doubling up to `IT_LARGE_MAX_MIB`, default 2048, until one copy takes at least 5 s) and cached for remaining cases (`F16`, `F18`, `F19`, `F20`, `T1`, `L3`). Each sample requires 3× free space on both `VSTART_DEST` and `IT_WS` filesystems.
 
 ## Evidence Layout
 
@@ -119,8 +126,13 @@ For each executed test case, output is recorded under `$IT_WS/evidence/$RUN_ID/<
 - `error_reason`: Machine-readable reason string when status is not PASS.
 - `assertions.txt`: Individual assertion results with actual and expected values.
 - `commands.txt`: Sanitized shell commands executed during the case.
+- `daemons.tsv`: Table mapping daemon PID, launcher PID, invocation ID, and invocation directory.
+- `daemon/<NN>-<label>/`: Daemon execution artifacts per invocation (stdout, stderr, config, pid, and launcher-owned `exit_code`).
 - `responses/*.json`: CLI stdout responses and exit codes.
 - `responses/*.meta.json`: Request metadata (job_id, invocation, op, key, version).
-- `daemon/<NN>-<label>/`: Daemon execution artifacts per invocation (stdout, stderr, config, pid, exit code).
 - `s3/*.json`: HeadObject and ListObjectVersions query results.
+- `s3_assertions.jsonl`: S3 assertions recorded with exact object identity and invocation ID.
+- `stat/index.jsonl`: Object stat records indexed with exact identity correlation.
 - `stat.json`, `md5.txt`: Object metadata and data integrity checksums.
+- `ramp/`: Input parameters, per-request records, and summary outcome metrics from `rgw-tier-transition-ramp`.
+- `timing.json`: Timestamps, monotonic clock durations, and overlap proof records for async operations.
