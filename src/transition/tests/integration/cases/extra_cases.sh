@@ -23,9 +23,13 @@ case_X01() {
   # Send 12-byte header with invalid magic "BADM"
   local py_client="$CURRENT_CASE_DIR/bad_magic.py"
   cat <<'EOF' > "$py_client"
-import socket, sys, json
+import socket, sys, json, os
+sys.path.insert(0, sys.argv[3])
+from wire_decode import decode_response
 
 sock_path = sys.argv[1]
+evidence_dir = sys.argv[2]
+
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sock_path)
 # 12-byte header: magic(4) + ver(1) + msg_type(1) + reserved(2) + payload_len(4)
@@ -40,47 +44,32 @@ while True:
     resp += chunk
 s.close()
 
-if len(resp) < 13:
-    sys.stderr.write(f"Response too short: {len(resp)} bytes\n")
-    sys.exit(1)
+with open(os.path.join(evidence_dir, "x01_response.hex"), "w") as f:
+    f.write(resp.hex())
 
-# Decode entire response frame per protocol.md
-magic = resp[0:4].decode('latin1', errors='replace')
-ver = resp[4]
-msg_type = resp[5]
-flags = int.from_bytes(resp[6:8], 'big')
-payload_len = int.from_bytes(resp[8:12], 'big')
-outcome = resp[12]
-payload_body = resp[13:12 + payload_len].decode('utf-8', errors='replace')
+decoded = decode_response(resp)
+with open(os.path.join(evidence_dir, "x01_decoded.json"), "w") as f:
+    json.dump(decoded, f, indent=2)
 
-data = {
-    "magic": magic,
-    "version": ver,
-    "msg_type": msg_type,
-    "flags": flags,
-    "payload_len": payload_len,
-    "outcome": outcome,
-    "payload_body": payload_body
-}
-print(json.dumps(data))
+print(json.dumps(decoded))
 EOF
 
+  local py_rc=0
   local py_out
-  py_out="$(python3 "$py_client" "$sock")"
-  echo "$py_out" > "$CURRENT_CASE_DIR/x01_decoded.json"
+  py_out="$(python3 "$py_client" "$sock" "$CURRENT_CASE_DIR" "$SCRIPT_DIR")" || py_rc=$?
+  if [ $py_rc -ne 0 ]; then
+    case_error "x01_wire_decode_failed"
+    return 1
+  fi
   echo "X01 bad magic response: $py_out" >> "$CURRENT_CASE_DIR/assertions.txt"
 
-  local outcome_val
+  local outcome_val job_id_val flags_val
   outcome_val="$(jq -r .outcome "$CURRENT_CASE_DIR/x01_decoded.json")"
-  assert_eq "bad_magic_outcome_invalid_request" "$outcome_val" "10" "$CURRENT_CASE_DIR/x01_decoded.json"
-
-  local magic_val
-  magic_val="$(jq -r .magic "$CURRENT_CASE_DIR/x01_decoded.json")"
-  assert_eq "bad_magic_resp_magic" "$magic_val" "RGWT" "$CURRENT_CASE_DIR/x01_decoded.json"
-
-  local ver_val
-  ver_val="$(jq -r .version "$CURRENT_CASE_DIR/x01_decoded.json")"
-  assert_eq "bad_magic_resp_version" "$ver_val" "1" "$CURRENT_CASE_DIR/x01_decoded.json"
+  job_id_val="$(jq -r .job_id "$CURRENT_CASE_DIR/x01_decoded.json")"
+  flags_val="$(jq -r .snapshot_flags "$CURRENT_CASE_DIR/x01_decoded.json")"
+  assert_eq "x01_outcome_invalid_request" "$outcome_val" "10" "$CURRENT_CASE_DIR/x01_decoded.json"
+  assert_eq "x01_job_id_empty" "$job_id_val" "" "$CURRENT_CASE_DIR/x01_decoded.json"
+  assert_eq "x01_snapshot_flags_zero" "$flags_val" "0" "$CURRENT_CASE_DIR/x01_decoded.json"
 
   # Daemon still serves valid DISCOVER
   cli_discover "$b" "$bid" "$k" "" "main"
@@ -90,7 +79,7 @@ EOF
 
   # Assert delta requests_invalid == 1 per FIX_v5 §7.5
   local inv_out
-  inv_out="$(cat "$CURRENT_CASE_DIR/daemon.stdout" 2>/dev/null || true)"
+  inv_out="$(cat "$CURRENT_CASE_DIR/daemon/$CURRENT_DAEMON_INV_ID/stdout" 2>/dev/null || cat "$CURRENT_CASE_DIR/daemon/01-main/stdout" 2>/dev/null || true)"
   local last_m
   last_m="$(grep '"event":"metrics"' <<< "$inv_out" | tail -n1 || true)"
   local req_inv=0
@@ -114,9 +103,13 @@ case_X02() {
   # Send valid header with payload_len > 8192 (e.g. 65536), send 1 KiB, then wait
   local py_client="$CURRENT_CASE_DIR/oversize_payload.py"
   cat <<'EOF' > "$py_client"
-import socket, sys, time, json
+import socket, sys, time, json, os
+sys.path.insert(0, sys.argv[3])
+from wire_decode import decode_response
 
 sock_path = sys.argv[1]
+evidence_dir = sys.argv[2]
+
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sock_path)
 
@@ -145,40 +138,35 @@ except Exception:
 t_client_close = time.monotonic()
 s.close()
 
-if len(resp) < 13:
-    sys.stderr.write(f"Response too short: {len(resp)} bytes\n")
-    sys.exit(1)
+with open(os.path.join(evidence_dir, "x02_response.hex"), "w") as f:
+    f.write(resp.hex())
 
-magic = resp[0:4].decode('latin1', errors='replace')
-ver = resp[4]
-msg_type = resp[5]
-flags = int.from_bytes(resp[6:8], 'big')
-payload_len = int.from_bytes(resp[8:12], 'big')
-outcome = resp[12]
-payload_body = resp[13:12 + payload_len].decode('utf-8', errors='replace')
+decoded = decode_response(resp)
+decoded["t_resp"] = t_resp
+decoded["t_client_close"] = t_client_close
 
-data = {
-    "magic": magic,
-    "version": ver,
-    "msg_type": msg_type,
-    "flags": flags,
-    "payload_len": payload_len,
-    "outcome": outcome,
-    "payload_body": payload_body,
-    "t_resp": t_resp,
-    "t_client_close": t_client_close
-}
-print(json.dumps(data))
+with open(os.path.join(evidence_dir, "x02_decoded.json"), "w") as f:
+    json.dump(decoded, f, indent=2)
+
+print(json.dumps(decoded))
 EOF
 
+  local py_rc=0
   local py_out
-  py_out="$(python3 "$py_client" "$sock")"
-  echo "$py_out" > "$CURRENT_CASE_DIR/x02_decoded.json"
+  py_out="$(python3 "$py_client" "$sock" "$CURRENT_CASE_DIR" "$SCRIPT_DIR")" || py_rc=$?
+  if [ $py_rc -ne 0 ]; then
+    case_error "x02_wire_decode_failed"
+    return 1
+  fi
   echo "X02 oversize payload response: $py_out" >> "$CURRENT_CASE_DIR/assertions.txt"
 
-  local outcome_val
+  local outcome_val job_id_val flags_val
   outcome_val="$(jq -r .outcome "$CURRENT_CASE_DIR/x02_decoded.json")"
-  assert_eq "oversize_outcome_invalid_request" "$outcome_val" "10" "$CURRENT_CASE_DIR/x02_decoded.json"
+  job_id_val="$(jq -r .job_id "$CURRENT_CASE_DIR/x02_decoded.json")"
+  flags_val="$(jq -r .snapshot_flags "$CURRENT_CASE_DIR/x02_decoded.json")"
+  assert_eq "x02_outcome_invalid_request" "$outcome_val" "10" "$CURRENT_CASE_DIR/x02_decoded.json"
+  assert_eq "x02_job_id_empty" "$job_id_val" "" "$CURRENT_CASE_DIR/x02_decoded.json"
+  assert_eq "x02_snapshot_flags_zero" "$flags_val" "0" "$CURRENT_CASE_DIR/x02_decoded.json"
 
   local t_resp
   t_resp="$(jq -r .t_resp "$CURRENT_CASE_DIR/x02_decoded.json")"
@@ -200,7 +188,7 @@ EOF
 
   # Assert delta requests_invalid == 1 per FIX_v5 §7.5
   local inv_out
-  inv_out="$(cat "$CURRENT_CASE_DIR/daemon.stdout" 2>/dev/null || true)"
+  inv_out="$(cat "$CURRENT_CASE_DIR/daemon/$CURRENT_DAEMON_INV_ID/stdout" 2>/dev/null || cat "$CURRENT_CASE_DIR/daemon/01-main/stdout" 2>/dev/null || true)"
   local last_m
   last_m="$(grep '"event":"metrics"' <<< "$inv_out" | tail -n1 || true)"
   local req_inv=0

@@ -735,7 +735,9 @@ case_S1() {
 
   local py_script="$CURRENT_CASE_DIR/s1_client.py"
   cat <<'EOF' > "$py_script"
-import socket, sys, time, json, subprocess
+import socket, sys, time, json, os, subprocess, threading, struct
+sys.path.insert(0, sys.argv[7])
+from wire_decode import decode_request, decode_response
 
 sock_path = sys.argv[1]
 b = sys.argv[2]
@@ -749,56 +751,100 @@ evidence_dir = sys.argv[6]
 golden_hex = "524757540101000000000046000000056a6f622d320000000774656e616e74310000000a7a6f6e652e3132332e3400000004646f63730000000b74c3a0692d6c69e1bb877500000000000000000000000000"
 golden_bytes = bytes.fromhex(golden_hex)
 
-# Pre-validation: Decode frame and compare with golden specification
-magic = golden_bytes[0:4]
-ver = golden_bytes[4]
-msg_type = golden_bytes[5]
-flags = int.from_bytes(golden_bytes[6:8], 'big')
-payload_len = int.from_bytes(golden_bytes[8:12], 'big')
+# Pre-validation: Decode frame using decode_request and compare every field with protocol.md §5.2
+try:
+    req = decode_request(golden_bytes)
+except Exception as e:
+    sys.stderr.write(f"Golden frame decode failed: {e}\n")
+    sys.exit(42)
 
-if magic != b"RGWT" or ver != 1 or msg_type != 1 or payload_len != 70:
-    sys.stderr.write("Golden frame decode mismatch in header\n")
-    sys.exit(1)
+if (req.get("op") != "DISCOVER" or
+    req.get("job_id") != "job-2" or
+    req.get("tenant") != "tenant1" or
+    req.get("bucket_instance_id") != "zone.123.4" or
+    req.get("bucket_name") != "docs" or
+    req.get("storage_key_K") != "tài-liệu" or
+    req.get("target_storage_class") != "" or
+    req.get("request_flags") != 0 or
+    req.get("expected_mtime_ns") != "0"):
+    sys.stderr.write(f"Golden request field mismatch: {req}\n")
+    sys.exit(42)
 
 # Connect
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sock_path)
 t_connect = time.monotonic()
 
+bytes_sent = []
+
 # Send byte 0
 s.sendall(golden_bytes[:1])
 t_send_0 = time.monotonic()
+bytes_sent.append({"byte_index": 0, "val": golden_bytes[0], "t": t_send_0})
 
 # Launch parallel client immediately after byte 0
-par_proc = subprocess.Popen([
-    cli_bin, "--socket", sock_path, "--op", "discover",
-    "--bucket", b, "--bucket-id", bid, "--object", k
-], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-import threading
 t_done = None
-par_out = b""
-par_err = b""
 par_rc = -1
+par_json = {}
 
-def wait_par():
-    global t_done, par_out, par_err, par_rc
-    par_out, par_err = par_proc.communicate()
-    t_done = time.monotonic()
-    par_rc = par_proc.returncode
+def run_parallel():
+    global t_done, par_rc, par_json
+    try:
+        psock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        psock.connect(sock_path)
+        p_req = encode_request(
+            op="DISCOVER",
+            job_id="job-s1-parallel",
+            tenant="",
+            bucket_instance_id=bid,
+            bucket_name=b,
+            storage_key_K=k,
+        )
+        psock.sendall(p_req)
+        resp_buf = bytearray()
+        while len(resp_buf) < 12:
+            chunk = psock.recv(12 - len(resp_buf))
+            if not chunk:
+                break
+            resp_buf.extend(chunk)
+        if len(resp_buf) == 12:
+            plen = struct.unpack(">I", resp_buf[8:12])[0]
+            target_len = 12 + plen
+            while len(resp_buf) < target_len:
+                chunk = psock.recv(target_len - len(resp_buf))
+                if not chunk:
+                    break
+                resp_buf.extend(chunk)
+        psock.close()
+        t_done = time.monotonic()
 
-th = threading.Thread(target=wait_par)
+        raw_resp = bytes(resp_buf)
+        with open(os.path.join(evidence_dir, "s1_parallel_response.hex"), "w") as f:
+            f.write(raw_resp.hex() + "\n")
+
+        par_json = decode_response(raw_resp)
+        with open(os.path.join(evidence_dir, "s1_parallel_decoded.json"), "w") as f:
+            json.dump(par_json, f, indent=2)
+        par_rc = 0
+    except Exception as e:
+        sys.stderr.write(f"Parallel client error: {e}\n")
+        t_done = time.monotonic()
+        par_rc = 1
+
+th = threading.Thread(target=run_parallel)
 th.start()
 
 # Drip remaining bytes slowly (1 byte every 150ms) to trigger 1000ms read timeout
 t_eof = None
 try:
-    for b_byte in golden_bytes[1:]:
+    for idx, b_byte in enumerate(golden_bytes[1:], start=1):
         time.sleep(0.15)
         sent = s.send(bytes([b_byte]))
+        t_now = time.monotonic()
         if sent == 0:
-            t_eof = time.monotonic()
+            t_eof = t_now
             break
+        bytes_sent.append({"byte_index": idx, "val": b_byte, "t": t_now})
 except (BrokenPipeError, ConnectionResetError, OSError):
     t_eof = time.monotonic()
 
@@ -818,22 +864,15 @@ if t_eof is None:
 s.close()
 th.join()
 
-# Parse parallel client response
-par_json = {}
-if par_out:
-    try:
-        par_json = json.loads(par_out.decode('utf-8'))
-    except Exception:
-        pass
-
 out_record = {
     "t_connect": t_connect,
     "t_send_0": t_send_0,
     "t_eof": t_eof,
     "t_done": t_done,
     "eof_duration": t_eof - t_connect,
+    "bytes_sent": bytes_sent,
     "parallel_rc": par_rc,
-    "parallel_outcome": par_json.get("outcome", "")
+    "parallel_outcome": par_json.get("outcome_name", par_json.get("outcome", ""))
 }
 with open(evidence_dir + "/s1_record.json", "w") as f:
     json.dump(out_record, f, indent=2)
@@ -842,14 +881,25 @@ print(json.dumps(out_record))
 EOF
 
   local py_pid=""
-  python3 "$py_script" "$sock_path" "$b" "$bid" "$k" "$CLI_BIN" "$CURRENT_CASE_DIR" > "$CURRENT_CASE_DIR/s1_out.json" &
+  python3 "$py_script" "$sock_path" "$b" "$bid" "$k" "$CLI_BIN" "$CURRENT_CASE_DIR" "$SCRIPT_DIR" > "$CURRENT_CASE_DIR/s1_out.json" &
   py_pid=$!
   register_bg_pid "$py_pid"
 
-  wait "$py_pid" 2>/dev/null || true
+  local py_rc=0
+  wait "$py_pid" 2>/dev/null || py_rc=$?
   unregister_bg_pid "$py_pid"
 
+  if [ "$py_rc" -ne 0 ]; then
+    case_error "s1_client_failed"
+    return 1
+  fi
+
   local rec="$CURRENT_CASE_DIR/s1_record.json"
+  if [ ! -f "$rec" ]; then
+    case_error "s1_record_missing"
+    return 1
+  fi
+
   local eof_dur
   eof_dur="$(jq -r .eof_duration "$rec")"
   local t_done
@@ -886,7 +936,7 @@ EOF
 
   # Assert delta requests_timed_out == 1
   local inv_out
-  inv_out="$(cat "$CURRENT_CASE_DIR/daemon.stdout" 2>/dev/null || true)"
+  inv_out="$(cat "${CURRENT_DAEMON_INV_DIR:-$CURRENT_CASE_DIR/daemon/01-main}/stdout" 2>/dev/null || cat "$CURRENT_CASE_DIR/daemon.stdout" 2>/dev/null || true)"
   local last_m
   last_m="$(grep '"event":"metrics"' <<< "$inv_out" | tail -n1 || true)"
   local timed_out=0

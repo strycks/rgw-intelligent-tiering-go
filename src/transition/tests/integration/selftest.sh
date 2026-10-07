@@ -1548,6 +1548,96 @@ fi
 assert_selftest 31 "Cleanup: stub LIST retained hangs; stub ceph osd metadata hangs; mode never; restart with a different grace" \
   '[ $bounded_ok -eq 1 ]'
 
+# 32. wire_decode.py: golden V3, V4 decode every field correctly; frame 13 byte outcome 10; wrong magic; reserved != 0; wrong payload_len; LP out of bounds; flags bit 3; extra bytes (FIX_v6 §15 Probe 32)
+p32_ok=0
+if python3 -c '
+import sys
+sys.path.insert(0, "'"$SCRIPT_DIR"'")
+from wire_decode import decode_response
+
+# Golden V3
+v3_hex = "52475754018100000000003d020700000000000018d486e0e701ca4a0000000000000000000000000010000000000000002625a000000004434f4c44000000056a6f622d3100000000"
+v3 = decode_response(bytes.fromhex(v3_hex))
+assert v3["outcome"] == 2
+assert v3["snapshot_flags"] == 7
+assert v3["error_code"] == 0
+assert v3["mtime_ns"] == "1789203252479380042"
+assert v3["olh_epoch"] == "0"
+assert v3["size"] == 1048576
+assert v3["duration_us"] == 2500000
+assert v3["storage_class"] == "COLD"
+assert v3["job_id"] == "job-1"
+assert v3["message"] == ""
+
+# Golden V4
+v4_hex = "52475754018100000000004e04030000ffffff8318d486e40ae47f620000000000000000000000000000100000000000000004b0000000085354414e44415244000000056a6f622d310000000d6d74696d65206368616e676564"
+v4 = decode_response(bytes.fromhex(v4_hex))
+assert v4["outcome"] == 4
+assert v4["snapshot_flags"] == 3
+assert v4["error_code"] == -125
+assert v4["mtime_ns"] == "1789203265966341986"
+assert v4["olh_epoch"] == "0"
+assert v4["size"] == 4096
+assert v4["duration_us"] == 1200
+assert v4["storage_class"] == "STANDARD"
+assert v4["job_id"] == "job-1"
+assert v4["message"] == "mtime changed"
+
+def must_fail(b, desc):
+    try:
+        decode_response(bytes(b))
+        sys.stderr.write(f"FAILED: did not raise ValueError for {desc}\n")
+        sys.exit(1)
+    except ValueError:
+        pass
+
+# 13 byte frame outcome 10
+must_fail(bytes.fromhex("5247575401810000000000010a"), "13-byte frame outcome 10")
+
+v3_b = bytearray(bytes.fromhex(v3_hex))
+
+# wrong magic
+b = bytearray(v3_b)
+b[0:4] = b"BADM"
+must_fail(b, "wrong magic")
+
+# header reserved != 0
+b = bytearray(v3_b)
+b[6] = 1
+must_fail(b, "header reserved != 0")
+
+# payload reserved != 0
+b = bytearray(v3_b)
+b[14] = 1
+must_fail(b, "payload reserved != 0")
+
+# wrong payload_len
+b = bytearray(v3_b)
+b[11] = 0x50
+must_fail(b, "wrong payload_len")
+
+# LP out of bounds
+b = bytearray(v3_b)
+b[55] = 0xFF
+must_fail(b, "LP out of bounds")
+
+# flags bit 3 set
+b = bytearray(v3_b)
+b[13] |= 0x08
+must_fail(b, "flags bit 3 set")
+
+# byte thua
+b = bytearray(v3_b)
+b.append(0x00)
+b[11] += 1
+must_fail(b, "trailing bytes")
+'; then
+  p32_ok=1
+fi
+
+assert_selftest 32 "wire_decode.py: golden V3, V4 decode correctly; frame 13b, magic, reserved, payload_len, LP, flags bit 3, extra bytes raise ValueError" \
+  '[ $p32_ok -eq 1 ]'
+
 echo "=========================================================="
 echo " Selftest Execution Finished: $PASS_CNT Passed, $FAIL_CNT Failed"
 echo "=========================================================="
