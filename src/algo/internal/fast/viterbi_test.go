@@ -1,5 +1,5 @@
 // Package fast tests the fundamental lower bound invariant of Viterbi OPT against Layer A policies.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §10, §14.3
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §10, §14.3, docs/PLANS/algo/FIX_v1.md §6, §11.2
 // Key Invariant: A6: OPT <= cost of any Layer A policy across all grid candidates on the same trace and window.
 // Boundary: Cross-validation between Viterbi dynamic programming and Layer A fast evaluations.
 
@@ -8,11 +8,11 @@ package fast_test
 import (
 	"math/rand/v2"
 	"path/filepath"
-	"sort"
 	"testing"
 
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
 	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
+	"github.com/strycks/rgw-tiering-algo/internal/config"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
 	"github.com/strycks/rgw-tiering-algo/internal/fast"
 	"github.com/strycks/rgw-tiering-algo/internal/fullsim"
@@ -29,9 +29,8 @@ func TestU_VIT_03(t *testing.T) {
 
 	tiers2 := []string{"STANDARD", "COLD"}
 	tiers3 := []string{"STANDARD", "COLD", "GLACIER"}
-	thetas2 := []float64{0.2, 0.5, 1.0, 2.0}
-	thetas3_0 := []float64{1.0, 2.0}
-	thetas3_1 := []float64{0.2, 0.5}
+	grid2 := []float64{0.2, 0.5, 1.0, 2.0}
+	grid3 := []float64{0.2, 0.5, 1.0, 2.0}
 
 	rng := rand.New(rand.NewPCG(2026, 1007))
 
@@ -40,54 +39,72 @@ func TestU_VIT_03(t *testing.T) {
 		obj := makeRandomObject("obj", numDays, rng)
 		alpha := 0.1 + rng.Float64()*0.6
 
-		// Alternate between T = 2 and T = 3
 		useT3 := (tr%2 == 1)
 		tierOrder := tiers2
+		grid := grid2
 		if useT3 {
 			tierOrder = tiers3
+			grid = grid3
 		}
 
-		// Calculate OPT for this object over active cost window [1, numDays) starting from initial tier
-		optRes := viterbi.SolveObject(obj, cm, tierOrder, 1, int64(numDays), tierOrder[0], false)
-		optCost := optRes.TotalCost
+		i0 := rng.IntN(len(tierOrder))
+		warmup := int64(tr % 4) // 0..3
+		split := int64(numDays)
+		if warmup >= split-1 {
+			warmup = 0
+		}
+		windows := config.Windows{Start: 0, TrainStart: warmup, Split: split, End: int64(numDays)}
 
-		// Replay Layer A
-		recs, _, trans, _ := fast.ReplayObjectAlpha(obj, alpha, 0, 0, int64(numDays), int64(numDays), 0)
-		sort.Slice(recs, func(i, j int) bool { return recs[i].Score < recs[j].Score })
+		ds := &aggregate.Dataset{
+			Objects: []*aggregate.Object{obj},
+			Config:  aggregate.Config{StartDay: 0, NDays: int64(numDays), DaySeconds: 86400},
+		}
 
-		// Check all candidates
+		optSummary := viterbi.SolveDataset(ds, cm, tierOrder, warmup, split, i0)
+		optCost := optSummary.TotalCost
+
+		tables, err := fast.BuildAlphaTables(ds, cm, tierOrder, i0, alpha, grid, 0, windows, 100000)
+		if err != nil {
+			t.Fatalf("BuildAlphaTables: %v", err)
+		}
+
 		if !useT3 {
-			for _, th0 := range thetas2 {
-				th := []float64{th0}
-				layerACost, _, _, _, _, _, _ := fast.BruteForceMetrics(recs, trans, th, cm, tierOrder)
-				if optCost > layerACost+1e-9 {
-					t.Fatalf("trace %d T=2 theta %.2f: OPT (%.6f) > Layer A (%.6f)", tr, th0, optCost, layerACost)
+			for k0 := 0; k0 < len(grid); k0++ {
+				k := []int{k0}
+				trainMetrics := tables.Train.EvaluateWindow(k, cm)
+				if optCost > trainMetrics.Total+1e-9 {
+					t.Fatalf("tr %d T=2 k0 %d: OPT (%.6f) > Table (%.6f)", tr, k0, optCost, trainMetrics.Total)
 				}
 
-				// Check Layer B full simulator
+				th := []float64{grid[k0]}
+				evalTrain, _, err := fast.Evaluate(ds, cm, tierOrder, i0, alpha, th, 0, windows)
+				if err != nil {
+					t.Fatalf("Evaluate: %v", err)
+				}
+				if optCost > evalTrain.Total+1e-9 {
+					t.Fatalf("tr %d T=2 k0 %d: OPT (%.6f) > Evaluate (%.6f)", tr, k0, optCost, evalTrain.Total)
+				}
+
+				// Check Layer B
 				basePol := policy.Policy{
 					EWMAAlpha: alpha,
 					Tiers: []policy.Tier{
-						{StorageClass: tiers2[0], MinScore: th0},
+						{StorageClass: tiers2[0], MinScore: grid[k0]},
 						{StorageClass: tiers2[1], MinScore: 0.0},
 					},
 					DeferDays:          1,
 					MaxEvalHorizonDays: 365,
 				}
-				ds := &aggregate.Dataset{
-					Objects: []*aggregate.Object{obj},
-					Config:  aggregate.Config{StartDay: 0, NDays: int64(numDays), DaySeconds: 86400},
-				}
 				cfg := fullsim.SimulationConfig{
 					CostModel:           cm,
 					BasePolicy:          basePol,
-					WarmupDays:          1,
-					SplitDay:            int64(numDays),
-					InitialStorageClass: tiers2[0],
+					WarmupDays:          warmup,
+					SplitDay:            split,
+					InitialStorageClass: tierOrder[i0],
 				}
 				cand := fullsim.Candidate{
 					Alpha:              alpha,
-					Theta:              []float64{th0, 0.0},
+					Theta:              []float64{grid[k0], 0.0},
 					MinObjectSizeBytes: 0,
 					DeferDays:          1,
 					MaxEvalHorizonDays: 365,
@@ -98,46 +115,51 @@ func TestU_VIT_03(t *testing.T) {
 				}
 				layerBCost := resB.Train.StorageCost + resB.Train.AccessCost + resB.Train.MoveCost
 				if optCost > layerBCost+1e-9 {
-					t.Fatalf("trace %d T=2 theta %.2f: OPT (%.6f) > Layer B (%.6f)", tr, th0, optCost, layerBCost)
+					t.Fatalf("tr %d T=2 k0 %d: OPT (%.6f) > Layer B (%.6f)", tr, k0, optCost, layerBCost)
 				}
 			}
 		} else {
-			for _, th0 := range thetas3_0 {
-				for _, th1 := range thetas3_1 {
-					if th0 <= th1 {
+			for i := 0; i < len(grid); i++ {
+				for j := 0; j < len(grid); j++ {
+					if i <= j {
 						continue
 					}
-					th := []float64{th0, th1}
-					layerACost, _, _, _, _, _, _ := fast.BruteForceMetrics(recs, trans, th, cm, tierOrder)
-					if optCost > layerACost+1e-9 {
-						t.Fatalf("trace %d T=3 thetas (%.2f, %.2f): OPT (%.6f) > Layer A (%.6f)", tr, th0, th1, optCost, layerACost)
+					k := []int{i, j}
+					trainMetrics := tables.Train.EvaluateWindow(k, cm)
+					if optCost > trainMetrics.Total+1e-9 {
+						t.Fatalf("tr %d T=3 k (%d,%d): OPT (%.6f) > Table (%.6f)", tr, i, j, optCost, trainMetrics.Total)
 					}
 
-					// Check Layer B full simulator
+					th := []float64{grid[i], grid[j]}
+					evalTrain, _, err := fast.Evaluate(ds, cm, tierOrder, i0, alpha, th, 0, windows)
+					if err != nil {
+						t.Fatalf("Evaluate: %v", err)
+					}
+					if optCost > evalTrain.Total+1e-9 {
+						t.Fatalf("tr %d T=3 k (%d,%d): OPT (%.6f) > Evaluate (%.6f)", tr, i, j, optCost, evalTrain.Total)
+					}
+
+					// Check Layer B
 					basePol := policy.Policy{
 						EWMAAlpha: alpha,
 						Tiers: []policy.Tier{
-							{StorageClass: tiers3[0], MinScore: th0},
-							{StorageClass: tiers3[1], MinScore: th1},
+							{StorageClass: tiers3[0], MinScore: grid[i]},
+							{StorageClass: tiers3[1], MinScore: grid[j]},
 							{StorageClass: tiers3[2], MinScore: 0.0},
 						},
 						DeferDays:          1,
 						MaxEvalHorizonDays: 365,
 					}
-					ds := &aggregate.Dataset{
-						Objects: []*aggregate.Object{obj},
-						Config:  aggregate.Config{StartDay: 0, NDays: int64(numDays), DaySeconds: 86400},
-					}
 					cfg := fullsim.SimulationConfig{
 						CostModel:           cm,
 						BasePolicy:          basePol,
-						WarmupDays:          1,
-						SplitDay:            int64(numDays),
-						InitialStorageClass: tiers3[0],
+						WarmupDays:          warmup,
+						SplitDay:            split,
+						InitialStorageClass: tierOrder[i0],
 					}
 					cand := fullsim.Candidate{
 						Alpha:              alpha,
-						Theta:              []float64{th0, th1, 0.0},
+						Theta:              []float64{grid[i], grid[j], 0.0},
 						MinObjectSizeBytes: 0,
 						DeferDays:          1,
 						MaxEvalHorizonDays: 365,
@@ -148,7 +170,7 @@ func TestU_VIT_03(t *testing.T) {
 					}
 					layerBCost := resB.Train.StorageCost + resB.Train.AccessCost + resB.Train.MoveCost
 					if optCost > layerBCost+1e-9 {
-						t.Fatalf("trace %d T=3 thetas (%.2f, %.2f): OPT (%.6f) > Layer B (%.6f)", tr, th0, th1, optCost, layerBCost)
+						t.Fatalf("tr %d T=3 k (%d,%d): OPT (%.6f) > Layer B (%.6f)", tr, i, j, optCost, layerBCost)
 					}
 				}
 			}

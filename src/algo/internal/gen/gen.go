@@ -1,5 +1,5 @@
 // Package gen implements synthetic access trace generation with seeded determinism.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §7
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §7, docs/PLANS/algo/FIX_v1.md §5.5, §11.2
 // Key Invariant: A9: Same input config and seed produces byte-identical trace output.
 // Boundary: Offline synthetic trace generator creating canonical CSV and metadata files.
 
@@ -7,20 +7,25 @@ package gen
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/strycks/rgw-tiering-algo/internal/trace"
 )
+
+const ExpectedSchema = "rgw-tiering-algo/synthetic/v2"
 
 // LogNormalConfig defines mu and sigma parameters for lognormal distribution.
 type LogNormalConfig struct {
@@ -98,6 +103,7 @@ type NoiseConfig struct {
 // Config represents the complete synthetic generator configuration.
 type Config struct {
 	Schema              string             `json:"schema"`
+	Note                string             `json:"note,omitempty"`
 	Seed                int64              `json:"seed"`
 	NObjects            int                `json:"n_objects"`
 	StartDay            int64              `json:"start_day"`
@@ -114,13 +120,12 @@ type Config struct {
 	WriteOnce           WriteOnceConfig    `json:"write_once"`
 	Burst               BurstConfig        `json:"burst"`
 	Size                SizeConfig         `json:"size"`
-	POverwrite          float64            `json:"p_overwrite"`
 	Delete              DeleteConfig       `json:"delete"`
 	Noise               NoiseConfig        `json:"noise"`
 	CreateOpWeights     map[string]float64 `json:"create_op_weights"`
 }
 
-// LoadConfig loads and unmarshals synthetic generator configuration from JSON.
+// LoadConfig loads and unmarshals synthetic generator configuration from JSON strictly per FIX_v1 §5.5.
 func LoadConfig(path string) (Config, string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -129,17 +134,228 @@ func LoadConfig(path string) (Config, string, error) {
 	h := sha256.Sum256(data)
 	shaHex := hex.EncodeToString(h[:])
 
-	var cfg Config
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	// 1. Strict raw check: no nulls, no trailing data
+	decRaw := json.NewDecoder(bytes.NewReader(data))
+	var raw map[string]any
+	if err := decRaw.Decode(&raw); err != nil {
 		return Config{}, "", fmt.Errorf("parse generator config: %w", err)
 	}
-	if cfg.DaySeconds <= 0 {
-		cfg.DaySeconds = 86400
+	if decRaw.More() {
+		return Config{}, "", fmt.Errorf("generator config has trailing data")
 	}
-	if cfg.InitialStorageClass == "" {
-		cfg.InitialStorageClass = "STANDARD"
+	var extra any
+	if err := decRaw.Decode(&extra); err != io.EOF {
+		return Config{}, "", fmt.Errorf("generator config has trailing data")
 	}
+
+	if err := checkNoNulls(raw, "$"); err != nil {
+		return Config{}, "", err
+	}
+
+	// 2. Strict struct decode
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var cfg Config
+	if err := dec.Decode(&cfg); err != nil {
+		return Config{}, "", fmt.Errorf("schema decode error: %w", err)
+	}
+
+	// 3. Validation per §5.5
+	if err := cfg.Validate(); err != nil {
+		return Config{}, "", err
+	}
+
 	return cfg, shaHex, nil
+}
+
+func checkNoNulls(v any, path string) error {
+	switch val := v.(type) {
+	case nil:
+		return fmt.Errorf("field %s cannot be null", path)
+	case map[string]any:
+		for k, child := range val {
+			if child == nil {
+				return fmt.Errorf("field %s.%s cannot be null", path, k)
+			}
+			if err := checkNoNulls(child, path+"."+k); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, child := range val {
+			if child == nil {
+				return fmt.Errorf("element %s[%d] cannot be null", path, i)
+			}
+			if err := checkNoNulls(child, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Validate checks generator configuration constraints per FIX_v1 §5.5.
+func (cfg *Config) Validate() error {
+	if cfg.Schema != ExpectedSchema {
+		return fmt.Errorf("invalid schema %q, expected %q", cfg.Schema, ExpectedSchema)
+	}
+	if cfg.NObjects < 1 {
+		return fmt.Errorf("n_objects must be >= 1, got %d", cfg.NObjects)
+	}
+	if cfg.NDays < 1 {
+		return fmt.Errorf("n_days must be >= 1, got %d", cfg.NDays)
+	}
+	if cfg.StartDay < 0 {
+		return fmt.Errorf("start_day must be >= 0, got %d", cfg.StartDay)
+	}
+	if cfg.DaySeconds <= 0 {
+		return fmt.Errorf("day_seconds must be > 0, got %d", cfg.DaySeconds)
+	}
+	if strings.TrimSpace(cfg.InitialStorageClass) == "" {
+		return fmt.Errorf("initial_storage_class cannot be empty")
+	}
+
+	if cfg.PreexistingFraction < 0 || cfg.PreexistingFraction > 1.0 {
+		return fmt.Errorf("preexisting_fraction must be in [0, 1], got %v", cfg.PreexistingFraction)
+	}
+	if cfg.PreexistingFraction > 0 && cfg.PreexistingAgeDays.Lognormal.Sigma < 0 {
+		return fmt.Errorf("preexisting_age_days.lognormal.sigma must be >= 0, got %v", cfg.PreexistingAgeDays.Lognormal.Sigma)
+	}
+
+	if cfg.ZipfS < 0 {
+		return fmt.Errorf("zipf_s must be >= 0, got %v", cfg.ZipfS)
+	}
+	if cfg.TotalReadsPerDay < 0 {
+		return fmt.Errorf("total_reads_per_day must be >= 0, got %v", cfg.TotalReadsPerDay)
+	}
+
+	// Class weights
+	if len(cfg.ClassWeights) == 0 {
+		return fmt.Errorf("class_weights cannot be empty")
+	}
+	allowedClasses := map[string]bool{"decay": true, "steady": true, "periodic": true, "write_once": true}
+	classSum := 0.0
+	for k, w := range cfg.ClassWeights {
+		if !allowedClasses[k] {
+			return fmt.Errorf("unknown class_weights key %q", k)
+		}
+		if w < 0 {
+			return fmt.Errorf("class_weights[%s] cannot be negative (%v)", k, w)
+		}
+		classSum += w
+	}
+	if classSum <= 0 {
+		return fmt.Errorf("class_weights total sum must be > 0")
+	}
+
+	if cfg.ClassWeights["decay"] > 0 && cfg.Decay.TauDays.Lognormal.Sigma < 0 {
+		return fmt.Errorf("decay.tau_days.lognormal.sigma must be >= 0, got %v", cfg.Decay.TauDays.Lognormal.Sigma)
+	}
+	if cfg.ClassWeights["write_once"] > 0 && cfg.WriteOnce.TauDays.Lognormal.Sigma < 0 {
+		return fmt.Errorf("write_once.tau_days.lognormal.sigma must be >= 0, got %v", cfg.WriteOnce.TauDays.Lognormal.Sigma)
+	}
+
+	if cfg.ClassWeights["periodic"] > 0 {
+		if len(cfg.Periodic.Periods) == 0 {
+			return fmt.Errorf("periodic.periods cannot be empty")
+		}
+		for _, p := range cfg.Periodic.Periods {
+			if p < 1 {
+				return fmt.Errorf("periodic.periods must all be >= 1, got %d", p)
+			}
+		}
+		if cfg.Periodic.PeakMult < 0 {
+			return fmt.Errorf("periodic.peak_mult must be >= 0, got %v", cfg.Periodic.PeakMult)
+		}
+		if cfg.Periodic.OffMult < 0 {
+			return fmt.Errorf("periodic.off_mult must be >= 0, got %v", cfg.Periodic.OffMult)
+		}
+	}
+
+	// Burst
+	if cfg.Burst.PBurst < 0 || cfg.Burst.PBurst > 1.0 {
+		return fmt.Errorf("burst.p_burst must be in [0, 1], got %v", cfg.Burst.PBurst)
+	}
+	if cfg.Burst.BurstLenMean < 1.0 {
+		return fmt.Errorf("burst.burst_len_mean must be >= 1, got %v", cfg.Burst.BurstLenMean)
+	}
+	if cfg.Burst.BurstMult < 0 {
+		return fmt.Errorf("burst.burst_mult must be >= 0, got %v", cfg.Burst.BurstMult)
+	}
+
+	// Size
+	if len(cfg.Size.Mix) == 0 {
+		return fmt.Errorf("size.mix cannot be empty")
+	}
+	sizeSum := 0.0
+	for i, comp := range cfg.Size.Mix {
+		hasLN := comp.Lognormal != nil
+		hasP := comp.Pareto != nil
+		if hasLN == hasP {
+			return fmt.Errorf("size.mix[%d] must specify exactly one of lognormal or pareto", i)
+		}
+		if comp.Weight < 0 {
+			return fmt.Errorf("size.mix[%d].w cannot be negative (%v)", i, comp.Weight)
+		}
+		sizeSum += comp.Weight
+		if hasLN && comp.Lognormal.Sigma < 0 {
+			return fmt.Errorf("size.mix[%d].lognormal.sigma must be >= 0, got %v", i, comp.Lognormal.Sigma)
+		}
+		if hasP {
+			if comp.Pareto.Xm <= 0 {
+				return fmt.Errorf("size.mix[%d].pareto.xm must be > 0, got %v", i, comp.Pareto.Xm)
+			}
+			if comp.Pareto.Alpha <= 0 {
+				return fmt.Errorf("size.mix[%d].pareto.alpha must be > 0, got %v", i, comp.Pareto.Alpha)
+			}
+		}
+	}
+	if sizeSum <= 0 {
+		return fmt.Errorf("size.mix weights total sum must be > 0")
+	}
+	if cfg.Size.Min < 0 || cfg.Size.Max < cfg.Size.Min {
+		return fmt.Errorf("size min/max must satisfy 0 <= min <= max, got min=%d, max=%d", cfg.Size.Min, cfg.Size.Max)
+	}
+
+	// Delete
+	if cfg.Delete.DeleteFraction < 0 || cfg.Delete.DeleteFraction > 1.0 {
+		return fmt.Errorf("delete.delete_fraction must be in [0, 1], got %v", cfg.Delete.DeleteFraction)
+	}
+	if cfg.Delete.LifetimeDays.Lognormal.Sigma < 0 {
+		return fmt.Errorf("delete.lifetime_days.lognormal.sigma must be >= 0, got %v", cfg.Delete.LifetimeDays.Lognormal.Sigma)
+	}
+
+	// Noise
+	if cfg.Noise.PHead < 0 || cfg.Noise.PHead > 1.0 {
+		return fmt.Errorf("noise.p_head must be in [0, 1], got %v", cfg.Noise.PHead)
+	}
+	if cfg.Noise.PFail < 0 || cfg.Noise.PFail > 1.0 {
+		return fmt.Errorf("noise.p_fail must be in [0, 1], got %v", cfg.Noise.PFail)
+	}
+	if cfg.Noise.ListPerDay < 0 {
+		return fmt.Errorf("noise.list_per_day must be >= 0, got %d", cfg.Noise.ListPerDay)
+	}
+
+	// Create op weights
+	if len(cfg.CreateOpWeights) == 0 {
+		return fmt.Errorf("create_op_weights cannot be empty")
+	}
+	allowedCreateOps := map[string]bool{"PUT": true, "COPY_DEST": true, "COMPLETE_MPU": true}
+	opSum := 0.0
+	for k, w := range cfg.CreateOpWeights {
+		if !allowedCreateOps[k] {
+			return fmt.Errorf("unknown create_op_weights key %q", k)
+		}
+		if w < 0 {
+			return fmt.Errorf("create_op_weights[%s] cannot be negative (%v)", k, w)
+		}
+		opSum += w
+	}
+	if opSum <= 0 {
+		return fmt.Errorf("create_op_weights total sum must be > 0")
+	}
+
+	return nil
 }
 
 type weightedItem struct {
@@ -148,12 +364,15 @@ type weightedItem struct {
 }
 
 func pickWeighted(items []weightedItem, rng *rand.Rand) string {
+	if len(items) == 0 {
+		panic("pickWeighted called with empty slice")
+	}
 	total := 0.0
 	for _, it := range items {
 		total += it.weight
 	}
 	if total <= 0 {
-		return items[0].name
+		panic("pickWeighted called with non-positive total weight")
 	}
 	r := rng.Float64() * total
 	running := 0.0
@@ -179,78 +398,50 @@ func sampleSize(cfg SizeConfig, rng *rand.Rand) int64 {
 	fmt.Sscanf(idxStr, "%d", &idx)
 	comp := cfg.Mix[idx]
 
-	var val float64
+	var s float64
 	if comp.Lognormal != nil {
-		val = SampleLognormal(comp.Lognormal.Mu, comp.Lognormal.Sigma, rng)
-	} else if comp.Pareto != nil {
-		val = SamplePareto(comp.Pareto.Xm, comp.Pareto.Alpha, rng)
+		s = SampleLognormal(comp.Lognormal.Mu, comp.Lognormal.Sigma, rng)
 	} else {
-		val = float64(cfg.Min)
+		s = SamplePareto(comp.Pareto.Xm, comp.Pareto.Alpha, rng)
 	}
 
-	sizeInt := int64(math.Round(val))
-	if cfg.Min > 0 && sizeInt < cfg.Min {
-		sizeInt = cfg.Min
+	val := int64(math.Round(s))
+	if val < cfg.Min {
+		val = cfg.Min
 	}
-	if cfg.Max > 0 && sizeInt > cfg.Max {
-		sizeInt = cfg.Max
+	if val > cfg.Max {
+		val = cfg.Max
 	}
-	return sizeInt
+	return val
 }
 
-// Generate runs the seeded synthetic generator and writes output files.
+// Generate executes seeded synthetic trace generation producing trace.csv.gz, labels.csv, and trace.meta.json.
 // Invariant: A9: Same input config and seed produces byte-identical trace output.
 func Generate(cfg Config, cfgSHA256 string, outDir string) (trace.Meta, error) {
 	if err := os.MkdirAll(outDir, 0755); err != nil {
-		return trace.Meta{}, fmt.Errorf("create outDir %s: %w", outDir, err)
+		return trace.Meta{}, fmt.Errorf("create outDir: %w", err)
 	}
 
-	// 1. Setup Zipf harmonic sum and random rank permutation
-	hSum := 0.0
-	for k := 1; k <= cfg.NObjects; k++ {
-		hSum += math.Pow(float64(k), -cfg.ZipfS)
-	}
-
-	permRNG := rand.New(rand.NewPCG(uint64(cfg.Seed), 0))
-	ranks := permRNG.Perm(cfg.NObjects) // 0..N-1
-
-	// Prepare class choices
-	var classItems []weightedItem
-	for k, v := range cfg.ClassWeights {
-		classItems = append(classItems, weightedItem{name: k, weight: v})
-	}
-	sort.Slice(classItems, func(i, j int) bool { return classItems[i].name < classItems[j].name })
-
-	// Prepare create op choices
-	var opItems []weightedItem
-	for k, v := range cfg.CreateOpWeights {
-		opItems = append(opItems, weightedItem{name: k, weight: v})
-	}
-	sort.Slice(opItems, func(i, j int) bool { return opItems[i].name < opItems[j].name })
-	if len(opItems) == 0 {
-		opItems = []weightedItem{{name: "PUT", weight: 1.0}}
-	}
-
-	labels := make([]string, cfg.NObjects)
 	var allEvents []trace.Event
+	var labels []string // "object_id,class"
 
-	// 2. Generate each object with independent per-object RNG
+	// 1. Calculate Zipf base access rates
+	baseAccessRates := make([]float64, cfg.NObjects)
+	normConst := 0.0
+	for i := 1; i <= cfg.NObjects; i++ {
+		normConst += 1.0 / math.Pow(float64(i), cfg.ZipfS)
+	}
+	for i := 1; i <= cfg.NObjects; i++ {
+		p_i := (1.0 / math.Pow(float64(i), cfg.ZipfS)) / normConst
+		baseAccessRates[i-1] = cfg.TotalReadsPerDay * p_i
+	}
+
+	// 2. Generate Object Lifecycles and Accesses
 	for i := 0; i < cfg.NObjects; i++ {
-		objID := fmt.Sprintf("obj_%06d", i)
-		objRNG := rand.New(rand.NewPCG(uint64(cfg.Seed), uint64(i+1)))
+		objID := fmt.Sprintf("obj_%07d", i)
+		objRNG := rand.New(rand.NewPCG(uint64(cfg.Seed), uint64(i)))
 
-		// Class assignment
-		className := pickWeighted(classItems, objRNG)
-		labels[i] = fmt.Sprintf("%s,%s", objID, className)
-
-		// Create op assignment
-		createOpStr := pickWeighted(opItems, objRNG)
-		createOp, _ := trace.ParseOp(createOpStr)
-
-		// Initial size
-		currSize := sampleSize(cfg.Size, objRNG)
-
-		// Creation day & initial age
+		// Determine preexisting or created
 		isPreexisting := objRNG.Float64() < cfg.PreexistingFraction
 		var createDay int64
 		var initialAge float64
@@ -258,47 +449,60 @@ func Generate(cfg Config, cfgSHA256 string, outDir string) (trace.Meta, error) {
 			createDay = cfg.StartDay
 			initialAge = SampleLognormal(cfg.PreexistingAgeDays.Lognormal.Mu, cfg.PreexistingAgeDays.Lognormal.Sigma, objRNG)
 		} else {
-			createDay = cfg.StartDay + objRNG.Int64N(cfg.NDays)
-			initialAge = 0.0
+			offset := objRNG.Int64N(cfg.NDays)
+			createDay = cfg.StartDay + offset
+			initialAge = 0
 		}
 
-		// Popularity base_i
-		rank := ranks[i] + 1
-		baseI := cfg.TotalReadsPerDay * math.Pow(float64(rank), -cfg.ZipfS) / hSum
+		// Pick access class
+		var classItems []weightedItem
+		for k, w := range cfg.ClassWeights {
+			classItems = append(classItems, weightedItem{name: k, weight: w})
+		}
+		sort.Slice(classItems, func(a, b int) bool { return classItems[a].name < classItems[b].name })
+		className := pickWeighted(classItems, objRNG)
+		labels = append(labels, fmt.Sprintf("%s,%s", objID, className))
 
-		// Class parameters
+		// Class specific parameters
 		var tau float64
-		if className == "decay" {
+		switch className {
+		case "decay":
 			tau = SampleLognormal(cfg.Decay.TauDays.Lognormal.Mu, cfg.Decay.TauDays.Lognormal.Sigma, objRNG)
-		} else if className == "write_once" {
+		case "write_once":
 			tau = SampleLognormal(cfg.WriteOnce.TauDays.Lognormal.Mu, cfg.WriteOnce.TauDays.Lognormal.Sigma, objRNG)
 		}
 
-		var period int64 = 7
-		var phase int64 = 0
+		var period int64
+		var phase int64
 		if className == "periodic" {
-			if len(cfg.Periodic.Periods) > 0 {
-				period = cfg.Periodic.Periods[objRNG.IntN(len(cfg.Periodic.Periods))]
-			}
+			pIdx := objRNG.IntN(len(cfg.Periodic.Periods))
+			period = cfg.Periodic.Periods[pIdx]
 			phase = objRNG.Int64N(period)
 		}
 
-		// Delete lifetime
-		deleteDay := int64(-1)
-		if objRNG.Float64() < cfg.Delete.DeleteFraction {
-			lifetime := SampleLognormal(cfg.Delete.LifetimeDays.Lognormal.Mu, cfg.Delete.LifetimeDays.Lognormal.Sigma, objRNG)
-			dDay := createDay + int64(math.Round(lifetime))
+		// Fixed size at creation
+		currSize := sampleSize(cfg.Size, objRNG)
+
+		// Deletion planning
+		willDelete := objRNG.Float64() < cfg.Delete.DeleteFraction
+		var deleteDay int64 = -1
+		if willDelete {
+			life := SampleLognormal(cfg.Delete.LifetimeDays.Lognormal.Mu, cfg.Delete.LifetimeDays.Lognormal.Sigma, objRNG)
+			dDay := createDay + int64(math.Round(life))
 			if dDay < cfg.StartDay+cfg.NDays {
 				deleteDay = dDay
 			}
 		}
 
-		lastDay := cfg.StartDay + cfg.NDays - 1
-		if deleteDay >= 0 && deleteDay-1 < lastDay {
-			lastDay = deleteDay - 1
+		// Creation event
+		var createItems []weightedItem
+		for k, w := range cfg.CreateOpWeights {
+			createItems = append(createItems, weightedItem{name: k, weight: w})
 		}
+		sort.Slice(createItems, func(a, b int) bool { return createItems[a].name < createItems[b].name })
+		createOpStr := pickWeighted(createItems, objRNG)
+		createOp, _ := trace.ParseOp(createOpStr)
 
-		// Creation event at createDay (offset 0 ms ensures it precedes any read/noise on createDay)
 		createTs := createDay * cfg.DaySeconds * 1000
 		allEvents = append(allEvents, trace.Event{
 			TsUnixMs:  createTs,
@@ -309,21 +513,13 @@ func Generate(cfg Config, cfgSHA256 string, outDir string) (trace.Meta, error) {
 		})
 
 		// Daily timeline
+		lastDay := cfg.StartDay + cfg.NDays - 1
+		if deleteDay >= 0 && deleteDay <= lastDay {
+			lastDay = deleteDay
+		}
+
 		burstRemaining := int64(0)
 		for d := createDay; d <= lastDay; d++ {
-			// Overwrite check (d > createDay)
-			if d > createDay && cfg.POverwrite > 0 && objRNG.Float64() < cfg.POverwrite {
-				currSize = sampleSize(cfg.Size, objRNG)
-				putOffset := 1 + objRNG.Int64N(cfg.DaySeconds*1000-1)
-				allEvents = append(allEvents, trace.Event{
-					TsUnixMs:  d*cfg.DaySeconds*1000 + putOffset,
-					ObjectID:  objID,
-					Op:        trace.OpPut,
-					Status:    200,
-					SizeBytes: currSize,
-				})
-			}
-
 			// Burst state
 			if burstRemaining <= 0 {
 				if cfg.Burst.PBurst > 0 && objRNG.Float64() < cfg.Burst.PBurst {
@@ -355,7 +551,7 @@ func Generate(cfg Config, cfgSHA256 string, outDir string) (trace.Meta, error) {
 				}
 			}
 
-			lam := baseI * shape * burstMult
+			lam := baseAccessRates[i] * shape * burstMult
 			yRead := SamplePoisson(lam, objRNG)
 
 			for r := int64(0); r < yRead; r++ {

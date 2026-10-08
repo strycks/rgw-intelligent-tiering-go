@@ -1,6 +1,6 @@
 // Package tests provides unit test registry and end-to-end regression tests.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §14, §14.4
-// Key Invariant: Exact two-way correspondence between unit_registry.tsv and TestU_* test functions.
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §14, §14.4, docs/PLANS/algo/FIX_v1.md §11.1
+// Key Invariant: Exact two-way correspondence between unit_registry.tsv and TestU_* test functions; deferred tests have no code.
 // Boundary: Test harness verification and test catalog maintenance.
 
 package tests
@@ -21,9 +21,10 @@ type regEntry struct {
 	pkg      string
 	testFunc string
 	desc     string
+	status   string
 }
 
-// TestU_REG_01 verifies two-way consistency between unit_registry.tsv and TestU_* functions.
+// TestU_REG_01 verifies two-way consistency between unit_registry.tsv and TestU_* functions per FIX_v1 §11.1.
 func TestU_REG_01(t *testing.T) {
 	// Locate algo root
 	cwd, err := os.Getwd()
@@ -62,17 +63,22 @@ func TestU_REG_01(t *testing.T) {
 			continue
 		}
 		parts := strings.Split(line, "\t")
-		if len(parts) < 4 {
-			t.Fatalf("line %d in %s has fewer than 4 columns: %q", lineNum, tsvPath, line)
+		if len(parts) < 5 {
+			t.Fatalf("line %d in %s has fewer than 5 columns: %q", lineNum, tsvPath, line)
 		}
 		id := strings.TrimSpace(parts[0])
 		pkg := strings.TrimSpace(parts[1])
 		testFunc := strings.TrimSpace(parts[2])
 		desc := strings.TrimSpace(parts[3])
+		status := strings.TrimSpace(parts[4])
 
 		if id == "id" {
 			// header line
 			continue
+		}
+
+		if status != "active" && status != "deferred" {
+			t.Fatalf("line %d: invalid status %q for ID %q, must be 'active' or 'deferred'", lineNum, status, id)
 		}
 
 		expectedFunc := "Test" + strings.ReplaceAll(id, "-", "_")
@@ -83,8 +89,10 @@ func TestU_REG_01(t *testing.T) {
 		if _, exists := registry[id]; exists {
 			t.Fatalf("duplicate ID in registry: %s", id)
 		}
-		registry[id] = regEntry{id: id, pkg: pkg, testFunc: testFunc, desc: desc}
-		funcToID[testFunc] = id
+		registry[id] = regEntry{id: id, pkg: pkg, testFunc: testFunc, desc: desc, status: status}
+		if status == "active" {
+			funcToID[testFunc] = id
+		}
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -144,25 +152,36 @@ func TestU_REG_01(t *testing.T) {
 		t.Fatalf("failed scanning Go test files: %v", err)
 	}
 
-	// 1. Verify every registry entry exists in codeFuncs
+	// 1. Verify registry entries vs codeFuncs
 	for id, entry := range registry {
 		foundDir, exists := codeFuncs[entry.testFunc]
+		if entry.status == "deferred" {
+			if exists {
+				t.Errorf("registry ID %s is marked deferred, but function %s was found in %s",
+					id, entry.testFunc, foundDir)
+			}
+			continue
+		}
+
+		// active entry must exist
 		if !exists {
-			t.Errorf("registry ID %s (%s) specifies function %s in package %s, but function was not found in code",
+			t.Errorf("registry ID %s (%s) specifies active function %s in package %s, but function was not found in code",
 				id, entry.desc, entry.testFunc, entry.pkg)
 			continue
 		}
-		// Normalize dir comparison: entry.pkg vs foundDir
 		if filepath.Clean(entry.pkg) != filepath.Clean(foundDir) {
 			t.Errorf("registry ID %s function %s is in directory %s, but registry says %s",
 				id, entry.testFunc, foundDir, entry.pkg)
 		}
 	}
 
-	// 2. Verify every TestU_* in codeFuncs exists in registry
+	// 2. Verify every TestU_* in codeFuncs exists in registry and is active
 	for fnName, dir := range codeFuncs {
-		if _, exists := funcToID[fnName]; !exists {
-			t.Errorf("test function %s in %s is not registered in unit_registry.tsv", fnName, dir)
+		id, exists := funcToID[fnName]
+		if !exists {
+			t.Errorf("test function %s in %s is not registered as active in unit_registry.tsv", fnName, dir)
+			continue
 		}
+		_ = id
 	}
 }

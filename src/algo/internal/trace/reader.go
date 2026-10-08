@@ -1,5 +1,5 @@
 // Package trace implements canonical trace reading and validation.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §6.2
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §6.2, docs/PLANS/algo/FIX_v1.md §5.3, §11.2
 // Key Invariant: Fail-closed reading with line-numbered error reporting and sha256 verification.
 // Boundary: Sequential event source parser over CSV or gzip-compressed CSV.
 
@@ -45,15 +45,12 @@ func OpenCanonical(tracePath string, metaPath string) (*CSVReader, error) {
 		return nil, fmt.Errorf("load meta %s: %w", metaPath, err)
 	}
 
-	if meta.TraceSHA256 != "" {
-		actualSHA, err := FileSHA256(tracePath)
-		if err != nil {
-			return nil, fmt.Errorf("hash trace file %s: %w", tracePath, err)
-		}
-		if actualSHA != meta.TraceSHA256 {
-			return nil, fmt.Errorf("trace checksum mismatch for %s: expected %s, got %s",
-				tracePath, meta.TraceSHA256, actualSHA)
-		}
+	actualSHA, err := FileSHA256(tracePath)
+	if err != nil {
+		return nil, fmt.Errorf("hash trace file %s: %w", tracePath, err)
+	}
+	if actualSHA != meta.TraceSHA256 {
+		return nil, fmt.Errorf("line 0: trace_sha256 mismatch: expected %s, got %s", meta.TraceSHA256, actualSHA)
 	}
 
 	f, err := os.Open(tracePath)
@@ -111,6 +108,9 @@ func (r *CSVReader) Next() (Event, error) {
 			if err := r.scanner.Err(); err != nil {
 				return Event{}, fmt.Errorf("line %d: read error: %w", r.lineNum+1, err)
 			}
+			if !r.hasHeader {
+				return Event{}, fmt.Errorf("line 1: missing header")
+			}
 			return Event{}, io.EOF
 		}
 
@@ -146,6 +146,16 @@ func (r *CSVReader) Next() (Event, error) {
 		}
 		r.lastTsMs = tsMs
 
+		// Day range validation if metadata specifies n_days > 0
+		if r.meta.NDays > 0 {
+			day := DayOf(tsMs, r.meta.DaySeconds)
+			start := r.meta.StartDay
+			end := r.meta.StartDay + r.meta.NDays
+			if day < start || day >= end {
+				return Event{}, fmt.Errorf("line %d: timestamp day %d outside trace window [%d, %d)", r.lineNum, day, start, end)
+			}
+		}
+
 		objectID := parts[1]
 		if !ValidateObjectID(objectID) {
 			return Event{}, fmt.Errorf("line %d: invalid object_id %q", r.lineNum, objectID)
@@ -170,6 +180,7 @@ func (r *CSVReader) Next() (Event, error) {
 		}
 
 		return Event{
+			LineNum:   r.lineNum,
 			TsUnixMs:  tsMs,
 			ObjectID:  objectID,
 			Op:        op,

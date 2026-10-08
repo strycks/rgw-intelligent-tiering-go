@@ -7,6 +7,7 @@ package gen_test
 
 import (
 	"bufio"
+	"encoding/json"
 	"io"
 	"math"
 	"math/rand/v2"
@@ -140,7 +141,7 @@ func TestU_GEN_03(t *testing.T) {
 // TestU_GEN_04 verifies Zipf popularity for steady class: regression slope of log(reads) vs log(rank) in -1 +- 0.1.
 func TestU_GEN_04(t *testing.T) {
 	cfg := gen.Config{
-		Schema:              "rgw-tiering-algo/synthetic/v1",
+		Schema:              "rgw-tiering-algo/synthetic/v2",
 		Seed:                12345,
 		NObjects:            1000,
 		StartDay:            1000,
@@ -224,7 +225,7 @@ func TestU_GEN_04(t *testing.T) {
 // TestU_GEN_05 verifies periodic class with off_mult=0 has reads strictly on (d - phase) mod period == 0.
 func TestU_GEN_05(t *testing.T) {
 	cfg := gen.Config{
-		Schema:              "rgw-tiering-algo/synthetic/v1",
+		Schema:              "rgw-tiering-algo/synthetic/v2",
 		Seed:                555,
 		NObjects:            5,
 		StartDay:            100,
@@ -285,7 +286,7 @@ func TestU_GEN_05(t *testing.T) {
 // TestU_GEN_06 verifies burst p_burst=1 increases mean reads by approx burst_mult (+-10%).
 func TestU_GEN_06(t *testing.T) {
 	baseCfg := gen.Config{
-		Schema:              "rgw-tiering-algo/synthetic/v1",
+		Schema:              "rgw-tiering-algo/synthetic/v2",
 		Seed:                777,
 		NObjects:            200,
 		StartDay:            100,
@@ -359,7 +360,7 @@ func TestU_GEN_07(t *testing.T) {
 	maxSize := int64(10_000_000)
 
 	cfg := gen.Config{
-		Schema:              "rgw-tiering-algo/synthetic/v1",
+		Schema:              "rgw-tiering-algo/synthetic/v2",
 		Seed:                888,
 		NObjects:            2000,
 		StartDay:            100,
@@ -441,6 +442,7 @@ func TestU_GEN_08(t *testing.T) {
 	defer reader.Close()
 
 	seenObjects := make(map[string]bool)
+	creationOpCounts := make(map[string]int)
 	var prevTs int64 = -1
 
 	for {
@@ -457,6 +459,10 @@ func TestU_GEN_08(t *testing.T) {
 		}
 		prevTs = e.TsUnixMs
 
+		if e.Status == 200 && (e.Op == trace.OpPut || e.Op == trace.OpCopyDest || e.Op == trace.OpCompleteMPU) {
+			creationOpCounts[e.ObjectID]++
+		}
+
 		if !seenObjects[e.ObjectID] {
 			seenObjects[e.ObjectID] = true
 			if e.ObjectID == "bucket_root" {
@@ -470,6 +476,15 @@ func TestU_GEN_08(t *testing.T) {
 			if e.Op != trace.OpPut && e.Op != trace.OpCopyDest && e.Op != trace.OpCompleteMPU {
 				t.Errorf("first event for %s was not creation op: %v", e.ObjectID, e.Op)
 			}
+		}
+	}
+
+	if len(creationOpCounts) == 0 {
+		t.Fatal("no creation events found in trace")
+	}
+	for objID, count := range creationOpCounts {
+		if objID != "bucket_root" && count != 1 {
+			t.Errorf("object %s had %d creation events, want exactly 1", objID, count)
 		}
 	}
 
@@ -493,4 +508,118 @@ func TestU_GEN_08(t *testing.T) {
 	if lineCount != cfg.NObjects+1 {
 		t.Errorf("expected %d lines in labels.csv, got %d", cfg.NObjects+1, lineCount)
 	}
+}
+
+// TestU_GEN_09 tests fail-closed validation of generator v2 configuration.
+// Spec: FIX_v1 §5.5, §11.2.
+func TestU_GEN_09(t *testing.T) {
+	root := findAlgoRoot(t)
+	validData, err := os.ReadFile(filepath.Join(root, "examples", "synthetic", "tiny.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mutate := func(fn func(m map[string]any)) string {
+		var m map[string]any
+		if err := json.Unmarshal(validData, &m); err != nil {
+			t.Fatal(err)
+		}
+		fn(m)
+		out, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+
+	runCase := func(name string, jsonStr string) {
+		t.Run(name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			cfgPath := filepath.Join(tmpDir, "config.json")
+			if err := os.WriteFile(cfgPath, []byte(jsonStr), 0644); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := gen.LoadConfig(cfgPath)
+			if err == nil {
+				t.Fatalf("case %s: expected error, got nil", name)
+			}
+		})
+	}
+
+	// Table §5.5 constraints
+	runCase("n_objects_zero", mutate(func(m map[string]any) { m["n_objects"] = 0 }))
+	runCase("n_days_zero", mutate(func(m map[string]any) { m["n_days"] = 0 }))
+	runCase("start_day_negative", mutate(func(m map[string]any) { m["start_day"] = -1 }))
+	runCase("day_seconds_zero", mutate(func(m map[string]any) { m["day_seconds"] = 0 }))
+	runCase("missing_day_seconds", mutate(func(m map[string]any) { delete(m, "day_seconds") }))
+	runCase("empty_initial_storage_class", mutate(func(m map[string]any) { m["initial_storage_class"] = "" }))
+	runCase("preexisting_fraction_greater_one", mutate(func(m map[string]any) { m["preexisting_fraction"] = 1.5 }))
+	runCase("preexisting_age_negative_sigma", mutate(func(m map[string]any) {
+		m["preexisting_fraction"] = 0.5
+		m["preexisting_age_days"] = map[string]any{"lognormal": map[string]any{"mu": 1.0, "sigma": -1.0}}
+	}))
+	runCase("zipf_s_negative", mutate(func(m map[string]any) { m["zipf_s"] = -0.5 }))
+	runCase("total_reads_negative", mutate(func(m map[string]any) { m["total_reads_per_day"] = -10 }))
+	runCase("class_weights_empty", mutate(func(m map[string]any) { m["class_weights"] = map[string]any{} }))
+	runCase("class_weights_unknown", mutate(func(m map[string]any) { m["class_weights"] = map[string]any{"unknown": 1.0} }))
+	runCase("class_weights_negative", mutate(func(m map[string]any) { m["class_weights"] = map[string]any{"steady": -1.0} }))
+	runCase("class_weights_sum_zero", mutate(func(m map[string]any) { m["class_weights"] = map[string]any{"steady": 0.0} }))
+	runCase("decay_negative_sigma", mutate(func(m map[string]any) {
+		m["class_weights"] = map[string]any{"decay": 1.0}
+		m["decay"] = map[string]any{"tau_days": map[string]any{"lognormal": map[string]any{"mu": 1.0, "sigma": -1.0}}}
+	}))
+	runCase("write_once_negative_sigma", mutate(func(m map[string]any) {
+		m["class_weights"] = map[string]any{"write_once": 1.0}
+		m["write_once"] = map[string]any{"tau_days": map[string]any{"lognormal": map[string]any{"mu": 1.0, "sigma": -1.0}}}
+	}))
+	runCase("periodic_empty_periods", mutate(func(m map[string]any) {
+		m["class_weights"] = map[string]any{"periodic": 1.0}
+		m["periodic"] = map[string]any{"periods": []any{}, "peak_mult": 2.0, "off_mult": 0.0}
+	}))
+	runCase("periodic_zero_period", mutate(func(m map[string]any) {
+		m["class_weights"] = map[string]any{"periodic": 1.0}
+		m["periodic"] = map[string]any{"periods": []any{0}, "peak_mult": 2.0, "off_mult": 0.0}
+	}))
+	runCase("periodic_negative_peak", mutate(func(m map[string]any) {
+		m["class_weights"] = map[string]any{"periodic": 1.0}
+		m["periodic"] = map[string]any{"periods": []any{7}, "peak_mult": -1.0, "off_mult": 0.0}
+	}))
+	runCase("burst_p_negative", mutate(func(m map[string]any) {
+		m["burst"] = map[string]any{"p_burst": -0.1, "burst_len_mean": 2.0, "burst_mult": 2.0}
+	}))
+	runCase("burst_len_less_one", mutate(func(m map[string]any) {
+		m["burst"] = map[string]any{"p_burst": 0.1, "burst_len_mean": 0.5, "burst_mult": 2.0}
+	}))
+	runCase("burst_mult_negative", mutate(func(m map[string]any) {
+		m["burst"] = map[string]any{"p_burst": 0.1, "burst_len_mean": 2.0, "burst_mult": -1.0}
+	}))
+	runCase("size_empty_mix", mutate(func(m map[string]any) {
+		m["size"] = map[string]any{"mix": []any{}, "min": 1, "max": 100}
+	}))
+	runCase("size_min_gt_max", mutate(func(m map[string]any) {
+		sz := m["size"].(map[string]any)
+		sz["min"] = 100
+		sz["max"] = 10
+	}))
+	runCase("size_min_negative", mutate(func(m map[string]any) {
+		sz := m["size"].(map[string]any)
+		sz["min"] = -1
+	}))
+	runCase("delete_fraction_invalid", mutate(func(m map[string]any) {
+		del := m["delete"].(map[string]any)
+		del["delete_fraction"] = 1.2
+	}))
+	runCase("noise_p_head_invalid", mutate(func(m map[string]any) {
+		ns := m["noise"].(map[string]any)
+		ns["p_head"] = 1.5
+	}))
+	runCase("create_op_unknown", mutate(func(m map[string]any) {
+		m["create_op_weights"] = map[string]any{"UNKNOWN_OP": 1.0}
+	}))
+	runCase("forbidden_p_overwrite", mutate(func(m map[string]any) {
+		m["p_overwrite"] = 0.05
+	}))
+	runCase("unknown_root_key", mutate(func(m map[string]any) {
+		m["random_bogus_key"] = "hello"
+	}))
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
 )
 
@@ -266,5 +267,165 @@ func TestU_COST_04(t *testing.T) {
 	invalidData := []byte(`{"schema":"rgw-tiering-algo/cost/v1","example":true,"unit":"cu","media":{"m":{"io_per_gib":100}},"tiers":{"A":{"media":"m","ec_k":1,"ec_m":0,"storage_per_gib_day":77.5,"get_per_1000":0,"put_per_1000":0,"min_billable_bytes":0,"latency_ms":10}},"transitions":[]}`)
 	if _, err := cost.Parse(invalidData); err == nil {
 		t.Fatal("expected error on float price 77.5, got nil")
+	}
+}
+
+// TestU_COST_05 verifies fail-closed validation on missing required fields, nulls, out-of-range prices, and trailing data.
+// Spec: FIX_v1 §5.1, §11.2.
+func TestU_COST_05(t *testing.T) {
+	root := findAlgoRoot(t)
+	validData, err := os.ReadFile(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatalf("read valid cost: %v", err)
+	}
+
+	mutate := func(fn func(m map[string]any)) []byte {
+		var m map[string]any
+		if err := json.Unmarshal(validData, &m); err != nil {
+			t.Fatal(err)
+		}
+		fn(m)
+		out, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1. Remove each required root field
+	rootRequired := []string{"schema", "example", "source", "unit", "media", "tiers", "transitions", "evaluation"}
+	for _, field := range rootRequired {
+		t.Run("missing_root_"+field, func(t *testing.T) {
+			data := mutate(func(m map[string]any) { delete(m, field) })
+			_, err := cost.Parse(data)
+			if err == nil {
+				t.Fatalf("expected error when root field %s is missing, got nil", field)
+			}
+			if !strings.Contains(err.Error(), field) {
+				t.Errorf("error %q should mention field %q", err.Error(), field)
+			}
+		})
+		t.Run("null_root_"+field, func(t *testing.T) {
+			data := mutate(func(m map[string]any) { m[field] = nil })
+			_, err := cost.Parse(data)
+			if err == nil {
+				t.Fatalf("expected error when root field %s is null, got nil", field)
+			}
+			if !strings.Contains(err.Error(), field) {
+				t.Errorf("error %q should mention field %q", err.Error(), field)
+			}
+		})
+	}
+
+	// 2. Remove / null tier fields
+	tierRequired := []string{"media", "ec_k", "ec_m", "storage_per_gib_day", "get_per_1000", "put_per_1000", "min_billable_bytes", "latency_ms"}
+	for _, field := range tierRequired {
+		t.Run("missing_tier_"+field, func(t *testing.T) {
+			data := mutate(func(m map[string]any) {
+				tiers := m["tiers"].(map[string]any)
+				cold := tiers["COLD"].(map[string]any)
+				delete(cold, field)
+			})
+			_, err := cost.Parse(data)
+			if err == nil {
+				t.Fatalf("expected error when tiers.COLD.%s is missing, got nil", field)
+			}
+			if !strings.Contains(err.Error(), field) {
+				t.Errorf("error %q should mention field %q", err.Error(), field)
+			}
+		})
+		t.Run("null_tier_"+field, func(t *testing.T) {
+			data := mutate(func(m map[string]any) {
+				tiers := m["tiers"].(map[string]any)
+				cold := tiers["COLD"].(map[string]any)
+				cold[field] = nil
+			})
+			_, err := cost.Parse(data)
+			if err == nil {
+				t.Fatalf("expected error when tiers.COLD.%s is null, got nil", field)
+			}
+			if !strings.Contains(err.Error(), field) {
+				t.Errorf("error %q should mention field %q", err.Error(), field)
+			}
+		})
+	}
+
+	// 3. Price out of bounds > 9007199254740992
+	t.Run("price_out_of_bounds", func(t *testing.T) {
+		data := mutate(func(m map[string]any) {
+			tiers := m["tiers"].(map[string]any)
+			std := tiers["STANDARD"].(map[string]any)
+			std["storage_per_gib_day"] = json.Number("9007199254740993")
+		})
+		_, err := cost.Parse(data)
+		if err == nil {
+			t.Fatal("expected error for price 9007199254740993, got nil")
+		}
+		if !strings.Contains(err.Error(), "storage_per_gib_day") {
+			t.Errorf("error %q should mention storage_per_gib_day", err.Error())
+		}
+	})
+
+	// 4. Trailing data
+	t.Run("trailing_data", func(t *testing.T) {
+		trailing := append(validData, []byte(` {}`)...)
+		_, err := cost.Parse(trailing)
+		if err == nil {
+			t.Fatal("expected error on trailing data, got nil")
+		}
+		if !strings.Contains(err.Error(), "trailing data") {
+			t.Errorf("error %q should mention 'trailing data'", err.Error())
+		}
+	})
+}
+
+// TestU_COST_06 verifies ValidateAgainstPolicy cross-checking tiers.
+// Spec: FIX_v1 §5.1, §11.2.
+func TestU_COST_06(t *testing.T) {
+	root := findAlgoRoot(t)
+	m, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatalf("load cost: %v", err)
+	}
+
+	polData, err := os.ReadFile(filepath.Join(root, "examples", "base_policy.json"))
+	if err != nil {
+		t.Fatalf("load policy: %v", err)
+	}
+	var pol policy.Policy
+	if err := json.Unmarshal(polData, &pol); err != nil {
+		t.Fatalf("unmarshal policy: %v", err)
+	}
+
+	// 1. Equal sets -> nil
+	if err := cost.ValidateAgainstPolicy(m, pol); err != nil {
+		t.Fatalf("expected nil on matching tiers, got: %v", err)
+	}
+
+	// 2. Cost missing a tier of policy
+	mMissing := *m
+	mMissing.Tiers = make(map[string]cost.Tier)
+	for k, v := range m.Tiers {
+		if k != "GLACIER" {
+			mMissing.Tiers[k] = v
+		}
+	}
+	if err := cost.ValidateAgainstPolicy(&mMissing, pol); err == nil {
+		t.Fatal("expected error when cost is missing GLACIER, got nil")
+	} else if !strings.Contains(err.Error(), "GLACIER") {
+		t.Errorf("error %q should mention missing tier GLACIER", err.Error())
+	}
+
+	// 3. Cost having an extra tier not in policy
+	mExtra := *m
+	mExtra.Tiers = make(map[string]cost.Tier)
+	for k, v := range m.Tiers {
+		mExtra.Tiers[k] = v
+	}
+	mExtra.Tiers["ARCHIVE"] = mExtra.Tiers["COLD"]
+	if err := cost.ValidateAgainstPolicy(&mExtra, pol); err == nil {
+		t.Fatal("expected error when cost has extra tier ARCHIVE, got nil")
+	} else if !strings.Contains(err.Error(), "ARCHIVE") {
+		t.Errorf("error %q should mention extra tier ARCHIVE", err.Error())
 	}
 }

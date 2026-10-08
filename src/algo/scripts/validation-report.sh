@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Validation report generator for Ceph RGW Tiering Algorithm Simulator.
-# Spec reference: docs/PLANS/algo/PLAN_v1.md §15.2
-# Key Invariant: Truthful extraction from go test -json and run artifacts; no fabrication.
-# Boundary: Generates automated validation markdown from test logs and run directories.
+# Spec reference: docs/PLANS/algo/FIX_v1.md §12.2
+# Key Invariant: F19: Separate normal/race evaluation strictly from JSON logs and registry; no map overrides.
+# Boundary: Automated validation report rendering from evidence artifacts and run outputs.
 
 set -euo pipefail
 
@@ -30,8 +30,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "${EVIDENCE_DIR}" ]]; then
-  echo "Usage: $0 --evidence <evidence_dir> [--runs <runs_dir>]" >&2
+if [[ -z "${EVIDENCE_DIR}" || -z "${RUNS_DIR}" ]]; then
+  echo "Usage: $0 --evidence <evidence_dir> --runs <runs_dir>" >&2
   exit 1
 fi
 
@@ -40,7 +40,7 @@ if [[ ! -f "${REGISTRY_FILE}" ]]; then
   exit 1
 fi
 
-python3 - "${EVIDENCE_DIR}" "${RUNS_DIR}" "${REGISTRY_FILE}" <<'EOF'
+python3 - "${EVIDENCE_DIR}" "${RUNS_DIR}" "${REGISTRY_FILE}" <<'PYEOF'
 import os
 import sys
 import json
@@ -50,103 +50,267 @@ evidence_dir = sys.argv[1]
 runs_dir = sys.argv[2]
 registry_file = sys.argv[3]
 
-# 1. Parse go test -json log
-test_status = {}
-log_files = glob.glob(os.path.join(evidence_dir, "**", "*.json"), recursive=True) + \
-            glob.glob(os.path.join(evidence_dir, "*.json"))
+def find_file(name):
+    # Try directly under evidence_dir, then under evidence_dir/unit/
+    p1 = os.path.join(evidence_dir, name)
+    if os.path.isfile(p1):
+        return p1
+    p2 = os.path.join(evidence_dir, "unit", name)
+    if os.path.isfile(p2):
+        return p2
+    return None
 
-for lf in log_files:
-    if "test" in os.path.basename(lf):
-        try:
-            with open(lf, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                        test_name = ev.get("Test")
-                        action = ev.get("Action")
-                        if test_name and action in ("pass", "fail", "skip"):
-                            test_status[test_name] = action.upper()
-                    except json.JSONDecodeError:
-                        pass
-        except Exception as e:
-            sys.stderr.write(f"Warning: reading {lf} failed: {e}\n")
+def read_file_content(name):
+    p = find_file(name)
+    if not p or not os.path.isfile(p):
+        return f"<file {name} not found>"
+    with open(p, "r", encoding="utf-8") as f:
+        content = f.read()
+    if not content.strip():
+        return "empty"
+    return content.strip()
 
-# 2. Parse Registry TSV
-matrix = []
-pass_count = 0
-fail_count = 0
-skip_count = 0
-not_run_count = 0
+def parse_test_json(json_path):
+    # Parses go test -json output into:
+    # 1. pkg_failed: set of packages that failed at package level
+    # 2. test_events: map of (pkg, test_name) -> list of actions
+    pkg_failed = set()
+    test_events = {}
 
+    if not json_path or not os.path.isfile(json_path):
+        return pkg_failed, test_events
+
+    with open(json_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            pkg = ev.get("Package", "")
+            test = ev.get("Test", "")
+            action = ev.get("Action", "")
+
+            if not test and action == "fail":
+                pkg_failed.add(pkg)
+
+            if test:
+                key = (pkg, test)
+                if key not in test_events:
+                    test_events[key] = []
+                test_events[key].append(action)
+
+    return pkg_failed, test_events
+
+def eval_status(pkg, test_func, pkg_failed, test_events):
+    expected_pkg = "github.com/strycks/rgw-tiering-algo/" + pkg
+    if expected_pkg in pkg_failed:
+        return "FAIL"
+
+    has_fail = False
+    has_pass = False
+    has_skip = False
+    found = False
+
+    prefix = test_func + "/"
+    for (p, t), actions in test_events.items():
+        if p != expected_pkg:
+            continue
+        if t == test_func or t.startswith(prefix):
+            found = True
+            for a in actions:
+                if a == "fail":
+                    has_fail = True
+                elif a == "pass" and t == test_func:
+                    has_pass = True
+                elif a == "skip" and t == test_func:
+                    has_skip = True
+
+    if not found:
+        return "NOT_RUN"
+    if has_fail:
+        return "FAIL"
+    if has_pass:
+        return "PASS"
+    if has_skip:
+        return "SKIP"
+    return "NOT_RUN"
+
+# 1. Parse Registry
+registry = []
 with open(registry_file, "r", encoding="utf-8") as f:
     for line in f:
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         parts = line.split("\t")
-        if len(parts) >= 4:
-            cid, pkg, fn, desc = parts[0], parts[1], parts[2], parts[3]
-            if cid.lower() == "id" and fn.lower() == "test_func":
+        if len(parts) >= 5:
+            cid, pkg, fn, desc, status = parts[0], parts[1], parts[2], parts[3], parts[4]
+            if cid.lower() == "id":
                 continue
-            status = test_status.get(fn, "NOT_RUN")
-            if status == "PASS":
-                pass_count += 1
-            elif status == "FAIL":
-                fail_count += 1
-            elif status == "SKIP":
-                skip_count += 1
-            else:
-                not_run_count += 1
-            matrix.append((cid, pkg, fn, desc, status))
+            registry.append({
+                "id": cid,
+                "pkg": pkg,
+                "test_func": fn,
+                "desc": desc,
+                "status": status,
+            })
 
-print("# Validation Report: Algorithm & Simulator (PLAN_v1)")
+normal_json_path = find_file("normal.json")
+race_json_path = find_file("race.json")
+
+norm_pkg_fail, norm_events = parse_test_json(normal_json_path)
+race_pkg_fail, race_events = parse_test_json(race_json_path)
+
+rows = []
+total_pass = 0
+total_fail = 0
+total_skip = 0
+total_not_run = 0
+total_deferred = 0
+
+for entry in registry:
+    cid = entry["id"]
+    pkg = entry["pkg"]
+    fn = entry["test_func"]
+    is_deferred = (entry["status"] == "deferred")
+
+    if is_deferred:
+        norm_st = "DEFERRED"
+        race_st = "DEFERRED"
+        res = "DEFERRED"
+        total_deferred += 1
+    else:
+        norm_st = eval_status(pkg, fn, norm_pkg_fail, norm_events)
+        race_st = eval_status(pkg, fn, race_pkg_fail, race_events)
+        if norm_st == "PASS" and race_st == "PASS":
+            res = "PASS"
+            total_pass += 1
+        elif norm_st == "FAIL" or race_st == "FAIL":
+            res = "FAIL"
+            total_fail += 1
+        elif norm_st == "SKIP" or race_st == "SKIP":
+            res = "SKIP"
+            total_skip += 1
+        else:
+            res = "NOT_RUN"
+            total_not_run += 1
+
+    rows.append({
+        "id": cid,
+        "pkg": pkg,
+        "normal": norm_st,
+        "race": race_st,
+        "result": res,
+    })
+
+# 2. Print Markdown Report
+print("### Unit Test Results")
 print("")
-print("## 1. Unit Test Matrix")
+print(f"- **Total Registered**: {len(rows)}")
+print(f"- **PASS**: {total_pass}")
+print(f"- **FAIL**: {total_fail}")
+print(f"- **SKIP**: {total_skip}")
+print(f"- **NOT_RUN**: {total_not_run}")
+print(f"- **DEFERRED**: {total_deferred}")
 print("")
-print(f"- **Total Registered**: {len(matrix)}")
-print(f"- **PASS**: {pass_count}")
-print(f"- **FAIL**: {fail_count}")
-print(f"- **SKIP**: {skip_count}")
-print(f"- **NOT_RUN**: {not_run_count}")
-print("")
-print("| ID | Package | Test Function | Description | Status |")
+print("| ID | package | normal | race | result |")
 print("|---|---|---|---|---|")
-for cid, pkg, fn, desc, status in matrix:
-    print(f"| {cid} | {pkg} | `{fn}` | {desc} | **{status}** |")
+for r in rows:
+    print(f"| {r['id']} | {r['pkg']} | {r['normal']} | {r['race']} | {r['result']} |")
 print("")
 
-# 3. Append experiment run reports
-report_files = []
+print("### Environment and Build Verification")
+print("")
+print("#### `normal.rc`")
+print("```")
+print(read_file_content("normal.rc"))
+print("```")
+print("")
+print("#### `race.rc`")
+print("```")
+print(read_file_content("race.rc"))
+print("```")
+print("")
+print("#### `vet.rc`")
+print("```")
+print(read_file_content("vet.rc"))
+print("```")
+print("")
+print("#### `gofmt.out`")
+print("```")
+print(read_file_content("gofmt.out"))
+print("```")
+print("")
+
+print("#### `binary.txt` (VCS Metadata)")
+print("```")
+bin_content = read_file_content("binary.txt")
+filtered_bin = []
+for line in bin_content.splitlines():
+    if "vcs.revision" in line or "vcs.modified" in line:
+        filtered_bin.append(line.strip())
+if filtered_bin:
+    print("\n".join(filtered_bin))
+else:
+    print(bin_content)
+print("```")
+print("")
+
+print("#### `head.txt`")
+print("```")
+print(read_file_content("head.txt"))
+print("```")
+print("")
+
+print("#### `main_status.diff`")
+print("```")
+print(read_file_content("main_status.diff"))
+print("```")
+print("")
+
+# 3. Print Run Directory Reports
+run_dirs = []
 if runs_dir and os.path.isdir(runs_dir):
-    report_files += glob.glob(os.path.join(runs_dir, "**", "report.md"), recursive=True)
-if evidence_dir and os.path.isdir(evidence_dir):
-    report_files += glob.glob(os.path.join(evidence_dir, "**", "report.md"), recursive=True)
+    for entry in sorted(os.listdir(runs_dir)):
+        p = os.path.join(runs_dir, entry)
+        if os.path.isdir(p):
+            run_dirs.append(p)
 
-# Deduplicate report files
-seen_paths = set()
-unique_reports = []
-for rf in sorted(report_files):
-    norm = os.path.realpath(rf)
-    if norm not in seen_paths:
-        seen_paths.add(norm)
-        unique_reports.append(rf)
-
-if unique_reports:
-    print("## 2. Experiment Run Artifacts")
+if run_dirs:
+    print("### Experiment Run Outputs")
     print("")
-    for rf in unique_reports:
-        run_name = os.path.basename(os.path.dirname(rf))
-        print(f"### Run: `{run_name}`")
+    for rd in run_dirs:
+        run_name = os.path.basename(rd)
+        prop_path = os.path.join(rd, "proposal.json")
+        prop_status = "UNKNOWN"
+        chosen_id = "-"
+        if os.path.isfile(prop_path):
+            try:
+                with open(prop_path, "r", encoding="utf-8") as pf:
+                    pdata = json.load(pf)
+                    prop_status = pdata.get("status", "UNKNOWN")
+                    cid = pdata.get("chosen_id")
+                    if cid:
+                        chosen_id = cid
+            except Exception:
+                pass
+
+        print(f"#### Run: `{run_name}`")
+        print(f"- **RUN_ID**: `{run_name}`")
+        print(f"- **proposal.status**: `{prop_status}`")
+        print(f"- **chosen_id**: `{chosen_id}`")
         print("")
-        try:
-            with open(rf, "r", encoding="utf-8") as f:
-                print(f.read().strip())
-        except Exception as e:
-            print(f"> Error reading {rf}: {e}")
+        report_md = os.path.join(rd, "report.md")
+        if os.path.isfile(report_md):
+            with open(report_md, "r", encoding="utf-8") as rf:
+                print(rf.read().strip())
+        else:
+            print(f"> Error: report.md not found in {rd}")
         print("")
         print("---")
         print("")
-EOF
+
+PYEOF

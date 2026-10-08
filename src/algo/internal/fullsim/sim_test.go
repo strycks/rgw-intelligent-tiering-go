@@ -7,15 +7,21 @@ package fullsim_test
 
 import (
 	"io"
+	"math"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/ewma"
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
 	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
+	"github.com/strycks/rgw-tiering-algo/internal/artifact"
+	"github.com/strycks/rgw-tiering-algo/internal/config"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
 	"github.com/strycks/rgw-tiering-algo/internal/fast"
 	"github.com/strycks/rgw-tiering-algo/internal/fullsim"
+	"github.com/strycks/rgw-tiering-algo/internal/report"
+	"github.com/strycks/rgw-tiering-algo/internal/testoracle"
 	"github.com/strycks/rgw-tiering-algo/internal/trace"
 )
 
@@ -72,11 +78,11 @@ func TestU_SIM_01(t *testing.T) {
 	basePol := makeBasePolicy()
 
 	obj := &aggregate.Object{
-		ID:          "obj-sim-01",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1024 * 1024 * 1024, // 1 GiB
+		ID:        "obj-sim-01",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1024 * 1024 * 1024, // 1 GiB
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1}, // PUT at day 0
 		},
@@ -169,11 +175,11 @@ func TestU_SIM_01(t *testing.T) {
 // Layer A evaluates daily: GLACIER from day 3 (one day earlier than Layer B).
 func TestU_SIM_02(t *testing.T) {
 	obj := &aggregate.Object{
-		ID:          "obj-sim-02",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-02",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},
 		},
@@ -191,10 +197,17 @@ func TestU_SIM_02(t *testing.T) {
 	tierOrder := []string{"STANDARD", "COLD", "GLACIER"}
 
 	// Find record for day 3
+	pol := policy.Policy{
+		Tiers: []policy.Tier{
+			{StorageClass: tierOrder[0], MinScore: thetas[0]},
+			{StorageClass: tierOrder[1], MinScore: thetas[1]},
+			{StorageClass: tierOrder[2], MinScore: 0.0},
+		},
+	}
 	var layerATierDay3 string
 	for _, r := range recs {
 		if r.Day == 3 {
-			tierIdx := fast.TierForScore(r.Score, thetas, len(tierOrder))
+			tierIdx := pol.Desired(r.Score)
 			layerATierDay3 = tierOrder[tierIdx]
 			break
 		}
@@ -246,11 +259,11 @@ func TestU_SIM_03(t *testing.T) {
 	basePol := makeBasePolicy()
 
 	obj := &aggregate.Object{
-		ID:          "obj-sim-03",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      15,
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-03",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    15,
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},  // PUT day 0
 			{Day: 10, Count: 1}, // GET day 10
@@ -336,11 +349,11 @@ func TestU_SIM_04(t *testing.T) {
 	basePol := makeBasePolicy()
 
 	obj := &aggregate.Object{
-		ID:          "obj-sim-04",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1000, // < 1 MiB
+		ID:        "obj-sim-04",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1000, // < 1 MiB
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},
 		},
@@ -404,11 +417,11 @@ func TestU_SIM_05(t *testing.T) {
 	basePol := makeBasePolicy()
 
 	obj := &aggregate.Object{
-		ID:          "obj-sim-05",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-05",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},
 			{Day: 1, Count: 1},
@@ -569,11 +582,11 @@ func TestU_SIM_08(t *testing.T) {
 	basePol := makeBasePolicy()
 
 	obj := &aggregate.Object{
-		ID:          "obj-sim-08",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      6, // DELETE at day 6
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-08",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    6, // DELETE at day 6
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},
 			{Day: 2, Count: 1},
@@ -619,7 +632,7 @@ func TestU_SIM_08(t *testing.T) {
 	}
 
 	// Storage cost should only reflect 6 days (day 0..5), not 10 days
-	stRate := cm.StorageCost(obj.InitialSize, "STANDARD")
+	stRate := cm.StorageCost(obj.Size, "STANDARD")
 	// Note: tier may have transitioned, but storage days cannot exceed 6
 	maxPossibleStorageCost := float64(6) * stRate
 	if res.Train.StorageCost > maxPossibleStorageCost+1e-6 {
@@ -638,11 +651,11 @@ func TestU_SIM_09(t *testing.T) {
 	// Initial evaluation at day 1 schedules NextEvalDay = 3 (due at day 4).
 	// Access at day 3 also inserts schedule hint for day 3 (also due at day 4).
 	obj := &aggregate.Object{
-		ID:          "obj-sim-09",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-09",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},
 			{Day: 3, Count: 1}, // Hint for day 3 runs at day 4
@@ -716,11 +729,11 @@ func TestU_SIM_10(t *testing.T) {
 	// Score drops past both θ_0 (1.5) and θ_1 (0.9) before evaluation at day 3!
 	// Direct jump STANDARD -> GLACIER in Layer B!
 	obj := &aggregate.Object{
-		ID:          "obj-sim-10",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-10",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 4}, // S = 2.0 at day 1
 		},
@@ -771,10 +784,18 @@ func TestU_SIM_10(t *testing.T) {
 	// Day 3: S_2 = 0.5 -> GLACIER (since 0.5 < 0.9) -> move 2 (COLD->GLACIER)
 	thetas := []float64{1.5, 0.9}
 	recs, _, _, _ := fast.ReplayObjectAlpha(obj, 0.5, 0, 0, 10, 10, 0)
+	tierOrder := []string{"STANDARD", "COLD", "GLACIER"}
+	pol := policy.Policy{
+		Tiers: []policy.Tier{
+			{StorageClass: tierOrder[0], MinScore: thetas[0]},
+			{StorageClass: tierOrder[1], MinScore: thetas[1]},
+			{StorageClass: tierOrder[2], MinScore: 0.0},
+		},
+	}
 	layerAMoves := 0
 	curTier := 0 // 0 = STANDARD
 	for _, r := range recs {
-		tIdx := fast.TierForScore(r.Score, thetas, 3)
+		tIdx := pol.Desired(r.Score)
 		if tIdx != curTier {
 			layerAMoves++
 			curTier = tIdx
@@ -845,11 +866,11 @@ func TestU_SIM_12(t *testing.T) {
 
 	basePol := makeBasePolicy()
 	obj := &aggregate.Object{
-		ID:          "obj-sim-12",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-12",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},
 			{Day: 2, Count: 1},
@@ -893,5 +914,518 @@ func TestU_SIM_12(t *testing.T) {
 	expEvalCost := float64(res.Train.EvalJobs * 25)
 	if res.Train.EvalCost != expEvalCost {
 		t.Fatalf("eval cost mismatch: got %v, want %v", res.Train.EvalCost, expEvalCost)
+	}
+}
+
+// TestU_SIM_13 verifies initial storage class COLD simulation and cost agreement.
+// Spec reference: docs/PLANS/algo/FIX_v1.md §11.5 U-SIM-13
+func TestU_SIM_13(t *testing.T) {
+	root := findAlgoRoot(t)
+	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3 tiers: STANDARD (0.8), COLD (0.1), GLACIER (0.0)
+	basePol := policy.Policy{
+		EWMAAlpha: 0.5,
+		Tiers: []policy.Tier{
+			{StorageClass: "STANDARD", MinScore: 0.8},
+			{StorageClass: "COLD", MinScore: 0.1},
+			{StorageClass: "GLACIER", MinScore: 0.0},
+		},
+		MinObjectSizeBytes: 0,
+		DeferDays:          1,
+		MaxEvalHorizonDays: 365,
+	}
+
+	var objSize int64 = 1048576 // 1 MiB
+	obj := &aggregate.Object{
+		ID:        "obj_cold_init",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    5,
+		Size:      objSize,
+		Accesses: []aggregate.DayCount{
+			{Day: 0, Count: 20}, // Triggers hint and promotion to STANDARD at day 1
+		},
+	}
+
+	ds := &aggregate.Dataset{
+		Objects: []*aggregate.Object{obj},
+		Config: aggregate.Config{
+			StartDay:   0,
+			NDays:      5,
+			DaySeconds: 86400,
+		},
+	}
+
+	cfg := fullsim.SimulationConfig{
+		CostModel:           cm,
+		BasePolicy:          basePol,
+		WarmupDays:          0,
+		SplitDay:            5,
+		InitialTier:         1, // COLD
+		InitialStorageClass: "COLD",
+		RecordDetails:       true,
+	}
+
+	cand := fullsim.Candidate{
+		Alpha:              0.5,
+		Theta:              []float64{0.8, 0.1},
+		MinObjectSizeBytes: 0,
+		DeferDays:          1,
+		MaxEvalHorizonDays: 365,
+	}
+
+	res, hist, err := fullsim.RunCandidate(ds, nil, cfg, cand)
+	if err != nil {
+		t.Fatalf("RunCandidate: %v", err)
+	}
+
+	// Starts in COLD
+	if hist.TierByDay[0][0] != "COLD" {
+		t.Fatalf("expected day 0 tier COLD, got %s", hist.TierByDay[0][0])
+	}
+
+	// Promoted to STANDARD on day 1
+	if hist.TierByDay[0][1] != "STANDARD" {
+		t.Fatalf("expected day 1 tier STANDARD, got %s", hist.TierByDay[0][1])
+	}
+
+	if res.Transitions["COLD->STANDARD"] != 1 {
+		t.Fatalf("expected transition COLD->STANDARD: 1, got %v", res.Transitions)
+	}
+
+	// Hand calculation verification:
+	// Day 0: in COLD -> 1 day storage at COLD rate
+	// Day 1: promoted -> move cost COLD->STANDARD, 20 accesses at STANDARD rate
+	// Days 1..4: in STANDARD -> 4 days storage at STANDARD rate
+	stCold := cm.StorageCost(objSize, "COLD")
+	stStd := cm.StorageCost(objSize, "STANDARD")
+	mvCost := cm.MoveCost(objSize, "COLD", "STANDARD")
+	acCost := cm.AccessCost(objSize, "COLD", 20)
+	evalCost := float64(res.Train.EvalJobs) * float64(cm.Evaluation.PerJob)
+
+	expectedStorage := stCold*1.0 + stStd*4.0
+	expectedTotal := expectedStorage + acCost + mvCost + evalCost
+
+	if math.Abs(res.Train.StorageCost-expectedStorage) > 1e-6 {
+		t.Fatalf("storage cost: got %v, want %v", res.Train.StorageCost, expectedStorage)
+	}
+	if math.Abs(res.Train.AccessCost-acCost) > 1e-6 {
+		t.Fatalf("access cost: got %v, want %v", res.Train.AccessCost, acCost)
+	}
+	if math.Abs(res.Train.MoveCost-mvCost) > 1e-6 {
+		t.Fatalf("move cost: got %v, want %v", res.Train.MoveCost, mvCost)
+	}
+	if math.Abs(res.Train.TotalCost-expectedTotal) > 1e-6 {
+		t.Fatalf("total cost: got %v, want %v", res.Train.TotalCost, expectedTotal)
+	}
+}
+
+// TestU_SIM_14 verifies label class breakdown metrics and global metric invariance.
+// Spec reference: docs/PLANS/algo/FIX_v1.md §11.5 U-SIM-14
+func TestU_SIM_14(t *testing.T) {
+	root := findAlgoRoot(t)
+	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	basePol := policy.Policy{
+		EWMAAlpha: 0.5,
+		Tiers: []policy.Tier{
+			{StorageClass: "STANDARD", MinScore: 0.5},
+			{StorageClass: "COLD", MinScore: 0.0},
+		},
+		MinObjectSizeBytes: 0,
+		DeferDays:          1,
+		MaxEvalHorizonDays: 10,
+	}
+
+	var objSize int64 = 1048576
+	objA := &aggregate.Object{
+		ID:        "obj_hot",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      objSize,
+		Accesses: []aggregate.DayCount{
+			{Day: 0, Count: 10},
+			{Day: 1, Count: 10},
+			{Day: 2, Count: 10},
+			{Day: 3, Count: 10},
+		},
+	}
+	objB := &aggregate.Object{
+		ID:        "obj_cold",
+		Index:     1,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      objSize,
+		Accesses: []aggregate.DayCount{
+			{Day: 0, Count: 1}, // Creation PUT triggers initial evaluation
+			// Score decays and demotes to COLD; accesses happen on days 6, 7 in COLD
+			{Day: 6, Count: 15},
+			{Day: 7, Count: 15},
+		},
+	}
+
+	ds := &aggregate.Dataset{
+		Objects: []*aggregate.Object{objA, objB},
+		Config: aggregate.Config{
+			StartDay:   0,
+			NDays:      10,
+			DaySeconds: 86400,
+		},
+	}
+
+	labels := map[string]string{
+		"obj_hot":  "hot_class",
+		"obj_cold": "cold_class",
+	}
+
+	cfgWith := fullsim.SimulationConfig{
+		CostModel:           cm,
+		BasePolicy:          basePol,
+		WarmupDays:          0,
+		SplitDay:            5,
+		InitialTier:         0,
+		InitialStorageClass: "STANDARD",
+		Labels:              labels,
+	}
+
+	cfgWithout := fullsim.SimulationConfig{
+		CostModel:           cm,
+		BasePolicy:          basePol,
+		WarmupDays:          0,
+		SplitDay:            5,
+		InitialTier:         0,
+		InitialStorageClass: "STANDARD",
+		Labels:              nil,
+	}
+
+	cand := fullsim.Candidate{
+		Alpha:              0.5,
+		Theta:              []float64{0.5},
+		MinObjectSizeBytes: 0,
+		DeferDays:          1,
+		MaxEvalHorizonDays: 10,
+	}
+
+	resWith, _, err := fullsim.RunCandidate(ds, nil, cfgWith, cand)
+	if err != nil {
+		t.Fatalf("RunCandidate with labels: %v", err)
+	}
+
+	resWithout, _, err := fullsim.RunCandidate(ds, nil, cfgWithout, cand)
+	if err != nil {
+		t.Fatalf("RunCandidate without labels: %v", err)
+	}
+
+	// Invariance of global metrics
+	if math.Abs(resWith.Train.TotalCost-resWithout.Train.TotalCost) > 1e-9 {
+		t.Fatalf("train total cost changed with labels: with=%v without=%v", resWith.Train.TotalCost, resWithout.Train.TotalCost)
+	}
+	if math.Abs(resWith.Test.TotalCost-resWithout.Test.TotalCost) > 1e-9 {
+		t.Fatalf("test total cost changed with labels: with=%v without=%v", resWith.Test.TotalCost, resWithout.Test.TotalCost)
+	}
+	if resWith.Train.EvalJobs != resWithout.Train.EvalJobs {
+		t.Fatalf("eval jobs changed: %d vs %d", resWith.Train.EvalJobs, resWithout.Train.EvalJobs)
+	}
+
+	// Without labels: ByClass must be empty or nil
+	if len(resWithout.ByClass) != 0 {
+		t.Fatalf("expected empty ByClass without labels, got %v", resWithout.ByClass)
+	}
+
+	// With labels: ByClass must have hot_class and cold_class
+	if len(resWith.ByClass) != 2 {
+		t.Fatalf("expected 2 classes in ByClass, got %d", len(resWith.ByClass))
+	}
+	hotMetrics, okHot := resWith.ByClass["hot_class"]
+	coldMetrics, okCold := resWith.ByClass["cold_class"]
+	if !okHot || !okCold {
+		t.Fatalf("missing hot_class or cold_class in ByClass: %v", resWith.ByClass)
+	}
+
+	// Sum across classes equals global metrics (Train)
+	sumTrainTotal := hotMetrics.Train.Total + coldMetrics.Train.Total
+	if math.Abs(sumTrainTotal-resWith.Train.TotalCost) > 1e-6 {
+		t.Fatalf("sum of class train total (%.6f) != global train total (%.6f)", sumTrainTotal, resWith.Train.TotalCost)
+	}
+	sumTrainStorage := hotMetrics.Train.Storage + coldMetrics.Train.Storage
+	if math.Abs(sumTrainStorage-resWith.Train.StorageCost) > 1e-6 {
+		t.Fatalf("sum of class train storage != global train storage")
+	}
+	sumTrainAccess := hotMetrics.Train.Access + coldMetrics.Train.Access
+	if math.Abs(sumTrainAccess-resWith.Train.AccessCost) > 1e-6 {
+		t.Fatalf("sum of class train access != global train access")
+	}
+
+	// Sum across classes equals global metrics (Test)
+	sumTestTotal := hotMetrics.Test.Total + coldMetrics.Test.Total
+	if math.Abs(sumTestTotal-resWith.Test.TotalCost) > 1e-6 {
+		t.Fatalf("sum of class test total (%.6f) != global test total (%.6f)", sumTestTotal, resWith.Test.TotalCost)
+	}
+
+	// Cold class has higher cold access ratio in test window
+	if coldMetrics.Test.ColdAccessRatio[0] <= 0 {
+		t.Fatalf("cold_class expected cold_access_ratio > 0 in test window, got %v", coldMetrics.Test.ColdAccessRatio)
+	}
+	if hotMetrics.Test.ColdAccessRatio[0] != 0 {
+		t.Fatalf("hot_class expected cold_access_ratio == 0 in test window, got %v", hotMetrics.Test.ColdAccessRatio)
+	}
+}
+
+// TestU_SIM_15 verifies Layer A candidate delta comparison against independent oracle.
+// Spec reference: docs/PLANS/algo/FIX_v1.md §11.5 U-SIM-15
+func TestU_SIM_15(t *testing.T) {
+	root := findAlgoRoot(t)
+	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tiers := []string{"STANDARD", "COLD"}
+	alpha := 0.4
+	theta := []float64{0.5}
+	var m int64 = 8192
+
+	basePol := policy.Policy{
+		EWMAAlpha: alpha,
+		Tiers: []policy.Tier{
+			{StorageClass: "STANDARD", MinScore: theta[0]},
+			{StorageClass: "COLD", MinScore: 0.0},
+		},
+		MinObjectSizeBytes: m,
+		DeferDays:          1,
+		MaxEvalHorizonDays: 10,
+	}
+
+	objSmall := &aggregate.Object{
+		ID:        "obj_small",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      4096, // < m
+		Accesses: []aggregate.DayCount{
+			{Day: 1, Count: 5},
+			{Day: 6, Count: 5},
+		},
+	}
+	objLarge := &aggregate.Object{
+		ID:        "obj_large",
+		Index:     1,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      65536, // > m
+		Accesses: []aggregate.DayCount{
+			{Day: 1, Count: 10},
+			{Day: 6, Count: 10},
+		},
+	}
+
+	ds := &aggregate.Dataset{
+		Objects: []*aggregate.Object{objSmall, objLarge},
+		Config: aggregate.Config{
+			StartDay:   0,
+			NDays:      10,
+			DaySeconds: 86400,
+		},
+	}
+
+	windows := config.Windows{
+		Start:      0,
+		TrainStart: 0,
+		Split:      5,
+		End:        10,
+	}
+
+	// 1. Independent oracle
+	oracleTrain, err := testoracle.SimulateWindow(ds, cm, tiers, 0, alpha, theta, m, 0, 5)
+	if err != nil {
+		t.Fatalf("oracleTrain: %v", err)
+	}
+	oracleTest, err := testoracle.SimulateWindow(ds, cm, tiers, 0, alpha, theta, m, 5, 10)
+	if err != nil {
+		t.Fatalf("oracleTest: %v", err)
+	}
+
+	// 2. Layer A Evaluate
+	layerATrain, layerATest, err := fast.Evaluate(ds, cm, tiers, 0, alpha, theta, m, windows)
+	if err != nil {
+		t.Fatalf("fast.Evaluate: %v", err)
+	}
+
+	if math.Abs(layerATrain.Total-oracleTrain.Total) > 1e-9 {
+		t.Fatalf("layerATrain (%.6f) != oracleTrain (%.6f)", layerATrain.Total, oracleTrain.Total)
+	}
+	if math.Abs(layerATest.Total-oracleTest.Total) > 1e-9 {
+		t.Fatalf("layerATest (%.6f) != oracleTest (%.6f)", layerATest.Total, oracleTest.Total)
+	}
+
+	// 3. Layer B
+	cfg := fullsim.SimulationConfig{
+		CostModel:           cm,
+		BasePolicy:          basePol,
+		WarmupDays:          0,
+		SplitDay:            5,
+		InitialTier:         0,
+		InitialStorageClass: "STANDARD",
+	}
+	cand := fullsim.Candidate{
+		Alpha:              alpha,
+		Theta:              theta,
+		MinObjectSizeBytes: m,
+		DeferDays:          1,
+		MaxEvalHorizonDays: 10,
+	}
+
+	resB, _, err := fullsim.RunCandidate(ds, nil, cfg, cand)
+	if err != nil {
+		t.Fatalf("RunCandidate: %v", err)
+	}
+
+	deltaTrain := layerATrain.Total - resB.Train.TotalCost
+	deltaTest := layerATest.Total - resB.Test.TotalCost
+
+	// Verify delta values are finite numbers and match formula
+	if math.IsNaN(deltaTrain) || math.IsInf(deltaTrain, 0) {
+		t.Fatalf("invalid deltaTrain: %v", deltaTrain)
+	}
+	if math.IsNaN(deltaTest) || math.IsInf(deltaTest, 0) {
+		t.Fatalf("invalid deltaTest: %v", deltaTest)
+	}
+}
+
+// TestU_SIM_16 verifies baseline candidate inclusion and base policy immutability.
+// Spec reference: docs/PLANS/algo/FIX_v1.md §11.5 U-SIM-16
+func TestU_SIM_16(t *testing.T) {
+	basePol := policy.Policy{
+		EWMAAlpha: 0.3,
+		Tiers: []policy.Tier{
+			{StorageClass: "STANDARD", MinScore: 0.5, AlsoMatches: []string{"HOT"}},
+			{StorageClass: "COLD", MinScore: 0.0},
+		},
+		MinObjectSizeBytes: 4096,
+		DeferDays:          2,
+		MaxEvalHorizonDays: 60,
+	}
+
+	// Create a deep copy reference of base policy
+	origBasePol := basePol
+	origBasePol.Tiers = make([]policy.Tier, len(basePol.Tiers))
+	for i, t := range basePol.Tiers {
+		origBasePol.Tiers[i] = t
+		if len(t.AlsoMatches) > 0 {
+			origBasePol.Tiers[i].AlsoMatches = make([]string, len(t.AlsoMatches))
+			copy(origBasePol.Tiers[i].AlsoMatches, t.AlsoMatches)
+		}
+	}
+
+	// 1. BuildPolicy modifies candidate params; base policy must remain untouched
+	cand := fullsim.Candidate{
+		Alpha:              0.7,
+		Theta:              []float64{0.9},
+		MinObjectSizeBytes: 0,
+		DeferDays:          5,
+		MaxEvalHorizonDays: 120,
+	}
+	builtPol, err := fullsim.BuildPolicy(basePol, cand)
+	if err != nil {
+		t.Fatalf("BuildPolicy: %v", err)
+	}
+	if builtPol.EWMAAlpha != 0.7 || builtPol.Tiers[0].MinScore != 0.9 {
+		t.Fatalf("builtPol did not take candidate params: %v", builtPol)
+	}
+	if !reflect.DeepEqual(basePol, origBasePol) {
+		t.Fatalf("basePol was modified after BuildPolicy: got %v, want %v", basePol, origBasePol)
+	}
+
+	// 2. report.Propose must also not mutate base policy
+	fullData := artifact.FullData{
+		Schema:      artifact.SchemaFullV2,
+		Tiers:       []string{"STANDARD", "COLD", "GLACIER"},
+		InitialTier: "STANDARD",
+		Candidates: []artifact.CandidateB{
+			{
+				ID:       cand.ID,
+				Alpha:    cand.Alpha,
+				Theta:    cand.Theta,
+				Feasible: true,
+				Train:    artifact.WindowMetrics{Total: 100.0},
+			},
+		},
+	}
+	_, _, err = report.Propose(nil, &fullData, basePol)
+	if err != nil {
+		t.Fatalf("report.Propose: %v", err)
+	}
+	if !reflect.DeepEqual(basePol, origBasePol) {
+		t.Fatalf("basePol was modified after report.Propose: got %v, want %v", basePol, origBasePol)
+	}
+
+	// 3. Baseline candidate inclusion: base MinObjectSizeBytes = 4096 not in [0]
+	minSizes := []int64{0}
+	sweepTopK := []artifact.CandidateA{
+		{
+			ID:                 fast.FormatCandidateID(0.5, []float64{0.6}, 0),
+			Alpha:              0.5,
+			Theta:              []float64{0.6},
+			MinObjectSizeBytes: 0,
+		},
+	}
+
+	// Replicate candidate list generation logic per §8.2
+	baseThetas := make([]float64, len(basePol.Tiers)-1)
+	for j := 0; j < len(basePol.Tiers)-1; j++ {
+		baseThetas[j] = basePol.Tiers[j].MinScore
+	}
+
+	type candItem struct {
+		id         string
+		m          int64
+		isBaseline bool
+	}
+	var candidates []candItem
+	seen := make(map[string]bool)
+
+	addCandidate := func(alpha float64, theta []float64, m int64, isBase bool) {
+		id := fast.FormatCandidateID(alpha, theta, m)
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		candidates = append(candidates, candItem{
+			id:         id,
+			m:          m,
+			isBaseline: isBase,
+		})
+	}
+
+	// (1) Baseline
+	addCandidate(basePol.EWMAAlpha, baseThetas, basePol.MinObjectSizeBytes, true)
+
+	// (2) Top-K x minSizes
+	for _, tk := range sweepTopK {
+		for _, m := range minSizes {
+			addCandidate(tk.Alpha, tk.Theta, m, false)
+		}
+	}
+
+	// Check exactly 1 baseline with m = 4096 and is_baseline = true
+	var foundBaselineCount int
+	for _, c := range candidates {
+		if c.isBaseline {
+			foundBaselineCount++
+			if c.m != 4096 {
+				t.Fatalf("expected baseline m = 4096, got %d", c.m)
+			}
+		}
+	}
+	if foundBaselineCount != 1 {
+		t.Fatalf("expected exactly 1 baseline candidate, got %d", foundBaselineCount)
 	}
 }

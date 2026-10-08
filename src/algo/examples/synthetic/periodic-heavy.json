@@ -1,5 +1,5 @@
 {
-  "schema": "rgw-tiering-algo/synthetic/v1",
+  "schema": "rgw-tiering-algo/synthetic/v2",
   "note": "Periodic-heavy workload with 50% periodic access patterns",
   "seed": 44,
   "n_objects": 2000,
@@ -7,7 +7,7 @@
   "n_days": 180,
   "day_seconds": 86400,
   "initial_storage_class": "STANDARD",
-  "preexisting_fraction": 0.25,
+  "preexisting_fraction": 0,
   "preexisting_age_days": {
     "lognormal": {
       "mu": 3.0,
@@ -31,7 +31,10 @@
     }
   },
   "periodic": {
-    "periods": [7, 30],
+    "periods": [
+      7,
+      30
+    ],
     "peak_mult": 6.0,
     "off_mult": 0.05
   },
@@ -68,7 +71,6 @@
     "min": 1,
     "max": 5368709120
   },
-  "p_overwrite": 0.002,
   "delete": {
     "delete_fraction": 0.15,
     "lifetime_days": {

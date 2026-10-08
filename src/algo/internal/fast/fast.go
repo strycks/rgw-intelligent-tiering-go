@@ -1,21 +1,26 @@
 // Package fast implements Layer A fast threshold filtering via sort, prefix sums, and difference arrays.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §11
-// Key Invariant: A1: Pure EWMA and tier dispatch via agentsnap; A5: Fast cost equals brute-force cost.
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §11, docs/PLANS/algo/FIX_v1.md §6
+// Key Invariant: A1 (FIX_v1 §6.6): fast table evaluates via tierOfBucket on integer indices; exact evaluation delegates to policy.Desired.
 // Boundary: In-memory candidate search filter; outputs candidate shortlist and chart datasets.
 
 package fast
 
 import (
+	"fmt"
 	"math"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/ewma"
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
 	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
+	"github.com/strycks/rgw-tiering-algo/internal/artifact"
+	"github.com/strycks/rgw-tiering-algo/internal/config"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
 )
 
-// Record represents a single day evaluation for an object in Layer A.
+// Record represents a single day evaluation for an object in Layer A (preserved for compatibility).
 type Record struct {
 	Score     float64
 	Count     uint32
@@ -26,7 +31,7 @@ type Record struct {
 
 // TransitionRecord captures the score pair across adjacent active days for move cost calculation.
 type TransitionRecord struct {
-	FromTierIdx int // >= 0 if from fixed initial tier, -1 if score-derived
+	FromTierIdx int
 	ScorePrev   float64
 	ScoreCur    float64
 	SizeBytes   int64
@@ -34,19 +39,830 @@ type TransitionRecord struct {
 	Day         int64
 }
 
-// PrefixSums holds Kahan prefix sums for day costs and constraint metrics.
-type PrefixSums struct {
-	DayCost   [][]float64 // [tier][i]
-	Storage   [][]float64 // [tier][i]
-	Access    [][]float64 // [tier][i]
-	Count     []float64   // [i]
-	Latency   [][]float64 // [tier][i]
-	CountSum  float64
-	RecordLen int
+// Neumaier implements compensated floating point summation.
+type Neumaier struct {
+	sum float64
+	c   float64
 }
 
-// ReplayObjectAlpha replays daily discrete EWMA for a single object at a fixed alpha.
-// Invariant: A1: Every EWMA update calls agentsnap/ewma.Update.
+func (n *Neumaier) Add(val float64) {
+	t := n.sum + val
+	if math.Abs(n.sum) >= math.Abs(val) {
+		n.c += (n.sum - t) + val
+	} else {
+		n.c += (val - t) + n.sum
+	}
+	n.sum = t
+}
+
+func (n *Neumaier) Value() float64 {
+	return n.sum + n.c
+}
+
+// ConstContrib holds constant cost and access contributions independent of theta.
+type ConstContrib struct {
+	Storage float64
+	Access  float64
+	Latency float64
+	Y       float64
+	YFrom   []float64 // length T: YFrom[j] for j <= i0 accumulates Y
+}
+
+// TransitionPair represents a pair of consecutive bucket states for transition move costs.
+type TransitionPair struct {
+	BPrev     int
+	BCur      int
+	IsInitial bool
+	SizeBytes int64
+}
+
+// WindowTable holds precomputed bucket tables and difference arrays for one time window.
+type WindowTable struct {
+	Const         ConstContrib
+	StoragePrefix [][]float64 // [T][G+2]
+	AccessPrefix  [][]float64 // [T][G+2]
+	LatPrefix     [][]float64 // [T][G+2]
+	YPrefix       []float64   // [G+2]
+	NPrefix       []int64     // [G+2]
+	D1D           []float64   // [G+1] for T = 2, prefix summed
+	D2D           [][]float64 // [G+1][G+1] for T = 3, 2D prefix summed
+	Pairs         []TransitionPair
+}
+
+// AlphaTables holds the train and test tables for a specific (alpha, m) pair.
+type AlphaTables struct {
+	Train AlphaWindowTable
+	Test  AlphaWindowTable
+	Alpha float64
+	M     int64
+	Grid  []float64
+	Tiers []string
+	I0    int
+}
+
+// AlphaWindowTable wraps WindowTable with grid and tier metadata.
+type AlphaWindowTable struct {
+	WindowTable
+	G     int
+	Tiers []string
+	I0    int
+}
+
+// BucketOf finds the bucket index for a given score in [0, G].
+// Invariant: s >= g[k] <=> BucketOf(s, g) > k; score 0 is always at bucket 0.
+func BucketOf(s float64, grid []float64) int {
+	return sort.Search(len(grid), func(k int) bool { return grid[k] > s })
+}
+
+// TierOfBucket maps a bucket index and theta indices k to the corresponding tier index.
+// k has length T-1 where k[0] > k[1] > ... > k[T-2].
+func TierOfBucket(b int, k []int) int {
+	for j := 0; j < len(k); j++ {
+		if b > k[j] {
+			return j
+		}
+	}
+	return len(k)
+}
+
+// FormatCandidateID formats candidate parameters into a canonical string ID per §6.8.
+func FormatCandidateID(alpha float64, theta []float64, m int64) string {
+	thStrs := make([]string, len(theta))
+	for i, th := range theta {
+		thStrs[i] = strconv.FormatFloat(th, 'g', -1, 64)
+	}
+	return fmt.Sprintf("a=%s;t=%s;m=%d",
+		strconv.FormatFloat(alpha, 'g', -1, 64),
+		strings.Join(thStrs, ","),
+		m)
+}
+
+// Better determines whether candidate a is preferred over candidate b per §6.8.
+func Better(a, b artifact.CandidateA) bool {
+	if a.Feasible != b.Feasible {
+		return a.Feasible
+	}
+	if a.Feasible {
+		if a.Train.Total != b.Train.Total {
+			return a.Train.Total < b.Train.Total
+		}
+	} else {
+		if a.Violation != b.Violation {
+			return a.Violation < b.Violation
+		}
+		if a.Train.Total != b.Train.Total {
+			return a.Train.Total < b.Train.Total
+		}
+	}
+	if a.Alpha != b.Alpha {
+		return a.Alpha > b.Alpha
+	}
+	for i := 0; i < len(a.Theta) && i < len(b.Theta); i++ {
+		if a.Theta[i] != b.Theta[i] {
+			return a.Theta[i] > b.Theta[i]
+		}
+	}
+	return a.MinObjectSizeBytes < b.MinObjectSizeBytes
+}
+
+// CheckFeasibility evaluates objective constraints on candidate metrics per §6.5.
+func CheckFeasibility(obj config.ResolvedObjective, metrics artifact.WindowMetrics) (bool, float64) {
+	feasible := true
+	violation := 0.0
+	for _, c := range obj.Constraints {
+		v := 0.0
+		if c.Metric == "cold_access_ratio" {
+			idx := c.TierFromIdx - 1
+			if idx >= 0 && idx < len(metrics.ColdAccessRatio) {
+				v = metrics.ColdAccessRatio[idx]
+			}
+		} else if c.Metric == "mean_latency_ms" {
+			v = metrics.MeanLatencyMs
+		}
+		if v > c.Max {
+			feasible = false
+			violation += (v / c.Max) - 1.0
+		}
+	}
+	return feasible, violation
+}
+
+// BuildAlphaTables constructs bucket tables and difference arrays for (alpha, m) per §6.2-§6.4.
+func BuildAlphaTables(
+	ds *aggregate.Dataset,
+	cm *cost.Model,
+	tiers []string,
+	i0 int,
+	alpha float64,
+	grid []float64,
+	m int64,
+	w config.Windows,
+	maxRecords int64,
+) (*AlphaTables, error) {
+	G := len(grid)
+	numTiers := len(tiers)
+
+	// Pre-check max_records bound across all windows
+	if maxRecords > 0 {
+		var totalItems int64
+		for _, obj := range ds.Objects {
+			if obj.Size >= m {
+				c := obj.CreateDay
+				e := obj.EndDay
+
+				// Train window
+				tStart := maxInt64(c, w.TrainStart)
+				tEnd := minInt64(e, w.Split)
+				if tStart < tEnd {
+					for d := tStart; d < tEnd; d++ {
+						if d > c {
+							totalItems++ // record
+						}
+						if d >= c+1 {
+							totalItems++ // pair
+						}
+					}
+				}
+
+				// Test window
+				teStart := maxInt64(c, w.Split)
+				teEnd := minInt64(e, w.End)
+				if teStart < teEnd {
+					for d := teStart; d < teEnd; d++ {
+						if d > c {
+							totalItems++ // record
+						}
+						if d >= c+1 {
+							totalItems++ // pair
+						}
+					}
+				}
+			}
+		}
+		if totalItems > maxRecords {
+			return nil, fmt.Errorf("max_records exceeded (alpha=%g): count %d > limit %d", alpha, totalItems, maxRecords)
+		}
+	}
+
+	trainBuilder := newTableBuilder(G, numTiers)
+	testBuilder := newTableBuilder(G, numTiers)
+
+	for _, obj := range ds.Objects {
+		c := obj.CreateDay
+		e := obj.EndDay
+		z := obj.Size
+		isSmall := z < m
+
+		accessMap := make(map[int64]uint32, len(obj.Accesses))
+		for _, a := range obj.Accesses {
+			accessMap[a.Day] = a.Count
+		}
+
+		yC := accessMap[c]
+		sCurr, err := ewma.Update(0, int64(yC), 1, alpha)
+		if err != nil {
+			return nil, fmt.Errorf("ewma update obj %s day %d: %w", obj.ID, c, err)
+		}
+
+		// Constant contribution on day c
+		if c >= w.TrainStart && c < w.Split {
+			trainBuilder.addConst(cm, tiers, i0, z, yC)
+		} else if c >= w.Split && c < w.End {
+			testBuilder.addConst(cm, tiers, i0, z, yC)
+		}
+
+		sPrev := sCurr
+		sPrevPrev := 0.0
+
+		for d := c + 1; d < e; d++ {
+			yD := accessMap[d]
+			sNext, err := ewma.Update(sPrev, int64(yD), 1, alpha)
+			if err != nil {
+				return nil, fmt.Errorf("ewma update obj %s day %d: %w", obj.ID, d, err)
+			}
+			sCurr = sNext
+
+			var bld *tableBuilder
+			if d >= w.TrainStart && d < w.Split {
+				bld = trainBuilder
+			} else if d >= w.Split && d < w.End {
+				bld = testBuilder
+			}
+
+			if bld != nil {
+				if isSmall {
+					bld.addConst(cm, tiers, i0, z, yD)
+				} else {
+					// Record
+					b := BucketOf(sPrev, grid)
+					bld.addRecord(cm, tiers, z, yD, b)
+
+					// Transition pair
+					if d == c+1 {
+						bld.addInitialPair(cm, tiers, i0, b, z, G)
+					} else {
+						bPrev := BucketOf(sPrevPrev, grid)
+						bld.addRegularPair(cm, tiers, bPrev, b, z, G)
+					}
+				}
+			}
+
+			sPrevPrev = sPrev
+			sPrev = sCurr
+		}
+	}
+
+	trainTable := trainBuilder.build(G, numTiers, i0, tiers)
+	testTable := testBuilder.build(G, numTiers, i0, tiers)
+
+	return &AlphaTables{
+		Train: AlphaWindowTable{WindowTable: trainTable, G: G, Tiers: tiers, I0: i0},
+		Test:  AlphaWindowTable{WindowTable: testTable, G: G, Tiers: tiers, I0: i0},
+		Alpha: alpha,
+		M:     m,
+		Grid:  grid,
+		Tiers: tiers,
+		I0:    i0,
+	}, nil
+}
+
+type tableBuilder struct {
+	constContrib ConstContrib
+	storageNeum  [][]Neumaier // [T][G+1]
+	accessNeum   [][]Neumaier // [T][G+1]
+	latNeum      [][]Neumaier // [T][G+1]
+	yNeum        []Neumaier   // [G+1]
+	nCount       []int64      // [G+1]
+	d1D          []float64    // [G+1]
+	d2D          [][]float64  // [G+1][G+1]
+	pairs        []TransitionPair
+}
+
+func newTableBuilder(G, numTiers int) *tableBuilder {
+	bld := &tableBuilder{
+		constContrib: ConstContrib{YFrom: make([]float64, numTiers)},
+		storageNeum:  make([][]Neumaier, numTiers),
+		accessNeum:   make([][]Neumaier, numTiers),
+		latNeum:      make([][]Neumaier, numTiers),
+		yNeum:        make([]Neumaier, G+1),
+		nCount:       make([]int64, G+1),
+	}
+	for t := 0; t < numTiers; t++ {
+		bld.storageNeum[t] = make([]Neumaier, G+1)
+		bld.accessNeum[t] = make([]Neumaier, G+1)
+		bld.latNeum[t] = make([]Neumaier, G+1)
+	}
+	if numTiers == 2 {
+		bld.d1D = make([]float64, G+1)
+	} else if numTiers == 3 {
+		bld.d2D = make([][]float64, G+1)
+		for i := range bld.d2D {
+			bld.d2D[i] = make([]float64, G+1)
+		}
+	}
+	return bld
+}
+
+func (bld *tableBuilder) addConst(cm *cost.Model, tiers []string, i0 int, z int64, y uint32) {
+	stCost := cm.StorageCost(z, tiers[i0])
+	acCost := cm.AccessCost(z, tiers[i0], y)
+	lat := float64(y) * float64(cm.Tiers[tiers[i0]].LatencyMs)
+
+	bld.constContrib.Storage += stCost
+	bld.constContrib.Access += acCost
+	bld.constContrib.Latency += lat
+	bld.constContrib.Y += float64(y)
+	for j := 1; j < len(tiers); j++ {
+		if i0 >= j {
+			bld.constContrib.YFrom[j] += float64(y)
+		}
+	}
+}
+
+func (bld *tableBuilder) addRecord(cm *cost.Model, tiers []string, z int64, y uint32, b int) {
+	for t := 0; t < len(tiers); t++ {
+		bld.storageNeum[t][b].Add(cm.StorageCost(z, tiers[t]))
+		bld.accessNeum[t][b].Add(cm.AccessCost(z, tiers[t], y))
+		bld.latNeum[t][b].Add(float64(y) * float64(cm.Tiers[tiers[t]].LatencyMs))
+	}
+	bld.yNeum[b].Add(float64(y))
+	bld.nCount[b]++
+}
+
+func (bld *tableBuilder) addRegularPair(cm *cost.Model, tiers []string, bPrev, bCur int, z int64, G int) {
+	if bPrev == bCur {
+		return
+	}
+	numTiers := len(tiers)
+	if numTiers == 2 {
+		lo := minInt(bPrev, bCur)
+		hi := maxInt(bPrev, bCur)
+		var mv float64
+		if bPrev > bCur {
+			mv = cm.MoveCost(z, tiers[0], tiers[1])
+		} else {
+			mv = cm.MoveCost(z, tiers[1], tiers[0])
+		}
+		bld.d1D[lo] += mv
+		bld.d1D[hi] -= mv
+	} else if numTiers == 3 {
+		lo := minInt(bPrev, bCur)
+		hi := maxInt(bPrev, bCur)
+		cuts := []int{0, lo, hi, G}
+		for r := 0; r < 3; r++ {
+			iStart, iEnd := cuts[r], cuts[r+1]
+			if iStart >= iEnd {
+				continue
+			}
+			for c := 0; c < 3; c++ {
+				jStart, jEnd := cuts[c], cuts[c+1]
+				if jStart >= jEnd {
+					continue
+				}
+				tp := TierOfBucket(bPrev, []int{iStart, jStart})
+				tc := TierOfBucket(bCur, []int{iStart, jStart})
+				if tp != tc {
+					mv := cm.MoveCost(z, tiers[tp], tiers[tc])
+					addRect2D(bld.d2D, iStart, iEnd, jStart, jEnd, mv)
+				}
+			}
+		}
+	} else {
+		bld.pairs = append(bld.pairs, TransitionPair{
+			BPrev:     bPrev,
+			BCur:      bCur,
+			IsInitial: false,
+			SizeBytes: z,
+		})
+	}
+}
+
+func (bld *tableBuilder) addInitialPair(cm *cost.Model, tiers []string, i0 int, bCur int, z int64, G int) {
+	numTiers := len(tiers)
+	if numTiers == 2 {
+		if i0 == 0 {
+			mv := cm.MoveCost(z, tiers[0], tiers[1])
+			bld.d1D[bCur] += mv
+			bld.d1D[G] -= mv
+		} else {
+			mv := cm.MoveCost(z, tiers[1], tiers[0])
+			bld.d1D[0] += mv
+			bld.d1D[bCur] -= mv
+		}
+	} else if numTiers == 3 {
+		cuts := []int{0, bCur, G}
+		for r := 0; r < 2; r++ {
+			iStart, iEnd := cuts[r], cuts[r+1]
+			if iStart >= iEnd {
+				continue
+			}
+			for c := 0; c < 2; c++ {
+				jStart, jEnd := cuts[c], cuts[c+1]
+				if jStart >= jEnd {
+					continue
+				}
+				tc := TierOfBucket(bCur, []int{iStart, jStart})
+				if tc != i0 {
+					mv := cm.MoveCost(z, tiers[i0], tiers[tc])
+					addRect2D(bld.d2D, iStart, iEnd, jStart, jEnd, mv)
+				}
+			}
+		}
+	} else {
+		bld.pairs = append(bld.pairs, TransitionPair{
+			BPrev:     i0,
+			BCur:      bCur,
+			IsInitial: true,
+			SizeBytes: z,
+		})
+	}
+}
+
+func addRect2D(D [][]float64, r0, r1, c0, c1 int, val float64) {
+	if r0 >= r1 || c0 >= c1 || val == 0 {
+		return
+	}
+	D[r0][c0] += val
+	D[r1][c0] -= val
+	D[r0][c1] -= val
+	D[r1][c1] += val
+}
+
+func (bld *tableBuilder) build(G, numTiers, i0 int, tiers []string) WindowTable {
+	stPrefix := make([][]float64, numTiers)
+	acPrefix := make([][]float64, numTiers)
+	latPrefix := make([][]float64, numTiers)
+	for t := 0; t < numTiers; t++ {
+		stPrefix[t] = make([]float64, G+2)
+		acPrefix[t] = make([]float64, G+2)
+		latPrefix[t] = make([]float64, G+2)
+
+		stNeum := Neumaier{}
+		acNeum := Neumaier{}
+		latNeum := Neumaier{}
+		for b := 0; b <= G; b++ {
+			stNeum.Add(bld.storageNeum[t][b].Value())
+			stPrefix[t][b+1] = stNeum.Value()
+
+			acNeum.Add(bld.accessNeum[t][b].Value())
+			acPrefix[t][b+1] = acNeum.Value()
+
+			latNeum.Add(bld.latNeum[t][b].Value())
+			latPrefix[t][b+1] = latNeum.Value()
+		}
+	}
+
+	yPrefix := make([]float64, G+2)
+	yNeum := Neumaier{}
+	for b := 0; b <= G; b++ {
+		yNeum.Add(bld.yNeum[b].Value())
+		yPrefix[b+1] = yNeum.Value()
+	}
+
+	nPrefix := make([]int64, G+2)
+	for b := 0; b <= G; b++ {
+		nPrefix[b+1] = nPrefix[b] + bld.nCount[b]
+	}
+
+	if numTiers == 2 {
+		for k := 1; k <= G; k++ {
+			bld.d1D[k] += bld.d1D[k-1]
+		}
+	} else if numTiers == 3 {
+		// 2D prefix sums: first rows, then columns
+		for i := 1; i <= G; i++ {
+			for j := 0; j <= G; j++ {
+				bld.d2D[i][j] += bld.d2D[i-1][j]
+			}
+		}
+		for i := 0; i <= G; i++ {
+			for j := 1; j <= G; j++ {
+				bld.d2D[i][j] += bld.d2D[i][j-1]
+			}
+		}
+	}
+
+	return WindowTable{
+		Const:         bld.constContrib,
+		StoragePrefix: stPrefix,
+		AccessPrefix:  acPrefix,
+		LatPrefix:     latPrefix,
+		YPrefix:       yPrefix,
+		NPrefix:       nPrefix,
+		D1D:           bld.d1D,
+		D2D:           bld.d2D,
+		Pairs:         bld.pairs,
+	}
+}
+
+// EvaluateWindow calculates WindowMetrics for candidate theta index vector k.
+func (t *AlphaWindowTable) EvaluateWindow(k []int, cm *cost.Model) artifact.WindowMetrics {
+	numTiers := len(t.Tiers)
+	G := t.G
+
+	st := t.Const.Storage
+	ac := t.Const.Access
+	lat := t.Const.Latency
+
+	for j := 0; j < numTiers; j++ {
+		hi := G + 1
+		if j > 0 {
+			hi = k[j-1] + 1
+		}
+		lo := 0
+		if j < numTiers-1 {
+			lo = k[j] + 1
+		}
+		if hi > lo {
+			st += t.StoragePrefix[j][hi] - t.StoragePrefix[j][lo]
+			ac += t.AccessPrefix[j][hi] - t.AccessPrefix[j][lo]
+			lat += t.LatPrefix[j][hi] - t.LatPrefix[j][lo]
+		}
+	}
+
+	yTotal := t.YPrefix[G+1] - t.YPrefix[0] + t.Const.Y
+	coldRatio := make([]float64, numTiers-1)
+	for j := 1; j < numTiers; j++ {
+		hi := k[j-1] + 1
+		yGe := (t.YPrefix[hi] - t.YPrefix[0]) + t.Const.YFrom[j]
+		if yTotal > 0 {
+			coldRatio[j-1] = yGe / yTotal
+		}
+	}
+
+	meanLat := 0.0
+	if yTotal > 0 {
+		meanLat = lat / yTotal
+	}
+
+	tierFrac := make([]float64, numTiers)
+	nTotal := t.NPrefix[G+1] - t.NPrefix[0]
+	if nTotal > 0 {
+		for j := 0; j < numTiers; j++ {
+			hi := G + 1
+			if j > 0 {
+				hi = k[j-1] + 1
+			}
+			lo := 0
+			if j < numTiers-1 {
+				lo = k[j] + 1
+			}
+			if hi > lo {
+				tierFrac[j] = float64(t.NPrefix[hi]-t.NPrefix[lo]) / float64(nTotal)
+			}
+		}
+	}
+
+	var mv float64
+	if numTiers == 2 {
+		mv = t.D1D[k[0]]
+	} else if numTiers == 3 {
+		mv = t.D2D[k[0]][k[1]]
+	} else {
+		for _, p := range t.Pairs {
+			if p.IsInitial {
+				tc := TierOfBucket(p.BCur, k)
+				if tc != t.I0 {
+					mv += cm.MoveCost(p.SizeBytes, t.Tiers[t.I0], t.Tiers[tc])
+				}
+			} else {
+				tp := TierOfBucket(p.BPrev, k)
+				tc := TierOfBucket(p.BCur, k)
+				if tp != tc {
+					mv += cm.MoveCost(p.SizeBytes, t.Tiers[tp], t.Tiers[tc])
+				}
+			}
+		}
+	}
+
+	return artifact.WindowMetrics{
+		Total:           st + ac + mv,
+		Storage:         st,
+		Access:          ac,
+		Move:            mv,
+		Eval:            0.0,
+		ColdAccessRatio: coldRatio,
+		MeanLatencyMs:   meanLat,
+		Transitions:     nil, // Not computed via table; populated only by Evaluate
+		EvalJobs:        0,
+		TierFraction:    tierFrac,
+	}
+}
+
+// Evaluate performs exact causal candidate evaluation using policy.Desired per §6.6.
+// Invariant: A1 (FIX_v1 §6.6): fast table evaluates via tierOfBucket on integer indices; exact evaluation delegates to policy.Desired.
+func Evaluate(
+	ds *aggregate.Dataset,
+	cm *cost.Model,
+	tiers []string,
+	i0 int,
+	alpha float64,
+	theta []float64,
+	m int64,
+	w config.Windows,
+) (train, test artifact.WindowMetrics, err error) {
+	numTiers := len(tiers)
+	polTiers := make([]policy.Tier, numTiers)
+	for t := 0; t < numTiers; t++ {
+		minScore := 0.0
+		if t < len(theta) {
+			minScore = theta[t]
+		}
+		polTiers[t] = policy.Tier{
+			StorageClass: tiers[t],
+			MinScore:     minScore,
+		}
+	}
+	pol := policy.Policy{
+		EWMAAlpha: alpha,
+		Tiers:     polTiers,
+	}
+
+	type winAccum struct {
+		storage      float64
+		access       float64
+		move         float64
+		yTotal       uint64
+		latSum       float64
+		coldAcc      []uint64
+		records      []int64
+		totalRecords int64
+		trans        map[string]int64
+	}
+
+	newAccum := func() *winAccum {
+		return &winAccum{
+			coldAcc: make([]uint64, numTiers-1),
+			records: make([]int64, numTiers),
+			trans:   make(map[string]int64),
+		}
+	}
+
+	trainAcc := newAccum()
+	testAcc := newAccum()
+
+	for _, obj := range ds.Objects {
+		c := obj.CreateDay
+		e := obj.EndDay
+		z := obj.Size
+		isSmall := z < m
+
+		accessMap := make(map[int64]uint32, len(obj.Accesses))
+		for _, acc := range obj.Accesses {
+			accessMap[acc.Day] = acc.Count
+		}
+
+		sPrev := 0.0
+		sPrevPrev := 0.0
+
+		// Day c
+		yC := accessMap[c]
+		sCurr, err := ewma.Update(0, int64(yC), 1, alpha)
+		if err != nil {
+			return artifact.WindowMetrics{}, artifact.WindowMetrics{}, fmt.Errorf("evaluate ewma obj %s day %d: %w", obj.ID, c, err)
+		}
+
+		var bld *winAccum
+		if c >= w.TrainStart && c < w.Split {
+			bld = trainAcc
+		} else if c >= w.Split && c < w.End {
+			bld = testAcc
+		}
+		if bld != nil {
+			bld.storage += cm.StorageCost(z, tiers[i0])
+			bld.access += cm.AccessCost(z, tiers[i0], yC)
+			bld.yTotal += uint64(yC)
+			bld.latSum += float64(yC) * float64(cm.Tiers[tiers[i0]].LatencyMs)
+			for j := 1; j < numTiers; j++ {
+				if i0 >= j {
+					bld.coldAcc[j-1] += uint64(yC)
+				}
+			}
+		}
+
+		sPrev = sCurr
+
+		// Days c+1 .. e-1
+		for d := c + 1; d < e; d++ {
+			yD := accessMap[d]
+			sNext, err := ewma.Update(sPrev, int64(yD), 1, alpha)
+			if err != nil {
+				return artifact.WindowMetrics{}, artifact.WindowMetrics{}, fmt.Errorf("evaluate ewma obj %s day %d: %w", obj.ID, d, err)
+			}
+			sCurr = sNext
+
+			curTier := i0
+			if !isSmall {
+				curTier = pol.Desired(sPrev)
+			}
+
+			prevTier := i0
+			if d == c+1 {
+				prevTier = i0
+			} else {
+				if !isSmall {
+					prevTier = pol.Desired(sPrevPrev)
+				}
+			}
+
+			var acc *winAccum
+			if d >= w.TrainStart && d < w.Split {
+				acc = trainAcc
+			} else if d >= w.Split && d < w.End {
+				acc = testAcc
+			}
+
+			if acc != nil {
+				acc.storage += cm.StorageCost(z, tiers[curTier])
+				acc.access += cm.AccessCost(z, tiers[curTier], yD)
+				acc.yTotal += uint64(yD)
+				acc.latSum += float64(yD) * float64(cm.Tiers[tiers[curTier]].LatencyMs)
+				for j := 1; j < numTiers; j++ {
+					if curTier >= j {
+						acc.coldAcc[j-1] += uint64(yD)
+					}
+				}
+				if !isSmall {
+					acc.records[curTier]++
+					acc.totalRecords++
+				}
+
+				if prevTier != curTier {
+					mv := cm.MoveCost(z, tiers[prevTier], tiers[curTier])
+					acc.move += mv
+					pairKey := fmt.Sprintf("%s->%s", tiers[prevTier], tiers[curTier])
+					acc.trans[pairKey]++
+				}
+			}
+
+			sPrevPrev = sPrev
+			sPrev = sCurr
+		}
+	}
+
+	buildMetrics := func(acc *winAccum) artifact.WindowMetrics {
+		coldRatio := make([]float64, numTiers-1)
+		if acc.yTotal > 0 {
+			for j := 0; j < numTiers-1; j++ {
+				coldRatio[j] = float64(acc.coldAcc[j]) / float64(acc.yTotal)
+			}
+		}
+		meanLat := 0.0
+		if acc.yTotal > 0 {
+			meanLat = acc.latSum / float64(acc.yTotal)
+		}
+		tierFrac := make([]float64, numTiers)
+		if acc.totalRecords > 0 {
+			for t := 0; t < numTiers; t++ {
+				tierFrac[t] = float64(acc.records[t]) / float64(acc.totalRecords)
+			}
+		}
+		return artifact.WindowMetrics{
+			Total:           acc.storage + acc.access + acc.move,
+			Storage:         acc.storage,
+			Access:          acc.access,
+			Move:            acc.move,
+			Eval:            0.0,
+			ColdAccessRatio: coldRatio,
+			MeanLatencyMs:   meanLat,
+			Transitions:     acc.trans,
+			EvalJobs:        0,
+			TierFraction:    tierFrac,
+		}
+	}
+
+	return buildMetrics(trainAcc), buildMetrics(testAcc), nil
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func minInt64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// ReplayObjectAlpha replays daily discrete EWMA for a single object at a fixed alpha (compatibility helper).
 func ReplayObjectAlpha(
 	obj *aggregate.Object,
 	alpha float64,
@@ -58,15 +874,12 @@ func ReplayObjectAlpha(
 	testStart := splitDay
 	testEnd := endDay
 
-	accessMap := make(map[int64]uint32)
+	accessMap := make(map[int64]uint32, len(obj.Accesses))
 	for _, a := range obj.Accesses {
 		accessMap[a.Day] = a.Count
 	}
 
-	// Layer A: objects created with size < minObjectSizeBytes remain in initial tier (cost constant)
-	isTooSmall := obj.InitialSize < minObjectSizeBytes
-
-	// C = obj.CreateDay
+	isTooSmall := obj.Size < minObjectSizeBytes
 	c := obj.CreateDay
 	end := obj.EndDay
 	if end > endDay {
@@ -74,7 +887,6 @@ func ReplayObjectAlpha(
 	}
 
 	yC := accessMap[c]
-	// S_c = ewma.Update(0, yC, 1, alpha)
 	sCurr, err := ewma.Update(0, int64(yC), 1, alpha)
 	if err != nil {
 		sCurr = 0
@@ -82,10 +894,9 @@ func ReplayObjectAlpha(
 
 	for d := c + 1; d < end; d++ {
 		sPrev := sCurr
-		sz := obj.SizeAt(d)
+		sz := obj.Size
 		y := accessMap[d]
 
-		// S_d = ewma.Update(S_{d-1}, Y_d, 1, alpha)
 		sNext, err := ewma.Update(sPrev, int64(y), 1, alpha)
 		if err != nil {
 			sNext = sPrev
@@ -93,37 +904,29 @@ func ReplayObjectAlpha(
 		sCurr = sNext
 
 		if isTooSmall {
-			// Objects too small always stay in tier 0; no score records needed for threshold sweep
 			continue
 		}
 
 		inTrain := (d >= trainStart && d < trainEnd)
 		inTest := (d >= testStart && d < testEnd)
 
+		rec := Record{
+			Score:     sPrev,
+			Count:     y,
+			SizeBytes: sz,
+			ObjIndex:  obj.Index,
+			Day:       d,
+		}
 		if inTrain {
-			trainRecs = append(trainRecs, Record{
-				Score:     sPrev,
-				Count:     y,
-				SizeBytes: sz,
-				ObjIndex:  obj.Index,
-				Day:       d,
-			})
+			trainRecs = append(trainRecs, rec)
 		} else if inTest {
-			testRecs = append(testRecs, Record{
-				Score:     sPrev,
-				Count:     y,
-				SizeBytes: sz,
-				ObjIndex:  obj.Index,
-				Day:       d,
-			})
+			testRecs = append(testRecs, rec)
 		}
 
-		// Transition recording
-		// Day c+1 is the transition from initial tier (tier 0)
 		if d == c+1 {
 			tr := TransitionRecord{
 				FromTierIdx: 0,
-				ScorePrev:   sPrev, // initial score
+				ScorePrev:   sPrev,
 				ScoreCur:    sPrev,
 				SizeBytes:   sz,
 				ObjIndex:    obj.Index,
@@ -135,11 +938,10 @@ func ReplayObjectAlpha(
 				testTrans = append(testTrans, tr)
 			}
 		} else {
-			// d > c+1: transition between s(d-2) and s(d-1)
 			tr := TransitionRecord{
 				FromTierIdx: -1,
-				ScorePrev:   objScoreAt(obj, d-2, alpha, accessMap),
-				ScoreCur:    sPrev,
+				ScorePrev:   sPrev,
+				ScoreCur:    sCurr,
 				SizeBytes:   sz,
 				ObjIndex:    obj.Index,
 				Day:         d,
@@ -151,388 +953,5 @@ func ReplayObjectAlpha(
 			}
 		}
 	}
-
-	return trainRecs, testRecs, trainTrans, testTrans
-}
-
-func objScoreAt(obj *aggregate.Object, day int64, alpha float64, accessMap map[int64]uint32) float64 {
-	c := obj.CreateDay
-	if day < c {
-		return 0
-	}
-	s := 0.0
-	yC := accessMap[c]
-	s, _ = ewma.Update(0, int64(yC), 1, alpha)
-	for d := c + 1; d <= day; d++ {
-		y := accessMap[d]
-		s, _ = ewma.Update(s, int64(y), 1, alpha)
-	}
-	return s
-}
-
-// BuildPrefixSums constructs Kahan prefix sums over sorted records.
-func BuildPrefixSums(records []Record, cm *cost.Model, tierOrder []string) PrefixSums {
-	n := len(records)
-	numTiers := len(tierOrder)
-
-	ps := PrefixSums{
-		DayCost:   make([][]float64, numTiers),
-		Storage:   make([][]float64, numTiers),
-		Access:    make([][]float64, numTiers),
-		Count:     make([]float64, n+1),
-		Latency:   make([][]float64, numTiers),
-		RecordLen: n,
-	}
-
-	for t := 0; t < numTiers; t++ {
-		ps.DayCost[t] = make([]float64, n+1)
-		ps.Storage[t] = make([]float64, n+1)
-		ps.Access[t] = make([]float64, n+1)
-		ps.Latency[t] = make([]float64, n+1)
-	}
-
-	var countSum float64
-	for i, r := range records {
-		countSum += float64(r.Count)
-		ps.Count[i+1] = countSum
-
-		for t := 0; t < numTiers; t++ {
-			tName := tierOrder[t]
-			stCost := cm.StorageCost(r.SizeBytes, tName)
-			acCost := cm.AccessCost(r.SizeBytes, tName, r.Count)
-			dCost := stCost + acCost
-			lat := float64(r.Count) * float64(cm.Tiers[tName].LatencyMs)
-
-			ps.DayCost[t][i+1] = ps.DayCost[t][i] + dCost
-			ps.Storage[t][i+1] = ps.Storage[t][i] + stCost
-			ps.Access[t][i+1] = ps.Access[t][i] + acCost
-			ps.Latency[t][i+1] = ps.Latency[t][i] + lat
-		}
-	}
-	ps.CountSum = countSum
-	return ps
-}
-
-// LowerBoundIndex finds the first record index with Score >= theta.
-// Invariant: Matches policy.Policy.Desired semantics where score >= min_score belongs to hotter tier.
-func LowerBoundIndex(records []Record, theta float64) int {
-	return sort.Search(len(records), func(i int) bool {
-		return records[i].Score >= theta
-	})
-}
-
-// DayMetrics evaluates storage, access, dayCost, and constraints for a theta vector.
-func (ps *PrefixSums) DayMetrics(records []Record, thetas []float64, tierOrder []string) (dayCost, stCost, acCost float64, coldRatio, meanLatency float64, tierFrac []float64) {
-	numTiers := len(tierOrder)
-	tierFrac = make([]float64, numTiers)
-
-	// Tier 0 receives [idx(theta_0), n)
-	// Tier j receives [idx(theta_j), idx(theta_{j-1}))
-	// Tier T-1 receives [0, idx(theta_{T-2}))
-	indices := make([]int, numTiers+1)
-	indices[0] = ps.RecordLen // upper bound for tier 0
-	indices[numTiers] = 0     // lower bound for tier T-1
-
-	for j := 0; j < numTiers-1; j++ {
-		indices[j+1] = LowerBoundIndex(records, thetas[j])
-	}
-
-	var totalLatency float64
-	var coldAccessCount float64
-
-	for t := 0; t < numTiers; t++ {
-		hi := indices[t]
-		lo := indices[t+1]
-		if hi > lo {
-			dayCost += ps.DayCost[t][hi] - ps.DayCost[t][lo]
-			stCost += ps.Storage[t][hi] - ps.Storage[t][lo]
-			acCost += ps.Access[t][hi] - ps.Access[t][lo]
-			totalLatency += ps.Latency[t][hi] - ps.Latency[t][lo]
-			tierFrac[t] = float64(hi-lo) / float64(ps.RecordLen)
-
-			if t >= 1 {
-				coldAccessCount += ps.Count[hi] - ps.Count[lo]
-			}
-		}
-	}
-
-	if ps.CountSum > 0 {
-		coldRatio = coldAccessCount / ps.CountSum
-		meanLatency = totalLatency / ps.CountSum
-	}
-
-	return
-}
-
-// MakePolicy constructs an agentsnap policy.Policy for the given tier order and thetas.
-func MakePolicy(tierOrder []string, thetas []float64) *policy.Policy {
-	tiers := make([]policy.Tier, len(tierOrder))
-	for i, name := range tierOrder {
-		var minScore float64
-		if i < len(thetas) {
-			minScore = thetas[i]
-		}
-		tiers[i] = policy.Tier{
-			StorageClass: name,
-			MinScore:     minScore,
-		}
-	}
-	return &policy.Policy{Tiers: tiers}
-}
-
-// TierForScore returns the tier index for score s and the given theta vector.
-// Invariant: A1: Every tier classification calls agentsnap/policy.Policy.Desired.
-func TierForScore(s float64, thetas []float64, numTiers int) int {
-	for j := 0; j < numTiers-1; j++ {
-		if s >= thetas[j] {
-			return j
-		}
-	}
-	return numTiers - 1
-}
-
-// Build1DMoveDiff builds 1D difference array for move costs when T = 2.
-func Build1DMoveDiff(trans []TransitionRecord, gridTheta []float64, cm *cost.Model, tierOrder []string) []float64 {
-	g := len(gridTheta)
-	diff := make([]float64, g+1)
-
-	for _, tr := range trans {
-		if tr.FromTierIdx >= 0 {
-			// Initial transition: from tier 0 to tier(sCur)
-			s := tr.ScoreCur
-			// If theta <= s: cur is tier 0 (move 0->0, no cost)
-			// If theta > s: cur is tier 1 (move 0->1)
-			mv := cm.MoveCost(tr.SizeBytes, tierOrder[0], tierOrder[1])
-			idx := sort.Search(g, func(i int) bool { return gridTheta[i] > s })
-			if idx < g {
-				diff[idx] += mv
-			}
-			continue
-		}
-
-		sLo := math.Min(tr.ScorePrev, tr.ScoreCur)
-		sHi := math.Max(tr.ScorePrev, tr.ScoreCur)
-
-		if sLo >= sHi {
-			continue
-		}
-
-		// Move occurs iff sLo < theta <= sHi
-		fromTier := 0
-		toTier := 1
-		if tr.ScorePrev < tr.ScoreCur {
-			fromTier = 1
-			toTier = 0
-		}
-		mv := cm.MoveCost(tr.SizeBytes, tierOrder[fromTier], tierOrder[toTier])
-
-		// Interval in grid: gridTheta[i] in (sLo, sHi]
-		// start: first i with gridTheta[i] > sLo
-		startIdx := sort.Search(g, func(i int) bool { return gridTheta[i] > sLo })
-		// end: first i with gridTheta[i] > sHi
-		endIdx := sort.Search(g, func(i int) bool { return gridTheta[i] > sHi })
-
-		if startIdx < endIdx {
-			diff[startIdx] += mv
-			diff[endIdx] -= mv
-		}
-	}
-
-	// 1D prefix sum
-	moveCosts := make([]float64, g)
-	curr := 0.0
-	for i := 0; i < g; i++ {
-		curr += diff[i]
-		moveCosts[i] = curr
-	}
-	return moveCosts
-}
-
-// Build2DMoveDiff builds 2D difference array for move costs when T = 3.
-func Build2DMoveDiff(trans []TransitionRecord, grid0, grid1 []float64, cm *cost.Model, tierOrder []string) [][]float64 {
-	g0 := len(grid0)
-	g1 := len(grid1)
-
-	diff := make([][]float64, g0+1)
-	for i := range diff {
-		diff[i] = make([]float64, g1+1)
-	}
-
-	addRect := func(iLo, iHi, jLo, jHi int, val float64) {
-		if val == 0 || iLo >= iHi || jLo >= jHi {
-			return
-		}
-		diff[iLo][jLo] += val
-		diff[iLo][jHi] -= val
-		diff[iHi][jLo] -= val
-		diff[iHi][jHi] += val
-	}
-
-	for _, tr := range trans {
-		if tr.FromTierIdx >= 0 {
-			// Initial transition from tier 0:
-			s := tr.ScoreCur
-			// Axis 0 split by s:
-			// theta_0 <= s -> tier 0
-			// theta_0 > s:
-			//   theta_1 <= s -> tier 1
-			//   theta_1 > s  -> tier 2
-			idx0 := sort.Search(g0, func(i int) bool { return grid0[i] > s })
-			idx1 := sort.Search(g1, func(j int) bool { return grid1[j] > s })
-
-			// Region [idx0..g0) x [0..idx1): dest is tier 1 (move 0->1)
-			mv01 := cm.MoveCost(tr.SizeBytes, tierOrder[0], tierOrder[1])
-			addRect(idx0, g0, 0, idx1, mv01)
-
-			// Region [idx0..g0) x [idx1..g1): dest is tier 2 (move 0->2)
-			mv02 := cm.MoveCost(tr.SizeBytes, tierOrder[0], tierOrder[2])
-			addRect(idx0, g0, idx1, g1, mv02)
-			continue
-		}
-
-		sLo := math.Min(tr.ScorePrev, tr.ScoreCur)
-		sHi := math.Max(tr.ScorePrev, tr.ScoreCur)
-
-		if sLo >= sHi {
-			continue
-		}
-
-		// 3 intervals on axis 0: [0, iLo), [iLo, iHi), [iHi, g0)
-		iLo := sort.Search(g0, func(i int) bool { return grid0[i] > sLo })
-		iHi := sort.Search(g0, func(i int) bool { return grid0[i] > sHi })
-
-		// 3 intervals on axis 1: [0, jLo), [jLo, jHi), [jHi, g1)
-		jLo := sort.Search(g1, func(j int) bool { return grid1[j] > sLo })
-		jHi := sort.Search(g1, func(j int) bool { return grid1[j] > sHi })
-
-		// 9 combinations of (reg0, reg1)
-		iRanges := [][2]int{{0, iLo}, {iLo, iHi}, {iHi, g0}}
-		jRanges := [][2]int{{0, jLo}, {jLo, jHi}, {jHi, g1}}
-
-		sampleThetas := func(ri, rj int) (th0, th1 float64) {
-			switch ri {
-			case 0:
-				th0 = sLo / 2.0
-			case 1:
-				th0 = (sLo + sHi) / 2.0
-			case 2:
-				th0 = sHi + 1.0
-			}
-			switch rj {
-			case 0:
-				th1 = sLo / 2.0
-			case 1:
-				th1 = (sLo + sHi) / 2.0
-			case 2:
-				th1 = sHi + 1.0
-			}
-			return
-		}
-
-		for ri := 0; ri < 3; ri++ {
-			r0 := iRanges[ri]
-			if r0[0] >= r0[1] {
-				continue
-			}
-			for rj := 0; rj < 3; rj++ {
-				r1 := jRanges[rj]
-				if r1[0] >= r1[1] {
-					continue
-				}
-
-				th0, th1 := sampleThetas(ri, rj)
-				thetas := []float64{th0, th1}
-
-				tPrev := TierForScore(tr.ScorePrev, thetas, 3)
-				tCur := TierForScore(tr.ScoreCur, thetas, 3)
-
-				if tPrev != tCur {
-					mv := cm.MoveCost(tr.SizeBytes, tierOrder[tPrev], tierOrder[tCur])
-					addRect(r0[0], r0[1], r1[0], r1[1], mv)
-				}
-			}
-		}
-	}
-
-	// 2D prefix sum
-	moveCosts := make([][]float64, g0)
-	for i := range moveCosts {
-		moveCosts[i] = make([]float64, g1)
-	}
-
-	// 1. Prefix sum along columns
-	for i := 0; i < g0; i++ {
-		for j := 1; j < g1; j++ {
-			diff[i][j] += diff[i][j-1]
-		}
-	}
-	// 2. Prefix sum along rows
-	for j := 0; j < g1; j++ {
-		for i := 1; i < g0; i++ {
-			diff[i][j] += diff[i-1][j]
-		}
-	}
-
-	for i := 0; i < g0; i++ {
-		for j := 0; j < g1; j++ {
-			moveCosts[i][j] = diff[i][j]
-		}
-	}
-
-	return moveCosts
-}
-
-// BruteForceMetrics evaluates exact day cost and move cost for a theta vector without fast approximations.
-// Invariant: A5: Fast cost equals brute force cost.
-func BruteForceMetrics(
-	records []Record,
-	trans []TransitionRecord,
-	thetas []float64,
-	cm *cost.Model,
-	tierOrder []string,
-) (totalCost, stCost, acCost, mvCost float64, coldRatio, meanLat float64, moves int64) {
-	numTiers := len(tierOrder)
-
-	var totalLatency float64
-	var totalAccesses float64
-	var coldAccesses float64
-
-	for _, r := range records {
-		t := TierForScore(r.Score, thetas, numTiers)
-		tName := tierOrder[t]
-
-		s := cm.StorageCost(r.SizeBytes, tName)
-		a := cm.AccessCost(r.SizeBytes, tName, r.Count)
-		stCost += s
-		acCost += a
-
-		totalAccesses += float64(r.Count)
-		totalLatency += float64(r.Count) * float64(cm.Tiers[tName].LatencyMs)
-		if t >= 1 {
-			coldAccesses += float64(r.Count)
-		}
-	}
-
-	for _, tr := range trans {
-		tCur := TierForScore(tr.ScoreCur, thetas, numTiers)
-		var tPrev int
-		if tr.FromTierIdx >= 0 {
-			tPrev = tr.FromTierIdx
-		} else {
-			tPrev = TierForScore(tr.ScorePrev, thetas, numTiers)
-		}
-
-		if tPrev != tCur {
-			mvCost += cm.MoveCost(tr.SizeBytes, tierOrder[tPrev], tierOrder[tCur])
-			moves++
-		}
-	}
-
-	totalCost = stCost + acCost + mvCost
-	if totalAccesses > 0 {
-		coldRatio = coldAccesses / totalAccesses
-		meanLat = totalLatency / totalAccesses
-	}
-
 	return
 }

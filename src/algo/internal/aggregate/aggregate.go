@@ -1,6 +1,6 @@
 // Package aggregate processes canonical trace events into daily access profiles.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §6.5
-// Key Invariant: Sparse day representation; deterministic object indexing; fail-closed on max_objects limit.
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §6.5, docs/PLANS/algo/FIX_v1.md §5.4, §11.2
+// Key Invariant: Fixed object size at creation; sparse day representation; fail-closed on max_objects and max_object_days.
 // Boundary: Transforms sequential trace stream into structured dataset for simulator layers.
 
 package aggregate
@@ -19,38 +19,14 @@ type DayCount struct {
 	Count uint32
 }
 
-// DaySize represents object size change on a specific day.
-type DaySize struct {
-	Day       int64
-	SizeBytes int64
-}
-
 // Object holds the aggregated daily profile for an individual object.
 type Object struct {
-	ID          string
-	Index       int32
-	CreateDay   int64
-	EndDay      int64 // exclusive; DELETE day or start_day + n_days
-	InitialSize int64
-	Accesses    []DayCount
-	Sizes       []DaySize
-}
-
-// SizeAt returns the object size in effect on the specified day.
-func (o *Object) SizeAt(day int64) int64 {
-	if len(o.Sizes) == 0 {
-		return o.InitialSize
-	}
-	// Sizes is in non-decreasing day order
-	var lastSize = o.InitialSize
-	for _, s := range o.Sizes {
-		if s.Day <= day {
-			lastSize = s.SizeBytes
-		} else {
-			break
-		}
-	}
-	return lastSize
+	ID        string
+	Index     int32
+	CreateDay int64
+	EndDay    int64 // exclusive; DELETE day or start_day + n_days
+	Size      int64 // fixed size at creation per FIX_v1 §5.4
+	Accesses  []DayCount
 }
 
 // Metrics captures aggregate statistics across all processed events.
@@ -63,21 +39,23 @@ type Metrics struct {
 
 // Config configures dataset aggregation.
 type Config struct {
-	DaySeconds int64
-	StartDay   int64
-	NDays      int64
-	MaxObjects int
+	DaySeconds    int64
+	StartDay      int64
+	NDays         int64
+	MaxObjects    int
+	MaxObjectDays int64
 }
 
 // Dataset represents the fully aggregated trace in memory.
 type Dataset struct {
-	Objects []*Object
-	ByID    map[string][]*Object
-	Metrics Metrics
-	Config  Config
+	Objects   []*Object
+	ByID      map[string][]*Object
+	Metrics   Metrics
+	Config    Config
+	TraceMeta trace.Meta
 }
 
-// Build aggregates events from a trace.Source into a Dataset.
+// Build aggregates events from a trace.Source into a Dataset per FIX_v1 §5.4.
 // Invariant: A3: Core components depend only on trace.Source or aggregate.Dataset.
 func Build(src trace.Source, cfg Config) (*Dataset, error) {
 	if cfg.DaySeconds <= 0 {
@@ -88,7 +66,6 @@ func Build(src trace.Source, cfg Config) (*Dataset, error) {
 		OpCounts: make(map[trace.Op]int64),
 	}
 
-	// Active living objects by ObjectID
 	activeMap := make(map[string]*Object)
 	var allObjects []*Object
 
@@ -115,7 +92,6 @@ func Build(src trace.Source, cfg Config) (*Dataset, error) {
 		obj, active := activeMap[event.ObjectID]
 
 		if !active {
-			// Object not currently active
 			if endsLife {
 				// DELETE on non-active object is a no-op
 				continue
@@ -126,7 +102,6 @@ func Build(src trace.Source, cfg Config) (*Dataset, error) {
 			}
 
 			// First counted creation event or PUT after DELETE
-			// Check if this object ID was previously created and deleted
 			for _, prev := range allObjects {
 				if prev.ID == event.ObjectID && prev.EndDay <= day {
 					metrics.ReusedAfterDelete++
@@ -134,21 +109,21 @@ func Build(src trace.Source, cfg Config) (*Dataset, error) {
 				}
 			}
 
-			initSize := event.SizeBytes
-			if initSize < 0 {
-				initSize = 0
+			if event.SizeBytes < 0 {
+				line := event.LineNum
+				if line <= 0 {
+					line = 1
+				}
+				return nil, fmt.Errorf("line %d: creation event has unknown size", line)
 			}
 
 			newObj := &Object{
-				ID:          event.ObjectID,
-				CreateDay:   day,
-				EndDay:      -1, // open until DELETE or trace end
-				InitialSize: initSize,
+				ID:        event.ObjectID,
+				CreateDay: day,
+				EndDay:    -1, // open until DELETE or trace end
+				Size:      event.SizeBytes,
 			}
 			newObj.Accesses = append(newObj.Accesses, DayCount{Day: day, Count: 1})
-			if event.SizeBytes >= 0 {
-				newObj.Sizes = append(newObj.Sizes, DaySize{Day: day, SizeBytes: event.SizeBytes})
-			}
 
 			activeMap[event.ObjectID] = newObj
 			allObjects = append(allObjects, newObj)
@@ -173,15 +148,7 @@ func Build(src trace.Source, cfg Config) (*Dataset, error) {
 			} else {
 				obj.Accesses = append(obj.Accesses, DayCount{Day: day, Count: 1})
 			}
-
-			if event.SizeBytes >= 0 {
-				nSizes := len(obj.Sizes)
-				if nSizes > 0 && obj.Sizes[nSizes-1].Day == day {
-					obj.Sizes[nSizes-1].SizeBytes = event.SizeBytes
-				} else if nSizes == 0 || obj.Sizes[nSizes-1].SizeBytes != event.SizeBytes {
-					obj.Sizes = append(obj.Sizes, DaySize{Day: day, SizeBytes: event.SizeBytes})
-				}
-			}
+			// Size is fixed from creation; access events do not modify obj.Size
 		}
 	}
 
@@ -189,6 +156,10 @@ func Build(src trace.Source, cfg Config) (*Dataset, error) {
 	for _, obj := range allObjects {
 		if obj.EndDay < 0 {
 			obj.EndDay = defaultEndDay
+		}
+		if cfg.MaxObjectDays > 0 && (obj.EndDay-obj.CreateDay) > cfg.MaxObjectDays {
+			return nil, fmt.Errorf("object %s lifespan %d days exceeds max_object_days %d",
+				obj.ID, obj.EndDay-obj.CreateDay, cfg.MaxObjectDays)
 		}
 	}
 
@@ -207,9 +178,10 @@ func Build(src trace.Source, cfg Config) (*Dataset, error) {
 	}
 
 	return &Dataset{
-		Objects: allObjects,
-		ByID:    byID,
-		Metrics: metrics,
-		Config:  cfg,
+		Objects:   allObjects,
+		ByID:      byID,
+		Metrics:   metrics,
+		Config:    cfg,
+		TraceMeta: src.Meta(),
 	}, nil
 }

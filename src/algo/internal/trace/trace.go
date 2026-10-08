@@ -1,17 +1,20 @@
 // Package trace defines canonical access trace primitives, interfaces, and validation.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §6, §14.1
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §6, §14.1, docs/PLANS/algo/FIX_v1.md §5.3, §11.2
 // Key Invariant: A2: Day index is computed solely via trace.DayOf; fail-closed reader.
 // Boundary: Ingestion abstraction; does not perform cost modeling or policy evaluation.
 
 package trace
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -74,6 +77,7 @@ func ParseOp(s string) (Op, error) {
 
 // Event represents an individual operation record in canonical form.
 type Event struct {
+	LineNum   int
 	TsUnixMs  int64
 	ObjectID  string
 	Op        Op
@@ -134,23 +138,129 @@ func ValidateObjectID(id string) bool {
 	return objectIDPattern.MatchString(id)
 }
 
-// LoadMeta loads and parses trace.meta.json from disk.
+var labelClassPattern = regexp.MustCompile(`^[a-z_]{1,32}$`)
+
+// LoadMeta loads and strictly parses trace.meta.json from disk per FIX_v1 §5.3.
 func LoadMeta(path string) (Meta, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Meta{}, fmt.Errorf("read meta %s: %w", path, err)
 	}
-	var m Meta
-	if err := json.Unmarshal(data, &m); err != nil {
+
+	var raw map[string]any
+	decRaw := json.NewDecoder(bytes.NewReader(data))
+	if err := decRaw.Decode(&raw); err != nil {
 		return Meta{}, fmt.Errorf("parse meta %s: %w", path, err)
 	}
+	reqKeys := []string{"schema", "source", "day_seconds", "start_day", "n_days", "initial_storage_class", "trace_sha256"}
+	for _, k := range reqKeys {
+		val, exists := raw[k]
+		if !exists || val == nil {
+			return Meta{}, fmt.Errorf("meta %s: missing required field %q", path, k)
+		}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var m Meta
+	if err := dec.Decode(&m); err != nil {
+		return Meta{}, fmt.Errorf("parse meta %s: %w", path, err)
+	}
+	if dec.More() {
+		return Meta{}, fmt.Errorf("meta %s has trailing data", path)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return Meta{}, fmt.Errorf("meta %s has trailing data", path)
+	}
+
+	if m.Schema != "rgw-tiering-algo/trace/v1" {
+		return Meta{}, fmt.Errorf("meta %s: invalid schema %q, expected 'rgw-tiering-algo/trace/v1'", path, m.Schema)
+	}
+	if strings.TrimSpace(m.Source) == "" {
+		return Meta{}, fmt.Errorf("meta %s: missing source", path)
+	}
 	if m.DaySeconds <= 0 {
-		m.DaySeconds = 86400
+		return Meta{}, fmt.Errorf("meta %s: day_seconds must be positive, got %d", path, m.DaySeconds)
 	}
-	if m.InitialStorageClass == "" {
-		m.InitialStorageClass = "STANDARD"
+	if m.StartDay < 0 {
+		return Meta{}, fmt.Errorf("meta %s: start_day cannot be negative, got %d", path, m.StartDay)
 	}
+	if m.NDays < 1 {
+		return Meta{}, fmt.Errorf("meta %s: n_days must be >= 1, got %d", path, m.NDays)
+	}
+	if strings.TrimSpace(m.InitialStorageClass) == "" {
+		return Meta{}, fmt.Errorf("meta %s: initial_storage_class cannot be empty", path)
+	}
+
+	if len(m.TraceSHA256) != 64 {
+		return Meta{}, fmt.Errorf("meta %s: trace_sha256 must be 64 characters, got %d", path, len(m.TraceSHA256))
+	}
+	for _, ch := range m.TraceSHA256 {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return Meta{}, fmt.Errorf("meta %s: trace_sha256 contains invalid character %q (must be lowercase hex)", path, ch)
+		}
+	}
+
+	if m.LabelsFile != "" && strings.Contains(m.LabelsFile, "/") {
+		return Meta{}, fmt.Errorf("meta %s: labels_file %q cannot contain '/'", path, m.LabelsFile)
+	}
+
 	return m, nil
+}
+
+// LoadLabels reads labels file in the meta directory per FIX_v1 §5.3.
+func LoadLabels(metaDir string, labelsFile string) (map[string]string, error) {
+	path := filepath.Join(metaDir, labelsFile)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open labels %s: %w", path, err)
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	labels := make(map[string]string)
+	lineNum := 0
+
+	for scanner.Scan() {
+		lineNum++
+		line := strings.TrimRight(scanner.Text(), "\r\n")
+		if lineNum == 1 {
+			if line != "object_id,class" {
+				return nil, fmt.Errorf("line 1: invalid labels header: expected 'object_id,class', got %q", line)
+			}
+			continue
+		}
+		if line == "" {
+			return nil, fmt.Errorf("line %d: unexpected empty line", lineNum)
+		}
+		parts := strings.Split(line, ",")
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("line %d: expected 2 columns in labels, got %d", lineNum, len(parts))
+		}
+		id := parts[0]
+		if !ValidateObjectID(id) {
+			return nil, fmt.Errorf("line %d: invalid object_id %q in labels", lineNum, id)
+		}
+		cls := parts[1]
+		if !labelClassPattern.MatchString(cls) {
+			return nil, fmt.Errorf("line %d: invalid class %q in labels", lineNum, cls)
+		}
+		if _, exists := labels[id]; exists {
+			return nil, fmt.Errorf("line %d: duplicate object_id %q in labels", lineNum, id)
+		}
+		labels[id] = cls
+	}
+
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read labels %s: %w", path, err)
+	}
+
+	if lineNum == 0 {
+		return nil, fmt.Errorf("line 1: missing header in labels file")
+	}
+
+	return labels, nil
 }
 
 // FileSHA256 returns the hex-encoded sha256 hash of a file.

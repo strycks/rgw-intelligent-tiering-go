@@ -1,5 +1,5 @@
 // Package cost implements RADOS storage and transition cost evaluation.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §8, §14.2
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §8, §14.2, docs/PLANS/algo/FIX_v1.md §5.1
 // Key Invariant: A4: Cost is evaluated strictly through package cost without hardcoded price constants.
 // Boundary: Domain model and validator for discrete cost units (cu).
 
@@ -9,14 +9,20 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
 )
 
 const (
 	ExpectedSchema = "rgw-tiering-algo/cost/v1"
-	GiBBytes       = 1073741824.0 // 2^30
+	GiBBytes       = 1073741824.0     // 2^30
+	MaxIntPrice    = 9007199254740992 // 2^53
 )
 
 // Media defines hardware profile and physical I/O cost.
@@ -82,6 +88,7 @@ func Load(path string) (*Model, error) {
 // Parse parses and validates cost model JSON bytes.
 // Invariant: A4: Cost is evaluated strictly through package cost without hardcoded price constants.
 func Parse(data []byte) (*Model, error) {
+	// Step 1: Two-step parse per FIX_v1 §5.1
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 
@@ -90,12 +97,19 @@ func Parse(data []byte) (*Model, error) {
 		return nil, fmt.Errorf("invalid json: %w", err)
 	}
 
-	// 1. Validate against forbidden keys and raw structure
+	if dec.More() {
+		return nil, fmt.Errorf("trailing data")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("trailing data")
+	}
+
 	if err := validateRawJSON(raw); err != nil {
 		return nil, err
 	}
 
-	// 2. Unmarshal into typed Model
+	// Step 2: Decode strict into struct
 	decStrict := json.NewDecoder(bytes.NewReader(data))
 	decStrict.DisallowUnknownFields()
 	var m Model
@@ -103,14 +117,11 @@ func Parse(data []byte) (*Model, error) {
 		return nil, fmt.Errorf("schema decode error: %w", err)
 	}
 
-	// 3. Fail-closed semantic validation (§8.5)
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
 
-	// 4. Precompute derived rates
 	m.initDerived()
-
 	return &m, nil
 }
 
@@ -126,12 +137,134 @@ func validateRawJSON(raw map[string]any) error {
 		}
 	}
 
-	// Verify example is boolean
-	if _, ok := raw["example"].(bool); !ok {
-		return fmt.Errorf("'example' must be an explicit boolean")
+	requiredRoot := []string{"schema", "example", "source", "unit", "media", "tiers", "transitions", "evaluation"}
+	for _, req := range requiredRoot {
+		val, exists := raw[req]
+		if !exists || val == nil {
+			return fmt.Errorf("root.%s: missing", req)
+		}
 	}
 
-	// Verify all numbers in raw are integers (no decimal point or exponent)
+	if _, ok := raw["example"].(bool); !ok {
+		return fmt.Errorf("root.example: must be an explicit boolean")
+	}
+
+	srcStr, ok := raw["source"].(string)
+	if !ok || strings.TrimSpace(srcStr) == "" {
+		return fmt.Errorf("root.source: must be non-empty string")
+	}
+
+	unitStr, ok := raw["unit"].(string)
+	if !ok || strings.TrimSpace(unitStr) == "" {
+		return fmt.Errorf("root.unit: must be non-empty string")
+	}
+
+	// media check
+	mediaMap, ok := raw["media"].(map[string]any)
+	if !ok || len(mediaMap) == 0 {
+		return fmt.Errorf("media: must be non-empty object")
+	}
+	for name, item := range mediaMap {
+		if item == nil {
+			return fmt.Errorf("media.%s: missing", name)
+		}
+		itemMap, ok := item.(map[string]any)
+		if !ok {
+			return fmt.Errorf("media.%s: must be object", name)
+		}
+		for k := range itemMap {
+			if k != "io_per_gib" {
+				return fmt.Errorf("media.%s.%s: unknown key", name, k)
+			}
+		}
+		if val, exists := itemMap["io_per_gib"]; !exists || val == nil {
+			return fmt.Errorf("media.%s.io_per_gib: missing", name)
+		}
+	}
+
+	// tiers check
+	tiersMap, ok := raw["tiers"].(map[string]any)
+	if !ok || len(tiersMap) == 0 {
+		return fmt.Errorf("tiers: must be non-empty object")
+	}
+	reqTierKeys := []string{"media", "ec_k", "ec_m", "storage_per_gib_day", "get_per_1000", "put_per_1000", "min_billable_bytes", "latency_ms"}
+	for name, item := range tiersMap {
+		if item == nil {
+			return fmt.Errorf("tiers.%s: missing", name)
+		}
+		itemMap, ok := item.(map[string]any)
+		if !ok {
+			return fmt.Errorf("tiers.%s: must be object", name)
+		}
+		allowedTierKeys := map[string]bool{
+			"media": true, "ec_k": true, "ec_m": true, "storage_per_gib_day": true,
+			"get_per_1000": true, "put_per_1000": true, "min_billable_bytes": true,
+			"latency_ms": true, "ref_class": true,
+		}
+		for k := range itemMap {
+			if !allowedTierKeys[k] {
+				return fmt.Errorf("tiers.%s.%s: unknown key", name, k)
+			}
+		}
+		for _, reqK := range reqTierKeys {
+			if val, exists := itemMap[reqK]; !exists || val == nil {
+				return fmt.Errorf("tiers.%s.%s: missing", name, reqK)
+			}
+		}
+		medStr, ok := itemMap["media"].(string)
+		if !ok || strings.TrimSpace(medStr) == "" {
+			return fmt.Errorf("tiers.%s.media: must be non-empty string", name)
+		}
+	}
+
+	// transitions check
+	transSlice, ok := raw["transitions"].([]any)
+	if !ok {
+		return fmt.Errorf("transitions: must be array")
+	}
+	reqTransKeys := []string{"from", "to", "kind", "per_1000"}
+	for i, item := range transSlice {
+		if item == nil {
+			return fmt.Errorf("transitions[%d]: missing", i)
+		}
+		itemMap, ok := item.(map[string]any)
+		if !ok {
+			return fmt.Errorf("transitions[%d]: must be object", i)
+		}
+		for k := range itemMap {
+			found := false
+			for _, rk := range reqTransKeys {
+				if k == rk {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("transitions[%d].%s: unknown key", i, k)
+			}
+		}
+		for _, reqK := range reqTransKeys {
+			if val, exists := itemMap[reqK]; !exists || val == nil {
+				return fmt.Errorf("transitions[%d].%s: missing", i, reqK)
+			}
+		}
+	}
+
+	// evaluation check
+	evalMap, ok := raw["evaluation"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("evaluation: must be object")
+	}
+	for k := range evalMap {
+		if k != "per_job" {
+			return fmt.Errorf("evaluation.%s: unknown key", k)
+		}
+	}
+	if val, exists := evalMap["per_job"]; !exists || val == nil {
+		return fmt.Errorf("evaluation.per_job: missing")
+	}
+
+	// Check integer number bounds
 	return checkAllNumbersInteger(raw, "$")
 }
 
@@ -142,9 +275,20 @@ func checkAllNumbersInteger(v any, path string) error {
 		if strings.ContainsAny(s, ".eE") {
 			return fmt.Errorf("field %s contains non-integer price number %q", path, s)
 		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n < 0 || n > MaxIntPrice {
+			return fmt.Errorf("field %s price %s out of bounds [0, %d]", path, s, MaxIntPrice)
+		}
+		if strings.HasSuffix(path, ".ec_k") && n < 1 {
+			return fmt.Errorf("field %s ec_k must be >= 1, got %d", path, n)
+		}
 	case map[string]any:
 		for k, child := range val {
-			if err := checkAllNumbersInteger(child, path+"."+k); err != nil {
+			childPath := path + "." + k
+			if path == "$" {
+				childPath = k
+			}
+			if err := checkAllNumbersInteger(child, childPath); err != nil {
 				return err
 			}
 		}
@@ -154,6 +298,38 @@ func checkAllNumbersInteger(v any, path string) error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// ValidateAgainstPolicy checks that cost model tiers match base policy tiers exactly.
+func ValidateAgainstPolicy(m *Model, p policy.Policy) error {
+	costTiers := make(map[string]bool)
+	for k := range m.Tiers {
+		costTiers[k] = true
+	}
+	policyTiers := make(map[string]bool)
+	for _, t := range p.Tiers {
+		policyTiers[t.StorageClass] = true
+	}
+
+	var missing []string
+	for k := range policyTiers {
+		if !costTiers[k] {
+			missing = append(missing, k)
+		}
+	}
+	var extra []string
+	for k := range costTiers {
+		if !policyTiers[k] {
+			extra = append(extra, k)
+		}
+	}
+
+	if len(missing) > 0 || len(extra) > 0 {
+		sort.Strings(missing)
+		sort.Strings(extra)
+		return fmt.Errorf("cost tiers mismatch with policy: missing %v, extra %v", missing, extra)
 	}
 	return nil
 }
