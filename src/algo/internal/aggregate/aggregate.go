@@ -48,10 +48,11 @@ type Config struct {
 
 // Dataset represents the fully aggregated trace in memory.
 type Dataset struct {
-	Objects []*Object
-	ByID    map[string][]*Object
-	Metrics Metrics
-	Config  Config
+	Objects   []*Object
+	ByID      map[string][]*Object
+	Metrics   Metrics
+	Config    Config
+	TraceMeta trace.Meta
 }
 
 // Build aggregates events from a trace.Source into a Dataset per FIX_v1 §5.4.
@@ -177,9 +178,10 @@ func Build(src trace.Source, cfg Config) (*Dataset, error) {
 	}
 
 	return &Dataset{
-		Objects: allObjects,
-		ByID:    byID,
-		Metrics: metrics,
-		Config:  cfg,
+		Objects:   allObjects,
+		ByID:      byID,
+		Metrics:   metrics,
+		Config:    cfg,
+		TraceMeta: src.Meta(),
 	}, nil
 }

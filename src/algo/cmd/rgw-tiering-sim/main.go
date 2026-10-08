@@ -131,9 +131,24 @@ func handleOpt(args []string) error {
 		return fmt.Errorf("failed to load base policy: %w", err)
 	}
 
+	if err := cost.ValidateAgainstPolicy(cm, basePol); err != nil {
+		return fmt.Errorf("cost model does not match policy: %w", err)
+	}
+
 	ds, err := loadAndAggregateDataset(exp)
 	if err != nil {
 		return fmt.Errorf("failed to load dataset: %w", err)
+	}
+
+	meta := ds.TraceMeta
+	i0 := basePol.TierOf(meta.InitialStorageClass)
+	if i0 < 0 {
+		return fmt.Errorf("initial storage class %q not found in policy", meta.InitialStorageClass)
+	}
+
+	windows, err := exp.Windows(meta)
+	if err != nil {
+		return fmt.Errorf("resolve windows: %w", err)
 	}
 
 	tierOrder := make([]string, len(basePol.Tiers))
@@ -141,49 +156,8 @@ func handleOpt(args []string) error {
 		tierOrder[i] = t.StorageClass
 	}
 
-	startDay := ds.Config.StartDay
-	endDay := ds.Config.StartDay + ds.Config.NDays
-	warmup := exp.WarmupDays
-	trainStart := startDay + warmup
-	splitDay := exp.SplitDay
-	if splitDay == 0 && exp.TrainFraction > 0 {
-		splitDay = trainStart + int64(float64(endDay-trainStart)*exp.TrainFraction)
-	}
-	trainEnd := splitDay
-	testStart := splitDay
-	testEnd := endDay
-
-	// Calculate OPT on train, test, and full horizons
-	trainRes := viterbi.SolveDataset(ds, cm, tierOrder, trainStart, trainEnd, tierOrder[0], false)
-	testRes := viterbi.SolveDataset(ds, cm, tierOrder, testStart, testEnd, tierOrder[0], true) // Free initial tier for mid-life window
-	fullRes := viterbi.SolveDataset(ds, cm, tierOrder, trainStart, testEnd, tierOrder[0], false)
-
-	out := report.OPTData{
-		Schema: "rgw-tiering-algo/opt/v1",
-		Train: report.OPTMetric{
-			StorageCost: trainRes.StorageCost,
-			AccessCost:  trainRes.AccessCost,
-			MoveCost:    trainRes.MoveCost,
-			TotalCost:   trainRes.TotalCost,
-			Transitions: trainRes.Transitions,
-		},
-		Test: report.OPTMetric{
-			StorageCost: testRes.StorageCost,
-			AccessCost:  testRes.AccessCost,
-			MoveCost:    testRes.MoveCost,
-			TotalCost:   testRes.TotalCost,
-			Transitions: testRes.Transitions,
-		},
-		Full: report.OPTMetric{
-			StorageCost: fullRes.StorageCost,
-			AccessCost:  fullRes.AccessCost,
-			MoveCost:    fullRes.MoveCost,
-			TotalCost:   fullRes.TotalCost,
-			Transitions: fullRes.Transitions,
-		},
-	}
-
-	return writeJSON(*outPath, out)
+	_, err = viterbi.ComputeSummary(ds, cm, tierOrder, i0, meta.InitialStorageClass, windows, *outPath)
+	return err
 }
 
 func handleSweep(args []string) error {

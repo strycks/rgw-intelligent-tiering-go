@@ -44,6 +44,8 @@ U-VIT-02	internal/viterbi	TestU_VIT_02	Truncated horizon optimal cost verificati
 U-VIT-03	internal/fast	TestU_VIT_03	Viterbi OPT cost lower bound holds against all Layer A and Layer B candidates	active
 U-VIT-04	internal/viterbi	TestU_VIT_04	Agreement between Viterbi DP and brute-force path enumeration	active
 U-VIT-05	internal/viterbi	TestU_VIT_05	Mid-life window lower bound with free initial tier	active
+U-VIT-06	internal/viterbi	TestU_VIT_06	Mid-life window initial tier freedom and full window superadditivity	active
+U-VIT-07	internal/viterbi	TestU_VIT_07	Summary mode and traceback mode equivalence and max object days bound	active
 U-SIM-01	internal/fullsim	TestU_SIM_01	Schedule replication for single PUT without subsequent access	active
 U-SIM-02	internal/fullsim	TestU_SIM_02	Layer A demotion delay comparison with Layer B	active
 U-SIM-03	internal/fullsim	TestU_SIM_03	Promotion evaluation triggered by later access	active

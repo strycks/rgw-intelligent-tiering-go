@@ -48,7 +48,7 @@ func TestU_VIT_03(t *testing.T) {
 		}
 
 		// Calculate OPT for this object over active cost window [1, numDays) starting from initial tier
-		optRes := viterbi.SolveObject(obj, cm, tierOrder, 1, int64(numDays), tierOrder[0], false)
+		optRes := viterbi.SolveObject(obj, cm, tierOrder, 1, int64(numDays), 0, false)
 		optCost := optRes.TotalCost
 
 		// Replay Layer A

@@ -1,65 +1,65 @@
 // Package viterbi computes the theoretical optimal (OPT) cost lower bound via dynamic programming.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §10
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §10, docs/PLANS/algo/FIX_v1.md §5.6
 // Key Invariant: A6: OPT <= cost of any causal policy on the same trace, window, and cost model.
 // Boundary: Offline full-horizon/window lower bound calculation; not an executable online policy.
 
 package viterbi
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
-	"os"
 
 	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
+	"github.com/strycks/rgw-tiering-algo/internal/artifact"
+	"github.com/strycks/rgw-tiering-algo/internal/config"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
 )
 
-// DPStep holds the DP costs across all tiers for a single day.
+// DPStep holds the DP costs across all tiers for a single day in traceback mode.
 type DPStep struct {
 	Day   int64
 	Costs []float64 // indexed by tier index
 	Prev  []int     // best predecessor tier index
 }
 
-// ObjectResult holds the optimal path and cost components for an object.
+// ObjectResult holds optimal cost components and transitions for an object.
 type ObjectResult struct {
 	TotalCost   float64
 	StorageCost float64
 	AccessCost  float64
 	MoveCost    float64
 	Transitions int64
-	Path        []int // tier index for each active day
-	Steps       []DPStep
+	Path        []int    // populated only by SolveObjectPath
+	Steps       []DPStep // populated only by SolveObjectPath
 }
 
 // Result holds aggregate OPT metrics across objects in a time window.
 type Result struct {
-	TotalCost   float64 `json:"total_cost"`
-	StorageCost float64 `json:"storage_cost"`
-	AccessCost  float64 `json:"access_cost"`
-	MoveCost    float64 `json:"move_cost"`
-	Transitions int64   `json:"transitions"`
+	TotalCost   float64
+	StorageCost float64
+	AccessCost  float64
+	MoveCost    float64
+	Transitions int64
 }
 
-// FullSummary matches opt.json output format.
-type FullSummary struct {
-	Train Result `json:"train"`
-	Test  Result `json:"test"`
-	Full  Result `json:"full"`
+type dpState struct {
+	totalCost   float64
+	storageCost float64
+	accessCost  float64
+	moveCost    float64
+	transitions int64
 }
 
-// SolveObject runs 2D Viterbi DP for a single object over [windowStart, windowEnd).
+// SolveObject runs 2D Viterbi DP for a single object over [windowStart, windowEnd) in summary mode.
 // Invariant: A6: OPT <= cost of any causal policy on the same trace, window, and cost model.
 func SolveObject(
 	obj *aggregate.Object,
 	cm *cost.Model,
-	tierOrder []string,
+	tiers []string,
 	windowStart, windowEnd int64,
-	initialTier string,
-	freeInitial bool,
-) *ObjectResult {
-	// Active day interval for this object within window
+	i0 int,
+	free bool,
+) ObjectResult {
 	actStart := windowStart
 	if obj.CreateDay > actStart {
 		actStart = obj.CreateDay
@@ -70,18 +70,137 @@ func SolveObject(
 	}
 
 	if actStart >= actEnd {
-		// Object not active in this window
-		return &ObjectResult{}
+		return ObjectResult{}
 	}
 
-	numTiers := len(tierOrder)
-	tierMap := make(map[string]int)
-	for i, t := range tierOrder {
-		tierMap[t] = i
+	numTiers := len(tiers)
+	if i0 < 0 || i0 >= numTiers {
+		return ObjectResult{}
 	}
 
-	// Map accesses for O(1) daily count lookup
-	accessMap := make(map[int64]uint32)
+	accessMap := make(map[int64]uint32, len(obj.Accesses))
+	for _, acc := range obj.Accesses {
+		accessMap[acc.Day] = acc.Count
+	}
+
+	numDays := int(actEnd - actStart)
+	firstDay := actStart
+	firstSize := obj.Size
+	firstY := accessMap[firstDay]
+
+	curr := make([]dpState, numTiers)
+	for t := 0; t < numTiers; t++ {
+		tName := tiers[t]
+		sc := cm.StorageCost(firstSize, tName)
+		ac := cm.AccessCost(firstSize, tName, firstY)
+		mc := 0.0
+		trans := int64(0)
+		if !free && t != i0 {
+			initName := tiers[i0]
+			mc = cm.MoveCost(firstSize, initName, tName)
+			trans = 1
+		}
+		curr[t] = dpState{
+			totalCost:   sc + ac + mc,
+			storageCost: sc,
+			accessCost:  ac,
+			moveCost:    mc,
+			transitions: trans,
+		}
+	}
+
+	for stepIdx := 1; stepIdx < numDays; stepIdx++ {
+		d := actStart + int64(stepIdx)
+		sz := obj.Size
+		y := accessMap[d]
+
+		next := make([]dpState, numTiers)
+		for t := 0; t < numTiers; t++ {
+			tName := tiers[t]
+			sc := cm.StorageCost(sz, tName)
+			ac := cm.AccessCost(sz, tName, y)
+			dayCost := sc + ac
+
+			bestCost := math.Inf(1)
+			bestPrev := 0
+			bestMC := 0.0
+			bestTrans := int64(0)
+
+			for prevT := 0; prevT < numTiers; prevT++ {
+				prevName := tiers[prevT]
+				mc := 0.0
+				trans := int64(0)
+				if prevT != t {
+					mc = cm.MoveCost(sz, prevName, tName)
+					trans = 1
+				}
+				candCost := curr[prevT].totalCost + mc + dayCost
+				// Tie-break: on equal cost, choose the prev with the smallest index (strict < comparison while iterating upward).
+				if candCost < bestCost {
+					bestCost = candCost
+					bestPrev = prevT
+					bestMC = mc
+					bestTrans = trans
+				}
+			}
+
+			next[t] = dpState{
+				totalCost:   bestCost,
+				storageCost: curr[bestPrev].storageCost + sc,
+				accessCost:  curr[bestPrev].accessCost + ac,
+				moveCost:    curr[bestPrev].moveCost + bestMC,
+				transitions: curr[bestPrev].transitions + bestTrans,
+			}
+		}
+		curr = next
+	}
+
+	bestLastT := 0
+	minFinalCost := curr[0].totalCost
+	for t := 1; t < numTiers; t++ {
+		if curr[t].totalCost < minFinalCost {
+			minFinalCost = curr[t].totalCost
+			bestLastT = t
+		}
+	}
+
+	return ObjectResult{
+		TotalCost:   curr[bestLastT].totalCost,
+		StorageCost: curr[bestLastT].storageCost,
+		AccessCost:  curr[bestLastT].accessCost,
+		MoveCost:    curr[bestLastT].moveCost,
+		Transitions: curr[bestLastT].transitions,
+	}
+}
+
+// SolveObjectPath runs 2D Viterbi DP in traceback mode, returning both summary metrics and the optimal tier sequence.
+func SolveObjectPath(
+	obj *aggregate.Object,
+	cm *cost.Model,
+	tiers []string,
+	windowStart, windowEnd int64,
+	i0 int,
+	free bool,
+) (ObjectResult, []int) {
+	actStart := windowStart
+	if obj.CreateDay > actStart {
+		actStart = obj.CreateDay
+	}
+	actEnd := windowEnd
+	if obj.EndDay < actEnd {
+		actEnd = obj.EndDay
+	}
+
+	if actStart >= actEnd {
+		return ObjectResult{}, nil
+	}
+
+	numTiers := len(tiers)
+	if i0 < 0 || i0 >= numTiers {
+		return ObjectResult{}, nil
+	}
+
+	accessMap := make(map[int64]uint32, len(obj.Accesses))
 	for _, acc := range obj.Accesses {
 		accessMap[acc.Day] = acc.Count
 	}
@@ -89,12 +208,10 @@ func SolveObject(
 	numDays := int(actEnd - actStart)
 	steps := make([]DPStep, numDays)
 
-	// Step 0: Day actStart
 	firstDay := actStart
 	firstSize := obj.Size
 	firstY := accessMap[firstDay]
 
-	initTierIdx := tierMap[initialTier]
 	steps[0] = DPStep{
 		Day:   firstDay,
 		Costs: make([]float64, numTiers),
@@ -102,19 +219,18 @@ func SolveObject(
 	}
 
 	for t := 0; t < numTiers; t++ {
-		tName := tierOrder[t]
-		dCost := cm.DayCost(firstSize, tName, firstY)
-
-		mvCost := 0.0
-		if !freeInitial {
-			initName := tierOrder[initTierIdx]
-			mvCost = cm.MoveCost(firstSize, initName, tName)
+		tName := tiers[t]
+		sc := cm.StorageCost(firstSize, tName)
+		ac := cm.AccessCost(firstSize, tName, firstY)
+		mc := 0.0
+		if !free && t != i0 {
+			initName := tiers[i0]
+			mc = cm.MoveCost(firstSize, initName, tName)
 		}
-		steps[0].Costs[t] = dCost + mvCost
-		steps[0].Prev[t] = initTierIdx
+		steps[0].Costs[t] = sc + ac + mc
+		steps[0].Prev[t] = i0
 	}
 
-	// Steps 1 .. numDays-1
 	for stepIdx := 1; stepIdx < numDays; stepIdx++ {
 		d := actStart + int64(stepIdx)
 		sz := obj.Size
@@ -127,19 +243,23 @@ func SolveObject(
 		}
 
 		for t := 0; t < numTiers; t++ {
-			tName := tierOrder[t]
-			dCost := cm.DayCost(sz, tName, y)
+			tName := tiers[t]
+			sc := cm.StorageCost(sz, tName)
+			ac := cm.AccessCost(sz, tName, y)
+			dayCost := sc + ac
 
 			bestCost := math.Inf(1)
-			bestPrev := -1
+			bestPrev := 0
 
 			for prevT := 0; prevT < numTiers; prevT++ {
-				prevName := tierOrder[prevT]
-				mv := cm.MoveCost(sz, prevName, tName)
-				candidate := steps[stepIdx-1].Costs[prevT] + mv + dCost
-
-				if candidate < bestCost {
-					bestCost = candidate
+				prevName := tiers[prevT]
+				mc := 0.0
+				if prevT != t {
+					mc = cm.MoveCost(sz, prevName, tName)
+				}
+				candCost := steps[stepIdx-1].Costs[prevT] + mc + dayCost
+				if candCost < bestCost {
+					bestCost = candCost
 					bestPrev = prevT
 				}
 			}
@@ -149,13 +269,11 @@ func SolveObject(
 		}
 	}
 
-	// Traceback
-	lastStep := steps[numDays-1]
 	bestLastT := 0
-	minFinalCost := lastStep.Costs[0]
+	minFinalCost := steps[numDays-1].Costs[0]
 	for t := 1; t < numTiers; t++ {
-		if lastStep.Costs[t] < minFinalCost {
-			minFinalCost = lastStep.Costs[t]
+		if steps[numDays-1].Costs[t] < minFinalCost {
+			minFinalCost = steps[numDays-1].Costs[t]
 			bestLastT = t
 		}
 	}
@@ -167,8 +285,7 @@ func SolveObject(
 		currT = steps[stepIdx].Prev[currT]
 	}
 
-	// Compute detailed cost components along optimal path
-	res := &ObjectResult{
+	res := ObjectResult{
 		TotalCost: minFinalCost,
 		Path:      path,
 		Steps:     steps,
@@ -179,54 +296,44 @@ func SolveObject(
 		sz := obj.Size
 		y := accessMap[d]
 		t := path[stepIdx]
-		tName := tierOrder[t]
+		tName := tiers[t]
 
 		res.StorageCost += cm.StorageCost(sz, tName)
 		res.AccessCost += cm.AccessCost(sz, tName, y)
 
 		if stepIdx == 0 {
-			if !freeInitial {
-				initName := tierOrder[initTierIdx]
-				if tName != initName {
-					res.MoveCost += cm.MoveCost(sz, initName, tName)
-					res.Transitions++
-				}
+			if !free && t != i0 {
+				initName := tiers[i0]
+				res.MoveCost += cm.MoveCost(sz, initName, tName)
+				res.Transitions++
 			}
 		} else {
 			prevT := path[stepIdx-1]
 			if prevT != t {
-				prevName := tierOrder[prevT]
+				prevName := tiers[prevT]
 				res.MoveCost += cm.MoveCost(sz, prevName, tName)
 				res.Transitions++
 			}
 		}
 	}
 
-	return res
+	return res, path
 }
 
 // SolveDataset computes total OPT across all objects in a dataset for a window.
 func SolveDataset(
 	ds *aggregate.Dataset,
 	cm *cost.Model,
-	tierOrder []string,
+	tiers []string,
 	windowStart, windowEnd int64,
-	initialTier string,
-	freeInitial bool,
+	i0 int,
 ) Result {
 	var total Result
 
 	for _, obj := range ds.Objects {
-		isFree := freeInitial
-		if !freeInitial && obj.CreateDay >= windowStart {
-			// Object created during or after window start begins at initialTier
-			isFree = false
-		} else if freeInitial && obj.CreateDay >= windowStart {
-			// If window starts before creation, creation step transitions from initialTier
-			isFree = false
-		}
-
-		res := SolveObject(obj, cm, tierOrder, windowStart, windowEnd, initialTier, isFree)
+		// Invariant: A6: free initial tier exactly when the object was alive before the window start.
+		free := (obj.CreateDay < windowStart)
+		res := SolveObject(obj, cm, tiers, windowStart, windowEnd, i0, free)
 		total.TotalCost += res.TotalCost
 		total.StorageCost += res.StorageCost
 		total.AccessCost += res.AccessCost
@@ -241,33 +348,60 @@ func SolveDataset(
 func ComputeSummary(
 	ds *aggregate.Dataset,
 	cm *cost.Model,
-	tierOrder []string,
-	initialTier string,
-	startDay, warmupDays, splitDay, endDay int64,
+	tiers []string,
+	i0 int,
+	initialTierName string,
+	windows config.Windows,
 	outPath string,
-) (*FullSummary, error) {
-	trainStart := startDay + warmupDays
-	trainEnd := splitDay
-	testStart := splitDay
-	testEnd := endDay
+) (*artifact.OPTData, error) {
+	if ds.Config.MaxObjectDays > 0 {
+		for _, obj := range ds.Objects {
+			if (obj.EndDay - obj.CreateDay) > ds.Config.MaxObjectDays {
+				return nil, fmt.Errorf("object %s lifespan %d days exceeds max_object_days %d",
+					obj.ID, obj.EndDay-obj.CreateDay, ds.Config.MaxObjectDays)
+			}
+		}
+	}
 
-	trainOpt := SolveDataset(ds, cm, tierOrder, trainStart, trainEnd, initialTier, false)
-	testOpt := SolveDataset(ds, cm, tierOrder, testStart, testEnd, initialTier, true)
-	fullOpt := SolveDataset(ds, cm, tierOrder, trainStart, testEnd, initialTier, false)
+	trainOpt := SolveDataset(ds, cm, tiers, windows.TrainStart, windows.Split, i0)
+	testOpt := SolveDataset(ds, cm, tiers, windows.Split, windows.End, i0)
+	fullOpt := SolveDataset(ds, cm, tiers, windows.TrainStart, windows.End, i0)
 
-	summary := &FullSummary{
-		Train: trainOpt,
-		Test:  testOpt,
-		Full:  fullOpt,
+	summary := &artifact.OPTData{
+		Schema:      artifact.SchemaOptV2,
+		Tiers:       tiers,
+		InitialTier: initialTierName,
+		Windows: artifact.OPTWindows{
+			TrainStart: windows.TrainStart,
+			Split:      windows.Split,
+			End:        windows.End,
+		},
+		Train: artifact.OPTMetric{
+			Total:       trainOpt.TotalCost,
+			Storage:     trainOpt.StorageCost,
+			Access:      trainOpt.AccessCost,
+			Move:        trainOpt.MoveCost,
+			Transitions: trainOpt.Transitions,
+		},
+		Test: artifact.OPTMetric{
+			Total:       testOpt.TotalCost,
+			Storage:     testOpt.StorageCost,
+			Access:      testOpt.AccessCost,
+			Move:        testOpt.MoveCost,
+			Transitions: testOpt.Transitions,
+		},
+		Full: artifact.OPTMetric{
+			Total:       fullOpt.TotalCost,
+			Storage:     fullOpt.StorageCost,
+			Access:      fullOpt.AccessCost,
+			Move:        fullOpt.MoveCost,
+			Transitions: fullOpt.Transitions,
+		},
 	}
 
 	if outPath != "" {
-		data, err := json.MarshalIndent(summary, "", "  ")
-		if err != nil {
-			return nil, fmt.Errorf("marshal opt summary: %w", err)
-		}
-		if err := os.WriteFile(outPath, data, 0644); err != nil {
-			return nil, fmt.Errorf("write %s: %w", outPath, err)
+		if err := artifact.WriteJSON(outPath, summary); err != nil {
+			return nil, fmt.Errorf("write opt summary: %w", err)
 		}
 	}
 

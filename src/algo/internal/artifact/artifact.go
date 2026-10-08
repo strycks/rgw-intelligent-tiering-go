@@ -1,0 +1,128 @@
+// Package artifact manages typed input and output JSON artifacts for the tiering simulator.
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.5, §10
+// Key Invariant: Typed schemas; fail-closed on unknown fields and trailing data; atomic file writes.
+// Boundary: Simulation pipeline artifact reading, writing, and schema validation.
+
+package artifact
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+)
+
+const (
+	SchemaOptV2          = "rgw-tiering-algo/opt/v2"
+	SchemaSweepV2        = "rgw-tiering-algo/sweep/v2"
+	SchemaFullV2         = "rgw-tiering-algo/full/v2"
+	SchemaProposalV1     = "rgw-tiering-algo/proposal/v1"
+	SchemaPaybackV1      = "rgw-tiering-algo/payback/v1"
+	SchemaTraceSummaryV1 = "rgw-tiering-algo/trace_summary/v1"
+	SchemaManifestV2     = "rgw-tiering-algo/manifest/v2"
+)
+
+// OPTWindows represents window boundaries in opt.json.
+type OPTWindows struct {
+	TrainStart int64 `json:"train_start"`
+	Split      int64 `json:"split"`
+	End        int64 `json:"end"`
+}
+
+// OPTMetric holds cost components and transitions for an OPT window.
+type OPTMetric struct {
+	Total       float64 `json:"total"`
+	Storage     float64 `json:"storage"`
+	Access      float64 `json:"access"`
+	Move        float64 `json:"move"`
+	Transitions int64   `json:"transitions"`
+}
+
+// OPTData represents the opt/v2 artifact.
+type OPTData struct {
+	Schema      string     `json:"schema"`
+	Tiers       []string   `json:"tiers"`
+	InitialTier string     `json:"initial_tier"`
+	Windows     OPTWindows `json:"windows"`
+	Train       OPTMetric  `json:"train"`
+	Test        OPTMetric  `json:"test"`
+	Full        OPTMetric  `json:"full"`
+}
+
+func (o *OPTData) GetSchema() string {
+	return o.Schema
+}
+
+// WriteJSON marshals v with indentation, writes to a temporary file in the same directory, and renames atomically.
+func WriteJSON(path string, v interface{}) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("mkdir for %s: %w", path, err)
+	}
+
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal json for %s: %w", path, err)
+	}
+	data = append(data, '\n')
+
+	tmpFile, err := os.CreateTemp(dir, fmt.Sprintf("%s.tmp.%d.*", filepath.Base(path), rand.Int64()))
+	if err != nil {
+		return fmt.Errorf("create temp file for %s: %w", path, err)
+	}
+	tmpName := tmpFile.Name()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("write temp file for %s: %w", path, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("close temp file for %s: %w", path, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("rename %s to %s: %w", tmpName, path, err)
+	}
+	return nil
+}
+
+// ReadJSON strictly decodes a JSON artifact, failing on unknown fields, trailing data, or schema mismatch.
+func ReadJSON(path string, v interface{}, expectedSchema string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("read json %s: %w", path, err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat json %s: %w", path, err)
+	}
+	if fi.Size() == 0 {
+		return fmt.Errorf("read json %s: file is empty", path)
+	}
+
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("decode json %s: %w", path, err)
+	}
+
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("decode json %s: trailing data after JSON", path)
+	}
+
+	if expectedSchema != "" {
+		if sh, ok := v.(interface{ GetSchema() string }); ok {
+			if sh.GetSchema() != expectedSchema {
+				return fmt.Errorf("schema mismatch in %s: expected %q, got %q", path, expectedSchema, sh.GetSchema())
+			}
+		}
+	}
+	return nil
+}
