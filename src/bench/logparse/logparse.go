@@ -135,8 +135,8 @@ func ParseLogLine(line string, component string, lineNum int) (*ParsedLogEntry, 
 // ParseReader parses all lines from a reader (stdout log).
 func ParseReader(r io.Reader, component string) (*ParseResult, error) {
 	scanner := bufio.NewScanner(r)
-	buf := make([]byte, 1024*1024)
-	scanner.Buffer(buf, 1024*1024)
+	buf := make([]byte, 64*1024)
+	scanner.Buffer(buf, 16*1024*1024)
 
 	res := &ParseResult{}
 	lineNum := 0
