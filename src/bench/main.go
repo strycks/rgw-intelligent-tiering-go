@@ -76,7 +76,7 @@ Subcommands:
   preflight    Run preflight verification and initialize run directory
   warp put     Execute warp put benchmark phase
   warp get     Execute warp get benchmark phase
-  wait         Wait until cluster is settled or quiet (--until settled|quiet)
+  wait         Wait for settle or resettle phase (--phase settle|resettle)
   collect      Collect container logs, inspect details, and Prometheus data
   pack         Perform secret scan and package evidence archive
   export       Export evidence to graphs CSV files
@@ -204,8 +204,8 @@ func runWarpGetCmd(ctx context.Context, args []string) int {
 
 func runWaitCmd(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
-	var until string
-	fs.StringVar(&until, "until", "", "Wait condition: settled or quiet")
+	var phase string
+	fs.StringVar(&phase, "phase", "", "Wait phase: settle or resettle")
 	var cfgPath, runID string
 	fs.StringVar(&cfgPath, "config", "bench.json", "Path to bench.json config file")
 	fs.StringVar(&runID, "run", "", "Run ID")
@@ -216,8 +216,8 @@ func runWaitCmd(ctx context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, "--run is required")
 		return config.ExitUsage
 	}
-	if until != "settled" && until != "quiet" {
-		fmt.Fprintf(os.Stderr, "--until must be 'settled' or 'quiet', got %q\n", until)
+	if phase != "settle" && phase != "resettle" {
+		fmt.Fprintf(os.Stderr, "--phase must be 'settle' or 'resettle', got %q\n", phase)
 		return config.ExitUsage
 	}
 
@@ -240,7 +240,7 @@ func runWaitCmd(ctx context.Context, args []string) int {
 	lister := warp.NewDefaultS3Lister(cfg.S3Endpoints[0], cfg.S3Region, creds.AccessKeyID, creds.SecretAccessKey)
 	sampler := wait.NewDefaultListingSampler(lister, cfg.Bucket)
 
-	if err := wait.RunWait(ctx, cfg, runDir, r, rec, sampler, until); err != nil {
+	if err := wait.RunWait(ctx, cfg, runDir, r, rec, sampler, phase); err != nil {
 		fmt.Fprintf(os.Stderr, "wait finished: %v\n", err)
 		var condErr *wait.WaitConditionError
 		if errors.As(err, &condErr) {
