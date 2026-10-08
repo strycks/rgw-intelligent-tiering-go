@@ -34,7 +34,7 @@ func TestU_E2E_01(t *testing.T) {
 	policyPath := filepath.Join(root, "examples", "base_policy.json")
 
 	expContent := fmt.Sprintf(`{
-  "schema": "rgw-tiering-algo/experiment/v1",
+  "schema": "rgw-tiering-algo/experiment/v2",
   "generator_config": %q,
   "cost": %q,
   "base_policy": %q,
@@ -50,8 +50,10 @@ func TestU_E2E_01(t *testing.T) {
   "refine_points": 3,
   "refine_rounds": 1,
   "theta_grid": {
-    "kind": "quantile",
-    "points": 8,
+    "min": 0.001,
+    "max": 10.0,
+    "rel_step": 0.1,
+    "max_points": 100,
     "extra": [1.0, 0.25]
   },
   "k_per_alpha": 2,
@@ -65,11 +67,7 @@ func TestU_E2E_01(t *testing.T) {
   "workers": 2,
   "max_objects": 200,
   "max_records": 5000,
-  "plot": {
-    "plot_grid_max": 32,
-    "hist_bins": 10,
-    "max_html_bytes": 20971520
-  }
+  "max_object_days": 1000
 }`, tinyConfigPath, costPath, policyPath)
 
 	expFile := filepath.Join(tmpDir, "experiment.json")

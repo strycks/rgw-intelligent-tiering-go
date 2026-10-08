@@ -38,11 +38,10 @@ func findAlgoRoot(t *testing.T) string {
 
 func makeRandomObject(id string, numDays int, rng *rand.Rand) *aggregate.Object {
 	obj := &aggregate.Object{
-		ID:          id,
-		CreateDay:   0,
-		EndDay:      int64(numDays),
-		InitialSize: 1024 * 1024,
-		Sizes:       []aggregate.DaySize{{Day: 0, SizeBytes: 1024 * 1024}},
+		ID:        id,
+		CreateDay: 0,
+		EndDay:    int64(numDays),
+		Size:      1024 * 1024,
 	}
 	for d := 0; d < numDays; d++ {
 		if rng.Float64() < 0.6 {
@@ -322,11 +321,11 @@ func TestU_SW_08(t *testing.T) {
 	smallSize := int64(65536) // 64 KiB < 1 MiB
 
 	obj := &aggregate.Object{
-		ID:          "small_obj",
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: smallSize,
-		Accesses:    []aggregate.DayCount{{Day: 1, Count: 2}},
+		ID:        "small_obj",
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      smallSize,
+		Accesses:  []aggregate.DayCount{{Day: 1, Count: 2}},
 	}
 
 	// Replay with minObjectSizeBytes = 1048576

@@ -6,8 +6,8 @@
 package report
 
 import (
-	_ "embed"
 	"bytes"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -31,12 +31,12 @@ func EscapeJSONForScript(data []byte) string {
 }
 
 type HTMLTemplateData struct {
-	RunID             string
-	CostExample       bool
-	CostBanner        string
-	CostSource        string
-	CostUnit          string
-	ReductionWarning  string
+	RunID              string
+	CostExample        bool
+	CostBanner         string
+	CostSource         string
+	CostUnit           string
+	ReductionWarning   string
 	RunDataJSONEscaped template.JS
 }
 

@@ -1,66 +1,70 @@
-id	package	test_func	description
-U-SNAP-01	internal/agentsnap	TestU_SNAP_01	sha256 4 destination snapshot files match SNAPSHOT.json
-U-SNAP-02	internal/agentsnap	TestU_SNAP_02	sha256 4 source files in src/agent match SNAPSHOT.json
-U-TR-01	internal/trace	TestU_TR_01	Fail-closed trace parsing with line-numbered errors
-U-TR-02	internal/trace	TestU_TR_02	Counted and EndsLife predicate correctness
-U-TR-03	internal/trace	TestU_TR_03	UTC boundary and day duration calculations
-U-TR-04	internal/trace	TestU_TR_04	Identical event streams for plain CSV and gzip CSV
-U-AGG-01	internal/aggregate	TestU_AGG_01	Aggregation of counted/uncounted events and empty days
-U-AGG-02	internal/aggregate	TestU_AGG_02	Size changes, size persistence, DELETE end day, and PUT reuse
-U-AGG-03	internal/aggregate	TestU_AGG_03	Enforcement of max_objects limit
-U-GEN-01	internal/gen	TestU_GEN_01	Byte-identical determinism of synthetic trace generation
-U-GEN-02	internal/gen	TestU_GEN_02	Trace variation across different random seeds
-U-GEN-03	internal/gen	TestU_GEN_03	Statistical mean and variance validation of Poisson sampler
-U-GEN-04	internal/gen	TestU_GEN_04	Zipf access frequency regression slope adherence
-U-GEN-05	internal/gen	TestU_GEN_05	Periodic access phase and frequency constraints
-U-GEN-06	internal/gen	TestU_GEN_06	Burst multiplier scaling validation
-U-GEN-07	internal/gen	TestU_GEN_07	Object size bounds and lognormal median validation
-U-GEN-08	internal/gen	TestU_GEN_08	Canonical reader compatibility and creation event verification
-U-COST-01	internal/cost	TestU_COST_01	Fail-closed validation on invalid cost models
-U-COST-02	internal/cost	TestU_COST_02	Cost evaluation formulas with minimum billable bytes
-U-COST-03	internal/cost	TestU_COST_03	Payback period table generation from reference AWS pricing
-U-COST-04	internal/cost	TestU_COST_04	Cost model property checks on reference pricing models
-U-EW-01	internal/fast	TestU_EW_01	Daily discrete replay matches direct EWMA updates
-U-EW-02	internal/fast	TestU_EW_02	Daily step with Y=0 matches lazy jump with k=gap
-U-EW-03	internal/fast	TestU_EW_03	UTC boundary event timestamps produce distinct daily EWMA steps
-U-SW-01	internal/fast	TestU_SW_01	Agreement between 1D fast cost and brute force evaluation
-U-SW-02	internal/fast	TestU_SW_02	1D difference array move cost matches brute force transition counts
-U-SW-03	internal/fast	TestU_SW_03	2D difference array cost matches brute force evaluation
-U-SW-04	internal/fast	TestU_SW_04	Score exactly matching threshold assigned to hotter tier
-U-SW-05	internal/fast	TestU_SW_05	Fast budget constraints evaluation matches brute force
-U-SW-06	internal/fast	TestU_SW_06	Coordinate descent candidate consistency and monotonicity
-U-SW-07	internal/fast	TestU_SW_07	Coordinate descent optimum bounded by 2D exhaustive grid
-U-SW-08	internal/fast	TestU_SW_08	Objects below minimum size remain in initial tier without tiering cost
-U-SW-09	internal/fast	TestU_SW_09	Handling when no candidate satisfies constraints
-U-PLOT-01	internal/fast	TestU_PLOT_01	Grid cell metrics in plot files match brute force evaluation
-U-PLOT-02	internal/fast	TestU_PLOT_02	Histogram total count and bin boundary properties
-U-PLOT-03	internal/fast	TestU_PLOT_03	Alpha grid test ratio matches brute force evaluation of theta star
-U-PLOT-04	internal/fast	TestU_PLOT_04	Grid downsampling preserves best candidates and baseline thresholds
-U-SPLIT-01	internal/fast	TestU_SPLIT_01	Window cost additivity between warmup, train, and test
-U-SPLIT-02	internal/fast	TestU_SPLIT_02	Score continuity across train/test split boundary
-U-SPLIT-03	internal/fast	TestU_SPLIT_03	Validation of split parameters mutual exclusivity
-U-VIT-01	internal/viterbi	TestU_VIT_01	Verification of note example DP cost table and traceback path
-U-VIT-02	internal/viterbi	TestU_VIT_02	Truncated horizon optimal cost verification
-U-VIT-03	internal/fast	TestU_VIT_03	Viterbi OPT cost lower bound holds against all Layer A and Layer B candidates
-U-VIT-04	internal/viterbi	TestU_VIT_04	Agreement between Viterbi DP and brute-force path enumeration
-U-VIT-05	internal/viterbi	TestU_VIT_05	Mid-life window lower bound with free initial tier
-U-SIM-01	internal/fullsim	TestU_SIM_01	Schedule replication for single PUT without subsequent access
-U-SIM-02	internal/fullsim	TestU_SIM_02	Layer A demotion delay comparison with Layer B
-U-SIM-03	internal/fullsim	TestU_SIM_03	Promotion evaluation triggered by later access
-U-SIM-04	internal/fullsim	TestU_SIM_04	Small object transition block and defer schedule
-U-SIM-05	internal/fullsim	TestU_SIM_05	Consecutive daily access evaluation cadence
-U-SIM-06	internal/fullsim	TestU_SIM_06	Clamping of evaluation horizon to max horizon days
-U-SIM-07	internal/fullsim	TestU_SIM_07	Uncounted events exclusion from scheduling hints
-U-SIM-08	internal/fullsim	TestU_SIM_08	Deletion termination of object lifecycle and costs
-U-SIM-09	internal/fullsim	TestU_SIM_09	Deduplication of concurrent schedule entries and hints
-U-SIM-10	internal/fullsim	TestU_SIM_10	Multi-tier jump in Layer B vs stepwise demotion in Layer A
-U-SIM-11	internal/fullsim	TestU_SIM_11	Direct k0 branch evaluation and same-day hint insertion
-U-SIM-12	internal/fullsim	TestU_SIM_12	Evaluation job cost accounting when per_job cost is active
-U-CFG-01	internal/config	TestU_CFG_01	Fail-closed validation on invalid experiment configurations
-U-CFG-02	internal/report	TestU_CFG_02	Proposed policy generation and strict policy validation
-U-RPT-01	internal/report	TestU_RPT_01	Report generation from JSON artifacts and error on missing files
-U-RPT-02	internal/report	TestU_RPT_02	Top warning banner presence when cost model is marked as example
-U-RPT-03	internal/report	TestU_RPT_03	Interactive HTML report constraints and safe script JSON escaping
-U-RPT-04	internal/report	TestU_RPT_04	Downsampling reduction on HTML report size limit
-U-E2E-01	tests	TestU_E2E_01	Byte-identical determinism across repeated pipeline runs
-U-REG-01	tests	TestU_REG_01	Two-way consistency between unit_registry.tsv and TestU_* test functions
+id	package	test_func	description	status
+U-SNAP-01	internal/agentsnap	TestU_SNAP_01	sha256 4 destination snapshot files match SNAPSHOT.json	active
+U-SNAP-02	internal/agentsnap	TestU_SNAP_02	sha256 4 source files in src/agent match SNAPSHOT.json	active
+U-TR-01	internal/trace	TestU_TR_01	Fail-closed trace parsing with line-numbered errors	active
+U-TR-02	internal/trace	TestU_TR_02	Counted and EndsLife predicate correctness	active
+U-TR-03	internal/trace	TestU_TR_03	UTC boundary and day duration calculations	active
+U-TR-04	internal/trace	TestU_TR_04	Identical event streams for plain CSV and gzip CSV	active
+U-AGG-01	internal/aggregate	TestU_AGG_01	Aggregation of counted/uncounted events and empty days	active
+U-AGG-02	internal/aggregate	TestU_AGG_02	Size changes, size persistence, DELETE end day, and PUT reuse	active
+U-AGG-03	internal/aggregate	TestU_AGG_03	Enforcement of max_objects limit	active
+U-GEN-01	internal/gen	TestU_GEN_01	Byte-identical determinism of synthetic trace generation	active
+U-GEN-02	internal/gen	TestU_GEN_02	Trace variation across different random seeds	active
+U-GEN-03	internal/gen	TestU_GEN_03	Statistical mean and variance validation of Poisson sampler	active
+U-GEN-04	internal/gen	TestU_GEN_04	Zipf access frequency regression slope adherence	active
+U-GEN-05	internal/gen	TestU_GEN_05	Periodic access phase and frequency constraints	active
+U-GEN-06	internal/gen	TestU_GEN_06	Burst multiplier scaling validation	active
+U-GEN-07	internal/gen	TestU_GEN_07	Object size bounds and lognormal median validation	active
+U-GEN-08	internal/gen	TestU_GEN_08	Canonical reader compatibility and creation event verification	active
+U-COST-01	internal/cost	TestU_COST_01	Fail-closed validation on invalid cost models	active
+U-COST-02	internal/cost	TestU_COST_02	Cost evaluation formulas with minimum billable bytes	active
+U-COST-03	internal/cost	TestU_COST_03	Payback period table generation from reference AWS pricing	active
+U-COST-04	internal/cost	TestU_COST_04	Cost model property checks on reference pricing models	active
+U-EW-01	internal/fast	TestU_EW_01	Daily discrete replay matches direct EWMA updates	active
+U-EW-02	internal/fast	TestU_EW_02	Daily step with Y=0 matches lazy jump with k=gap	active
+U-EW-03	internal/fast	TestU_EW_03	UTC boundary event timestamps produce distinct daily EWMA steps	active
+U-SW-01	internal/fast	TestU_SW_01	Agreement between 1D fast cost and brute force evaluation	active
+U-SW-02	internal/fast	TestU_SW_02	1D difference array move cost matches brute force transition counts	active
+U-SW-03	internal/fast	TestU_SW_03	2D difference array cost matches brute force evaluation	active
+U-SW-04	internal/fast	TestU_SW_04	Score exactly matching threshold assigned to hotter tier	active
+U-SW-05	internal/fast	TestU_SW_05	Fast budget constraints evaluation matches brute force	active
+U-SW-06	internal/fast	TestU_SW_06	Coordinate descent candidate consistency and monotonicity	active
+U-SW-07	internal/fast	TestU_SW_07	Coordinate descent optimum bounded by 2D exhaustive grid	active
+U-SW-08	internal/fast	TestU_SW_08	Objects below minimum size remain in initial tier without tiering cost	active
+U-SW-09	internal/fast	TestU_SW_09	Handling when no candidate satisfies constraints	active
+U-PLOT-01	internal/fast	TestU_PLOT_01	Grid cell metrics in plot files match brute force evaluation	deferred
+U-PLOT-02	internal/fast	TestU_PLOT_02	Histogram total count and bin boundary properties	deferred
+U-PLOT-03	internal/fast	TestU_PLOT_03	Alpha grid test ratio matches brute force evaluation of theta star	deferred
+U-PLOT-04	internal/fast	TestU_PLOT_04	Grid downsampling preserves best candidates and baseline thresholds	deferred
+U-SPLIT-01	internal/fast	TestU_SPLIT_01	Window cost additivity between warmup, train, and test	active
+U-SPLIT-02	internal/fast	TestU_SPLIT_02	Score continuity across train/test split boundary	active
+U-SPLIT-03	internal/fast	TestU_SPLIT_03	Validation of split parameters mutual exclusivity	active
+U-VIT-01	internal/viterbi	TestU_VIT_01	Verification of note example DP cost table and traceback path	active
+U-VIT-02	internal/viterbi	TestU_VIT_02	Truncated horizon optimal cost verification	active
+U-VIT-03	internal/fast	TestU_VIT_03	Viterbi OPT cost lower bound holds against all Layer A and Layer B candidates	active
+U-VIT-04	internal/viterbi	TestU_VIT_04	Agreement between Viterbi DP and brute-force path enumeration	active
+U-VIT-05	internal/viterbi	TestU_VIT_05	Mid-life window lower bound with free initial tier	active
+U-SIM-01	internal/fullsim	TestU_SIM_01	Schedule replication for single PUT without subsequent access	active
+U-SIM-02	internal/fullsim	TestU_SIM_02	Layer A demotion delay comparison with Layer B	active
+U-SIM-03	internal/fullsim	TestU_SIM_03	Promotion evaluation triggered by later access	active
+U-SIM-04	internal/fullsim	TestU_SIM_04	Small object transition block and defer schedule	active
+U-SIM-05	internal/fullsim	TestU_SIM_05	Consecutive daily access evaluation cadence	active
+U-SIM-06	internal/fullsim	TestU_SIM_06	Clamping of evaluation horizon to max horizon days	active
+U-SIM-07	internal/fullsim	TestU_SIM_07	Uncounted events exclusion from scheduling hints	active
+U-SIM-08	internal/fullsim	TestU_SIM_08	Deletion termination of object lifecycle and costs	active
+U-SIM-09	internal/fullsim	TestU_SIM_09	Deduplication of concurrent schedule entries and hints	active
+U-SIM-10	internal/fullsim	TestU_SIM_10	Multi-tier jump in Layer B vs stepwise demotion in Layer A	active
+U-SIM-11	internal/fullsim	TestU_SIM_11	Direct k0 branch evaluation and same-day hint insertion	active
+U-SIM-12	internal/fullsim	TestU_SIM_12	Evaluation job cost accounting when per_job cost is active	active
+U-CFG-01	internal/config	TestU_CFG_01	Fail-closed validation on invalid experiment configurations	active
+U-CFG-02	internal/report	TestU_CFG_02	Proposed policy generation and strict policy validation	active
+U-RPT-01	internal/report	TestU_RPT_01	Report generation from JSON artifacts and error on missing files	active
+U-RPT-02	internal/report	TestU_RPT_02	Top warning banner presence when cost model is marked as example	active
+U-RPT-03	internal/report	TestU_RPT_03	Interactive HTML report constraints and safe script JSON escaping	deferred
+U-RPT-04	internal/report	TestU_RPT_04	Downsampling reduction on HTML report size limit	deferred
+U-E2E-01	tests	TestU_E2E_01	Byte-identical determinism across repeated pipeline runs	active
+U-REG-01	tests	TestU_REG_01	Two-way consistency between unit_registry.tsv and TestU_* test functions	active
+U-TR-05	internal/trace	TestU_TR_05	Validation of trace metadata, labels, and day boundaries	active
+U-GEN-09	internal/gen	TestU_GEN_09	Validation of synthetic generator v2 configuration rules	active
+U-COST-05	internal/cost	TestU_COST_05	Validation of required cost model fields and integer prices	active
+U-COST-06	internal/cost	TestU_COST_06	Cross-checking cost model tiers against policy tiers	active

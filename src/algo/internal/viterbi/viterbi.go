@@ -91,7 +91,7 @@ func SolveObject(
 
 	// Step 0: Day actStart
 	firstDay := actStart
-	firstSize := obj.SizeAt(firstDay)
+	firstSize := obj.Size
 	firstY := accessMap[firstDay]
 
 	initTierIdx := tierMap[initialTier]
@@ -117,7 +117,7 @@ func SolveObject(
 	// Steps 1 .. numDays-1
 	for stepIdx := 1; stepIdx < numDays; stepIdx++ {
 		d := actStart + int64(stepIdx)
-		sz := obj.SizeAt(d)
+		sz := obj.Size
 		y := accessMap[d]
 
 		steps[stepIdx] = DPStep{
@@ -176,7 +176,7 @@ func SolveObject(
 
 	for stepIdx := 0; stepIdx < numDays; stepIdx++ {
 		d := actStart + int64(stepIdx)
-		sz := obj.SizeAt(d)
+		sz := obj.Size
 		y := accessMap[d]
 		t := path[stepIdx]
 		tName := tierOrder[t]

@@ -411,12 +411,7 @@ func Preprocess(ds *aggregate.Dataset) *PreprocessedDataset {
 				count:  acc.Count,
 			})
 		}
-		for _, sz := range obj.Sizes {
-			daySizes[sz.Day] = append(daySizes[sz.Day], daySizeItem{
-				objIdx:  obj.Index,
-				newSize: sz.SizeBytes,
-			})
-		}
+
 	}
 
 	return &PreprocessedDataset{
@@ -452,7 +447,7 @@ func RunCandidate(
 
 	for i, obj := range ds.Objects {
 		curTier[i] = initialStorageClass
-		curSize[i] = obj.InitialSize
+		curSize[i] = obj.Size
 		resStart[i] = obj.CreateDay
 	}
 

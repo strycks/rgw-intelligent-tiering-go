@@ -72,11 +72,11 @@ func TestU_SIM_01(t *testing.T) {
 	basePol := makeBasePolicy()
 
 	obj := &aggregate.Object{
-		ID:          "obj-sim-01",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1024 * 1024 * 1024, // 1 GiB
+		ID:        "obj-sim-01",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1024 * 1024 * 1024, // 1 GiB
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1}, // PUT at day 0
 		},
@@ -169,11 +169,11 @@ func TestU_SIM_01(t *testing.T) {
 // Layer A evaluates daily: GLACIER from day 3 (one day earlier than Layer B).
 func TestU_SIM_02(t *testing.T) {
 	obj := &aggregate.Object{
-		ID:          "obj-sim-02",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-02",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},
 		},
@@ -246,11 +246,11 @@ func TestU_SIM_03(t *testing.T) {
 	basePol := makeBasePolicy()
 
 	obj := &aggregate.Object{
-		ID:          "obj-sim-03",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      15,
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-03",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    15,
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},  // PUT day 0
 			{Day: 10, Count: 1}, // GET day 10
@@ -336,11 +336,11 @@ func TestU_SIM_04(t *testing.T) {
 	basePol := makeBasePolicy()
 
 	obj := &aggregate.Object{
-		ID:          "obj-sim-04",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1000, // < 1 MiB
+		ID:        "obj-sim-04",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1000, // < 1 MiB
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},
 		},
@@ -404,11 +404,11 @@ func TestU_SIM_05(t *testing.T) {
 	basePol := makeBasePolicy()
 
 	obj := &aggregate.Object{
-		ID:          "obj-sim-05",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-05",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},
 			{Day: 1, Count: 1},
@@ -569,11 +569,11 @@ func TestU_SIM_08(t *testing.T) {
 	basePol := makeBasePolicy()
 
 	obj := &aggregate.Object{
-		ID:          "obj-sim-08",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      6, // DELETE at day 6
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-08",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    6, // DELETE at day 6
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},
 			{Day: 2, Count: 1},
@@ -619,7 +619,7 @@ func TestU_SIM_08(t *testing.T) {
 	}
 
 	// Storage cost should only reflect 6 days (day 0..5), not 10 days
-	stRate := cm.StorageCost(obj.InitialSize, "STANDARD")
+	stRate := cm.StorageCost(obj.Size, "STANDARD")
 	// Note: tier may have transitioned, but storage days cannot exceed 6
 	maxPossibleStorageCost := float64(6) * stRate
 	if res.Train.StorageCost > maxPossibleStorageCost+1e-6 {
@@ -638,11 +638,11 @@ func TestU_SIM_09(t *testing.T) {
 	// Initial evaluation at day 1 schedules NextEvalDay = 3 (due at day 4).
 	// Access at day 3 also inserts schedule hint for day 3 (also due at day 4).
 	obj := &aggregate.Object{
-		ID:          "obj-sim-09",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-09",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},
 			{Day: 3, Count: 1}, // Hint for day 3 runs at day 4
@@ -716,11 +716,11 @@ func TestU_SIM_10(t *testing.T) {
 	// Score drops past both θ_0 (1.5) and θ_1 (0.9) before evaluation at day 3!
 	// Direct jump STANDARD -> GLACIER in Layer B!
 	obj := &aggregate.Object{
-		ID:          "obj-sim-10",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-10",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 4}, // S = 2.0 at day 1
 		},
@@ -845,11 +845,11 @@ func TestU_SIM_12(t *testing.T) {
 
 	basePol := makeBasePolicy()
 	obj := &aggregate.Object{
-		ID:          "obj-sim-12",
-		Index:       0,
-		CreateDay:   0,
-		EndDay:      10,
-		InitialSize: 1024 * 1024 * 1024,
+		ID:        "obj-sim-12",
+		Index:     0,
+		CreateDay: 0,
+		EndDay:    10,
+		Size:      1024 * 1024 * 1024,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 1},
 			{Day: 2, Count: 1},

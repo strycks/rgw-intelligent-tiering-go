@@ -1,5 +1,5 @@
 {
-  "schema": "rgw-tiering-algo/synthetic/v1",
+  "schema": "rgw-tiering-algo/synthetic/v2",
   "note": "Tiny synthetic workload for fast E2E test verification",
   "seed": 101,
   "n_objects": 50,
@@ -7,7 +7,7 @@
   "n_days": 20,
   "day_seconds": 86400,
   "initial_storage_class": "STANDARD",
-  "preexisting_fraction": 0.4,
+  "preexisting_fraction": 0,
   "preexisting_age_days": {
     "lognormal": {
       "mu": 2.0,
@@ -31,7 +31,10 @@
     }
   },
   "periodic": {
-    "periods": [5, 10],
+    "periods": [
+      5,
+      10
+    ],
     "peak_mult": 4.0,
     "off_mult": 0.0
   },
@@ -68,7 +71,6 @@
     "min": 1024,
     "max": 104857600
   },
-  "p_overwrite": 0.01,
   "delete": {
     "delete_fraction": 0.1,
     "lifetime_days": {

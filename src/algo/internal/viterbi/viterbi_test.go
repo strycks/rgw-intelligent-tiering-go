@@ -45,15 +45,12 @@ func TestU_VIT_01(t *testing.T) {
 	// 1 GiB object with Y = [3, 0, 0, 0] across days 0..3
 	oneGiB := int64(1024 * 1024 * 1024)
 	obj := &aggregate.Object{
-		ID:          "note_obj",
-		CreateDay:   0,
-		EndDay:      4,
-		InitialSize: oneGiB,
+		ID:        "note_obj",
+		CreateDay: 0,
+		EndDay:    4,
+		Size:      oneGiB,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 3},
-		},
-		Sizes: []aggregate.DaySize{
-			{Day: 0, SizeBytes: oneGiB},
 		},
 	}
 
@@ -108,15 +105,12 @@ func TestU_VIT_02(t *testing.T) {
 
 	oneGiB := int64(1024 * 1024 * 1024)
 	obj := &aggregate.Object{
-		ID:          "note_obj",
-		CreateDay:   0,
-		EndDay:      4,
-		InitialSize: oneGiB,
+		ID:        "note_obj",
+		CreateDay: 0,
+		EndDay:    4,
+		Size:      oneGiB,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 3},
-		},
-		Sizes: []aggregate.DaySize{
-			{Day: 0, SizeBytes: oneGiB},
 		},
 	}
 
@@ -147,19 +141,16 @@ func TestU_VIT_04(t *testing.T) {
 	oneMiB := int64(1024 * 1024)
 
 	obj := &aggregate.Object{
-		ID:          "test_obj",
-		CreateDay:   0,
-		EndDay:      int64(numDays),
-		InitialSize: oneMiB,
+		ID:        "test_obj",
+		CreateDay: 0,
+		EndDay:    int64(numDays),
+		Size:      oneMiB,
 		Accesses: []aggregate.DayCount{
 			{Day: 0, Count: 10},
 			{Day: 1, Count: 1},
 			{Day: 2, Count: 0},
 			{Day: 3, Count: 2},
 			{Day: 4, Count: 0},
-		},
-		Sizes: []aggregate.DaySize{
-			{Day: 0, SizeBytes: oneMiB},
 		},
 	}
 
@@ -208,16 +199,13 @@ func TestU_VIT_05(t *testing.T) {
 	oneMiB := int64(1024 * 1024)
 
 	obj := &aggregate.Object{
-		ID:          "mid_life_obj",
-		CreateDay:   0,
-		EndDay:      20,
-		InitialSize: oneMiB,
+		ID:        "mid_life_obj",
+		CreateDay: 0,
+		EndDay:    20,
+		Size:      oneMiB,
 		Accesses: []aggregate.DayCount{
 			{Day: 10, Count: 5},
 			{Day: 12, Count: 1},
-		},
-		Sizes: []aggregate.DaySize{
-			{Day: 0, SizeBytes: oneMiB},
 		},
 	}
 

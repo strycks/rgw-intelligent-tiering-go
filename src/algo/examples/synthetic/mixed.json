@@ -1,13 +1,13 @@
 {
-  "schema": "rgw-tiering-algo/synthetic/v1",
-  "note": "Example mixed synthetic workload matching §7.2",
+  "schema": "rgw-tiering-algo/synthetic/v2",
+  "note": "Example mixed synthetic workload matching \u00a77.2",
   "seed": 42,
   "n_objects": 2000,
   "start_day": 20000,
   "n_days": 180,
   "day_seconds": 86400,
   "initial_storage_class": "STANDARD",
-  "preexisting_fraction": 0.3,
+  "preexisting_fraction": 0,
   "preexisting_age_days": {
     "lognormal": {
       "mu": 3.0,
@@ -31,7 +31,10 @@
     }
   },
   "periodic": {
-    "periods": [7, 30],
+    "periods": [
+      7,
+      30
+    ],
     "peak_mult": 5.0,
     "off_mult": 0.0
   },
@@ -68,7 +71,6 @@
     "min": 1,
     "max": 5368709120
   },
-  "p_overwrite": 0.001,
   "delete": {
     "delete_fraction": 0.2,
     "lifetime_days": {

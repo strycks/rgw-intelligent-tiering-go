@@ -64,7 +64,7 @@ func ReplayObjectAlpha(
 	}
 
 	// Layer A: objects created with size < minObjectSizeBytes remain in initial tier (cost constant)
-	isTooSmall := obj.InitialSize < minObjectSizeBytes
+	isTooSmall := obj.Size < minObjectSizeBytes
 
 	// C = obj.CreateDay
 	c := obj.CreateDay
@@ -82,7 +82,7 @@ func ReplayObjectAlpha(
 
 	for d := c + 1; d < end; d++ {
 		sPrev := sCurr
-		sz := obj.SizeAt(d)
+		sz := obj.Size
 		y := accessMap[d]
 
 		// S_d = ewma.Update(S_{d-1}, Y_d, 1, alpha)

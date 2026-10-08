@@ -308,8 +308,8 @@ func handleSweep(args []string) error {
 		tierOrder,
 		objCfg,
 		0, 0,
-		exp.Plot.PlotGridMax,
-		exp.Plot.HistBins,
+		128,
+		50,
 		outDir,
 	)
 
@@ -612,64 +612,32 @@ func loadAndAggregateDataset(exp *config.Experiment) (*aggregate.Dataset, error)
 }
 
 func buildThetaGrid(recs []fast.Record, cfg config.ThetaGridConfig, basePol policy.Policy) []float64 {
-	points := cfg.Points
-	if points <= 0 {
-		points = 32
-	}
-
-	var scores []float64
-	for _, r := range recs {
-		if r.Score > 0 {
-			scores = append(scores, r.Score)
-		}
-	}
-	sort.Float64s(scores)
-
 	gridMap := make(map[float64]bool)
-	if len(scores) > 0 {
-		if cfg.Kind == "log" {
-			minS := scores[0]
-			maxS := scores[len(scores)-1]
-			if minS <= 0 {
-				minS = 0.001
-			}
-			logMin := math.Log10(minS)
-			logMax := math.Log10(maxS)
-			for i := 0; i < points; i++ {
-				t := float64(i) / float64(points-1)
-				val := math.Pow(10, logMin+t*(logMax-logMin))
-				gridMap[val] = true
-			}
-		} else {
-			// Quantile
-			for i := 0; i < points; i++ {
-				idx := int(float64(i) / float64(points-1) * float64(len(scores)-1))
-				gridMap[scores[idx]] = true
-			}
+	if cfg.Min > 0 && cfg.Max > cfg.Min && cfg.RelStep > 0 {
+		K := int(math.Floor(math.Log(cfg.Max/cfg.Min)/math.Log(1.0+cfg.RelStep) + 1e-9))
+		for k := 0; k <= K; k++ {
+			val := cfg.Min * math.Pow(1.0+cfg.RelStep, float64(k))
+			gridMap[val] = true
+		}
+		gridMap[cfg.Max] = true
+	}
+	for _, extra := range cfg.Extra {
+		if extra > 0 {
+			gridMap[extra] = true
 		}
 	}
-
-	for _, ex := range cfg.Extra {
-		if ex > 0 {
-			gridMap[ex] = true
+	for _, tier := range basePol.Tiers {
+		if tier.MinScore > 0 {
+			gridMap[tier.MinScore] = true
 		}
 	}
-	for _, t := range basePol.Tiers {
-		if t.MinScore > 0 {
-			gridMap[t.MinScore] = true
-		}
-	}
-
 	var res []float64
-	for v := range gridMap {
-		if v > 0 {
-			res = append(res, v)
+	for val := range gridMap {
+		if val > 0 {
+			res = append(res, val)
 		}
 	}
 	sort.Float64s(res)
-	if len(res) == 0 {
-		res = []float64{0.1, 0.25, 0.5, 1.0, 2.0}
-	}
 	return res
 }
 
