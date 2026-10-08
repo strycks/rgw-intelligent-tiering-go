@@ -240,45 +240,63 @@ func TestU05_FakeWarpFailure(t *testing.T) {
 	}
 }
 
-// U-06: warp put with fake warp + fake lister:
-// listing ≠ object_count → FAILED;
-// equal → manifest has the right n_observed;
-// benchdata .csv.zst missing → FAILED;
-// analyze exit 1 → phase OK and the manifest has a warning;
-// warp/put/ not empty beforehand → exit 1, no phase is written
+// U-06: warp put and warp get with fake warp + fake lister:
+// FIX_v2 §3: Applies to both put and get:
+// - target analyze.json is a directory → FAILED, exit 1;
+// - analyze exit 1 and manifest.json cannot be updated → FAILED, exit 1;
+// - commands/ is not writable when analyze runs → FAILED, exit 1;
+// - analyze exit 1, every write succeeds → phase OK, warning has transcript = commands/<seq>-warp-analyze-<phase>.json and that file exists;
+// - listing ≠ object_count → FAILED; equal → manifest has the right n_observed; benchdata .csv.zst missing → FAILED;
+// - warp/put/ not empty beforehand → exit 1, no phase is written.
 func TestU06_WarpPutValidation(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "dummy_ak")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "dummy_sk")
 
-	// Helper to create a fake warp script that creates benchdata
-	createFakeWarp := func(dir string, createBenchdata bool, analyzeExit int) string {
+	// Helper to create a fake warp script that creates benchdata and handles analyze
+	createFakeWarp := func(dir string, createBenchdata bool, analyzeExit int, breakCommands bool) string {
 		scriptPath := filepath.Join(dir, "fake_warp.sh")
 		script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "analyze" ]; then
+    echo '{"analyze_key":"analyze_val"}'
     exit %d
 fi
-# warp get command
+# warp put / get command
 if [ "%t" = "true" ]; then
-    mkdir -p %s/warp/put
-    touch %s/warp/put/warp-put.csv.zst
+    for arg in "$@"; do
+        case "$arg" in
+            *warp-put*) mkdir -p "%s/warp/put"; touch "%s/warp/put/warp-put.csv.zst" ;;
+            *warp-get*) mkdir -p "%s/warp/get"; touch "%s/warp/get/warp-get.csv.zst" ;;
+        esac
+    done
+fi
+if [ "%t" = "true" ]; then
+    rm -rf "%s/commands"
+    touch "%s/commands"
 fi
 exit 0
-`, analyzeExit, createBenchdata, dir, dir)
+`, analyzeExit, createBenchdata, dir, dir, dir, dir, breakCommands, dir, dir)
 		_ = os.WriteFile(scriptPath, []byte(script), 0o755)
 		return scriptPath
+	}
+
+	make100Objects := func() []BucketObject {
+		var objs []BucketObject
+		for i := 0; i < 100; i++ {
+			objs = append(objs, BucketObject{Key: fmt.Sprintf("obj-%d", i), StorageClass: "STANDARD"})
+		}
+		return objs
 	}
 
 	// Subcase 1: listing != object_count -> FAILED
 	t.Run("listing_mismatch", func(t *testing.T) {
 		dir := t.TempDir()
 		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
-		script := createFakeWarp(dir, true, 0)
+		script := createFakeWarp(dir, true, 0, false)
 		cfg := makeTestConfig(false)
 		cfg.WarpCmd = []string{script}
 
 		r := runner.NewRunner(dir)
 		rec := phases.NewRecorder(dir)
-		// Return 99 objects (expected 100)
 		var objs []BucketObject
 		for i := 0; i < 99; i++ {
 			objs = append(objs, BucketObject{Key: fmt.Sprintf("obj-%d", i), StorageClass: "STANDARD"})
@@ -306,24 +324,19 @@ exit 0
 	t.Run("listing_match_and_n_observed", func(t *testing.T) {
 		dir := t.TempDir()
 		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
-		script := createFakeWarp(dir, true, 0)
+		script := createFakeWarp(dir, true, 0, false)
 		cfg := makeTestConfig(false)
 		cfg.WarpCmd = []string{script}
 
 		r := runner.NewRunner(dir)
 		rec := phases.NewRecorder(dir)
-		var objs []BucketObject
-		for i := 0; i < 100; i++ {
-			objs = append(objs, BucketObject{Key: fmt.Sprintf("obj-%d", i), StorageClass: "STANDARD"})
-		}
-		lister := &fakeLister{objs: objs}
+		lister := &fakeLister{objs: make100Objects()}
 
 		err := RunPut(context.Background(), cfg, dir, r, rec, lister)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
-		// Check manifest.json has n_observed = 100
 		mData, _ := os.ReadFile(filepath.Join(dir, "manifest.json"))
 		var m map[string]any
 		_ = json.Unmarshal(mData, &m)
@@ -347,7 +360,7 @@ exit 0
 	t.Run("benchdata_missing", func(t *testing.T) {
 		dir := t.TempDir()
 		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
-		script := createFakeWarp(dir, false, 0) // does not create benchdata
+		script := createFakeWarp(dir, false, 0, false) // does not create benchdata
 		cfg := makeTestConfig(false)
 		cfg.WarpCmd = []string{script}
 
@@ -372,58 +385,7 @@ exit 0
 		}
 	})
 
-	// Subcase 4: analyze exit 1 -> phase OK and manifest has warning
-	t.Run("analyze_exit_1_warning", func(t *testing.T) {
-		dir := t.TempDir()
-		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
-		script := createFakeWarp(dir, true, 1) // analyze exits 1
-		cfg := makeTestConfig(false)
-		cfg.WarpCmd = []string{script}
-
-		r := runner.NewRunner(dir)
-		rec := phases.NewRecorder(dir)
-		var objs []BucketObject
-		for i := 0; i < 100; i++ {
-			objs = append(objs, BucketObject{Key: fmt.Sprintf("obj-%d", i), StorageClass: "STANDARD"})
-		}
-		lister := &fakeLister{objs: objs}
-
-		err := RunPut(context.Background(), cfg, dir, r, rec, lister)
-		if err != nil {
-			t.Fatalf("expected RunPut to succeed despite analyze failure, got error: %v", err)
-		}
-
-		// Phase must be OK
-		records, _ := phases.ReadAll(filepath.Join(dir, "phases.jsonl"))
-		foundOK := false
-		for _, pr := range records {
-			if pr.Phase == "put" && pr.Event == "end" && pr.Status == "OK" {
-				foundOK = true
-			}
-		}
-		if !foundOK {
-			t.Errorf("expected phase put end OK: %+v", records)
-		}
-
-		// Manifest must have warning
-		mData, _ := os.ReadFile(filepath.Join(dir, "manifest.json"))
-		var m struct {
-			Warnings []struct {
-				Phase      string `json:"phase"`
-				Warning    string `json:"warning"`
-				Transcript string `json:"transcript"`
-			} `json:"warnings"`
-		}
-		_ = json.Unmarshal(mData, &m)
-		if len(m.Warnings) == 0 || m.Warnings[0].Phase != "put" || !strings.Contains(m.Warnings[0].Warning, "warp analyze failed") {
-			t.Errorf("expected warning in manifest for failed analyze, got %+v", m.Warnings)
-		}
-		if !strings.HasPrefix(m.Warnings[0].Transcript, "commands/") {
-			t.Errorf("expected transcript path starting with commands/, got %q", m.Warnings[0].Transcript)
-		}
-	})
-
-	// Subcase 5: warp/put/ non-empty -> exit 1, do NOT write phase
+	// Subcase 4: warp/put/ non-empty -> exit 1, do NOT write phase
 	t.Run("warp_put_already_non_empty", func(t *testing.T) {
 		dir := t.TempDir()
 		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
@@ -441,13 +403,235 @@ exit 0
 			t.Fatalf("expected error when warp/put is already non-empty, got nil")
 		}
 
-		// Verify no phase was recorded
 		phasesPath := filepath.Join(dir, "phases.jsonl")
 		if _, err := os.Stat(phasesPath); !os.IsNotExist(err) {
 			records, _ := phases.ReadAll(phasesPath)
 			if len(records) > 0 {
 				t.Errorf("expected no phase records, got: %+v", records)
 			}
+		}
+	})
+
+	// Subcase 5: analyze.json is a directory → FAILED, exit 1 (applies to both put and get)
+	t.Run("analyze_json_is_directory", func(t *testing.T) {
+		for _, ph := range []string{"put", "get"} {
+			t.Run(ph, func(t *testing.T) {
+				dir := t.TempDir()
+				_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
+
+				// Script creates analyze.json as directory during warp execution (after phase start)
+				customWarp := filepath.Join(dir, "warp_dir_analyze.sh")
+				script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "analyze" ]; then
+    echo '{"some":"json"}'
+    exit 0
+fi
+for arg in "$@"; do
+    case "$arg" in
+        *warp-put*)
+            mkdir -p "%s/warp/put"
+            touch "%s/warp/put/warp-put.csv.zst"
+            mkdir -p "%s/warp/put/analyze.json"
+            ;;
+        *warp-get*)
+            mkdir -p "%s/warp/get"
+            touch "%s/warp/get/warp-get.csv.zst"
+            mkdir -p "%s/warp/get/analyze.json"
+            ;;
+    esac
+done
+exit 0
+`, dir, dir, dir, dir, dir, dir)
+				if err := os.WriteFile(customWarp, []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				cfg := makeTestConfig(false)
+				cfg.WarpCmd = []string{customWarp}
+				r := runner.NewRunner(dir)
+				rec := phases.NewRecorder(dir)
+
+				var err error
+				if ph == "put" {
+					err = RunPut(context.Background(), cfg, dir, r, rec, &fakeLister{objs: make100Objects()})
+				} else {
+					err = RunGet(context.Background(), cfg, dir, r, rec)
+				}
+				if err == nil {
+					t.Fatalf("expected error when %s analyze.json is a directory", ph)
+				}
+
+				records, _ := phases.ReadAll(filepath.Join(dir, "phases.jsonl"))
+				foundFailed := false
+				for _, pr := range records {
+					if pr.Phase == ph && pr.Event == "end" && pr.Status == "FAILED" {
+						foundFailed = true
+					}
+				}
+				if !foundFailed {
+					t.Errorf("expected phase %s end FAILED when analyze.json is dir: %+v", ph, records)
+				}
+			})
+		}
+	})
+
+	// Subcase 6: analyze exit 1 and manifest.json cannot be updated → FAILED, exit 1 (both put and get)
+	t.Run("analyze_exit_1_manifest_unwritable", func(t *testing.T) {
+		for _, ph := range []string{"put", "get"} {
+			t.Run(ph, func(t *testing.T) {
+				dir := t.TempDir()
+				manifestPath := filepath.Join(dir, "manifest.json")
+				_ = os.WriteFile(manifestPath, []byte(`{"object_count":100}`), 0o644)
+
+				// Custom fake warp that removes manifest.json and replaces it with a dir when running warp put/get
+				customWarp := filepath.Join(dir, "custom_warp.sh")
+				script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "analyze" ]; then
+    exit 1
+fi
+for arg in "$@"; do
+    case "$arg" in
+        *warp-put*) mkdir -p "%s/warp/put"; touch "%s/warp/put/warp-put.csv.zst" ;;
+        *warp-get*) mkdir -p "%s/warp/get"; touch "%s/warp/get/warp-get.csv.zst" ;;
+    esac
+done
+rm -f "%s"
+mkdir -p "%s"
+exit 0
+`, dir, dir, dir, dir, manifestPath, manifestPath)
+				if err := os.WriteFile(customWarp, []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				cfg := makeTestConfig(false)
+				cfg.WarpCmd = []string{customWarp}
+				r := runner.NewRunner(dir)
+				rec := phases.NewRecorder(dir)
+
+				var err error
+				if ph == "put" {
+					err = RunPut(context.Background(), cfg, dir, r, rec, &fakeLister{objs: make100Objects()})
+				} else {
+					err = RunGet(context.Background(), cfg, dir, r, rec)
+				}
+				if err == nil {
+					t.Fatalf("expected error when manifest cannot be updated on %s analyze failure", ph)
+				}
+
+				records, _ := phases.ReadAll(filepath.Join(dir, "phases.jsonl"))
+				foundFailed := false
+				for _, pr := range records {
+					if pr.Phase == ph && pr.Event == "end" && pr.Status == "FAILED" {
+						foundFailed = true
+					}
+				}
+				if !foundFailed {
+					t.Errorf("expected phase %s end FAILED when UpdateManifest fails: %+v", ph, records)
+				}
+			})
+		}
+	})
+
+	// Subcase 7: commands/ is not writable when analyze runs → FAILED, exit 1 (both put and get)
+	t.Run("commands_dir_unwritable_during_analyze", func(t *testing.T) {
+		for _, ph := range []string{"put", "get"} {
+			t.Run(ph, func(t *testing.T) {
+				dir := t.TempDir()
+				_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
+				// breakCommands = true removes commands/ and replaces it with a regular file
+				script := createFakeWarp(dir, true, 0, true)
+				cfg := makeTestConfig(false)
+				cfg.WarpCmd = []string{script}
+
+				r := runner.NewRunner(dir)
+				rec := phases.NewRecorder(dir)
+
+				var err error
+				if ph == "put" {
+					err = RunPut(context.Background(), cfg, dir, r, rec, &fakeLister{objs: make100Objects()})
+				} else {
+					err = RunGet(context.Background(), cfg, dir, r, rec)
+				}
+				if err == nil {
+					t.Fatalf("expected error when commands/ is unwritable during %s analyze", ph)
+				}
+
+				records, _ := phases.ReadAll(filepath.Join(dir, "phases.jsonl"))
+				foundFailed := false
+				for _, pr := range records {
+					if pr.Phase == ph && pr.Event == "end" && pr.Status == "FAILED" {
+						foundFailed = true
+					}
+				}
+				if !foundFailed {
+					t.Errorf("expected phase %s end FAILED when commands/ is unwritable: %+v", ph, records)
+				}
+			})
+		}
+	})
+
+	// Subcase 8: analyze exit 1, every write succeeds → phase OK, warning has transcript = commands/<seq>-warp-analyze-<phase>.json and that file exists (both put and get)
+	t.Run("analyze_exit_1_warning_recorded", func(t *testing.T) {
+		for _, ph := range []string{"put", "get"} {
+			t.Run(ph, func(t *testing.T) {
+				dir := t.TempDir()
+				_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
+				script := createFakeWarp(dir, true, 1, false) // analyze exits 1
+				cfg := makeTestConfig(false)
+				cfg.WarpCmd = []string{script}
+
+				r := runner.NewRunner(dir)
+				rec := phases.NewRecorder(dir)
+
+				var err error
+				if ph == "put" {
+					err = RunPut(context.Background(), cfg, dir, r, rec, &fakeLister{objs: make100Objects()})
+				} else {
+					err = RunGet(context.Background(), cfg, dir, r, rec)
+				}
+				if err != nil {
+					t.Fatalf("expected %s to succeed despite analyze failure: %v", ph, err)
+				}
+
+				records, _ := phases.ReadAll(filepath.Join(dir, "phases.jsonl"))
+				foundOK := false
+				for _, pr := range records {
+					if pr.Phase == ph && pr.Event == "end" && pr.Status == "OK" {
+						foundOK = true
+					}
+				}
+				if !foundOK {
+					t.Errorf("expected phase %s end OK: %+v", ph, records)
+				}
+
+				mData, _ := os.ReadFile(filepath.Join(dir, "manifest.json"))
+				var m struct {
+					Warnings []struct {
+						Phase      string `json:"phase"`
+						Warning    string `json:"warning"`
+						Transcript string `json:"transcript"`
+					} `json:"warnings"`
+				}
+				_ = json.Unmarshal(mData, &m)
+				if len(m.Warnings) == 0 {
+					t.Fatalf("expected warning in manifest for failed %s analyze", ph)
+				}
+				w := m.Warnings[len(m.Warnings)-1]
+				if w.Phase != ph || !strings.Contains(w.Warning, "warp analyze failed") {
+					t.Errorf("unexpected warning entry for %s: %+v", ph, w)
+				}
+				expectedPrefix := fmt.Sprintf("commands/")
+				expectedSuffix := fmt.Sprintf("-warp-analyze-%s.json", ph)
+				if !strings.HasPrefix(w.Transcript, expectedPrefix) || !strings.HasSuffix(w.Transcript, expectedSuffix) {
+					t.Errorf("expected transcript path commands/<seq>-warp-analyze-%s.json, got %q", ph, w.Transcript)
+				}
+
+				// Transcript file must exist on disk
+				fullTranscriptPath := filepath.Join(dir, w.Transcript)
+				if _, statErr := os.Stat(fullTranscriptPath); statErr != nil {
+					t.Errorf("transcript file does not exist on disk at %s: %v", fullTranscriptPath, statErr)
+				}
+			})
 		}
 	})
 }
