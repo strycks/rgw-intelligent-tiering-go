@@ -199,6 +199,145 @@ func TestU09_WaitSettledConditions(t *testing.T) {
 	if statusT != "TIMEOUT" {
 		t.Errorf("expected end status TIMEOUT in phases.jsonl, got %q", statusT)
 	}
+
+	// 6. FIX_v2: Sampler returns a sample at full target with nil error after the deadline (fake clock) → TIMEOUT, exit 3, the listing line is still written
+	t.Run("sampler_target_after_deadline_times_out", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		r := runner.NewRunner(tmpDir)
+		rec := phases.NewRecorder(tmpDir)
+
+		manifestData := map[string]any{"n_observed": int64(100)}
+		mBytes, _ := json.Marshal(manifestData)
+		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mBytes, 0o644)
+
+		cfg := &config.Config{
+			Bucket:             "test-bucket",
+			TargetStorageClass: "GLACIER",
+			ObjectCount:        100,
+			SettleTimeoutS:     10, // timeout = 10s
+			StallWindowS:       5,
+			ListIntervalS:      1,
+		}
+
+		baseTime := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+		var curTime time.Time
+		curTime = baseTime
+		SetNowFunc(func() time.Time { return curTime })
+		defer SetNowFunc(nil)
+
+		sampler := &mockSampler{
+			sampleFunc: func(ctx context.Context) (*ListingSample, error) {
+				// During sample execution, fake clock advances past deadline (e.g. 15s)
+				curTime = curTime.Add(15 * time.Second)
+				return &ListingSample{Total: 100, Classes: map[string]int64{"GLACIER": 100}}, nil
+			},
+		}
+
+		err := RunWait(context.Background(), cfg, tmpDir, r, rec, sampler, "settle")
+		if err == nil {
+			t.Fatalf("expected TIMEOUT error, got nil")
+		}
+		var condErr *WaitConditionError
+		if !errors.As(err, &condErr) || condErr.Status != "TIMEOUT" || condErr.ExitCode() != 3 {
+			t.Fatalf("expected WaitConditionError TIMEOUT with exit code 3, got: %v", err)
+		}
+
+		// Listing line MUST still be written
+		listingPath := filepath.Join(tmpDir, "wait", "settle", "listing.jsonl")
+		lines, readErr := os.ReadFile(listingPath)
+		if readErr != nil || len(strings.TrimSpace(string(lines))) == 0 {
+			t.Fatalf("expected listing sample to be written to listing.jsonl despite timeout: %v", readErr)
+		}
+	})
+
+	// 7. FIX_v2: Slow sampler: fake clock advances stall_window_s during listing, distribution unchanged → STALLED right at that evaluation
+	t.Run("slow_sampler_stalls_immediately_using_time_after_listing", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		r := runner.NewRunner(tmpDir)
+		rec := phases.NewRecorder(tmpDir)
+
+		manifestData := map[string]any{"n_observed": int64(100)}
+		mBytes, _ := json.Marshal(manifestData)
+		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mBytes, 0o644)
+
+		cfg := &config.Config{
+			Bucket:             "test-bucket",
+			TargetStorageClass: "GLACIER",
+			ObjectCount:        100,
+			SettleTimeoutS:     60,
+			StallWindowS:       10, // stallWindow 10s
+			ListIntervalS:      1,
+		}
+
+		baseTime := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+		var curTime time.Time
+		curTime = baseTime
+		SetNowFunc(func() time.Time { return curTime })
+		defer SetNowFunc(nil)
+
+		callCount := 0
+		sampler := &mockSampler{
+			sampleFunc: func(ctx context.Context) (*ListingSample, error) {
+				callCount++
+				if callCount > 1 {
+					// Second sample took 10s
+					curTime = curTime.Add(10 * time.Second)
+				}
+				// Same distribution: STANDARD 100 (target GLACIER is 0)
+				return &ListingSample{Total: 100, Classes: map[string]int64{"STANDARD": 100}}, nil
+			},
+		}
+
+		err := RunWait(context.Background(), cfg, tmpDir, r, rec, sampler, "settle")
+		if err == nil {
+			t.Fatalf("expected STALLED error, got nil")
+		}
+		var condErr *WaitConditionError
+		if !errors.As(err, &condErr) || condErr.Status != "STALLED" || condErr.ExitCode() != 3 {
+			t.Fatalf("expected WaitConditionError STALLED with exit code 3, got: %v", err)
+		}
+	})
+
+	// 8. FIX_v2: Phase end target is not writable in the SETTLED branch → exit 1, does not return success
+	t.Run("phase_end_unwritable_on_settled", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		r := runner.NewRunner(tmpDir)
+		rec := phases.NewRecorder(tmpDir)
+
+		manifestData := map[string]any{"n_observed": int64(100)}
+		mBytes, _ := json.Marshal(manifestData)
+		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mBytes, 0o644)
+
+		cfg := &config.Config{
+			Bucket:             "test-bucket",
+			TargetStorageClass: "GLACIER",
+			ObjectCount:        100,
+			SettleTimeoutS:     10,
+			StallWindowS:       5,
+			ListIntervalS:      1,
+		}
+
+		phasesPath := filepath.Join(tmpDir, "phases.jsonl")
+		sampler := &mockSampler{
+			sampleFunc: func(ctx context.Context) (*ListingSample, error) {
+				// Make phases.jsonl a directory during sample execution so EndPhase fails
+				_ = os.Remove(phasesPath)
+				if err := os.MkdirAll(phasesPath, 0o755); err != nil {
+					return nil, err
+				}
+				return &ListingSample{Total: 100, Classes: map[string]int64{"GLACIER": 100}}, nil
+			},
+		}
+
+		err := RunWait(context.Background(), cfg, tmpDir, r, rec, sampler, "settle")
+		if err == nil {
+			t.Fatalf("expected error when phase end cannot be written on SETTLED, got nil")
+		}
+		var condErr *WaitConditionError
+		if errors.As(err, &condErr) {
+			t.Errorf("error must NOT be WaitConditionError (must be runtime error exit 1), got %v", condErr)
+		}
+	})
 }
 
 // U-10: resettle: sequence full N → fewer (promotion) → full N → SETTLED only at the full N that follows a drop;
@@ -395,4 +534,52 @@ func TestU11_WaitInterruptedAndRerun(t *testing.T) {
 	if !startTs.After(lastEv.Ts) && !startTs.Equal(lastEv.Ts) {
 		t.Errorf("expected new startTs (%v) >= interrupted end.Ts (%v)", startTs, lastEv.Ts)
 	}
+
+	// Step 4: FIX_v2: Sampler cancels the parent context then returns a sample at full target with nil error → INTERRUPTED, exit 1, the listing line is still written
+	t.Run("sampler_cancels_parent_ctx_then_returns_target_sample", func(t *testing.T) {
+		dir := t.TempDir()
+		r4 := runner.NewRunner(dir)
+		rec4 := phases.NewRecorder(dir)
+
+		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), mBytes, 0o644)
+
+		parentCtx, cancelParent := context.WithCancel(context.Background())
+		sampler := &mockSampler{
+			sampleFunc: func(ctx context.Context) (*ListingSample, error) {
+				cancelParent()
+				return &ListingSample{Total: 50, Classes: map[string]int64{"GLACIER": 50}}, nil
+			},
+		}
+
+		err := RunWait(parentCtx, cfg, dir, r4, rec4, sampler, "settle")
+		if err == nil {
+			t.Fatalf("expected INTERRUPTED error, got nil")
+		}
+		var condErr *WaitConditionError
+		if errors.As(err, &condErr) {
+			t.Errorf("expected runtime error (exit 1), not WaitConditionError: %v", err)
+		}
+
+		// Listing line MUST still be written!
+		listingPath := filepath.Join(dir, "wait", "settle", "listing.jsonl")
+		lines, readErr := os.ReadFile(listingPath)
+		if readErr != nil || len(strings.TrimSpace(string(lines))) == 0 {
+			t.Fatalf("expected listing sample to be written to listing.jsonl despite interruption: %v", readErr)
+		}
+
+		// Phase end in phases.jsonl must have status INTERRUPTED
+		records, phasesErr := phases.ReadAll(filepath.Join(dir, "phases.jsonl"))
+		if phasesErr != nil {
+			t.Fatal(phasesErr)
+		}
+		foundInterrupted := false
+		for _, pr := range records {
+			if pr.Phase == "settle" && pr.Event == "end" && pr.Status == "INTERRUPTED" {
+				foundInterrupted = true
+			}
+		}
+		if !foundInterrupted {
+			t.Errorf("expected phase end INTERRUPTED in phases.jsonl, got: %+v", records)
+		}
+	})
 }
