@@ -70,6 +70,52 @@ type OPTMetric struct {
 }
 
 // OPTData represents the opt/v2 artifact.
+
+// ThetaGridArtifact stores the evaluated theta grid configuration and computed values.
+type ThetaGridArtifact struct {
+	Min       float64   `json:"min"`
+	Max       float64   `json:"max"`
+	RelStep   float64   `json:"rel_step"`
+	MaxPoints int       `json:"max_points"`
+	Extra     []float64 `json:"extra"`
+	Values    []float64 `json:"values"`
+}
+
+// OutOfRangeStats counts records outside the theta grid range.
+type OutOfRangeStats struct {
+	Records  int64 `json:"records"`
+	Zero     int64 `json:"zero"`
+	BelowMin int64 `json:"below_min"`
+	AboveMax int64 `json:"above_max"`
+}
+
+// AlphaArtifact records Layer A evaluation results for a single alpha.
+type AlphaArtifact struct {
+	Alpha             float64         `json:"alpha"`
+	Source            string          `json:"source"`
+	Round             int             `json:"round"`
+	NCandidates       int             `json:"n_candidates"`
+	OutOfRange        OutOfRangeStats `json:"out_of_range"`
+	Kept              []CandidateA    `json:"kept"`
+	BestUnconstrained CandidateA      `json:"best_unconstrained"`
+	ThetaStarID       string          `json:"theta_star_id"`
+}
+
+// SweepData represents the sweep/v2 artifact.
+type SweepData struct {
+	Schema      string            `json:"schema"`
+	Tiers       []string          `json:"tiers"`
+	InitialTier string            `json:"initial_tier"`
+	Windows     OPTWindows        `json:"windows"`
+	ThetaGrid   ThetaGridArtifact `json:"theta_grid"`
+	Alphas      []AlphaArtifact   `json:"alphas"`
+	TopK        []CandidateA      `json:"top_k"`
+}
+
+func (s *SweepData) GetSchema() string {
+	return s.Schema
+}
+
 type OPTData struct {
 	Schema      string     `json:"schema"`
 	Tiers       []string   `json:"tiers"`

@@ -21,6 +21,7 @@ import (
 
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
 	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
+	"github.com/strycks/rgw-tiering-algo/internal/artifact"
 	"github.com/strycks/rgw-tiering-algo/internal/config"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
 	"github.com/strycks/rgw-tiering-algo/internal/fast"
@@ -163,13 +164,14 @@ func handleOpt(args []string) error {
 func handleSweep(args []string) error {
 	fs := flag.NewFlagSet("sweep", flag.ContinueOnError)
 	expPath := fs.String("experiment", "", "path to experiment.json")
+	optPath := fs.String("opt", "", "path to opt.json")
 	traceOverride := fs.String("trace", "", "optional path to trace file override")
 	outPath := fs.String("out", "", "output path for sweep.json")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *expPath == "" || *outPath == "" {
-		return fmt.Errorf("both --experiment and --out must be specified")
+	if *expPath == "" || *optPath == "" || *outPath == "" {
+		return fmt.Errorf("both --experiment, --opt, and --out must be specified")
 	}
 
 	exp, err := config.Load(*expPath)
@@ -178,6 +180,11 @@ func handleSweep(args []string) error {
 	}
 	if *traceOverride != "" {
 		exp.ResolvedTrace = *traceOverride
+	}
+
+	var optData artifact.OPTData
+	if err := artifact.ReadJSON(*optPath, &optData, artifact.SchemaOptV2); err != nil {
+		return fmt.Errorf("failed to read opt.json: %w", err)
 	}
 
 	cm, err := cost.Load(exp.ResolvedCost)
@@ -190,88 +197,37 @@ func handleSweep(args []string) error {
 		return fmt.Errorf("failed to load base policy: %w", err)
 	}
 
+	if err := cost.ValidateAgainstPolicy(cm, basePol); err != nil {
+		return fmt.Errorf("cost model does not match policy: %w", err)
+	}
+
 	ds, err := loadAndAggregateDataset(exp)
 	if err != nil {
 		return fmt.Errorf("failed to load dataset: %w", err)
 	}
 
-	tierOrder := make([]string, len(basePol.Tiers))
-	for i, t := range basePol.Tiers {
-		tierOrder[i] = t.StorageClass
+	meta := ds.TraceMeta
+	i0 := basePol.TierOf(meta.InitialStorageClass)
+	if i0 < 0 {
+		return fmt.Errorf("initial storage class %q not found in policy", meta.InitialStorageClass)
 	}
 
-	startDay := ds.Config.StartDay
-	endDay := ds.Config.StartDay + ds.Config.NDays
-	warmup := exp.WarmupDays
-	trainStart := startDay + warmup
-	splitDay := exp.SplitDay
-	if splitDay == 0 && exp.TrainFraction > 0 {
-		splitDay = trainStart + int64(float64(endDay-trainStart)*exp.TrainFraction)
+	windows, err := exp.Windows(meta)
+	if err != nil {
+		return fmt.Errorf("resolve windows: %w", err)
 	}
 
-	// Replay objects to obtain records for initial theta grid construction
-	var initialRecs []fast.Record
-	for _, obj := range ds.Objects {
-		rTrain, _, _, _ := fast.ReplayObjectAlpha(obj, exp.AlphaGrid[0], startDay, warmup, splitDay, endDay, 0)
-		initialRecs = append(initialRecs, rTrain...)
+	thetaGrid, err := fast.BuildThetaGrid(exp.ThetaGrid, basePol)
+	if err != nil {
+		return fmt.Errorf("build theta grid: %w", err)
 	}
 
-	thetaGrid := buildThetaGrid(initialRecs, exp.ThetaGrid, basePol)
-
-	// Replay objects across coarse alphas
-	var allTrainRecs, allTestRecs []fast.Record
-	var allTrainTrans, allTestTrans []fast.TransitionRecord
-	for _, obj := range ds.Objects {
-		rTrain, rTest, tTrain, tTest := fast.ReplayObjectAlpha(obj, exp.AlphaGrid[0], startDay, warmup, splitDay, endDay, 0)
-		allTrainRecs = append(allTrainRecs, rTrain...)
-		allTestRecs = append(allTestRecs, rTest...)
-		allTrainTrans = append(allTrainTrans, tTrain...)
-		allTestTrans = append(allTestTrans, tTest...)
+	sweepData, err := fast.Sweep(ds, cm, basePol, i0, windows, thetaGrid, exp, &optData)
+	if err != nil {
+		return fmt.Errorf("sweep: %w", err)
 	}
 
-	objCfg := fast.ObjectiveConfig{
-		Minimize: exp.Objective.Minimize,
-	}
-	for _, c := range exp.Objective.Constraints {
-		objCfg.Constraints = append(objCfg.Constraints, fast.ConstraintConfig{
-			Metric:   c.Metric,
-			TierFrom: c.TierFrom,
-			Max:      c.Max,
-		})
-	}
-
-	sweepRes := fast.SweepAlphas(
-		allTrainRecs, allTestRecs,
-		allTrainTrans, allTestTrans,
-		exp.AlphaGrid,
-		thetaGrid,
-		cm,
-		tierOrder,
-		objCfg,
-		exp.KPerAlpha,
-		exp.TopK,
-		exp.RefineRounds,
-		exp.RefineTop,
-		exp.RefinePoints,
-		exp.Workers,
-	)
-
-	// Write sweep.json
-	sweepOut := struct {
-		Schema string           `json:"schema"`
-		Alphas []float64        `json:"alphas"`
-		TopK   []fast.Candidate `json:"top_k"`
-	}{
-		Schema: "rgw-tiering-algo/sweep/v1",
-		Alphas: sweepRes.Alphas,
-		TopK:   sweepRes.TopK,
-	}
-
-	if err := writeJSON(*outPath, sweepOut); err != nil {
-		return err
-	}
-
-	return nil
+	return artifact.WriteJSON(*outPath, sweepData)
 }
 
 func handleSimulate(args []string) error {
@@ -310,11 +266,7 @@ func handleSimulate(args []string) error {
 		return fmt.Errorf("failed to load dataset: %w", err)
 	}
 
-	var sweepData struct {
-		Schema string           `json:"schema"`
-		Alphas []float64        `json:"alphas"`
-		TopK   []fast.Candidate `json:"top_k"`
-	}
+	var sweepData artifact.SweepData
 	sBytes, err := os.ReadFile(*sweepPath)
 	if err != nil {
 		return fmt.Errorf("failed to read sweep.json: %w", err)
@@ -358,7 +310,7 @@ func handleSimulate(args []string) error {
 	// 2. Top-K from sweep
 	for _, tk := range sweepData.TopK {
 		for _, sz := range minSizes {
-			addCand(tk.Alpha, tk.Thetas, sz)
+			addCand(tk.Alpha, tk.Theta, sz)
 		}
 	}
 
@@ -499,7 +451,7 @@ func handleRun(args []string) error {
 
 	// Step 3: Sweep
 	sweepFile := filepath.Join(*outDir, "sweep.json")
-	if err := handleSweep([]string{"--experiment", *expPath, "--trace", exp.ResolvedTrace, "--out", sweepFile}); err != nil {
+	if err := handleSweep([]string{"--experiment", *expPath, "--opt", optFile, "--trace", exp.ResolvedTrace, "--out", sweepFile}); err != nil {
 		return fmt.Errorf("sweep step failed: %w", err)
 	}
 

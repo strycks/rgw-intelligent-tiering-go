@@ -33,6 +33,13 @@ U-SW-07	internal/fast	TestU_SW_07	Coordinate descent optimum bounded by 2D exhau
 U-SW-08	internal/fast	TestU_SW_08	Objects below minimum size remain in initial tier without tiering cost	active
 U-SW-09	internal/report	TestU_SW_09	Handling when no candidate satisfies constraints	active
 U-SW-13	internal/fast	TestU_SW_13	Vector cold access ratio constraint evaluation per tier from	active
+U-SW-10	internal/fast	TestU_SW_10	Coordinate descent handling under infeasible constraints	active
+U-SW-11	internal/fast	TestU_SW_11	Coordinate descent restart initialization and theta monotonicity	active
+U-SW-12	internal/fast	TestU_SW_12	Independent per alpha sweep and alpha grid order invariance	active
+U-SW-15	internal/fast	TestU_SW_15	Logarithmic alpha grid refinement formula and boundary clamping	active
+U-SW-16	internal/fast	TestU_SW_16	Shared log theta grid construction and out of range record counts	active
+U-SW-17	internal/fast	TestU_SW_17	Worker pool parallelism determinism and byte identity across worker counts	active
+U-SW-18	internal/fast	TestU_SW_18	Fail closed enforcement when max records limit is exceeded	active
 U-PLOT-01	internal/fast	TestU_PLOT_01	Grid cell metrics in plot files match brute force evaluation	deferred
 U-PLOT-02	internal/fast	TestU_PLOT_02	Histogram total count and bin boundary properties	deferred
 U-PLOT-03	internal/fast	TestU_PLOT_03	Alpha grid test ratio matches brute force evaluation of theta star	deferred

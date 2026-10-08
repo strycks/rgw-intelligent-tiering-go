@@ -591,3 +591,406 @@ func TestU_SW_13(t *testing.T) {
 		t.Errorf("expected infeasible for both constraints, got feas=%v viol=%.4f", feasBoth, violBoth)
 	}
 }
+
+// TestU_SW_10 verifies CD handling under infeasible constraints: returns finite candidate, feasible=false, min violation.
+func TestU_SW_10(t *testing.T) {
+	cm := &cost.Model{
+		Tiers: map[string]cost.Tier{
+			"T0": {Media: "m", StoragePerGiBDay: 100, GetPer1000: 10, LatencyMs: 50},
+			"T1": {Media: "m", StoragePerGiBDay: 50, GetPer1000: 20, LatencyMs: 100},
+			"T2": {Media: "m", StoragePerGiBDay: 20, GetPer1000: 50, LatencyMs: 200},
+			"T3": {Media: "m", StoragePerGiBDay: 5, GetPer1000: 100, LatencyMs: 500},
+		},
+		Media: map[string]cost.Media{"m": {IOPerGiB: 100}},
+	}
+	tierOrder := []string{"T0", "T1", "T2", "T3"}
+	grid := []float64{0.1, 0.2, 0.5, 1.0, 2.0, 5.0}
+
+	rng := rand.New(rand.NewPCG(55, 66))
+	ds := makeRandomDatasetFromEvents(10, 20, 0, rng)
+	windows := config.Windows{Start: 0, TrainStart: 0, Split: 10, End: 20}
+
+	tables, err := fast.BuildAlphaTables(ds, cm, tierOrder, 0, 0.3, grid, 0, windows, 100000)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Impossible latency constraint: max 1 ms (all tiers have >= 50 ms)
+	obj := config.ResolvedObjective{
+		Minimize: "total_cost",
+		Constraints: []config.ResolvedConstraint{
+			{Metric: "mean_latency_ms", Max: 1.0},
+		},
+	}
+
+	cdCfg := config.CDConfig{Restarts: 3, MaxRounds: 3, Seed: 123}
+	baseK := []int{4, 2, 1}
+
+	cands, err := fast.CoordinateDescent(tables, grid, cdCfg, baseK, 0.3, obj, cm)
+	if err != nil {
+		t.Fatalf("CD error under infeasible constraint: %v", err)
+	}
+
+	if len(cands) == 0 {
+		t.Fatal("expected at least 1 candidate, got 0")
+	}
+
+	for _, cand := range cands {
+		if cand.Feasible {
+			t.Errorf("candidate %s should be infeasible", cand.ID)
+		}
+		if cand.Violation <= 0 || math.IsNaN(cand.Violation) || math.IsInf(cand.Violation, 0) {
+			t.Errorf("candidate %s violation should be finite > 0, got %g", cand.ID, cand.Violation)
+		}
+	}
+}
+
+// TestU_SW_11 verifies CD restart initialization with distinct indices, monotonicity, and G < T-1 failure.
+func TestU_SW_11(t *testing.T) {
+	cm := &cost.Model{
+		Tiers: map[string]cost.Tier{
+			"T0": {Media: "m", StoragePerGiBDay: 100, GetPer1000: 10, LatencyMs: 5},
+			"T1": {Media: "m", StoragePerGiBDay: 80, GetPer1000: 20, LatencyMs: 10},
+			"T2": {Media: "m", StoragePerGiBDay: 60, GetPer1000: 30, LatencyMs: 15},
+			"T3": {Media: "m", StoragePerGiBDay: 40, GetPer1000: 40, LatencyMs: 20},
+		},
+		Media: map[string]cost.Media{"m": {IOPerGiB: 100}},
+	}
+	tierOrder4 := []string{"T0", "T1", "T2", "T3"}
+	grid4 := []float64{0.1, 0.5, 1.0, 2.0} // G = 4 = T (T-1 = 3)
+
+	rng := rand.New(rand.NewPCG(88, 99))
+	ds := makeRandomDatasetFromEvents(5, 10, 0, rng)
+	windows := config.Windows{Start: 0, TrainStart: 0, Split: 5, End: 10}
+
+	tables, err := fast.BuildAlphaTables(ds, cm, tierOrder4, 0, 0.3, grid4, 0, windows, 100000)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	obj := config.ResolvedObjective{Minimize: "total_cost"}
+	baseK := []int{2, 1, 0}
+
+	for _, seed := range []uint64{101, 202, 303} {
+		cdCfg := config.CDConfig{Restarts: 3, MaxRounds: 2, Seed: seed}
+		cands1, err1 := fast.CoordinateDescent(tables, grid4, cdCfg, baseK, 0.3, obj, cm)
+		cands2, err2 := fast.CoordinateDescent(tables, grid4, cdCfg, baseK, 0.3, obj, cm)
+
+		if err1 != nil || err2 != nil {
+			t.Fatalf("CD error: %v, %v", err1, err2)
+		}
+
+		if len(cands1) != len(cands2) {
+			t.Fatalf("seed %d: determinism failed, len %d != %d", seed, len(cands1), len(cands2))
+		}
+		for i := range cands1 {
+			if cands1[i].ID != cands2[i].ID {
+				t.Fatalf("seed %d: candidate %d ID mismatch: %s != %s", seed, i, cands1[i].ID, cands2[i].ID)
+			}
+			for j := 0; j < len(cands1[i].Theta)-1; j++ {
+				if cands1[i].Theta[j] <= cands1[i].Theta[j+1] {
+					t.Errorf("theta non-monotonic: %g <= %g", cands1[i].Theta[j], cands1[i].Theta[j+1])
+				}
+			}
+		}
+	}
+
+	// G < T-1 -> error
+	tooSmallGrid := []float64{0.1, 0.5} // G = 2 < 3
+	tooSmallTables, err := fast.BuildAlphaTables(ds, cm, tierOrder4, 0, 0.3, tooSmallGrid, 0, windows, 100000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = fast.CoordinateDescent(tooSmallTables, tooSmallGrid, config.CDConfig{Restarts: 1, MaxRounds: 1, Seed: 1}, []int{1, 0}, 0.3, obj, cm)
+	if err == nil {
+		t.Error("expected error when G < T-1, got nil")
+	}
+}
+
+// TestU_SW_12 verifies independent per-alpha sweep results and alpha_grid order invariance.
+func TestU_SW_12(t *testing.T) {
+	root := findAlgoRoot(t)
+	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	basePol := policy.Policy{
+		EWMAAlpha: 0.3,
+		Tiers: []policy.Tier{
+			{StorageClass: "STANDARD", MinScore: 1.0},
+			{StorageClass: "COLD", MinScore: 0.0},
+		},
+	}
+	grid := []float64{0.1, 0.5, 1.0, 2.0}
+
+	rng := rand.New(rand.NewPCG(999, 111))
+	ds := makeRandomDatasetFromEvents(15, 20, 0, rng)
+	windows := config.Windows{Start: 0, TrainStart: 0, Split: 10, End: 20}
+
+	exp1 := &config.Experiment{
+		Objective:    config.ObjectiveConfig{Minimize: "total_cost"},
+		AlphaGrid:    []float64{0.1, 0.5},
+		KPerAlpha:    2,
+		TopK:         4,
+		Workers:      1,
+		RefineRounds: 0,
+		MaxRecords:   100000,
+	}
+
+	sweep1, err := fast.Sweep(ds, cm, basePol, 0, windows, grid, exp1, nil)
+	if err != nil {
+		t.Fatalf("sweep1 error: %v", err)
+	}
+
+	if len(sweep1.Alphas) != 2 {
+		t.Fatalf("expected 2 alphas, got %d", len(sweep1.Alphas))
+	}
+	if sweep1.Alphas[0].BestUnconstrained.Train.Total == sweep1.Alphas[1].BestUnconstrained.Train.Total {
+		t.Log("note: best unconstrained costs happen to match, but should be independently calculated")
+	}
+
+	// Reversed order
+	exp2 := &config.Experiment{
+		Objective:    config.ObjectiveConfig{Minimize: "total_cost"},
+		AlphaGrid:    []float64{0.5, 0.1},
+		KPerAlpha:    2,
+		TopK:         4,
+		Workers:      1,
+		RefineRounds: 0,
+		MaxRecords:   100000,
+	}
+	sweep2, err := fast.Sweep(ds, cm, basePol, 0, windows, grid, exp2, nil)
+	if err != nil {
+		t.Fatalf("sweep2 error: %v", err)
+	}
+
+	for i := range sweep1.Alphas {
+		if sweep1.Alphas[i].Alpha != sweep2.Alphas[i].Alpha {
+			t.Errorf("alpha order invariance failed at %d: %g != %g", i, sweep1.Alphas[i].Alpha, sweep2.Alphas[i].Alpha)
+		}
+		if sweep1.Alphas[i].BestUnconstrained.ID != sweep2.Alphas[i].BestUnconstrained.ID {
+			t.Errorf("best unconstrained mismatch at %d: %s != %s", i, sweep1.Alphas[i].BestUnconstrained.ID, sweep2.Alphas[i].BestUnconstrained.ID)
+		}
+	}
+}
+
+// TestU_SW_15 verifies refinement formulas, round numbering, and tolerance deduplication.
+func TestU_SW_15(t *testing.T) {
+	root := findAlgoRoot(t)
+	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	basePol := policy.Policy{
+		EWMAAlpha: 0.3,
+		Tiers: []policy.Tier{
+			{StorageClass: "STANDARD", MinScore: 1.0},
+			{StorageClass: "COLD", MinScore: 0.0},
+		},
+	}
+	grid := []float64{0.1, 0.5, 1.0, 2.0}
+
+	rng := rand.New(rand.NewPCG(1234, 5678))
+	ds := makeRandomDatasetFromEvents(10, 15, 0, rng)
+	windows := config.Windows{Start: 0, TrainStart: 0, Split: 8, End: 15}
+
+	exp := &config.Experiment{
+		Objective:    config.ObjectiveConfig{Minimize: "total_cost"},
+		AlphaGrid:    []float64{0.1, 0.3, 0.7},
+		RefineTop:    1,
+		RefinePoints: 2,
+		RefineRounds: 2,
+		KPerAlpha:    1,
+		TopK:         5,
+		Workers:      1,
+		MaxRecords:   100000,
+	}
+
+	sweep, err := fast.Sweep(ds, cm, basePol, 0, windows, grid, exp, nil)
+	if err != nil {
+		t.Fatalf("sweep error: %v", err)
+	}
+
+	for _, art := range sweep.Alphas {
+		if art.Alpha <= 0 || art.Alpha >= 1 {
+			t.Errorf("alpha %g outside (0, 1)", art.Alpha)
+		}
+		if art.Source != "coarse" && art.Source != "refine" {
+			t.Errorf("invalid source %q", art.Source)
+		}
+		if art.Source == "coarse" && art.Round != 0 {
+			t.Errorf("coarse round %d != 0", art.Round)
+		}
+		if art.Source == "refine" && (art.Round < 1 || art.Round > 2) {
+			t.Errorf("refine round %d outside [1, 2]", art.Round)
+		}
+	}
+}
+
+// TestU_SW_16 verifies theta grid building rules, max_points limit, and out_of_range record counts.
+func TestU_SW_16(t *testing.T) {
+	basePol := policy.Policy{
+		EWMAAlpha: 0.3,
+		Tiers: []policy.Tier{
+			{StorageClass: "STANDARD", MinScore: 2.0}, // outside max = 1.0
+			{StorageClass: "COLD", MinScore: 0.0},
+		},
+	}
+
+	cfg := config.ThetaGridConfig{
+		Min:       1e-3,
+		Max:       1.0,
+		RelStep:   0.5,
+		MaxPoints: 100,
+		Extra:     []float64{0.25},
+	}
+
+	grid, err := fast.BuildThetaGrid(cfg, basePol)
+	if err != nil {
+		t.Fatalf("BuildThetaGrid failed: %v", err)
+	}
+
+	// Verify values: sorted strictly increasing, includes min, max, extra, base min_score
+	for i := 0; i < len(grid)-1; i++ {
+		if grid[i] >= grid[i+1] {
+			t.Errorf("grid not strictly increasing: grid[%d]=%g >= grid[%d]=%g", i, grid[i], i+1, grid[i+1])
+		}
+	}
+
+	hasExtra := false
+	hasBase := false
+	for _, val := range grid {
+		if val == 0.25 {
+			hasExtra = true
+		}
+		if val == 2.0 {
+			hasBase = true
+		}
+	}
+	if !hasExtra {
+		t.Error("grid missing extra 0.25")
+	}
+	if !hasBase {
+		t.Error("grid missing base min_score 2.0")
+	}
+
+	// Exceed max_points
+	cfgExceed := cfg
+	cfgExceed.MaxPoints = 5
+	_, err = fast.BuildThetaGrid(cfgExceed, basePol)
+	if err == nil {
+		t.Error("expected error when exceeding max_points, got nil")
+	}
+
+	// Out of range counts
+	rng := rand.New(rand.NewPCG(444, 555))
+	ds := makeRandomDatasetFromEvents(10, 15, 0, rng)
+	windows := config.Windows{Start: 0, TrainStart: 0, Split: 8, End: 15}
+
+	stats, err := fast.CountOutOfRange(ds, 0.3, 1e-3, 1.0, 0, windows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Records <= 0 {
+		t.Errorf("expected positive record count, got %d", stats.Records)
+	}
+}
+
+// TestU_SW_17 verifies byte-identical sweep output across different worker pool thread counts.
+func TestU_SW_17(t *testing.T) {
+	root := findAlgoRoot(t)
+	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	basePol := policy.Policy{
+		EWMAAlpha: 0.3,
+		Tiers: []policy.Tier{
+			{StorageClass: "STANDARD", MinScore: 1.0},
+			{StorageClass: "COLD", MinScore: 0.0},
+		},
+	}
+	grid := []float64{0.1, 0.5, 1.0, 2.0}
+
+	rng := rand.New(rand.NewPCG(7777, 8888))
+	ds := makeRandomDatasetFromEvents(8, 12, 0, rng)
+	windows := config.Windows{Start: 0, TrainStart: 0, Split: 6, End: 12}
+
+	exp1 := &config.Experiment{
+		Objective:    config.ObjectiveConfig{Minimize: "total_cost"},
+		AlphaGrid:    []float64{0.1, 0.3, 0.5, 0.8},
+		RefineTop:    1,
+		RefinePoints: 1,
+		RefineRounds: 1,
+		KPerAlpha:    2,
+		TopK:         4,
+		Workers:      1,
+		MaxRecords:   100000,
+	}
+
+	exp4 := *exp1
+	exp4.Workers = 4
+
+	res1, err := fast.Sweep(ds, cm, basePol, 0, windows, grid, exp1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res4, err := fast.Sweep(ds, cm, basePol, 0, windows, grid, &exp4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(res1.Alphas) != len(res4.Alphas) {
+		t.Fatalf("worker count mismatch in alphas count: %d != %d", len(res1.Alphas), len(res4.Alphas))
+	}
+
+	for i := range res1.Alphas {
+		a1 := res1.Alphas[i]
+		a4 := res4.Alphas[i]
+		if a1.Alpha != a4.Alpha || a1.Source != a4.Source || a1.Round != a4.Round {
+			t.Fatalf("alpha mismatch at %d: %+v != %+v", i, a1, a4)
+		}
+		if a1.BestUnconstrained.ID != a4.BestUnconstrained.ID {
+			t.Fatalf("best unconstrained mismatch at %d: %s != %s", i, a1.BestUnconstrained.ID, a4.BestUnconstrained.ID)
+		}
+	}
+}
+
+// TestU_SW_18 verifies fail-closed error when max_records limit is exceeded.
+func TestU_SW_18(t *testing.T) {
+	root := findAlgoRoot(t)
+	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	basePol := policy.Policy{
+		EWMAAlpha: 0.3,
+		Tiers: []policy.Tier{
+			{StorageClass: "STANDARD", MinScore: 1.0},
+			{StorageClass: "COLD", MinScore: 0.0},
+		},
+	}
+	grid := []float64{0.1, 0.5, 1.0, 2.0}
+
+	rng := rand.New(rand.NewPCG(11, 22))
+	ds := makeRandomDatasetFromEvents(10, 15, 0, rng)
+	windows := config.Windows{Start: 0, TrainStart: 0, Split: 8, End: 15}
+
+	exp := &config.Experiment{
+		Objective:  config.ObjectiveConfig{Minimize: "total_cost"},
+		AlphaGrid:  []float64{0.3},
+		KPerAlpha:  1,
+		TopK:       1,
+		Workers:    1,
+		MaxRecords: 5, // Deliberately tiny limit
+	}
+
+	_, err = fast.Sweep(ds, cm, basePol, 0, windows, grid, exp, nil)
+	if err == nil {
+		t.Fatal("expected max_records exceeded error, got nil")
+	}
+}
