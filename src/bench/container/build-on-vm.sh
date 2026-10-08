@@ -69,6 +69,7 @@ rsync -a --delete \
   "${REMOTE_HOST}:${REMOTE_SRC}/src/"
 
 echo "Running build-images.sh on ${REMOTE_HOST}..."
+ssh "$REMOTE_HOST" "if [[ '${REMOTE_OUT}' == '${REMOTE_ROOT}'/* ]]; then rm -rf '${REMOTE_OUT}'; fi"
 ssh "$REMOTE_HOST" "bash -euo pipefail '${REMOTE_SRC}/src/bench/container/build-images.sh' \
   --src '${REMOTE_SRC}' \
   --revision '${REVISION}' \
