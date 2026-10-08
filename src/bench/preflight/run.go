@@ -317,9 +317,9 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 			if err := os.WriteFile(dstFile, resCat.Stdout, 0o644); err != nil {
 				return fmt.Errorf("failed to save config file: %w", err)
 			}
-			hits, err := secScanner.ScanFile(dstFile)
-			if err != nil || len(hits) > 0 {
-				return fmt.Errorf("secret scan failed for container config %s on %s (hits: %v)", cName, h.Name, hits)
+			hits, unscannables, err := secScanner.ScanFile(dstFile)
+			if err != nil || len(hits) > 0 || len(unscannables) > 0 {
+				return fmt.Errorf("secret scan failed for container config %s on %s (hits: %v, unscannables: %v)", cName, h.Name, hits, unscannables)
 			}
 		}
 	}

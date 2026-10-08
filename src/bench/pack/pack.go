@@ -29,16 +29,16 @@ func PackRun(runDir string, destDir string) (string, error) {
 
 	// 1. Secret scan entire run dir
 	scanner := secret.NewScanner()
-	hits, err := scanner.ScanDir(runDir)
+	hits, unscannables, err := scanner.ScanDir(runDir)
 	if err != nil {
 		return "", fmt.Errorf("failed during secret scan: %w", err)
 	}
-	if len(hits) > 0 {
-		formatted := secret.FormatHits(hits)
+	if len(hits) > 0 || len(unscannables) > 0 {
+		formatted := secret.FormatViolations(hits, unscannables)
 		for _, line := range formatted {
 			fmt.Fprintln(os.Stderr, line)
 		}
-		return "", fmt.Errorf("secret scan failed with %d hits; aborting pack", len(hits))
+		return "", fmt.Errorf("secret scan failed with %d hit(s) and %d unscannable file(s); aborting pack", len(hits), len(unscannables))
 	}
 
 	// 2. Create <runID>.tar.gz
