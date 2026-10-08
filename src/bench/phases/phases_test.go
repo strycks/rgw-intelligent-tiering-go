@@ -3,17 +3,15 @@ package phases
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
 // U-12: start1/end1/start2 → found=false; start1/end1/start2/end2 → returns pair 2; mark has no effect
+// FIX_v2: ReadAll: a line > 64 KiB parses; broken line at line 3 → error contains phases.jsonl:3
 func TestU12_PhasesBoundsAndRerun(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "phases-test-*")
-	if err != nil {
-		t.Fatalf("failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
+	tmpDir := t.TempDir()
 
 	rec := NewRecorder(tmpDir)
 
@@ -75,5 +73,39 @@ func TestU12_PhasesBoundsAndRerun(t *testing.T) {
 	}
 	if status != "SETTLED" {
 		t.Errorf("expected status 'SETTLED', got %q", status)
+	}
+
+	// 3. ReadAll: a line > 64 KiB parses
+	largeDir := t.TempDir()
+	largeRec := NewRecorder(largeDir)
+	largeName := strings.Repeat("A", 70*1024) // 70 KiB
+	if err := largeRec.Mark(largeName); err != nil {
+		t.Fatalf("failed to record large record: %v", err)
+	}
+	largeRecords, err := ReadAll(filepath.Join(largeDir, "phases.jsonl"))
+	if err != nil {
+		t.Fatalf("failed to read large record (> 64 KiB): %v", err)
+	}
+	if len(largeRecords) != 1 || largeRecords[0].Name != largeName {
+		t.Errorf("failed to parse large record correctly, len=%d", len(largeRecords))
+	}
+
+	// 4. ReadAll: broken line at line 3 → error contains phases.jsonl:3
+	corruptDir := t.TempDir()
+	corruptFile := filepath.Join(corruptDir, "phases.jsonl")
+	corruptContent := `{"phase":"put","event":"start","ts":"2026-10-08T10:00:00Z"}
+{"phase":"put","event":"end","ts":"2026-10-08T10:05:00Z","status":"OK"}
+{"phase":"settle", NOT VALID JSON
+{"phase":"settle","event":"start","ts":"2026-10-08T10:10:00Z"}
+`
+	if err := os.WriteFile(corruptFile, []byte(corruptContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, corruptErr := ReadAll(corruptFile)
+	if corruptErr == nil {
+		t.Fatalf("expected error reading corrupt phases.jsonl, got nil")
+	}
+	if !strings.Contains(corruptErr.Error(), "phases.jsonl:3") {
+		t.Errorf("expected error to contain 'phases.jsonl:3', got: %v", corruptErr)
 	}
 }

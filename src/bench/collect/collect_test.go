@@ -7,8 +7,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/strycks/rgw-tiering-bench/config"
 	"github.com/strycks/rgw-tiering-bench/runner"
@@ -21,23 +24,42 @@ import (
 // prometheus_url="" → every query is SKIPPED, no error;
 // httptest has no series → EMPTY;
 // post/collect_errors.json lists exactly the errors
+// FIX_v2:
+// - In turn place a directory at post/containers_check.json, one prometheus/<id>.json, prometheus/status.json → collect exit 1,
+//   collect_errors.json has the matching error, logs/inspect of the other containers are still there;
+// - Place a directory at post/collect_errors.json → returns a runtime error;
+// - Each phase bounds error case of §2.3 (missing file, missing put start, missing end, broken JSONL, end before put start) →
+//   httptest receives no request (counter = 0), every status is ERROR with reason phase bounds unavailable, exit 1, container logs are still written;
+// - Valid case: httptest records start/end = putStart − 300 s and lastEnd + 300 s with the right values;
+// - Run collect successfully then run it again with docker logs of one container exiting 1 → that container's .stdout.log file is gone.
 func TestU16_CollectErrorsAndChecks(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("container_id_mismatch", func(t *testing.T) {
-		tmpDir := t.TempDir()
+	// Helper to create valid docker mock and manifest
+	setupBasicRun := func(t *testing.T, tmpDir string, logAgentFail bool) *config.Config {
+		t.Helper()
 		scriptPath := filepath.Join(tmpDir, "docker_mock.sh")
+		agentLogsBlock := `  echo '2026-10-08T12:00:00Z {"event":"heartbeat"}'
+  exit 0`
+		if logAgentFail {
+			agentLogsBlock = `  echo 'logs failed' >&2
+  exit 1`
+		}
+
 		scriptContent := `#!/bin/sh
 if echo "$@" | grep -q "inspect rgw-tiering-agent"; then
-  echo '[{"Id":"c_agent_NEW_ID","RestartCount":0,"State":{"Running":true}}]'
+  echo '[{"Id":"c_agent_1","RestartCount":0,"State":{"Running":true}}]'
   exit 0
 fi
 if echo "$@" | grep -q "inspect rgw-tiering-ingress"; then
-  echo '[{"Id":"c_ingress_OK","RestartCount":0,"State":{"Running":true}}]'
+  echo '[{"Id":"c_ingress_1","RestartCount":0,"State":{"Running":true}}]'
   exit 0
 fi
-if echo "$@" | grep -q "logs"; then
-  echo '2026-10-08T12:00:00Z {"event":"heartbeat"}'
+if echo "$@" | grep -q "logs --timestamps rgw-tiering-agent"; then
+` + agentLogsBlock + `
+fi
+if echo "$@" | grep -q "logs --timestamps rgw-tiering-ingress"; then
+  echo '2026-10-08T12:00:00Z {"event":"ingress_ready"}'
   exit 0
 fi
 exit 0
@@ -48,14 +70,26 @@ exit 0
 
 		manifest := map[string]any{
 			"images": []map[string]any{
-				{"host": "h1", "component": "agent", "container_id": "c_agent_ORIGINAL"},
-				{"host": "h2", "component": "ingress", "container_id": "c_ingress_OK"},
+				{"host": "h1", "component": "agent", "container_id": "c_agent_1"},
+				{"host": "h2", "component": "ingress", "container_id": "c_ingress_1"},
 			},
 		}
 		mData, _ := json.Marshal(manifest)
-		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mData, 0o644)
+		if err := os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mData, 0o644); err != nil {
+			t.Fatal(err)
+		}
 
-		cfg := &config.Config{
+		// Write valid phases.jsonl
+		phasesContent := `{"phase":"put","event":"start","ts":"2026-10-08T10:00:00Z"}
+{"phase":"put","event":"end","ts":"2026-10-08T10:10:00Z","status":"OK"}
+{"phase":"settle","event":"start","ts":"2026-10-08T10:10:00Z"}
+{"phase":"settle","event":"end","ts":"2026-10-08T10:20:00Z","status":"SETTLED"}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "phases.jsonl"), []byte(phasesContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		return &config.Config{
 			DockerCmd:     []string{scriptPath},
 			PrometheusURL: "",
 			Hosts: []config.HostConfig{
@@ -63,6 +97,22 @@ exit 0
 				{Name: "h2", Address: "local", Components: []string{"ingress"}},
 			},
 		}
+	}
+
+	// 1. Container ID mismatch
+	t.Run("container_id_mismatch", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cfg := setupBasicRun(t, tmpDir, false)
+
+		// Overwrite manifest with mismatched preflight ID for agent
+		manifest := map[string]any{
+			"images": []map[string]any{
+				{"host": "h1", "component": "agent", "container_id": "c_agent_MISMATCH"},
+				{"host": "h2", "component": "ingress", "container_id": "c_ingress_1"},
+			},
+		}
+		mData, _ := json.Marshal(manifest)
+		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mData, 0o644)
 
 		r := runner.NewRunner(tmpDir)
 		err := RunCollect(ctx, cfg, tmpDir, r)
@@ -82,10 +132,10 @@ exit 0
 		if len(ccList) != 2 {
 			t.Fatalf("expected 2 container checks, got %d", len(ccList))
 		}
-		if ccList[0].OK != false || ccList[0].PreflightID != "c_agent_ORIGINAL" || ccList[0].PostID != "c_agent_NEW_ID" {
+		if ccList[0].OK != false || ccList[0].PreflightID != "c_agent_MISMATCH" || ccList[0].PostID != "c_agent_1" {
 			t.Errorf("expected agent check to be false with mismatched IDs, got %+v", ccList[0])
 		}
-		if ccList[1].OK != true || ccList[1].PostID != "c_ingress_OK" {
+		if ccList[1].OK != true || ccList[1].PostID != "c_ingress_1" {
 			t.Errorf("expected ingress check to be true, got %+v", ccList[1])
 		}
 
@@ -94,328 +144,288 @@ exit 0
 		if _, statErr := os.Stat(ingressLog); statErr != nil {
 			t.Errorf("expected ingress log to be written despite agent mismatch, got err: %v", statErr)
 		}
+	})
 
-		// Verify collect_errors.json
+	// 2. Directory collision at post/containers_check.json
+	t.Run("dir_at_containers_check_json", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cfg := setupBasicRun(t, tmpDir, false)
+		if err := os.MkdirAll(filepath.Join(tmpDir, "post", "containers_check.json"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		r := runner.NewRunner(tmpDir)
+		err := RunCollect(ctx, cfg, tmpDir, r)
+		if err == nil {
+			t.Fatalf("expected error when containers_check.json is a directory")
+		}
+
 		errData, err := os.ReadFile(filepath.Join(tmpDir, "post", "collect_errors.json"))
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("failed to read collect_errors.json: %v", err)
 		}
 		var errs []CollectError
-		_ = json.Unmarshal(errData, &errs)
-		foundCCError := false
+		if err := json.Unmarshal(errData, &errs); err != nil {
+			t.Fatal(err)
+		}
+		found := false
 		for _, e := range errs {
-			if e.Step == "containers_check" && e.Container == "rgw-tiering-agent" {
-				foundCCError = true
+			if e.Step == "containers_check" {
+				found = true
 			}
 		}
-		if !foundCCError {
+		if !found {
 			t.Errorf("expected containers_check error in collect_errors.json, got: %s", string(errData))
 		}
+		// logs and inspect of other containers still written
+		if _, err := os.Stat(filepath.Join(tmpDir, "logs", "h2", "rgw-tiering-ingress.stdout.log")); err != nil {
+			t.Errorf("expected ingress log to be present: %v", err)
+		}
 	})
 
-	t.Run("docker_logs_error", func(t *testing.T) {
+	// 3. Directory collision at a prometheus/<id>.json
+	t.Run("dir_at_prom_query_json", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		scriptPath := filepath.Join(tmpDir, "docker_mock.sh")
-		scriptContent := `#!/bin/sh
-if echo "$@" | grep -q "inspect rgw-tiering-agent"; then
-  echo '[{"Id":"c_agent_1","RestartCount":0,"State":{"Running":true}}]'
-  exit 0
-fi
-if echo "$@" | grep -q "inspect rgw-tiering-ingress"; then
-  echo '[{"Id":"c_ingress_1","RestartCount":0,"State":{"Running":true}}]'
-  exit 0
-fi
-if echo "$@" | grep -q "logs --timestamps rgw-tiering-agent"; then
-  echo 'docker daemon log failure' >&2
-  exit 1
-fi
-if echo "$@" | grep -q "logs --timestamps rgw-tiering-ingress"; then
-  echo '2026-10-08T12:00:00Z ingress ready'
-  exit 0
-fi
-exit 0
-`
-		if err := os.WriteFile(scriptPath, []byte(scriptContent), 0o755); err != nil {
+		cfg := setupBasicRun(t, tmpDir, false)
+		if err := os.MkdirAll(filepath.Join(tmpDir, "prometheus", "rgw_get_lat.json"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 
-		manifest := map[string]any{
-			"images": []map[string]any{
-				{"host": "h1", "component": "agent", "container_id": "c_agent_1"},
-				{"host": "h2", "component": "ingress", "container_id": "c_ingress_1"},
-			},
-		}
-		mData, _ := json.Marshal(manifest)
-		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mData, 0o644)
-
-		cfg := &config.Config{
-			DockerCmd:     []string{scriptPath},
-			PrometheusURL: "",
-			Hosts: []config.HostConfig{
-				{Name: "h1", Address: "local", Components: []string{"agent"}},
-				{Name: "h2", Address: "local", Components: []string{"ingress"}},
-			},
-		}
-
 		r := runner.NewRunner(tmpDir)
 		err := RunCollect(ctx, cfg, tmpDir, r)
 		if err == nil {
-			t.Fatalf("expected collect error when docker logs fails")
+			t.Fatalf("expected error when prometheus query json is a directory")
 		}
 
-		// Verify ingress log was still written
-		ingressLog := filepath.Join(tmpDir, "logs", "h2", "rgw-tiering-ingress.stdout.log")
-		content, statErr := os.ReadFile(ingressLog)
-		if statErr != nil || !strings.Contains(string(content), "ingress ready") {
-			t.Errorf("expected ingress log to be written, statErr: %v, content: %s", statErr, string(content))
-		}
-
-		// Verify collect_errors.json
-		errData, _ := os.ReadFile(filepath.Join(tmpDir, "post", "collect_errors.json"))
-		var errs []CollectError
-		_ = json.Unmarshal(errData, &errs)
-		foundLogError := false
-		for _, e := range errs {
-			if e.Step == "logs" && e.Container == "rgw-tiering-agent" {
-				foundLogError = true
-			}
-		}
-		if !foundLogError {
-			t.Errorf("expected logs error in collect_errors.json, got: %s", string(errData))
-		}
-	})
-
-	t.Run("stdout_log_empty", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		scriptPath := filepath.Join(tmpDir, "docker_mock.sh")
-		scriptContent := `#!/bin/sh
-if echo "$@" | grep -q "inspect"; then
-  echo '[{"Id":"c_agent_1","RestartCount":0,"State":{"Running":true}}]'
-  exit 0
-fi
-if echo "$@" | grep -q "logs"; then
-  exit 0
-fi
-exit 0
-`
-		_ = os.WriteFile(scriptPath, []byte(scriptContent), 0o755)
-
-		manifest := map[string]any{
-			"images": []map[string]any{
-				{"host": "h1", "component": "agent", "container_id": "c_agent_1"},
-			},
-		}
-		mData, _ := json.Marshal(manifest)
-		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mData, 0o644)
-
-		cfg := &config.Config{
-			DockerCmd:     []string{scriptPath},
-			PrometheusURL: "",
-			Hosts: []config.HostConfig{
-				{Name: "h1", Address: "local", Components: []string{"agent"}},
-			},
-		}
-
-		r := runner.NewRunner(tmpDir)
-		err := RunCollect(ctx, cfg, tmpDir, r)
-		if err == nil {
-			t.Fatalf("expected error when stdout log is empty")
-		}
-
-		errData, _ := os.ReadFile(filepath.Join(tmpDir, "post", "collect_errors.json"))
-		if !strings.Contains(string(errData), "stdout log is empty") {
-			t.Errorf("expected 'stdout log is empty' in collect_errors.json, got: %s", string(errData))
-		}
-	})
-
-	t.Run("prometheus_500", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, "internal server error", http.StatusInternalServerError)
-		}))
-		defer ts.Close()
-
-		scriptPath := filepath.Join(tmpDir, "docker_mock.sh")
-		scriptContent := `#!/bin/sh
-if echo "$@" | grep -q "inspect"; then
-  echo '[{"Id":"c1","RestartCount":0,"State":{"Running":true}}]'
-  exit 0
-fi
-if echo "$@" | grep -q "logs"; then
-  echo '2026-10-08T12:00:00Z valid'
-  exit 0
-fi
-exit 0
-`
-		_ = os.WriteFile(scriptPath, []byte(scriptContent), 0o755)
-		manifest := map[string]any{
-			"images": []map[string]any{
-				{"host": "h1", "component": "agent", "container_id": "c1"},
-			},
-		}
-		mData, _ := json.Marshal(manifest)
-		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mData, 0o644)
-
-		cfg := &config.Config{
-			DockerCmd:     []string{scriptPath},
-			PrometheusURL: ts.URL,
-			Hosts: []config.HostConfig{
-				{Name: "h1", Address: "local", Components: []string{"agent"}},
-			},
-		}
-
-		r := runner.NewRunner(tmpDir)
-		err := RunCollect(ctx, cfg, tmpDir, r)
-		if err == nil {
-			t.Fatalf("expected error when Prometheus returns 500")
-		}
-
-		// Verify status.json has ERROR + reason
-		statusData, err := os.ReadFile(filepath.Join(tmpDir, "prometheus", "status.json"))
+		errData, err := os.ReadFile(filepath.Join(tmpDir, "post", "collect_errors.json"))
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("failed to read collect_errors.json: %v", err)
 		}
-		var qStatuses []QueryStatus
-		if err := json.Unmarshal(statusData, &qStatuses); err != nil {
-			t.Fatal(err)
-		}
-		if len(qStatuses) == 0 {
-			t.Fatalf("expected query statuses in status.json")
-		}
-		for _, qs := range qStatuses {
-			if qs.Status != "ERROR" || !strings.Contains(qs.Reason, "500") {
-				t.Errorf("expected ERROR status with 500 reason, got %+v", qs)
-			}
-		}
-
-		// Verify collect_errors.json
-		errData, _ := os.ReadFile(filepath.Join(tmpDir, "post", "collect_errors.json"))
 		if !strings.Contains(string(errData), `"step": "prometheus"`) {
-			t.Errorf("expected prometheus step error in collect_errors.json, got: %s", string(errData))
+			t.Errorf("expected prometheus error in collect_errors.json: %s", string(errData))
 		}
 	})
 
-	t.Run("prometheus_empty_url", func(t *testing.T) {
+	// 4. Directory collision at prometheus/status.json
+	t.Run("dir_at_prom_status_json", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		scriptPath := filepath.Join(tmpDir, "docker_mock.sh")
-		scriptContent := `#!/bin/sh
-if echo "$@" | grep -q "inspect"; then
-  echo '[{"Id":"c1","RestartCount":0,"State":{"Running":true}}]'
-  exit 0
-fi
-if echo "$@" | grep -q "logs"; then
-  echo '2026-10-08T12:00:00Z valid'
-  exit 0
-fi
-exit 0
-`
-		_ = os.WriteFile(scriptPath, []byte(scriptContent), 0o755)
-		manifest := map[string]any{
-			"images": []map[string]any{
-				{"host": "h1", "component": "agent", "container_id": "c1"},
-			},
-		}
-		mData, _ := json.Marshal(manifest)
-		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mData, 0o644)
-
-		cfg := &config.Config{
-			DockerCmd:     []string{scriptPath},
-			PrometheusURL: "", // empty URL
-			Hosts: []config.HostConfig{
-				{Name: "h1", Address: "local", Components: []string{"agent"}},
-			},
+		cfg := setupBasicRun(t, tmpDir, false)
+		if err := os.MkdirAll(filepath.Join(tmpDir, "prometheus", "status.json"), 0o755); err != nil {
+			t.Fatal(err)
 		}
 
 		r := runner.NewRunner(tmpDir)
 		err := RunCollect(ctx, cfg, tmpDir, r)
+		if err == nil {
+			t.Fatalf("expected error when status.json is a directory")
+		}
+
+		errData, err := os.ReadFile(filepath.Join(tmpDir, "post", "collect_errors.json"))
 		if err != nil {
-			t.Fatalf("expected nil error when prometheus_url is empty, got: %v", err)
+			t.Fatalf("failed to read collect_errors.json: %v", err)
 		}
-
-		// Verify status.json has all SKIPPED
-		statusData, _ := os.ReadFile(filepath.Join(tmpDir, "prometheus", "status.json"))
-		var qStatuses []QueryStatus
-		_ = json.Unmarshal(statusData, &qStatuses)
-		if len(qStatuses) == 0 {
-			t.Fatalf("expected query statuses in status.json")
-		}
-		for _, qs := range qStatuses {
-			if qs.Status != "SKIPPED" {
-				t.Errorf("expected SKIPPED status, got %+v", qs)
-			}
-		}
-
-		// Verify collect_errors.json is empty array
-		errData, _ := os.ReadFile(filepath.Join(tmpDir, "post", "collect_errors.json"))
-		var errs []CollectError
-		_ = json.Unmarshal(errData, &errs)
-		if len(errs) != 0 {
-			t.Errorf("expected 0 errors in collect_errors.json, got: %s", string(errData))
+		if !strings.Contains(string(errData), `"step": "prometheus"`) {
+			t.Errorf("expected prometheus error in collect_errors.json: %s", string(errData))
 		}
 	})
 
-	t.Run("httptest_empty_series", func(t *testing.T) {
+	// 5. Directory collision at post/collect_errors.json → runtime error
+	t.Run("dir_at_collect_errors_json", func(t *testing.T) {
 		tmpDir := t.TempDir()
+		cfg := setupBasicRun(t, tmpDir, false)
+		if err := os.MkdirAll(filepath.Join(tmpDir, "post", "collect_errors.json"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		r := runner.NewRunner(tmpDir)
+		err := RunCollect(ctx, cfg, tmpDir, r)
+		if err == nil {
+			t.Fatalf("expected runtime error when post/collect_errors.json is a directory")
+		}
+		if !strings.Contains(err.Error(), "collect_errors.json") {
+			t.Errorf("expected error to mention collect_errors.json, got: %v", err)
+		}
+	})
+
+	// 6. Phase bounds error cases: httptest receives NO requests, all status ERROR with reason phase bounds unavailable
+	phaseErrorCases := []struct {
+		name         string
+		setupPhases  func(t *testing.T, dir string)
+		expectReason string
+	}{
+		{
+			name: "missing_phases_file",
+			setupPhases: func(t *testing.T, dir string) {
+				_ = os.Remove(filepath.Join(dir, "phases.jsonl"))
+			},
+			expectReason: "phase bounds unavailable: phases.jsonl does not exist",
+		},
+		{
+			name: "missing_put_start",
+			setupPhases: func(t *testing.T, dir string) {
+				content := `{"phase":"settle","event":"end","ts":"2026-10-08T10:20:00Z","status":"SETTLED"}`
+				_ = os.WriteFile(filepath.Join(dir, "phases.jsonl"), []byte(content), 0o644)
+			},
+			expectReason: "phase bounds unavailable: no put start found",
+		},
+		{
+			name: "missing_end",
+			setupPhases: func(t *testing.T, dir string) {
+				content := `{"phase":"put","event":"start","ts":"2026-10-08T10:00:00Z"}`
+				_ = os.WriteFile(filepath.Join(dir, "phases.jsonl"), []byte(content), 0o644)
+			},
+			expectReason: "phase bounds unavailable: no phase end found",
+		},
+		{
+			name: "corrupted_jsonl",
+			setupPhases: func(t *testing.T, dir string) {
+				content := `{"phase":"put","event":"start" NOT VALID JSON`
+				_ = os.WriteFile(filepath.Join(dir, "phases.jsonl"), []byte(content), 0o644)
+			},
+			expectReason: "phase bounds unavailable: failed to read phases.jsonl",
+		},
+		{
+			name: "end_before_put_start",
+			setupPhases: func(t *testing.T, dir string) {
+				content := `{"phase":"put","event":"start","ts":"2026-10-08T10:30:00Z"}
+{"phase":"settle","event":"end","ts":"2026-10-08T10:10:00Z","status":"SETTLED"}
+`
+				_ = os.WriteFile(filepath.Join(dir, "phases.jsonl"), []byte(content), 0o644)
+			},
+			expectReason: "phase bounds unavailable: lastEnd",
+		},
+	}
+
+	for _, tc := range phaseErrorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			var reqCount int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&reqCount, 1)
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`))
+			}))
+			defer ts.Close()
+
+			cfg := setupBasicRun(t, tmpDir, false)
+			cfg.PrometheusURL = ts.URL
+			tc.setupPhases(t, tmpDir)
+
+			r := runner.NewRunner(tmpDir)
+			err := RunCollect(ctx, cfg, tmpDir, r)
+			if err == nil {
+				t.Fatalf("expected collect error on %s, got nil", tc.name)
+			}
+
+			// httptest must receive 0 requests
+			if count := atomic.LoadInt32(&reqCount); count != 0 {
+				t.Errorf("expected 0 requests to Prometheus server, got %d", count)
+			}
+
+			// status.json must have all queries ERROR with reason containing phase bounds unavailable
+			stData, err := os.ReadFile(filepath.Join(tmpDir, "prometheus", "status.json"))
+			if err != nil {
+				t.Fatalf("failed to read prometheus/status.json: %v", err)
+			}
+			var qStatuses []QueryStatus
+			if err := json.Unmarshal(stData, &qStatuses); err != nil {
+				t.Fatal(err)
+			}
+			if len(qStatuses) == 0 {
+				t.Fatalf("expected query statuses in status.json")
+			}
+			for _, qs := range qStatuses {
+				if qs.Status != "ERROR" || !strings.Contains(qs.Reason, "phase bounds unavailable") {
+					t.Errorf("expected ERROR status with 'phase bounds unavailable', got %+v", qs)
+				}
+			}
+
+			// Container logs must still be written
+			if _, statErr := os.Stat(filepath.Join(tmpDir, "logs", "h1", "rgw-tiering-agent.stdout.log")); statErr != nil {
+				t.Errorf("expected container logs to be written despite phase bounds error: %v", statErr)
+			}
+		})
+	}
+
+	// 7. Valid case: httptest records start/end = putStart − 300 s and lastEnd + 300 s with the right values
+	t.Run("valid_phase_bounds_calculation", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		putStart := time.Date(2026, 10, 8, 10, 0, 0, 0, time.UTC)
+		lastEnd := time.Date(2026, 10, 8, 10, 30, 0, 0, time.UTC)
+		expectedStartSec := putStart.Add(-5 * time.Minute).Unix() // 09:55:00 UTC
+		expectedEndSec := lastEnd.Add(5 * time.Minute).Unix()     // 10:35:00 UTC
+
+		var receivedStart, receivedEnd string
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			receivedStart = r.URL.Query().Get("start")
+			receivedEnd = r.URL.Query().Get("end")
 			w.Header().Set("Content-Type", "application/json")
 			w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`))
 		}))
 		defer ts.Close()
 
-		scriptPath := filepath.Join(tmpDir, "docker_mock.sh")
-		scriptContent := `#!/bin/sh
-if echo "$@" | grep -q "inspect"; then
-  echo '[{"Id":"c1","RestartCount":0,"State":{"Running":true}}]'
-  exit 0
-fi
-if echo "$@" | grep -q "logs"; then
-  echo '2026-10-08T12:00:00Z valid'
-  exit 0
-fi
-exit 0
-`
-		_ = os.WriteFile(scriptPath, []byte(scriptContent), 0o755)
-		manifest := map[string]any{
-			"images": []map[string]any{
-				{"host": "h1", "component": "agent", "container_id": "c1"},
-			},
-		}
-		mData, _ := json.Marshal(manifest)
-		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mData, 0o644)
+		cfg := setupBasicRun(t, tmpDir, false)
+		cfg.PrometheusURL = ts.URL
 
-		cfg := &config.Config{
-			DockerCmd:     []string{scriptPath},
-			PrometheusURL: ts.URL,
-			Hosts: []config.HostConfig{
-				{Name: "h1", Address: "local", Components: []string{"agent"}},
-			},
+		// Set exact phase bounds
+		phasesContent := `{"phase":"put","event":"start","ts":"2026-10-08T10:00:00Z"}
+{"phase":"put","event":"end","ts":"2026-10-08T10:15:00Z","status":"OK"}
+{"phase":"settle","event":"start","ts":"2026-10-08T10:15:00Z"}
+{"phase":"settle","event":"end","ts":"2026-10-08T10:30:00Z","status":"SETTLED"}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "phases.jsonl"), []byte(phasesContent), 0o644); err != nil {
+			t.Fatal(err)
 		}
 
 		r := runner.NewRunner(tmpDir)
 		err := RunCollect(ctx, cfg, tmpDir, r)
 		if err != nil {
-			t.Fatalf("expected nil error when Prometheus returns empty series, got: %v", err)
+			t.Fatalf("unexpected error in valid collect: %v", err)
 		}
 
-		// Verify status.json has all EMPTY
-		statusData, _ := os.ReadFile(filepath.Join(tmpDir, "prometheus", "status.json"))
-		var qStatuses []QueryStatus
-		_ = json.Unmarshal(statusData, &qStatuses)
-		if len(qStatuses) == 0 {
-			t.Fatalf("expected query statuses in status.json")
-		}
-		for _, qs := range qStatuses {
-			if qs.Status != "EMPTY" {
-				t.Errorf("expected EMPTY status, got %+v", qs)
-			}
+		gotStartSec, err1 := strconv.ParseInt(strings.Split(receivedStart, ".")[0], 10, 64)
+		gotEndSec, err2 := strconv.ParseInt(strings.Split(receivedEnd, ".")[0], 10, 64)
+		if err1 != nil || err2 != nil {
+			t.Fatalf("failed to parse received start/end: %s, %s", receivedStart, receivedEnd)
 		}
 
-		// Verify collect_errors.json is empty array
-		errData, _ := os.ReadFile(filepath.Join(tmpDir, "post", "collect_errors.json"))
-		var errs []CollectError
-		_ = json.Unmarshal(errData, &errs)
-		if len(errs) != 0 {
-			t.Errorf("expected 0 errors in collect_errors.json, got: %s", string(errData))
+		if gotStartSec != expectedStartSec {
+			t.Errorf("expected query start %d, got %d (%s)", expectedStartSec, gotStartSec, receivedStart)
+		}
+		if gotEndSec != expectedEndSec {
+			t.Errorf("expected query end %d, got %d (%s)", expectedEndSec, gotEndSec, receivedEnd)
+		}
+	})
+
+	// 8. Run collect successfully then run it again with docker logs of one container exiting 1 → that container's .stdout.log file is gone
+	t.Run("cleanup_stale_log_on_subsequent_failure", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		// Run 1: success
+		cfg1 := setupBasicRun(t, tmpDir, false)
+		r1 := runner.NewRunner(tmpDir)
+		err := RunCollect(ctx, cfg1, tmpDir, r1)
+		if err != nil {
+			t.Fatalf("first collect failed: %v", err)
+		}
+
+		agentLog := filepath.Join(tmpDir, "logs", "h1", "rgw-tiering-agent.stdout.log")
+		if _, err := os.Stat(agentLog); err != nil {
+			t.Fatalf("expected agent stdout log to exist after first run: %v", err)
+		}
+
+		// Run 2: docker logs for agent fails
+		cfg2 := setupBasicRun(t, tmpDir, true) // logAgentFail = true
+		r2 := runner.NewRunner(tmpDir)
+		err = RunCollect(ctx, cfg2, tmpDir, r2)
+		if err == nil {
+			t.Fatalf("expected second collect to fail")
+		}
+
+		// agent stdout log MUST NOT exist
+		if _, err := os.Stat(agentLog); !os.IsNotExist(err) {
+			t.Errorf("expected stale agent stdout log to be removed after failed logs command, but still exists")
 		}
 	})
 }

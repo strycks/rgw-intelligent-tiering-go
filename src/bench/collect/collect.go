@@ -3,7 +3,9 @@ package collect
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,19 +49,13 @@ type inspectContainer struct {
 	} `json:"State"`
 }
 
-// RunCollect executes the evidence collection phase according to FIX_v1 §4.8.
+// RunCollect executes the evidence collection phase according to FIX_v1 §4.8 and FIX_v2 §2.2, §2.3.
 func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runner.Runner) error {
 	postDir := filepath.Join(runDir, "post")
 	logsDir := filepath.Join(runDir, "logs")
 	containersPostDir := filepath.Join(postDir, "containers")
 	promDir := filepath.Join(runDir, "prometheus")
 	grafanaDir := filepath.Join(runDir, "grafana")
-
-	for _, d := range []string{postDir, logsDir, containersPostDir, promDir, grafanaDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return err
-		}
-	}
 
 	var collectErrors []CollectError
 	addError := func(step, host, container, msg string) {
@@ -71,10 +67,47 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 		})
 	}
 
+	removeTarget := func(step, path string) {
+		fi, err := os.Lstat(path)
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				addError(step, "", "", fmt.Sprintf("failed to stat prior output %s: %v", path, err))
+			}
+			return
+		}
+		if fi.IsDir() {
+			// Leave directory collision intact so writing later fails and records evidence error
+			return
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			addError(step, "", "", fmt.Sprintf("failed to remove prior output %s: %v", path, err))
+		}
+	}
+
+	// 0. Clean prior collect_errors.json if present
+	removeTarget("collect_errors", filepath.Join(postDir, "collect_errors.json"))
+
+	// Create directories; record error into collect_errors and continue
+	for _, d := range []string{postDir, logsDir, containersPostDir, promDir, grafanaDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			addError("mkdir", "", "", fmt.Sprintf("failed to create directory %s: %v", d, err))
+		}
+	}
+
+	// Load queries early to know files to clean and evaluate
+	queries, qErr := prom.LoadQueries()
+	if qErr != nil {
+		addError("prometheus", "", "", fmt.Sprintf("failed to load queries: %v", qErr))
+	}
+
 	// Read preflight container IDs from manifest.json or preflight directory
 	preflightIDs := make(map[string]string)
 	manifestPath := filepath.Join(runDir, "manifest.json")
-	if mData, err := os.ReadFile(manifestPath); err == nil {
+	if mData, err := os.ReadFile(manifestPath); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			addError("manifest", "", "", fmt.Sprintf("failed to read manifest.json: %v", err))
+		}
+	} else {
 		var manifest struct {
 			Images []struct {
 				Host        string `json:"host"`
@@ -82,7 +115,9 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 				ContainerID string `json:"container_id"`
 			} `json:"images"`
 		}
-		if json.Unmarshal(mData, &manifest) == nil {
+		if err := json.Unmarshal(mData, &manifest); err != nil {
+			addError("manifest", "", "", fmt.Sprintf("failed to unmarshal manifest.json: %v", err))
+		} else {
 			for _, img := range manifest.Images {
 				cName := "rgw-tiering-" + img.Component
 				preflightIDs[img.Host+"/"+cName] = img.ContainerID
@@ -95,8 +130,12 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 	for _, h := range cfg.Hosts {
 		hostLogsDir := filepath.Join(logsDir, h.Name)
 		hostPostDir := filepath.Join(containersPostDir, h.Name)
-		_ = os.MkdirAll(hostLogsDir, 0o755)
-		_ = os.MkdirAll(hostPostDir, 0o755)
+		if err := os.MkdirAll(hostLogsDir, 0o755); err != nil {
+			addError("logs", h.Name, "", fmt.Sprintf("failed to create host logs dir %s: %v", hostLogsDir, err))
+		}
+		if err := os.MkdirAll(hostPostDir, 0o755); err != nil {
+			addError("inspect", h.Name, "", fmt.Sprintf("failed to create host post dir %s: %v", hostPostDir, err))
+		}
 
 		for _, comp := range h.Components {
 			containerName := "rgw-tiering-" + comp
@@ -118,6 +157,10 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 				}
 			}
 
+			// Clean prior inspect file
+			inspectFile := filepath.Join(hostPostDir, containerName+".json")
+			removeTarget("inspect", inspectFile)
+
 			// Docker inspect
 			var postInspect *inspectContainer
 			inspectCmd := preflight.BuildHostCmd(cfg, h.Address, append(append([]string{}, cfg.DockerCmd...), "inspect", containerName))
@@ -127,7 +170,7 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 			} else if len(resInspect.Stdout) == 0 {
 				addError("inspect", h.Name, containerName, "docker inspect stdout is empty")
 			} else {
-				if err := os.WriteFile(filepath.Join(hostPostDir, containerName+".json"), resInspect.Stdout, 0o644); err != nil {
+				if err := os.WriteFile(inspectFile, resInspect.Stdout, 0o644); err != nil {
 					addError("inspect", h.Name, containerName, fmt.Sprintf("failed to write inspect json: %v", err))
 				}
 				var list []inspectContainer
@@ -141,27 +184,32 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 				}
 			}
 
+			// Clean prior log files
+			stdoutFile := filepath.Join(hostLogsDir, containerName+".stdout.log")
+			stderrFile := filepath.Join(hostLogsDir, containerName+".stderr.log")
+			removeTarget("logs", stdoutFile)
+			removeTarget("logs", stderrFile)
+
 			// Docker logs
 			logsCmd := preflight.BuildHostCmd(cfg, h.Address, append(append([]string{}, cfg.DockerCmd...), "logs", "--timestamps", containerName))
 			resLogs, err := r.Run(ctx, fmt.Sprintf("logs-%s-%s", h.Name, comp), logsCmd)
-			stdoutFile := filepath.Join(hostLogsDir, containerName+".stdout.log")
-			stderrFile := filepath.Join(hostLogsDir, containerName+".stderr.log")
-
 			if err != nil {
 				addError("logs", h.Name, containerName, fmt.Sprintf("docker logs failed: %v", err))
 			} else {
 				if len(resLogs.Stdout) == 0 {
-					addError("logs", h.Name, containerName, "stdout log is empty")
+					addError("logs", h.Name, containerName, "docker logs stdout is empty")
+				} else {
+					if err := os.WriteFile(stdoutFile, resLogs.Stdout, 0o644); err != nil {
+						addError("logs", h.Name, containerName, fmt.Sprintf("failed to write stdout log: %v", err))
+					}
 				}
-				if err := os.WriteFile(stdoutFile, resLogs.Stdout, 0o644); err != nil {
-					addError("logs", h.Name, containerName, fmt.Sprintf("failed to write stdout log: %v", err))
-				}
-				if err := os.WriteFile(stderrFile, resLogs.Stderr, 0o644); err != nil {
-					addError("logs", h.Name, containerName, fmt.Sprintf("failed to write stderr log: %v", err))
+				if len(resLogs.Stderr) > 0 {
+					if err := os.WriteFile(stderrFile, resLogs.Stderr, 0o644); err != nil {
+						addError("logs", h.Name, containerName, fmt.Sprintf("failed to write stderr log: %v", err))
+					}
 				}
 			}
 
-			// 2. Container check (post vs preflight)
 			prefID := preflightIDs[key]
 			postID := ""
 			running := false
@@ -189,111 +237,198 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 	}
 
 	// Write post/containers_check.json
-	ccBytes, _ := json.MarshalIndent(containerChecks, "", "  ")
-	_ = os.WriteFile(filepath.Join(postDir, "containers_check.json"), ccBytes, 0o644)
+	ccPath := filepath.Join(postDir, "containers_check.json")
+	removeTarget("containers_check", ccPath)
+	ccBytes, ccMarshalErr := json.MarshalIndent(containerChecks, "", "  ")
+	if ccMarshalErr != nil {
+		addError("containers_check", "", "", fmt.Sprintf("failed to marshal containers_check: %v", ccMarshalErr))
+	} else {
+		if err := os.WriteFile(ccPath, ccBytes, 0o644); err != nil {
+			addError("containers_check", "", "", fmt.Sprintf("failed to write containers_check.json: %v", err))
+		}
+	}
 
-	// 3. Prometheus metrics collection [put start - 5m, last phase end + 5m]
-	phaseRecords, _ := phases.ReadAll(filepath.Join(runDir, "phases.jsonl"))
+	// Clean prior prometheus output files
+	for _, q := range queries {
+		removeTarget("prometheus", filepath.Join(promDir, q.ID+".json"))
+	}
+	removeTarget("prometheus", filepath.Join(promDir, "status.json"))
+
+	// 2. Determine Prometheus query bounds per FIX_v2 §2.3
+	phasesPath := filepath.Join(runDir, "phases.jsonl")
+	var phaseBoundsErr string
+	phaseRecords, readPhasesErr := phases.ReadAll(phasesPath)
 	var putStart time.Time
 	var lastEnd time.Time
 
-	for _, pr := range phaseRecords {
-		if pr.Phase == "put" && pr.Event == "start" {
-			putStart = pr.Ts
+	if readPhasesErr != nil {
+		phaseBoundsErr = fmt.Sprintf("failed to read phases.jsonl: %v", readPhasesErr)
+	} else if phaseRecords == nil {
+		phaseBoundsErr = "phases.jsonl does not exist"
+	} else {
+		for _, pr := range phaseRecords {
+			if pr.Phase == "put" && pr.Event == "start" {
+				putStart = pr.Ts
+			}
+			if pr.Event == "end" {
+				if lastEnd.IsZero() || pr.Ts.After(lastEnd) {
+					lastEnd = pr.Ts
+				}
+			}
 		}
-		if pr.Event == "end" && (lastEnd.IsZero() || pr.Ts.After(lastEnd)) {
-			lastEnd = pr.Ts
+		if putStart.IsZero() {
+			phaseBoundsErr = "no put start found in phases.jsonl"
+		} else if lastEnd.IsZero() {
+			phaseBoundsErr = "no phase end found in phases.jsonl"
+		} else if !lastEnd.After(putStart) {
+			phaseBoundsErr = fmt.Sprintf("lastEnd (%s) is not after putStart (%s)", lastEnd.Format(time.RFC3339Nano), putStart.Format(time.RFC3339Nano))
 		}
-	}
-	if putStart.IsZero() {
-		putStart = time.Now().UTC().Add(-10 * time.Minute)
-	}
-	if lastEnd.IsZero() {
-		lastEnd = time.Now().UTC()
 	}
 
-	promStart := putStart.Add(-5 * time.Minute)
-	promEnd := lastEnd.Add(5 * time.Minute)
-
-	queries, _ := prom.LoadQueries()
 	var statuses []QueryStatus
 
-	if cfg.PrometheusURL == "" {
-		for _, q := range queries {
-			statuses = append(statuses, QueryStatus{
-				ID:     q.ID,
-				Status: "SKIPPED",
-				Reason: "prometheus disabled",
-			})
-			skippedBody := []byte(`{"status": "SKIPPED", "reason": "prometheus disabled"}`)
-			_ = os.WriteFile(filepath.Join(promDir, q.ID+".json"), skippedBody, 0o644)
-		}
-	} else {
-		promClient := prom.NewClient(cfg.PrometheusURL)
+	if phaseBoundsErr != "" {
+		// Phase bounds unavailable: do NOT send any Prometheus request
+		addError("phases", "", "", phaseBoundsErr)
 		for _, q := range queries {
 			respFile := filepath.Join(promDir, q.ID+".json")
-			body, err := promClient.QueryRange(ctx, q.Expr, promStart, promEnd, cfg.PrometheusStepS)
-			if err != nil {
-				addError("prometheus", "", "", fmt.Sprintf("query %s error: %v", q.ID, err))
+			if cfg.PrometheusURL == "" {
+				statuses = append(statuses, QueryStatus{
+					ID:     q.ID,
+					Status: "SKIPPED",
+					Reason: "prometheus disabled",
+				})
+				skippedBody := []byte(`{"status": "SKIPPED", "reason": "prometheus disabled"}`)
+				if err := os.WriteFile(respFile, skippedBody, 0o644); err != nil {
+					addError("prometheus", "", "", fmt.Sprintf("failed to write %s.json: %v", q.ID, err))
+				}
+			} else {
+				reason := "phase bounds unavailable: " + phaseBoundsErr
 				statuses = append(statuses, QueryStatus{
 					ID:     q.ID,
 					Status: "ERROR",
-					Reason: err.Error(),
+					Reason: reason,
 				})
-				if len(body) > 0 {
-					_ = os.WriteFile(respFile, body, 0o644)
-				} else {
-					_ = os.WriteFile(respFile, []byte(fmt.Sprintf(`{"status":"ERROR","error":%q}`, err.Error())), 0o644)
+				errBody := []byte(fmt.Sprintf(`{"status":"ERROR","error":%q}`, reason))
+				if err := os.WriteFile(respFile, errBody, 0o644); err != nil {
+					addError("prometheus", "", "", fmt.Sprintf("failed to write %s.json: %v", q.ID, err))
 				}
-			} else {
-				_ = os.WriteFile(respFile, body, 0o644)
-				var promResp struct {
-					Status string `json:"status"`
-					Data   struct {
-						ResultType string `json:"resultType"`
-						Result     []any  `json:"result"`
-					} `json:"data"`
-					Error string `json:"error"`
-				}
-				if err := json.Unmarshal(body, &promResp); err != nil {
-					addError("prometheus", "", "", fmt.Sprintf("query %s JSON unmarshal error: %v", q.ID, err))
+			}
+		}
+	} else {
+		// Valid phase bounds: [putStart - 5m, lastEnd + 5m]
+		promStart := putStart.Add(-5 * time.Minute)
+		promEnd := lastEnd.Add(5 * time.Minute)
+
+		if cfg.PrometheusURL == "" {
+			for _, q := range queries {
+				respFile := filepath.Join(promDir, q.ID+".json")
+				skippedBody := []byte(`{"status": "SKIPPED", "reason": "prometheus disabled"}`)
+				if err := os.WriteFile(respFile, skippedBody, 0o644); err != nil {
+					addError("prometheus", "", "", fmt.Sprintf("failed to write %s.json: %v", q.ID, err))
 					statuses = append(statuses, QueryStatus{
 						ID:     q.ID,
 						Status: "ERROR",
-						Reason: fmt.Sprintf("parse error: %v", err),
+						Reason: fmt.Sprintf("failed to write response: %v", err),
 					})
-				} else if promResp.Status != "success" {
-					reason := promResp.Error
-					if reason == "" {
-						reason = "status " + promResp.Status
+				} else {
+					statuses = append(statuses, QueryStatus{
+						ID:     q.ID,
+						Status: "SKIPPED",
+						Reason: "prometheus disabled",
+					})
+				}
+			}
+		} else {
+			promClient := prom.NewClient(cfg.PrometheusURL)
+			for _, q := range queries {
+				respFile := filepath.Join(promDir, q.ID+".json")
+				body, err := promClient.QueryRange(ctx, q.Expr, promStart, promEnd, cfg.PrometheusStepS)
+				if err != nil {
+					addError("prometheus", "", "", fmt.Sprintf("query %s error: %v", q.ID, err))
+					statuses = append(statuses, QueryStatus{
+						ID:     q.ID,
+						Status: "ERROR",
+						Reason: err.Error(),
+					})
+					var writeErr error
+					if len(body) > 0 {
+						writeErr = os.WriteFile(respFile, body, 0o644)
+					} else {
+						writeErr = os.WriteFile(respFile, []byte(fmt.Sprintf(`{"status":"ERROR","error":%q}`, err.Error())), 0o644)
 					}
-					addError("prometheus", "", "", fmt.Sprintf("query %s error: %s", q.ID, reason))
-					statuses = append(statuses, QueryStatus{
-						ID:     q.ID,
-						Status: "ERROR",
-						Reason: reason,
-					})
-				} else if len(promResp.Data.Result) == 0 {
-					statuses = append(statuses, QueryStatus{
-						ID:     q.ID,
-						Status: "EMPTY",
-					})
+					if writeErr != nil {
+						addError("prometheus", "", "", fmt.Sprintf("failed to write %s.json: %v", q.ID, writeErr))
+					}
 				} else {
-					statuses = append(statuses, QueryStatus{
-						ID:     q.ID,
-						Status: "OK",
-					})
+					writeErr := os.WriteFile(respFile, body, 0o644)
+					if writeErr != nil {
+						addError("prometheus", "", "", fmt.Sprintf("failed to write response for %s: %v", q.ID, writeErr))
+						statuses = append(statuses, QueryStatus{
+							ID:     q.ID,
+							Status: "ERROR",
+							Reason: fmt.Sprintf("failed to write response: %v", writeErr),
+						})
+					} else {
+						var promResp struct {
+							Status string `json:"status"`
+							Data   struct {
+								ResultType string `json:"resultType"`
+								Result     []any  `json:"result"`
+							} `json:"data"`
+							Error string `json:"error"`
+						}
+						if err := json.Unmarshal(body, &promResp); err != nil {
+							addError("prometheus", "", "", fmt.Sprintf("query %s JSON unmarshal error: %v", q.ID, err))
+							statuses = append(statuses, QueryStatus{
+								ID:     q.ID,
+								Status: "ERROR",
+								Reason: fmt.Sprintf("parse error: %v", err),
+							})
+						} else if promResp.Status != "success" {
+							reason := promResp.Error
+							if reason == "" {
+								reason = "status " + promResp.Status
+							}
+							addError("prometheus", "", "", fmt.Sprintf("query %s error: %s", q.ID, reason))
+							statuses = append(statuses, QueryStatus{
+								ID:     q.ID,
+								Status: "ERROR",
+								Reason: reason,
+							})
+						} else if len(promResp.Data.Result) == 0 {
+							statuses = append(statuses, QueryStatus{
+								ID:     q.ID,
+								Status: "EMPTY",
+							})
+						} else {
+							statuses = append(statuses, QueryStatus{
+								ID:     q.ID,
+								Status: "OK",
+							})
+						}
+					}
 				}
 			}
 		}
 	}
 
-	stBytes, _ := json.MarshalIndent(statuses, "", "  ")
-	_ = os.WriteFile(filepath.Join(promDir, "status.json"), stBytes, 0o644)
+	stBytes, stMarshalErr := json.MarshalIndent(statuses, "", "  ")
+	if stMarshalErr != nil {
+		addError("prometheus", "", "", fmt.Sprintf("failed to marshal status.json: %v", stMarshalErr))
+	} else {
+		if err := os.WriteFile(filepath.Join(promDir, "status.json"), stBytes, 0o644); err != nil {
+			addError("prometheus", "", "", fmt.Sprintf("failed to write status.json: %v", err))
+		}
+	}
 
-	// 4. Grafana links
-	_ = os.MkdirAll(filepath.Join(grafanaDir, "screenshots"), 0o755)
-	if cfg.GrafanaURL != "" {
+	// 3. Grafana links (only when phase bounds valid)
+	linksPath := filepath.Join(grafanaDir, "links.txt")
+	removeTarget("grafana", linksPath)
+	if err := os.MkdirAll(filepath.Join(grafanaDir, "screenshots"), 0o755); err != nil {
+		addError("grafana", "", "", fmt.Sprintf("failed to create screenshots dir: %v", err))
+	}
+	if phaseBoundsErr == "" && cfg.GrafanaURL != "" {
 		var links []string
 		for _, ph := range []string{"put", "settle", "get", "resettle"} {
 			s, e, _, ok := phases.GetLastPhaseBounds(phaseRecords, ph)
@@ -305,18 +440,32 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 			}
 		}
 		if len(links) > 0 {
-			if err := os.WriteFile(filepath.Join(grafanaDir, "links.txt"), []byte(strings.Join(links, "\n")+"\n"), 0o644); err != nil {
+			if err := os.WriteFile(linksPath, []byte(strings.Join(links, "\n")+"\n"), 0o644); err != nil {
 				addError("grafana", "", "", fmt.Sprintf("failed to write links.txt: %v", err))
 			}
 		}
 	}
 
-	// 5. Write post/collect_errors.json
+	// 4. Write post/collect_errors.json using temp file + rename
 	if collectErrors == nil {
 		collectErrors = []CollectError{}
 	}
-	ceBytes, _ := json.MarshalIndent(collectErrors, "", "  ")
-	_ = os.WriteFile(filepath.Join(postDir, "collect_errors.json"), ceBytes, 0o644)
+	finalCePath := filepath.Join(postDir, "collect_errors.json")
+	tmpCePath := filepath.Join(postDir, fmt.Sprintf(".collect_errors.tmp-%d", os.Getpid()))
+	ceBytes, err := json.MarshalIndent(collectErrors, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal collect_errors (%s): %w", finalCePath, err)
+	}
+	if err := os.WriteFile(tmpCePath, ceBytes, 0o644); err != nil {
+		return fmt.Errorf("failed to write %s: %w", tmpCePath, err)
+	}
+	if err := os.Rename(tmpCePath, finalCePath); err != nil {
+		rmErr := os.Remove(tmpCePath)
+		if rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			return fmt.Errorf("failed to publish %s (cleanup %s failed: %v): %w", finalCePath, tmpCePath, rmErr, err)
+		}
+		return fmt.Errorf("failed to publish %s: %w", finalCePath, err)
+	}
 
 	if len(collectErrors) > 0 {
 		return fmt.Errorf("collect completed with %d error(s)", len(collectErrors))

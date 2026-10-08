@@ -2,8 +2,11 @@ package phases
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -84,31 +87,37 @@ func (r *Recorder) Mark(name string) error {
 }
 
 // ReadAll reads all phase records from phases.jsonl.
+// Per FIX_v2 §2.3: scanner buffer up to 16 MiB; parse error returns <path>:<line>: <err>;
+// scanner error returns path with error. Non-existent file returns nil, nil.
 func ReadAll(path string) ([]PhaseRecord, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	defer f.Close()
 
 	var records []PhaseRecord
 	scanner := bufio.NewScanner(f)
+	buf := make([]byte, 64*1024)
+	scanner.Buffer(buf, 16*1024*1024)
+	lineNum := 0
 	for scanner.Scan() {
+		lineNum++
 		line := scanner.Bytes()
-		if len(line) == 0 {
+		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
 		var rec PhaseRecord
 		if err := json.Unmarshal(line, &rec); err != nil {
-			return nil, fmt.Errorf("invalid phase record: %w", err)
+			return nil, fmt.Errorf("%s:%d: %w", path, lineNum, err)
 		}
 		records = append(records, rec)
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return records, nil
 }
