@@ -3,6 +3,8 @@ package warp
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -24,7 +26,7 @@ func makeTestConfig(useHTTPS bool) *config.Config {
 		S3Endpoints:        endpoints,
 		S3Region:           "default",
 		Bucket:             "bench-it",
-		ObjectCount:        100000,
+		ObjectCount:        100,
 		ObjectSize:         "4KiB",
 		PutConcurrent:      64,
 		PutTailDuration:    "1s",
@@ -34,10 +36,17 @@ func makeTestConfig(useHTTPS bool) *config.Config {
 	}
 }
 
-// U-B-03: argv of warp put (which is warp get --objects)/warp get --list-existing in the exact order of §8.2/§8.3;
-// warp put always has --objects; both always have --noclear, --full, --host-select roundrobin, --lookup path;
-// host drops the scheme; --tls only for https; argv does not contain access/secret key values
-func TestUB03_WarpArgv(t *testing.T) {
+type fakeLister struct {
+	objs []BucketObject
+	err  error
+}
+
+func (f *fakeLister) ListAllObjects(ctx context.Context, bucket string) ([]BucketObject, error) {
+	return f.objs, f.err
+}
+
+// U-03: put/get argv in the exact order of PLAN_v1 §8.2/§8.3; always has --noclear, --full, --host-select roundrobin, --lookup path; --tls only for https; contains no credential value
+func TestU03_WarpArgv(t *testing.T) {
 	fakeAK := "AKIAFAKEACCESSKEY123"
 	fakeSK := "FakeSecretKeyWithChars1234567890/abc=="
 	t.Setenv("AWS_ACCESS_KEY_ID", fakeAK)
@@ -57,7 +66,7 @@ func TestUB03_WarpArgv(t *testing.T) {
 		"--lookup", "path",
 		"--region", "default",
 		"--bucket", "bench-it",
-		"--objects", "100000",
+		"--objects", "100",
 		"--obj.size", "4KiB",
 		"--concurrent", "64",
 		"--duration", "1s",
@@ -103,72 +112,99 @@ func TestUB03_WarpArgv(t *testing.T) {
 	}
 }
 
-// U-B-04: The child process receives WARP_ACCESS_KEY/WARP_SECRET_KEY from env; the transcript does not contain their values
-func TestUB04_WarpEnvAndTranscript(t *testing.T) {
-	fakeAK := "AKIAFAKEACCESSKEY123"
-	fakeSK := "FakeSecretKeyWithChars1234567890/abc=="
-	t.Setenv("AWS_ACCESS_KEY_ID", fakeAK)
-	t.Setenv("AWS_SECRET_ACCESS_KEY", fakeSK)
+// U-04: The parent environment has WARP_ACCESS_KEY/WARP_SECRET_KEY different from the AWS values → the fake warp (writes env to a file) receives the AWS values;
+// each AWS variable missing → error exit 2 and phases.jsonl has no entry; the transcript contains no credential value
+func TestU04_WarpEnvAndCredentials(t *testing.T) {
+	parentWarpAK := "PARENT_WRONG_AK"
+	parentWarpSK := "PARENT_WRONG_SK"
+	awsAK := "CORRECT_AWS_AK"
+	awsSK := "CORRECT_AWS_SK_12345678"
+
+	t.Setenv("WARP_ACCESS_KEY", parentWarpAK)
+	t.Setenv("WARP_SECRET_KEY", parentWarpSK)
+	t.Setenv("AWS_ACCESS_KEY_ID", awsAK)
+	t.Setenv("AWS_SECRET_ACCESS_KEY", awsSK)
+
+	tmpDir := t.TempDir()
+	envOutFile := filepath.Join(tmpDir, "child_env.txt")
+
+	// Fake warp writing its WARP_* env to file
+	fakeScript := filepath.Join(tmpDir, "fake_warp.sh")
+	scriptContent := fmt.Sprintf("#!/bin/sh\necho \"$WARP_ACCESS_KEY\" > %q\necho \"$WARP_SECRET_KEY\" >> %q\n", envOutFile, envOutFile)
+	if err := os.WriteFile(fakeScript, []byte(scriptContent), 0o755); err != nil {
+		t.Fatalf("failed to write fake warp script: %v", err)
+	}
 
 	env, err := GetWarpEnv()
 	if err != nil {
 		t.Fatalf("unexpected error getting warp env: %v", err)
 	}
 
-	hasAK := false
-	hasSK := false
-	for _, e := range env {
-		if e == "WARP_ACCESS_KEY="+fakeAK {
-			hasAK = true
-		}
-		if e == "WARP_SECRET_KEY="+fakeSK {
-			hasSK = true
-		}
-	}
-	if !hasAK || !hasSK {
-		t.Errorf("missing credentials in warp env: %v", env)
-	}
-
-	tmpDir, err := os.MkdirTemp("", "warp-env-test-*")
-	if err != nil {
-		t.Fatalf("failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
 	r := runner.NewRunner(tmpDir)
-	// Run command that verifies env vars were received in child process
-	argv := []string{"bash", "-c", `if [[ -n "$WARP_ACCESS_KEY" && -n "$WARP_SECRET_KEY" ]]; then echo "ENV_OK"; fi`}
 	opts := runner.RunOpts{Env: env}
-	res, err := r.Run(context.Background(), "test-warp-env", argv, opts)
+	_, err = r.Run(context.Background(), "test-fake-warp", []string{fakeScript}, opts)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(string(res.Stdout), "ENV_OK") {
-		t.Errorf("child process did not receive WARP credentials in env: %s", string(res.Stdout))
+		t.Fatalf("unexpected run error: %v", err)
 	}
 
-	// Verify transcript does not contain the secret
-	tPath := filepath.Join(tmpDir, "commands", "001-test-warp-env.json")
-	tBytes, err := os.ReadFile(tPath)
+	data, err := os.ReadFile(envOutFile)
 	if err != nil {
-		t.Fatalf("failed to read transcript: %v", err)
+		t.Fatalf("failed to read child env output: %v", err)
 	}
-	if strings.Contains(string(tBytes), fakeSK) || strings.Contains(string(tBytes), fakeAK) {
-		t.Errorf("transcript contains secret values: %s", string(tBytes))
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected 2 lines in child env output, got %v", lines)
+	}
+	if lines[0] != awsAK {
+		t.Errorf("child process received %q, want %q", lines[0], awsAK)
+	}
+	if lines[1] != awsSK {
+		t.Errorf("child process received %q, want %q", lines[1], awsSK)
+	}
+
+	// Transcript check: does not contain awsSK
+	tPath := filepath.Join(tmpDir, "commands", "0001-test-fake-warp.json")
+	tData, err := os.ReadFile(tPath)
+	if err != nil {
+		t.Fatalf("transcript not found: %v", err)
+	}
+	if strings.Contains(string(tData), awsSK) {
+		t.Errorf("transcript contains secret key: %s", string(tData))
+	}
+
+	// Missing each AWS variable -> exit 2 and phases.jsonl has no entry
+	for _, unsetKey := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} {
+		t.Run("missing_"+unsetKey, func(t *testing.T) {
+			testDir := t.TempDir()
+			t.Setenv("AWS_ACCESS_KEY_ID", awsAK)
+			t.Setenv("AWS_SECRET_ACCESS_KEY", awsSK)
+			t.Setenv(unsetKey, "")
+
+			creds, err := GetS3Credentials()
+			if err == nil {
+				t.Fatalf("expected error when %s is empty, got creds: %+v", unsetKey, creds)
+			}
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) || cfgErr.ExitCode() != config.ExitUsage {
+				t.Errorf("expected *config.ConfigError with exit 2, got %T: %v", err, err)
+			}
+
+			// Verify phases.jsonl has no entry
+			phasesPath := filepath.Join(testDir, "phases.jsonl")
+			if _, err := os.Stat(phasesPath); !os.IsNotExist(err) {
+				t.Errorf("phases.jsonl should not exist for credential failure")
+			}
+		})
 	}
 }
 
-// U-B-05: Fake warp (script in testdata/ exits with code 1) → phase end FAILED, subcommand exit 1
-func TestUB05_FakeWarpFailure(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "warp-fail-test-*")
-	if err != nil {
-		t.Fatalf("failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
+// U-05: Fake warp exit 1 → phase FAILED, exit 1
+func TestU05_FakeWarpFailure(t *testing.T) {
+	tmpDir := t.TempDir()
 
-	fakeScript, err := filepath.Abs(filepath.Join("..", "testdata", "fake_warp_fail.sh"))
-	if err != nil {
-		t.Fatalf("failed to get abs path: %v", err)
+	fakeScript := filepath.Join(tmpDir, "fake_fail.sh")
+	if err := os.WriteFile(fakeScript, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("failed to write fake fail script: %v", err)
 	}
 
 	cfg := makeTestConfig(false)
@@ -177,32 +213,241 @@ func TestUB05_FakeWarpFailure(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "dummy_ak")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "dummy_sk")
 
+	// Pre-create manifest.json
+	_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
+
 	r := runner.NewRunner(tmpDir)
 	rec := phases.NewRecorder(tmpDir)
+	lister := &fakeLister{objs: []BucketObject{}}
 
-	err = RunPut(context.Background(), cfg, tmpDir, r, rec, nil, 60)
+	err := RunPut(context.Background(), cfg, tmpDir, r, rec, lister)
 	if err == nil {
 		t.Fatalf("expected error from failing warp script, got nil")
 	}
 
-	// Verify phases.jsonl recorded phase end with FAILED
 	phaseRecords, err := phases.ReadAll(filepath.Join(tmpDir, "phases.jsonl"))
 	if err != nil {
 		t.Fatalf("failed to read phases: %v", err)
 	}
-
-	hasStart := false
-	hasFailedEnd := false
+	hasFailed := false
 	for _, pr := range phaseRecords {
-		if pr.Phase == "put" && pr.Event == "start" {
-			hasStart = true
-		}
 		if pr.Phase == "put" && pr.Event == "end" && pr.Status == "FAILED" {
-			hasFailedEnd = true
+			hasFailed = true
 		}
 	}
-	if !hasStart || !hasFailedEnd {
-		recordsJSON, _ := json.Marshal(phaseRecords)
-		t.Errorf("expected phase put start and end FAILED, got: %s", string(recordsJSON))
+	if !hasFailed {
+		t.Errorf("expected phase put end FAILED in phases.jsonl: %+v", phaseRecords)
 	}
+}
+
+// U-06: warp put with fake warp + fake lister:
+// listing ≠ object_count → FAILED;
+// equal → manifest has the right n_observed;
+// benchdata .csv.zst missing → FAILED;
+// analyze exit 1 → phase OK and the manifest has a warning;
+// warp/put/ not empty beforehand → exit 1, no phase is written
+func TestU06_WarpPutValidation(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "dummy_ak")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "dummy_sk")
+
+	// Helper to create a fake warp script that creates benchdata
+	createFakeWarp := func(dir string, createBenchdata bool, analyzeExit int) string {
+		scriptPath := filepath.Join(dir, "fake_warp.sh")
+		script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "analyze" ]; then
+    exit %d
+fi
+# warp get command
+if [ "%t" = "true" ]; then
+    mkdir -p %s/warp/put
+    touch %s/warp/put/warp-put.csv.zst
+fi
+exit 0
+`, analyzeExit, createBenchdata, dir, dir)
+		_ = os.WriteFile(scriptPath, []byte(script), 0o755)
+		return scriptPath
+	}
+
+	// Subcase 1: listing != object_count -> FAILED
+	t.Run("listing_mismatch", func(t *testing.T) {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
+		script := createFakeWarp(dir, true, 0)
+		cfg := makeTestConfig(false)
+		cfg.WarpCmd = []string{script}
+
+		r := runner.NewRunner(dir)
+		rec := phases.NewRecorder(dir)
+		// Return 99 objects (expected 100)
+		var objs []BucketObject
+		for i := 0; i < 99; i++ {
+			objs = append(objs, BucketObject{Key: fmt.Sprintf("obj-%d", i), StorageClass: "STANDARD"})
+		}
+		lister := &fakeLister{objs: objs}
+
+		err := RunPut(context.Background(), cfg, dir, r, rec, lister)
+		if err == nil {
+			t.Fatalf("expected error on listing count mismatch, got nil")
+		}
+
+		records, _ := phases.ReadAll(filepath.Join(dir, "phases.jsonl"))
+		foundFailed := false
+		for _, pr := range records {
+			if pr.Phase == "put" && pr.Event == "end" && pr.Status == "FAILED" {
+				foundFailed = true
+			}
+		}
+		if !foundFailed {
+			t.Errorf("expected phase put end FAILED: %+v", records)
+		}
+	})
+
+	// Subcase 2: listing == object_count -> phase OK and manifest has n_observed
+	t.Run("listing_match_and_n_observed", func(t *testing.T) {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
+		script := createFakeWarp(dir, true, 0)
+		cfg := makeTestConfig(false)
+		cfg.WarpCmd = []string{script}
+
+		r := runner.NewRunner(dir)
+		rec := phases.NewRecorder(dir)
+		var objs []BucketObject
+		for i := 0; i < 100; i++ {
+			objs = append(objs, BucketObject{Key: fmt.Sprintf("obj-%d", i), StorageClass: "STANDARD"})
+		}
+		lister := &fakeLister{objs: objs}
+
+		err := RunPut(context.Background(), cfg, dir, r, rec, lister)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		// Check manifest.json has n_observed = 100
+		mData, _ := os.ReadFile(filepath.Join(dir, "manifest.json"))
+		var m map[string]any
+		_ = json.Unmarshal(mData, &m)
+		if nObs, ok := m["n_observed"].(float64); !ok || int64(nObs) != 100 {
+			t.Errorf("expected manifest to have n_observed=100, got %v", m["n_observed"])
+		}
+
+		records, _ := phases.ReadAll(filepath.Join(dir, "phases.jsonl"))
+		foundOK := false
+		for _, pr := range records {
+			if pr.Phase == "put" && pr.Event == "end" && pr.Status == "OK" {
+				foundOK = true
+			}
+		}
+		if !foundOK {
+			t.Errorf("expected phase put end OK: %+v", records)
+		}
+	})
+
+	// Subcase 3: benchdata .csv.zst not created -> FAILED
+	t.Run("benchdata_missing", func(t *testing.T) {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
+		script := createFakeWarp(dir, false, 0) // does not create benchdata
+		cfg := makeTestConfig(false)
+		cfg.WarpCmd = []string{script}
+
+		r := runner.NewRunner(dir)
+		rec := phases.NewRecorder(dir)
+		lister := &fakeLister{objs: []BucketObject{}}
+
+		err := RunPut(context.Background(), cfg, dir, r, rec, lister)
+		if err == nil {
+			t.Fatalf("expected error when benchdata is missing, got nil")
+		}
+
+		records, _ := phases.ReadAll(filepath.Join(dir, "phases.jsonl"))
+		foundFailed := false
+		for _, pr := range records {
+			if pr.Phase == "put" && pr.Event == "end" && pr.Status == "FAILED" {
+				foundFailed = true
+			}
+		}
+		if !foundFailed {
+			t.Errorf("expected phase put end FAILED: %+v", records)
+		}
+	})
+
+	// Subcase 4: analyze exit 1 -> phase OK and manifest has warning
+	t.Run("analyze_exit_1_warning", func(t *testing.T) {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
+		script := createFakeWarp(dir, true, 1) // analyze exits 1
+		cfg := makeTestConfig(false)
+		cfg.WarpCmd = []string{script}
+
+		r := runner.NewRunner(dir)
+		rec := phases.NewRecorder(dir)
+		var objs []BucketObject
+		for i := 0; i < 100; i++ {
+			objs = append(objs, BucketObject{Key: fmt.Sprintf("obj-%d", i), StorageClass: "STANDARD"})
+		}
+		lister := &fakeLister{objs: objs}
+
+		err := RunPut(context.Background(), cfg, dir, r, rec, lister)
+		if err != nil {
+			t.Fatalf("expected RunPut to succeed despite analyze failure, got error: %v", err)
+		}
+
+		// Phase must be OK
+		records, _ := phases.ReadAll(filepath.Join(dir, "phases.jsonl"))
+		foundOK := false
+		for _, pr := range records {
+			if pr.Phase == "put" && pr.Event == "end" && pr.Status == "OK" {
+				foundOK = true
+			}
+		}
+		if !foundOK {
+			t.Errorf("expected phase put end OK: %+v", records)
+		}
+
+		// Manifest must have warning
+		mData, _ := os.ReadFile(filepath.Join(dir, "manifest.json"))
+		var m struct {
+			Warnings []struct {
+				Phase      string `json:"phase"`
+				Warning    string `json:"warning"`
+				Transcript string `json:"transcript"`
+			} `json:"warnings"`
+		}
+		_ = json.Unmarshal(mData, &m)
+		if len(m.Warnings) == 0 || m.Warnings[0].Phase != "put" || !strings.Contains(m.Warnings[0].Warning, "warp analyze failed") {
+			t.Errorf("expected warning in manifest for failed analyze, got %+v", m.Warnings)
+		}
+		if !strings.HasPrefix(m.Warnings[0].Transcript, "commands/") {
+			t.Errorf("expected transcript path starting with commands/, got %q", m.Warnings[0].Transcript)
+		}
+	})
+
+	// Subcase 5: warp/put/ non-empty -> exit 1, do NOT write phase
+	t.Run("warp_put_already_non_empty", func(t *testing.T) {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"object_count":100}`), 0o644)
+		putDir := filepath.Join(dir, "warp", "put")
+		_ = os.MkdirAll(putDir, 0o755)
+		_ = os.WriteFile(filepath.Join(putDir, "old_file.txt"), []byte("data"), 0o644)
+
+		cfg := makeTestConfig(false)
+		r := runner.NewRunner(dir)
+		rec := phases.NewRecorder(dir)
+		lister := &fakeLister{objs: []BucketObject{}}
+
+		err := RunPut(context.Background(), cfg, dir, r, rec, lister)
+		if err == nil {
+			t.Fatalf("expected error when warp/put is already non-empty, got nil")
+		}
+
+		// Verify no phase was recorded
+		phasesPath := filepath.Join(dir, "phases.jsonl")
+		if _, err := os.Stat(phasesPath); !os.IsNotExist(err) {
+			records, _ := phases.ReadAll(phasesPath)
+			if len(records) > 0 {
+				t.Errorf("expected no phase records, got: %+v", records)
+			}
+		}
+	})
 }

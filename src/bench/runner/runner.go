@@ -81,9 +81,11 @@ func NewRunner(evidenceDir string) *Runner {
 }
 
 type RunResult struct {
-	ExitCode int
-	Stdout   []byte
-	Stderr   []byte
+	Seq            int64
+	TranscriptFile string
+	ExitCode       int
+	Stdout         []byte
+	Stderr         []byte
 }
 
 type RunOpts struct {
@@ -119,7 +121,13 @@ func (r *Runner) Run(ctx context.Context, name string, argv []string, opts ...Ru
 		cmd.Dir = opt.Cwd
 	}
 	if len(opt.Env) > 0 {
-		cmd.Env = append(os.Environ(), opt.Env...)
+		var baseEnv []string
+		for _, e := range os.Environ() {
+			if !strings.HasPrefix(e, "WARP_ACCESS_KEY=") && !strings.HasPrefix(e, "WARP_SECRET_KEY=") {
+				baseEnv = append(baseEnv, e)
+			}
+		}
+		cmd.Env = append(baseEnv, opt.Env...)
 	}
 
 	var stdoutBuf, stderrBuf bytes.Buffer
@@ -234,9 +242,11 @@ func (r *Runner) Run(ctx context.Context, name string, argv []string, opts ...Ru
 	}
 
 	res := &RunResult{
-		ExitCode: exitCode,
-		Stdout:   stdoutBytes,
-		Stderr:   stderrBytes,
+		Seq:            finalSeq,
+		TranscriptFile: filepath.Join("commands", fmt.Sprintf("%04d-%s.json", finalSeq, name)),
+		ExitCode:       exitCode,
+		Stdout:         stdoutBytes,
+		Stderr:         stderrBytes,
 	}
 
 	if exitCode != 0 {

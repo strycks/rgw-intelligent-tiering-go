@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -17,6 +18,65 @@ import (
 	"github.com/strycks/rgw-tiering-bench/phases"
 	"github.com/strycks/rgw-tiering-bench/runner"
 )
+
+type Credentials struct {
+	AccessKeyID     string
+	SecretAccessKey string
+}
+
+// GetS3Credentials reads AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY from process environment.
+// Returns a config.ConfigError (exit 2) if missing or empty.
+func GetS3Credentials() (Credentials, error) {
+	ak := os.Getenv("AWS_ACCESS_KEY_ID")
+	sk := os.Getenv("AWS_SECRET_ACCESS_KEY")
+	if ak == "" || sk == "" {
+		return Credentials{}, &config.ConfigError{
+			Err: fmt.Errorf("missing S3 credentials: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set in process environment"),
+		}
+	}
+	return Credentials{AccessKeyID: ak, SecretAccessKey: sk}, nil
+}
+
+// GetWarpEnv returns WARP_ACCESS_KEY and WARP_SECRET_KEY environment variables derived only from AWS credentials.
+func GetWarpEnv() ([]string, error) {
+	creds, err := GetS3Credentials()
+	if err != nil {
+		return nil, err
+	}
+	return []string{
+		"WARP_ACCESS_KEY=" + creds.AccessKeyID,
+		"WARP_SECRET_KEY=" + creds.SecretAccessKey,
+	}, nil
+}
+
+// UpdateManifest updates manifest.json atomically using a temporary file.
+func UpdateManifest(runDir string, updateFn func(m map[string]any) error) error {
+	mPath := filepath.Join(runDir, "manifest.json")
+	data, err := os.ReadFile(mPath)
+	if err != nil {
+		return fmt.Errorf("failed to read manifest %s: %w", mPath, err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		return fmt.Errorf("failed to unmarshal manifest: %w", err)
+	}
+	if err := updateFn(m); err != nil {
+		return err
+	}
+	outData, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal manifest: %w", err)
+	}
+	tmpPath := filepath.Join(runDir, fmt.Sprintf("manifest.json.tmp.%d", os.Getpid()))
+	if err := os.WriteFile(tmpPath, outData, 0o644); err != nil {
+		return fmt.Errorf("failed to write temp manifest: %w", err)
+	}
+	if err := os.Rename(tmpPath, mPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to rename temp manifest: %w", err)
+	}
+	return nil
+}
 
 // FormatEndpoints strips schemes and checks if TLS is used.
 func FormatEndpoints(endpoints []string) (hostString string, useTLS bool, err error) {
@@ -99,45 +159,6 @@ func BuildWarpGetArgs(cfg *config.Config, benchdataPrefix string) ([]string, err
 	return args, nil
 }
 
-// GetWarpEnv returns WARP_ACCESS_KEY and WARP_SECRET_KEY environment variables.
-func GetWarpEnv() ([]string, error) {
-	ak := os.Getenv("WARP_ACCESS_KEY")
-	if ak == "" {
-		ak = os.Getenv("AWS_ACCESS_KEY_ID")
-	}
-	sk := os.Getenv("WARP_SECRET_KEY")
-	if sk == "" {
-		sk = os.Getenv("AWS_SECRET_ACCESS_KEY")
-	}
-	if ak == "" || sk == "" {
-		return nil, fmt.Errorf("missing S3 credentials: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (or WARP_*) must be set")
-	}
-	return []string{
-		"WARP_ACCESS_KEY=" + ak,
-		"WARP_SECRET_KEY=" + sk,
-	}, nil
-}
-
-// LocateBenchdataFile finds the actual benchdata file created by warp.
-func LocateBenchdataFile(prefix string) (string, error) {
-	candidates := []string{
-		prefix + ".csv.zst",
-		prefix + ".csv",
-		prefix,
-	}
-	for _, c := range candidates {
-		if _, err := os.Stat(c); err == nil {
-			return c, nil
-		}
-	}
-	// Also check if warp created a file with glob
-	matches, err := filepath.Glob(prefix + "*")
-	if err == nil && len(matches) > 0 {
-		return matches[0], nil
-	}
-	return "", fmt.Errorf("benchdata file not found for prefix %s", prefix)
-}
-
 type S3Lister interface {
 	ListAllObjects(ctx context.Context, bucket string) ([]BucketObject, error)
 }
@@ -195,9 +216,19 @@ func (l *DefaultS3Lister) ListAllObjects(ctx context.Context, bucket string) ([]
 	return objects, nil
 }
 
-// RunPut executes the warp put phase according to PLAN_v1 §8.2.
-func RunPut(ctx context.Context, cfg *config.Config, runDir string, r *runner.Runner, rec *phases.Recorder, lister S3Lister, daySeconds int64) error {
+// RunPut executes the warp put phase according to FIX_v1 §4.5.
+func RunPut(ctx context.Context, cfg *config.Config, runDir string, r *runner.Runner, rec *phases.Recorder, lister S3Lister) error {
+	// 1. Credentials checked before call; manifest.json must exist
+	mPath := filepath.Join(runDir, "manifest.json")
+	if _, err := os.Stat(mPath); err != nil {
+		return fmt.Errorf("manifest.json missing in run dir: %w", err)
+	}
+
 	putDir := filepath.Join(runDir, "warp", "put")
+	if entries, err := os.ReadDir(putDir); err == nil && len(entries) > 0 {
+		return fmt.Errorf("warp/put directory already exists and is non-empty")
+	}
+
 	if err := os.MkdirAll(putDir, 0o755); err != nil {
 		return err
 	}
@@ -212,17 +243,22 @@ func RunPut(ctx context.Context, cfg *config.Config, runDir string, r *runner.Ru
 	if err != nil {
 		return err
 	}
+
+	// 2. Start phase put
 	if err := rec.StartPhase("put"); err != nil {
 		return err
 	}
+
 	stdoutFile, err := os.Create(filepath.Join(putDir, "stdout.log"))
 	if err != nil {
+		_ = rec.EndPhase("put", "FAILED")
 		return err
 	}
 	defer stdoutFile.Close()
 
 	stderrFile, err := os.Create(filepath.Join(putDir, "stderr.log"))
 	if err != nil {
+		_ = rec.EndPhase("put", "FAILED")
 		return err
 	}
 	defer stderrFile.Close()
@@ -239,49 +275,107 @@ func RunPut(ctx context.Context, cfg *config.Config, runDir string, r *runner.Ru
 		return fmt.Errorf("warp put failed: %w", runErr)
 	}
 
-	// Analyze benchdata
-	benchdataFile, err := LocateBenchdataFile(benchdataPrefix)
-	if err == nil {
-		analyzeArgs := append([]string{}, cfg.WarpCmd...)
-		analyzeArgs = append(analyzeArgs, "analyze", "--json", benchdataFile)
-		analyzeRes, err := r.Run(ctx, "warp-analyze-put", analyzeArgs)
-		if err == nil {
-			_ = os.WriteFile(filepath.Join(putDir, "analyze.json"), analyzeRes.Stdout, 0o644)
-		}
+	// 3. Benchdata file must exist exactly as <run>/warp/put/warp-put.csv.zst
+	benchdataFile := filepath.Join(putDir, "warp-put.csv.zst")
+	if _, err := os.Stat(benchdataFile); err != nil {
+		_ = rec.EndPhase("put", "FAILED")
+		return fmt.Errorf("benchdata file not found: %s", benchdataFile)
 	}
 
-	// Listing validation
-	if lister != nil {
-		objs, err := lister.ListAllObjects(ctx, cfg.Bucket)
-		if err != nil {
-			_ = rec.EndPhase("put", "FAILED")
-			return fmt.Errorf("listing bucket failed: %w", err)
+	// 4. warp analyze --json
+	analyzeArgs := append([]string{}, cfg.WarpCmd...)
+	analyzeArgs = append(analyzeArgs, "analyze", "--json", benchdataFile)
+	analyzeRes, analyzeErr := r.Run(ctx, "warp-analyze-put", analyzeArgs)
+	if analyzeErr != nil {
+		var transcriptPath string
+		if analyzeRes != nil {
+			transcriptPath = analyzeRes.TranscriptFile
 		}
-
-		type listingData struct {
-			Total   int            `json:"total"`
-			Objects []BucketObject `json:"objects"`
-		}
-		listBytes, _ := json.MarshalIndent(listingData{Total: len(objs), Objects: objs}, "", "  ")
-		_ = os.WriteFile(filepath.Join(putDir, "listing.json"), listBytes, 0o644)
-
-		if int64(len(objs)) != cfg.ObjectCount {
-			_ = rec.EndPhase("put", "FAILED")
-			return fmt.Errorf("listing object count %d != expected object_count %d", len(objs), cfg.ObjectCount)
-		}
+		warnMsg := fmt.Sprintf("warp analyze failed: %v", analyzeErr)
+		fmt.Fprintf(os.Stderr, "WARNING: %s\n", warnMsg)
+		_ = UpdateManifest(runDir, func(m map[string]any) error {
+			var warnings []any
+			if w, ok := m["warnings"].([]any); ok {
+				warnings = w
+			}
+			warnings = append(warnings, map[string]any{
+				"phase":      "put",
+				"warning":    "warp analyze failed",
+				"transcript": transcriptPath,
+			})
+			m["warnings"] = warnings
+			return nil
+		})
+	} else {
+		_ = os.WriteFile(filepath.Join(putDir, "analyze.json"), analyzeRes.Stdout, 0o644)
 	}
 
+	// 5. Full bucket listing (mandatory)
+	if lister == nil {
+		_ = rec.EndPhase("put", "FAILED")
+		return fmt.Errorf("s3 lister dependency is required")
+	}
 
+	tsStart := time.Now().UTC()
+	objs, err := lister.ListAllObjects(ctx, cfg.Bucket)
+	tsEnd := time.Now().UTC()
+	if err != nil {
+		_ = rec.EndPhase("put", "FAILED")
+		return fmt.Errorf("listing bucket failed: %w", err)
+	}
 
+	classes := make(map[string]int64)
+	for _, o := range objs {
+		classes[o.StorageClass]++
+	}
+	total := int64(len(objs))
+
+	listingData := map[string]any{
+		"ts_start": tsStart,
+		"ts_end":   tsEnd,
+		"total":    total,
+		"classes":  classes,
+	}
+	listBytes, _ := json.MarshalIndent(listingData, "", "  ")
+	if err := os.WriteFile(filepath.Join(putDir, "listing.json"), listBytes, 0o644); err != nil {
+		_ = rec.EndPhase("put", "FAILED")
+		return fmt.Errorf("failed to write listing.json: %w", err)
+	}
+
+	if total != cfg.ObjectCount {
+		_ = rec.EndPhase("put", "FAILED")
+		return fmt.Errorf("listing object count %d != expected object_count %d", total, cfg.ObjectCount)
+	}
+
+	// Update manifest with n_observed = total
+	if err := UpdateManifest(runDir, func(m map[string]any) error {
+		m["n_observed"] = total
+		return nil
+	}); err != nil {
+		_ = rec.EndPhase("put", "FAILED")
+		return fmt.Errorf("failed to update manifest with n_observed: %w", err)
+	}
+
+	// 6. Phase put end OK
 	if err := rec.EndPhase("put", "OK"); err != nil {
 		return err
 	}
 	return nil
 }
 
-// RunGet executes the warp get phase according to PLAN_v1 §8.3.
-func RunGet(ctx context.Context, cfg *config.Config, runDir string, r *runner.Runner, rec *phases.Recorder, daySeconds int64) error {
+// RunGet executes the warp get phase according to FIX_v1 §4.6.
+func RunGet(ctx context.Context, cfg *config.Config, runDir string, r *runner.Runner, rec *phases.Recorder) error {
+	// 1. Credentials checked before call; manifest.json must exist
+	mPath := filepath.Join(runDir, "manifest.json")
+	if _, err := os.Stat(mPath); err != nil {
+		return fmt.Errorf("manifest.json missing in run dir: %w", err)
+	}
+
 	getDir := filepath.Join(runDir, "warp", "get")
+	if entries, err := os.ReadDir(getDir); err == nil && len(entries) > 0 {
+		return fmt.Errorf("warp/get directory already exists and is non-empty")
+	}
+
 	if err := os.MkdirAll(getDir, 0o755); err != nil {
 		return err
 	}
@@ -297,18 +391,21 @@ func RunGet(ctx context.Context, cfg *config.Config, runDir string, r *runner.Ru
 		return err
 	}
 
+	// 2. Start phase get
 	if err := rec.StartPhase("get"); err != nil {
 		return err
 	}
 
 	stdoutFile, err := os.Create(filepath.Join(getDir, "stdout.log"))
 	if err != nil {
+		_ = rec.EndPhase("get", "FAILED")
 		return err
 	}
 	defer stdoutFile.Close()
 
 	stderrFile, err := os.Create(filepath.Join(getDir, "stderr.log"))
 	if err != nil {
+		_ = rec.EndPhase("get", "FAILED")
 		return err
 	}
 	defer stderrFile.Close()
@@ -325,19 +422,42 @@ func RunGet(ctx context.Context, cfg *config.Config, runDir string, r *runner.Ru
 		return fmt.Errorf("warp get failed: %w", runErr)
 	}
 
-	// Analyze benchdata
-	benchdataFile, err := LocateBenchdataFile(benchdataPrefix)
-	if err == nil {
-		analyzeArgs := append([]string{}, cfg.WarpCmd...)
-		analyzeArgs = append(analyzeArgs, "analyze", "--json", benchdataFile)
-		analyzeRes, err := r.Run(ctx, "warp-analyze-get", analyzeArgs)
-		if err == nil {
-			_ = os.WriteFile(filepath.Join(getDir, "analyze.json"), analyzeRes.Stdout, 0o644)
-		}
+	// 3. Benchdata file must exist exactly as <run>/warp/get/warp-get.csv.zst
+	benchdataFile := filepath.Join(getDir, "warp-get.csv.zst")
+	if _, err := os.Stat(benchdataFile); err != nil {
+		_ = rec.EndPhase("get", "FAILED")
+		return fmt.Errorf("benchdata file not found: %s", benchdataFile)
 	}
 
+	// 4. warp analyze --json
+	analyzeArgs := append([]string{}, cfg.WarpCmd...)
+	analyzeArgs = append(analyzeArgs, "analyze", "--json", benchdataFile)
+	analyzeRes, analyzeErr := r.Run(ctx, "warp-analyze-get", analyzeArgs)
+	if analyzeErr != nil {
+		var transcriptPath string
+		if analyzeRes != nil {
+			transcriptPath = analyzeRes.TranscriptFile
+		}
+		warnMsg := fmt.Sprintf("warp analyze failed: %v", analyzeErr)
+		fmt.Fprintf(os.Stderr, "WARNING: %s\n", warnMsg)
+		_ = UpdateManifest(runDir, func(m map[string]any) error {
+			var warnings []any
+			if w, ok := m["warnings"].([]any); ok {
+				warnings = w
+			}
+			warnings = append(warnings, map[string]any{
+				"phase":      "get",
+				"warning":    "warp analyze failed",
+				"transcript": transcriptPath,
+			})
+			m["warnings"] = warnings
+			return nil
+		})
+	} else {
+		_ = os.WriteFile(filepath.Join(getDir, "analyze.json"), analyzeRes.Stdout, 0o644)
+	}
 
-
+	// 5. Phase get end OK (no listing step)
 	if err := rec.EndPhase("get", "OK"); err != nil {
 		return err
 	}

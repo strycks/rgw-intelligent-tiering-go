@@ -117,6 +117,11 @@ func runPreflightCmd(ctx context.Context, args []string) int {
 		return config.ExitUsage
 	}
 
+	if _, err := warp.GetS3Credentials(); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return config.ExitUsage
+	}
+
 	cfg, err := config.LoadConfig(cfgPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
@@ -142,35 +147,7 @@ func runWarpPutCmd(ctx context.Context, args []string) int {
 		return config.ExitUsage
 	}
 
-	cfg, err := config.LoadConfig(cfgPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
-		return config.ExitUsage
-	}
-
-	runDir := filepath.Join(cfg.EvidenceRoot, runID)
-	r := runner.NewRunner(runDir)
-	rec := phases.NewRecorder(runDir)
-
-	ak := os.Getenv("AWS_ACCESS_KEY_ID")
-	sk := os.Getenv("AWS_SECRET_ACCESS_KEY")
-	var lister warp.S3Lister
-	if len(cfg.S3Endpoints) > 0 && ak != "" && sk != "" {
-		lister = warp.NewDefaultS3Lister(cfg.S3Endpoints[0], cfg.S3Region, ak, sk)
-	}
-
-	daySeconds := readDaySeconds(runDir)
-
-	if err := warp.RunPut(ctx, cfg, runDir, r, rec, lister, daySeconds); err != nil {
-		fmt.Fprintf(os.Stderr, "warp put error: %v\n", err)
-		return config.ExitRuntime
-	}
-	return config.ExitOK
-}
-
-func runWarpGetCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("warp get", flag.ContinueOnError)
-	cfgPath, runID, err := parseCommonFlags(fs, args, true)
+	creds, err := warp.GetS3Credentials()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return config.ExitUsage
@@ -186,9 +163,39 @@ func runWarpGetCmd(ctx context.Context, args []string) int {
 	r := runner.NewRunner(runDir)
 	rec := phases.NewRecorder(runDir)
 
-	daySeconds := readDaySeconds(runDir)
+	lister := warp.NewDefaultS3Lister(cfg.S3Endpoints[0], cfg.S3Region, creds.AccessKeyID, creds.SecretAccessKey)
 
-	if err := warp.RunGet(ctx, cfg, runDir, r, rec, daySeconds); err != nil {
+	if err := warp.RunPut(ctx, cfg, runDir, r, rec, lister); err != nil {
+		fmt.Fprintf(os.Stderr, "warp put error: %v\n", err)
+		return config.ExitRuntime
+	}
+	return config.ExitOK
+}
+
+func runWarpGetCmd(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("warp get", flag.ContinueOnError)
+	cfgPath, runID, err := parseCommonFlags(fs, args, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return config.ExitUsage
+	}
+
+	if _, err := warp.GetS3Credentials(); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return config.ExitUsage
+	}
+
+	cfg, err := config.LoadConfig(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		return config.ExitUsage
+	}
+
+	runDir := filepath.Join(cfg.EvidenceRoot, runID)
+	r := runner.NewRunner(runDir)
+	rec := phases.NewRecorder(runDir)
+
+	if err := warp.RunGet(ctx, cfg, runDir, r, rec); err != nil {
 		fmt.Fprintf(os.Stderr, "warp get error: %v\n", err)
 		return config.ExitRuntime
 	}
@@ -214,6 +221,12 @@ func runWaitCmd(ctx context.Context, args []string) int {
 		return config.ExitUsage
 	}
 
+	creds, err := warp.GetS3Credentials()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return config.ExitUsage
+	}
+
 	cfg, err := config.LoadConfig(cfgPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
@@ -224,13 +237,8 @@ func runWaitCmd(ctx context.Context, args []string) int {
 	r := runner.NewRunner(runDir)
 	rec := phases.NewRecorder(runDir)
 
-	ak := os.Getenv("AWS_ACCESS_KEY_ID")
-	sk := os.Getenv("AWS_SECRET_ACCESS_KEY")
-	var sampler wait.ListingSampler
-	if len(cfg.S3Endpoints) > 0 && ak != "" && sk != "" {
-		lister := warp.NewDefaultS3Lister(cfg.S3Endpoints[0], cfg.S3Region, ak, sk)
-		sampler = wait.NewDefaultListingSampler(lister, cfg.Bucket)
-	}
+	lister := warp.NewDefaultS3Lister(cfg.S3Endpoints[0], cfg.S3Region, creds.AccessKeyID, creds.SecretAccessKey)
+	sampler := wait.NewDefaultListingSampler(lister, cfg.Bucket)
 
 	if err := wait.RunWait(ctx, cfg, runDir, r, rec, sampler, until); err != nil {
 		fmt.Fprintf(os.Stderr, "wait finished: %v\n", err)
