@@ -2,6 +2,8 @@ package export
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/csv"
 	"fmt"
 	"os"
@@ -374,6 +376,190 @@ func TestU18_ExportValidationAndErrors(t *testing.T) {
 		}
 		if !strings.Contains(string(schemaBytes), "MISSING: wait/resettle/listing.jsonl") {
 			t.Errorf("expected SCHEMA.md to contain 'MISSING: wait/resettle/listing.jsonl', got:\n%s", string(schemaBytes))
+		}
+	})
+
+	// 7. warp/put/listing.json is a directory (read error) → exit 1, error names the path
+	t.Run("warp_put_listing_is_dir", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+
+		_ = os.Remove(filepath.Join(tmpDir, "warp", "put", "listing.json"))
+		_ = os.Mkdir(filepath.Join(tmpDir, "warp", "put", "listing.json"), 0o755)
+
+		err := ExportRun(tmpDir, filepath.Join(tmpDir, "graphs"))
+		if err == nil {
+			t.Fatalf("expected error when warp/put/listing.json is a directory")
+		}
+		if !strings.Contains(err.Error(), filepath.Join("warp", "put", "listing.json")) {
+			t.Errorf("expected error to mention 'warp/put/listing.json', got: %v", err)
+		}
+	})
+
+	// 8. prometheus/status.json is a directory → exit 1
+	t.Run("prom_status_is_dir", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+
+		_ = os.Remove(filepath.Join(tmpDir, "prometheus", "status.json"))
+		_ = os.Mkdir(filepath.Join(tmpDir, "prometheus", "status.json"), 0o755)
+
+		err := ExportRun(tmpDir, filepath.Join(tmpDir, "graphs"))
+		if err == nil {
+			t.Fatalf("expected error when prometheus/status.json is a directory")
+		}
+		if !strings.Contains(err.Error(), filepath.Join("prometheus", "status.json")) {
+			t.Errorf("expected error to mention 'prometheus/status.json', got: %v", err)
+		}
+	})
+
+	// 9. config/bench.json missing but bench.json exists at the root → exit 1
+	t.Run("missing_config_bench_json_root_fallback", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+
+		_ = os.RemoveAll(filepath.Join(tmpDir, "config"))
+		_ = os.WriteFile(filepath.Join(tmpDir, "bench.json"), []byte(
+			`{"storage_classes":["STANDARD","COLD","GLACIER"]}`+"\n",
+		), 0o644)
+
+		err := ExportRun(tmpDir, filepath.Join(tmpDir, "graphs"))
+		if err == nil {
+			t.Fatalf("expected error when config/bench.json is missing even if root bench.json exists")
+		}
+	})
+
+	// 10. export OK, change one query's evidence to SKIPPED → export again → prom/<id>.csv is gone
+	t.Run("stale_prom_query_removed", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+
+		outDir := filepath.Join(tmpDir, "graphs")
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatalf("first export failed: %v", err)
+		}
+
+		poolObjCsv := filepath.Join(outDir, "prom", "pool_objects.csv")
+		if _, err := os.Stat(poolObjCsv); err != nil {
+			t.Fatalf("expected %s to exist after first export", poolObjCsv)
+		}
+
+		_ = os.WriteFile(filepath.Join(tmpDir, "prometheus", "pool_objects.json"), []byte(
+			`{"status":"SKIPPED","reason":"query skipped"}`+"\n",
+		), 0o644)
+
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatalf("second export failed: %v", err)
+		}
+
+		if _, err := os.Stat(poolObjCsv); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed after rerun with SKIPPED query, got stat err: %v", poolObjCsv, err)
+		}
+	})
+
+	// 11. remove every line of an event group from the log → export again → that component CSV is gone
+	t.Run("stale_component_event_removed", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+
+		outDir := filepath.Join(tmpDir, "graphs")
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatalf("first export failed: %v", err)
+		}
+
+		compCsv := filepath.Join(outDir, "components", "agent__rgw-1__job.csv")
+		if _, err := os.Stat(compCsv); err != nil {
+			t.Fatalf("expected %s to exist after first export", compCsv)
+		}
+
+		// Delete all lines of job event group from log
+		_ = os.WriteFile(filepath.Join(tmpDir, "logs", "rgw-1", "rgw-tiering-agent.stdout.log"), []byte(
+			`2026-10-08T12:01:30.000000000Z {"event":"other","result":"committed"}`+"\n",
+		), 0o644)
+
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatalf("second export failed: %v", err)
+		}
+
+		if _, err := os.Stat(compCsv); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed after rerun with event group deleted, got stat err: %v", compCsv, err)
+		}
+	})
+
+	// 12. missing warp/put/listing.json → exit 0, SCHEMA.md has MISSING: warp/put/listing.json
+	t.Run("missing_warp_put_listing", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+
+		_ = os.Remove(filepath.Join(tmpDir, "warp", "put", "listing.json"))
+
+		outDir := filepath.Join(tmpDir, "graphs")
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatalf("ExportRun should succeed with exit 0 when warp/put/listing.json is missing, got: %v", err)
+		}
+
+		schemaBytes, err := os.ReadFile(filepath.Join(outDir, "SCHEMA.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(schemaBytes), "MISSING: warp/put/listing.json") {
+			t.Errorf("expected SCHEMA.md to contain 'MISSING: warp/put/listing.json', got:\n%s", string(schemaBytes))
+		}
+	})
+
+	// 13. export fails midway → the old graphs/ directory is unchanged (compare sha256), no .tmp-* directory left
+	t.Run("error_midway_preserves_old_output", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+
+		outDir := filepath.Join(tmpDir, "graphs")
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatalf("first export failed: %v", err)
+		}
+
+		hashDir := func(dir string) map[string]string {
+			hashes := make(map[string]string)
+			_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+				if err != nil || info.IsDir() {
+					return nil
+				}
+				rel, _ := filepath.Rel(dir, path)
+				b, _ := os.ReadFile(path)
+				h := sha256.Sum256(b)
+				hashes[rel] = hex.EncodeToString(h[:])
+				return nil
+			})
+			return hashes
+		}
+
+		hashesBefore := hashDir(outDir)
+
+		// Inject an error midway (corrupt wait/settle/listing.jsonl)
+		_ = os.WriteFile(filepath.Join(tmpDir, "wait", "settle", "listing.jsonl"), []byte("corrupt-json\n"), 0o644)
+
+		err := ExportRun(tmpDir, outDir)
+		if err == nil {
+			t.Fatalf("expected export error midway")
+		}
+
+		hashesAfter := hashDir(outDir)
+		if len(hashesBefore) != len(hashesAfter) {
+			t.Fatalf("file count mismatch before (%d) and after (%d)", len(hashesBefore), len(hashesAfter))
+		}
+		for f, h := range hashesBefore {
+			if hashesAfter[f] != h {
+				t.Fatalf("file %s sha256 changed after failed export", f)
+			}
+		}
+
+		entries, err := os.ReadDir(tmpDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".tmp-") {
+				t.Fatalf("temporary directory %s was not cleaned up", e.Name())
+			}
 		}
 	})
 }

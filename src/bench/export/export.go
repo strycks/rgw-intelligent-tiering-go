@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,29 +24,28 @@ func ExportRun(evidenceDir string, outDir string) error {
 	if outDir == "" {
 		outDir = filepath.Join(evidenceDir, "graphs")
 	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return fmt.Errorf("failed to create output directory %s: %w", outDir, err)
-	}
+	outDir = filepath.Clean(outDir)
 
 	// 1. Mandatory checks upfront: phases.jsonl, config/bench.json, logs/ directory
 	phasesPath := filepath.Join(evidenceDir, "phases.jsonl")
-	if _, err := os.Stat(phasesPath); err != nil {
+	if st, err := os.Stat(phasesPath); err != nil {
 		return fmt.Errorf("missing %s: %w", phasesPath, err)
+	} else if st.IsDir() {
+		return fmt.Errorf("failed to read %s: path is a directory", phasesPath)
 	}
 
 	cfgPath := filepath.Join(evidenceDir, "config", "bench.json")
-	if _, err := os.Stat(cfgPath); err != nil {
-		altCfg := filepath.Join(evidenceDir, "bench.json")
-		if _, errAlt := os.Stat(altCfg); errAlt == nil {
-			cfgPath = altCfg
-		} else {
-			return fmt.Errorf("missing config/bench.json in %s", evidenceDir)
-		}
+	if st, err := os.Stat(cfgPath); err != nil {
+		return fmt.Errorf("missing %s: %w", cfgPath, err)
+	} else if st.IsDir() {
+		return fmt.Errorf("failed to read %s: path is a directory", cfgPath)
 	}
 
 	logsDir := filepath.Join(evidenceDir, "logs")
-	if st, err := os.Stat(logsDir); err != nil || !st.IsDir() {
-		return fmt.Errorf("missing logs directory in %s", evidenceDir)
+	if st, err := os.Stat(logsDir); err != nil {
+		return fmt.Errorf("missing logs directory in %s: %w", evidenceDir, err)
+	} else if !st.IsDir() {
+		return fmt.Errorf("%s is not a directory", logsDir)
 	}
 
 	// Load bench config to read storage_classes
@@ -57,7 +58,7 @@ func ExportRun(evidenceDir string, outDir string) error {
 		return fmt.Errorf("failed to parse %s: %w", cfgPath, err)
 	}
 
-	// 2. Read phases.jsonl and find last start of phase "put"
+	// 2. Read phases.jsonl and find last start of phase \"put\"
 	phaseRecords, err := readPhaseRecords(phasesPath)
 	if err != nil {
 		return err
@@ -79,33 +80,76 @@ func ExportRun(evidenceDir string, outDir string) error {
 		return tsStr, fmt.Sprintf("%.3f", tSec)
 	}
 
-	// 3. Export phases.csv
-	if err := exportPhases(outDir, phaseRecords, calcTs); err != nil {
+	// Prepare atomic temporary directory next to outDir: <out>.tmp-<pid>
+	parentDir := filepath.Dir(outDir)
+	baseName := filepath.Base(outDir)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return fmt.Errorf("failed to create directory %s: %w", parentDir, err)
+	}
+
+	pid := os.Getpid()
+	tmpDir := filepath.Join(parentDir, fmt.Sprintf("%s.tmp-%d", baseName, pid))
+	_ = os.RemoveAll(tmpDir)
+	if err := os.Mkdir(tmpDir, 0o755); err != nil {
+		return fmt.Errorf("failed to create temp directory %s: %w", tmpDir, err)
+	}
+
+	var success bool
+	defer func() {
+		if !success {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+
+	// 3. Export phases.csv into tmpDir
+	if err := exportPhases(tmpDir, phaseRecords, calcTs); err != nil {
 		return fmt.Errorf("failed to export phases.csv: %w", err)
 	}
 
-	// 4. Export listing.csv
-	missingResettle, err := exportListing(evidenceDir, outDir, benchCfg.StorageClasses, calcTs)
+	// 4. Export listing.csv into tmpDir
+	missingWarpPut, missingSettle, missingResettle, err := exportListing(evidenceDir, tmpDir, benchCfg.StorageClasses, calcTs)
 	if err != nil {
 		return fmt.Errorf("failed to export listing.csv: %w", err)
 	}
 
-	// 5. Export prom/<query_id>.csv and prom/_status.csv
-	missingProm, err := exportProm(evidenceDir, outDir, calcTs)
+	// 5. Export prom/<query_id>.csv and prom/_status.csv into tmpDir
+	missingProm, missingPromStatus, err := exportProm(evidenceDir, tmpDir, calcTs)
 	if err != nil {
 		return fmt.Errorf("failed to export prometheus metrics: %w", err)
 	}
 
-	// 6. Export components/<component>__<host>__<event>.csv and unparsable.csv
-	if err := exportComponents(evidenceDir, outDir, calcTs); err != nil {
+	// 6. Export components/<component>__<host>__<event>.csv and unparsable.csv into tmpDir
+	if err := exportComponents(evidenceDir, tmpDir, calcTs); err != nil {
 		return fmt.Errorf("failed to export component logs: %w", err)
 	}
 
-	// 7. Generate SCHEMA.md
-	if err := generateSchemaMD(outDir, missingResettle, missingProm); err != nil {
+	// 7. Generate SCHEMA.md into tmpDir
+	if err := generateSchemaMD(tmpDir, missingWarpPut, missingSettle, missingResettle, missingProm, missingPromStatus); err != nil {
 		return fmt.Errorf("failed to write SCHEMA.md: %w", err)
 	}
 
+	// Swap tmpDir with outDir atomically
+	oldDir := filepath.Join(parentDir, fmt.Sprintf("%s.old-%d", baseName, pid))
+	_ = os.RemoveAll(oldDir)
+
+	if _, err := os.Lstat(outDir); err == nil {
+		if err := os.Rename(outDir, oldDir); err != nil {
+			return fmt.Errorf("failed to rename existing %s to %s: %w", outDir, oldDir, err)
+		}
+		if err := os.Rename(tmpDir, outDir); err != nil {
+			_ = os.Rename(oldDir, outDir)
+			return fmt.Errorf("failed to publish %s: %w", outDir, err)
+		}
+		_ = os.RemoveAll(oldDir)
+	} else if errors.Is(err, fs.ErrNotExist) {
+		if err := os.Rename(tmpDir, outDir); err != nil {
+			return fmt.Errorf("failed to publish %s: %w", outDir, err)
+		}
+	} else {
+		return fmt.Errorf("failed to stat %s: %w", outDir, err)
+	}
+
+	success = true
 	return nil
 }
 
@@ -168,17 +212,17 @@ type listingEntry struct {
 	Classes map[string]int64 `json:"classes"`
 }
 
-func exportListing(evidenceDir, outDir string, configuredClasses []string, calcTs func(time.Time) (string, string)) (missingResettle bool, err error) {
+func exportListing(evidenceDir, outDir string, configuredClasses []string, calcTs func(time.Time) (string, string)) (missingWarpPut, missingSettle, missingResettle bool, err error) {
 	outPath := filepath.Join(outDir, "listing.csv")
 	fOut, err := os.Create(outPath)
 	if err != nil {
-		return false, err
+		return false, false, false, err
 	}
 	defer fOut.Close()
 
 	w := csv.NewWriter(fOut)
 	if err := w.Write([]string{"ts_start", "ts_end", "t_s", "phase", "storage_class", "count"}); err != nil {
-		return false, err
+		return false, false, false, err
 	}
 
 	writeSample := func(ph string, le listingEntry) error {
@@ -214,21 +258,45 @@ func exportListing(evidenceDir, outDir string, configuredClasses []string, calcT
 		return nil
 	}
 
-	// 1. warp/put/listing.json (phase "put")
+	// 1. warp/put/listing.json (phase \"put\")
 	putListingPath := filepath.Join(evidenceDir, "warp", "put", "listing.json")
-	if putBytes, err := os.ReadFile(putListingPath); err == nil {
+	if stPut, errPut := os.Stat(putListingPath); errPut != nil {
+		if errors.Is(errPut, fs.ErrNotExist) {
+			missingWarpPut = true
+		} else {
+			return false, false, false, fmt.Errorf("failed to stat %s: %w", putListingPath, errPut)
+		}
+	} else if stPut.IsDir() {
+		return false, false, false, fmt.Errorf("failed to read %s: path is a directory", putListingPath)
+	} else {
+		putBytes, err := os.ReadFile(putListingPath)
+		if err != nil {
+			return false, false, false, fmt.Errorf("failed to read %s: %w", putListingPath, err)
+		}
 		var le listingEntry
 		if err := json.Unmarshal(putBytes, &le); err != nil {
-			return false, fmt.Errorf("corrupt json in %s: %w", putListingPath, err)
+			return false, false, false, fmt.Errorf("corrupt json in %s: %w", putListingPath, err)
 		}
 		if err := writeSample("put", le); err != nil {
-			return false, err
+			return false, false, false, err
 		}
 	}
 
-	// 2. wait/settle/listing.jsonl (phase "settle")
+	// 2. wait/settle/listing.jsonl (phase \"settle\")
 	settlePath := filepath.Join(evidenceDir, "wait", "settle", "listing.jsonl")
-	if fSettle, err := os.Open(settlePath); err == nil {
+	if stSettle, errSettle := os.Stat(settlePath); errSettle != nil {
+		if errors.Is(errSettle, fs.ErrNotExist) {
+			missingSettle = true
+		} else {
+			return false, false, false, fmt.Errorf("failed to stat %s: %w", settlePath, errSettle)
+		}
+	} else if stSettle.IsDir() {
+		return false, false, false, fmt.Errorf("failed to read %s: path is a directory", settlePath)
+	} else {
+		fSettle, err := os.Open(settlePath)
+		if err != nil {
+			return false, false, false, fmt.Errorf("failed to open %s: %w", settlePath, err)
+		}
 		defer fSettle.Close()
 		scanner := bufio.NewScanner(fSettle)
 		scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
@@ -241,20 +309,32 @@ func exportListing(evidenceDir, outDir string, configuredClasses []string, calcT
 			}
 			var le listingEntry
 			if err := json.Unmarshal(line, &le); err != nil {
-				return false, fmt.Errorf("corrupt line in %s:%d: %w", settlePath, lineNum, err)
+				return false, false, false, fmt.Errorf("corrupt line in %s:%d: %w", settlePath, lineNum, err)
 			}
 			if err := writeSample("settle", le); err != nil {
-				return false, err
+				return false, false, false, err
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			return false, fmt.Errorf("error reading %s: %w", settlePath, err)
+			return false, false, false, fmt.Errorf("error reading %s: %w", settlePath, err)
 		}
 	}
 
-	// 3. wait/resettle/listing.jsonl (phase "resettle")
+	// 3. wait/resettle/listing.jsonl (phase \"resettle\")
 	resettlePath := filepath.Join(evidenceDir, "wait", "resettle", "listing.jsonl")
-	if fResettle, err := os.Open(resettlePath); err == nil {
+	if stResettle, errResettle := os.Stat(resettlePath); errResettle != nil {
+		if errors.Is(errResettle, fs.ErrNotExist) {
+			missingResettle = true
+		} else {
+			return false, false, false, fmt.Errorf("failed to stat %s: %w", resettlePath, errResettle)
+		}
+	} else if stResettle.IsDir() {
+		return false, false, false, fmt.Errorf("failed to read %s: path is a directory", resettlePath)
+	} else {
+		fResettle, err := os.Open(resettlePath)
+		if err != nil {
+			return false, false, false, fmt.Errorf("failed to open %s: %w", resettlePath, err)
+		}
 		defer fResettle.Close()
 		scanner := bufio.NewScanner(fResettle)
 		scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
@@ -267,44 +347,59 @@ func exportListing(evidenceDir, outDir string, configuredClasses []string, calcT
 			}
 			var le listingEntry
 			if err := json.Unmarshal(line, &le); err != nil {
-				return false, fmt.Errorf("corrupt line in %s:%d: %w", resettlePath, lineNum, err)
+				return false, false, false, fmt.Errorf("corrupt line in %s:%d: %w", resettlePath, lineNum, err)
 			}
 			if err := writeSample("resettle", le); err != nil {
-				return false, err
+				return false, false, false, err
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			return false, fmt.Errorf("error reading %s: %w", resettlePath, err)
+			return false, false, false, fmt.Errorf("error reading %s: %w", resettlePath, err)
 		}
-	} else {
-		missingResettle = true
 	}
 
 	w.Flush()
-	return missingResettle, w.Error()
+	return missingWarpPut, missingSettle, missingResettle, w.Error()
 }
 
-func exportProm(evidenceDir, outDir string, calcTs func(time.Time) (string, string)) (missingProm bool, err error) {
+func exportProm(evidenceDir, outDir string, calcTs func(time.Time) (string, string)) (missingProm, missingPromStatus bool, err error) {
 	promInDir := filepath.Join(evidenceDir, "prometheus")
-	if st, err := os.Stat(promInDir); err != nil || !st.IsDir() {
-		return true, nil
+	if st, err := os.Stat(promInDir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return true, false, nil
+		}
+		return false, false, fmt.Errorf("failed to stat %s: %w", promInDir, err)
+	} else if !st.IsDir() {
+		return false, false, fmt.Errorf("%s is not a directory", promInDir)
 	}
 
 	promOutDir := filepath.Join(outDir, "prom")
 	if err := os.MkdirAll(promOutDir, 0o755); err != nil {
-		return false, err
+		return false, false, err
 	}
 
 	// Export prom/_status.csv if status.json exists
 	statusFile := filepath.Join(promInDir, "status.json")
-	if sData, err := os.ReadFile(statusFile); err == nil {
+	if stStatus, errStatus := os.Stat(statusFile); errStatus != nil {
+		if errors.Is(errStatus, fs.ErrNotExist) {
+			missingPromStatus = true
+		} else {
+			return false, false, fmt.Errorf("failed to stat %s: %w", statusFile, errStatus)
+		}
+	} else if stStatus.IsDir() {
+		return false, false, fmt.Errorf("failed to read %s: path is a directory", statusFile)
+	} else {
+		sData, err := os.ReadFile(statusFile)
+		if err != nil {
+			return false, false, fmt.Errorf("failed to read %s: %w", statusFile, err)
+		}
 		var statuses []struct {
 			ID     string `json:"id"`
 			Status string `json:"status"`
 			Reason string `json:"reason"`
 		}
 		if err := json.Unmarshal(sData, &statuses); err != nil {
-			return false, fmt.Errorf("corrupt json in %s: %w", statusFile, err)
+			return false, false, fmt.Errorf("corrupt json in %s: %w", statusFile, err)
 		}
 		sort.Slice(statuses, func(i, j int) bool {
 			return statuses[i].ID < statuses[j].ID
@@ -312,25 +407,28 @@ func exportProm(evidenceDir, outDir string, calcTs func(time.Time) (string, stri
 
 		fStatus, err := os.Create(filepath.Join(promOutDir, "_status.csv"))
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		defer fStatus.Close()
 		wStatus := csv.NewWriter(fStatus)
 		if err := wStatus.Write([]string{"query_id", "status", "reason"}); err != nil {
-			return false, err
+			return false, false, err
 		}
 		for _, s := range statuses {
 			if err := wStatus.Write([]string{s.ID, s.Status, s.Reason}); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 		wStatus.Flush()
 		if err := wStatus.Error(); err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 
-	matches, _ := filepath.Glob(filepath.Join(promInDir, "*.json"))
+	matches, err := filepath.Glob(filepath.Join(promInDir, "*.json"))
+	if err != nil {
+		return false, false, fmt.Errorf("glob %s: %w", promInDir, err)
+	}
 	sort.Strings(matches) // Sort for determinism
 
 	for _, m := range matches {
@@ -338,10 +436,18 @@ func exportProm(evidenceDir, outDir string, calcTs func(time.Time) (string, stri
 		if base == "availability.json" || base == "status.json" {
 			continue
 		}
+		stM, err := os.Stat(m)
+		if err != nil {
+			return false, false, fmt.Errorf("failed to stat %s: %w", m, err)
+		}
+		if stM.IsDir() {
+			return false, false, fmt.Errorf("failed to read %s: path is a directory", m)
+		}
+
 		queryID := strings.TrimSuffix(base, ".json")
 		data, err := os.ReadFile(m)
 		if err != nil {
-			return false, err
+			return false, false, fmt.Errorf("failed to read %s: %w", m, err)
 		}
 
 		type promMatrixResp struct {
@@ -358,7 +464,7 @@ func exportProm(evidenceDir, outDir string, calcTs func(time.Time) (string, stri
 
 		var resp promMatrixResp
 		if err := json.Unmarshal(data, &resp); err != nil {
-			return false, fmt.Errorf("corrupt prometheus json in %s: %w", m, err)
+			return false, false, fmt.Errorf("corrupt prometheus json in %s: %w", m, err)
 		}
 		if resp.Status == "SKIPPED" {
 			continue
@@ -392,10 +498,12 @@ func exportProm(evidenceDir, outDir string, calcTs func(time.Time) (string, stri
 				if !ok {
 					continue
 				}
-				valStr := fmt.Sprintf("%v", vPair[1])
+				valStr, ok := vPair[1].(string)
+				if !ok {
+					continue
+				}
 				t := parseEpochFloat(epochFloat)
 				tsStr, tSecStr := calcTs(t)
-
 				rows = append(rows, promRow{
 					t:       t,
 					tsStr:   tsStr,
@@ -407,36 +515,38 @@ func exportProm(evidenceDir, outDir string, calcTs func(time.Time) (string, stri
 		}
 
 		sort.Slice(rows, func(i, j int) bool {
-			if rows[i].t.Equal(rows[j].t) {
-				return rows[i].series < rows[j].series
+			if !rows[i].t.Equal(rows[j].t) {
+				return rows[i].t.Before(rows[j].t)
 			}
-			return rows[i].t.Before(rows[j].t)
+			return rows[i].series < rows[j].series
 		})
 
-		fOut, err := os.Create(filepath.Join(promOutDir, queryID+".csv"))
+		csvPath := filepath.Join(promOutDir, fmt.Sprintf("%s.csv", queryID))
+		fOut, err := os.Create(csvPath)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
+
 		w := csv.NewWriter(fOut)
 		if err := w.Write([]string{"ts", "t_s", "series", "value"}); err != nil {
 			fOut.Close()
-			return false, err
+			return false, false, err
 		}
-		for _, r := range rows {
-			if err := w.Write([]string{r.tsStr, r.tSecStr, r.series, r.value}); err != nil {
+		for _, row := range rows {
+			if err := w.Write([]string{row.tsStr, row.tSecStr, row.series, row.value}); err != nil {
 				fOut.Close()
-				return false, err
+				return false, false, err
 			}
 		}
 		w.Flush()
 		if err := w.Error(); err != nil {
 			fOut.Close()
-			return false, err
+			return false, false, err
 		}
 		fOut.Close()
 	}
 
-	return false, nil
+	return false, missingPromStatus, nil
 }
 
 func exportComponents(evidenceDir, outDir string, calcTs func(time.Time) (string, string)) error {
@@ -654,7 +764,7 @@ func flattenMap(prefix string, m map[string]any, dest map[string]string) {
 	}
 }
 
-func generateSchemaMD(outDir string, missingResettle bool, missingProm bool) error {
+func generateSchemaMD(outDir string, missingWarpPut, missingSettle, missingResettle, missingProm, missingPromStatus bool) error {
 	var sb strings.Builder
 	sb.WriteString(`# Export Data Schema (rgw-tiering-bench export)
 
@@ -671,11 +781,19 @@ This document describes all CSV files exported under ` + "`graphs/`" + ` accordi
 | ` + "`SCHEMA.md`" + ` | Self-describing schema documentation | Auto-generated |
 `)
 
+	if missingWarpPut {
+		sb.WriteString("\nMISSING: warp/put/listing.json\n")
+	}
+	if missingSettle {
+		sb.WriteString("\nMISSING: wait/settle/listing.jsonl\n")
+	}
 	if missingResettle {
 		sb.WriteString("\nMISSING: wait/resettle/listing.jsonl\n")
 	}
 	if missingProm {
 		sb.WriteString("\nMISSING: prometheus/\n")
+	} else if missingPromStatus {
+		sb.WriteString("\nMISSING: prometheus/status.json\n")
 	}
 
 	return os.WriteFile(filepath.Join(outDir, "SCHEMA.md"), []byte(sb.String()), 0o644)
