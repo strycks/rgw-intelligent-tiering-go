@@ -1345,16 +1345,21 @@ func TestU_SIM_16(t *testing.T) {
 	}
 
 	// 2. report.Propose must also not mutate base policy
-	candRes := fullsim.CandidateResult{
-		Candidate: cand,
-		Train: fullsim.WindowMetrics{
-			TotalCost: 100.0,
+	fullData := artifact.FullData{
+		Schema:      artifact.SchemaFullV2,
+		Tiers:       []string{"STANDARD", "COLD", "GLACIER"},
+		InitialTier: "STANDARD",
+		Candidates: []artifact.CandidateB{
+			{
+				ID:       cand.ID,
+				Alpha:    cand.Alpha,
+				Theta:    cand.Theta,
+				Feasible: true,
+				Train:    artifact.WindowMetrics{Total: 100.0},
+			},
 		},
 	}
-	objCfg := config.ObjectiveConfig{
-		Minimize: "total_cost",
-	}
-	_, err = report.Propose([]fullsim.CandidateResult{candRes}, basePol, objCfg)
+	_, _, err = report.Propose(nil, &fullData, basePol)
 	if err != nil {
 		t.Fatalf("report.Propose: %v", err)
 	}

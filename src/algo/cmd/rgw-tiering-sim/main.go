@@ -1,22 +1,17 @@
-// Package main implements the rgw-tiering-sim CLI tool.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §13.1
-// Key Invariant: Fails closed on any error; nonzero exit code; writes strictly to specified out paths.
-// Boundary: Command-line entry point orchestrating all simulator components.
+// Package main provides the command-line interface for the RGW tiering simulator.
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3, §9.5
+// Key Invariant: Subcommands only write --out/--out-dir; fail-closed on error with single-line stderr.
+// Boundary: Simulator CLI entrypoint and subcommand dispatch.
 
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
-	"math"
 	"os"
 	"path/filepath"
-	"runtime"
-	"sort"
+	"regexp"
 	"time"
 
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
@@ -31,6 +26,8 @@ import (
 	"github.com/strycks/rgw-tiering-algo/internal/trace"
 	"github.com/strycks/rgw-tiering-algo/internal/viterbi"
 )
+
+var runIDRegex = regexp.MustCompile(`^[0-9A-Za-z._-]{1,64}$`)
 
 func main() {
 	if len(os.Args) < 2 {
@@ -51,6 +48,8 @@ func main() {
 		err = handleSweep(args)
 	case "simulate":
 		err = handleSimulate(args)
+	case "propose":
+		err = handlePropose(args)
 	case "report":
 		err = handleReport(args)
 	case "run":
@@ -71,11 +70,52 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "Usage: rgw-tiering-sim <subcommand> [flags]\n")
 	fmt.Fprintf(os.Stderr, "Subcommands:\n")
 	fmt.Fprintf(os.Stderr, "  gen      --config <synthetic.json> --out-dir <dir>\n")
-	fmt.Fprintf(os.Stderr, "  opt      --experiment <exp.json> --out <opt.json>\n")
-	fmt.Fprintf(os.Stderr, "  sweep    --experiment <exp.json> --out <sweep.json>\n")
-	fmt.Fprintf(os.Stderr, "  simulate --experiment <exp.json> --sweep <sweep.json> --opt <opt.json> --out <full.json>\n")
+	fmt.Fprintf(os.Stderr, "  opt      --experiment <exp.json> [--trace <trace>] --out <opt.json>\n")
+	fmt.Fprintf(os.Stderr, "  sweep    --experiment <exp.json> --opt <opt.json> [--trace <trace>] --out <sweep.json>\n")
+	fmt.Fprintf(os.Stderr, "  simulate --experiment <exp.json> --sweep <sweep.json> --opt <opt.json> [--trace <trace>] --out <full.json>\n")
+	fmt.Fprintf(os.Stderr, "  propose  --experiment <exp.json> --full <full.json> --out-dir <dir>\n")
 	fmt.Fprintf(os.Stderr, "  report   --run-dir <dir> --out <report.md>\n")
-	fmt.Fprintf(os.Stderr, "  run      --experiment <exp.json> --out-dir <dir>\n")
+	fmt.Fprintf(os.Stderr, "  run      --experiment <exp.json> --out-dir <dir> [--run-id <id>]\n")
+}
+
+func writeAtomicFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("mkdir for %s: %w", path, err)
+	}
+	tmpFile, err := os.CreateTemp(dir, fmt.Sprintf("%s.tmp.*", filepath.Base(path)))
+	if err != nil {
+		return fmt.Errorf("create temp for %s: %w", path, err)
+	}
+	tmpName := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		tmpFile.Close()
+		os.Remove(tmpName)
+		return fmt.Errorf("write temp for %s: %w", path, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("close temp for %s: %w", path, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("rename temp for %s: %w", path, err)
+	}
+	return nil
+}
+
+func checkOutDirEmpty(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read out-dir %s: %w", dir, err)
+	}
+	if len(entries) > 0 {
+		return fmt.Errorf("out-dir %s is not empty", dir)
+	}
+	return nil
 }
 
 func handleGen(args []string) error {
@@ -98,8 +138,12 @@ func handleGen(args []string) error {
 		return fmt.Errorf("failed to create out-dir: %w", err)
 	}
 
-	_, err = gen.Generate(cfg, cfgSHA256, *outDir)
-	return err
+	meta, err := gen.Generate(cfg, cfgSHA256, *outDir)
+	if err != nil {
+		return fmt.Errorf("gen: generate trace: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "gen: created %d objects across %d days\n", cfg.NObjects, meta.NDays)
+	return nil
 }
 
 func handleOpt(args []string) error {
@@ -116,7 +160,7 @@ func handleOpt(args []string) error {
 
 	exp, err := config.Load(*expPath)
 	if err != nil {
-		return fmt.Errorf("failed to load experiment: %w", err)
+		return fmt.Errorf("opt: failed to load experiment: %w", err)
 	}
 	if *traceOverride != "" {
 		exp.ResolvedTrace = *traceOverride
@@ -124,32 +168,48 @@ func handleOpt(args []string) error {
 
 	cm, err := cost.Load(exp.ResolvedCost)
 	if err != nil {
-		return fmt.Errorf("failed to load cost model: %w", err)
+		return fmt.Errorf("opt: failed to load cost model: %w", err)
 	}
 
 	basePol, err := loadPolicy(exp.ResolvedBasePol)
 	if err != nil {
-		return fmt.Errorf("failed to load base policy: %w", err)
+		return fmt.Errorf("opt: failed to load base policy: %w", err)
 	}
 
 	if err := cost.ValidateAgainstPolicy(cm, basePol); err != nil {
-		return fmt.Errorf("cost model does not match policy: %w", err)
+		return fmt.Errorf("opt: cost model does not match policy: %w", err)
 	}
 
 	ds, err := loadAndAggregateDataset(exp)
 	if err != nil {
-		return fmt.Errorf("failed to load dataset: %w", err)
+		return fmt.Errorf("opt: failed to load dataset: %w", err)
 	}
 
+	windows, err := exp.Windows(ds.TraceMeta)
+	if err != nil {
+		return fmt.Errorf("opt: resolve windows: %w", err)
+	}
+
+	optData, err := executeOpt(ds, cm, basePol, windows, *outPath)
+	if err != nil {
+		return fmt.Errorf("opt: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "opt: train_total=%.6g test_total=%.6g full_total=%.6g\n",
+		optData.Train.Total, optData.Test.Total, optData.Full.Total)
+	return nil
+}
+
+func executeOpt(
+	ds *aggregate.Dataset,
+	cm *cost.Model,
+	basePol policy.Policy,
+	windows config.Windows,
+	outPath string,
+) (*artifact.OPTData, error) {
 	meta := ds.TraceMeta
 	i0 := basePol.TierOf(meta.InitialStorageClass)
 	if i0 < 0 {
-		return fmt.Errorf("initial storage class %q not found in policy", meta.InitialStorageClass)
-	}
-
-	windows, err := exp.Windows(meta)
-	if err != nil {
-		return fmt.Errorf("resolve windows: %w", err)
+		return nil, fmt.Errorf("initial storage class %q not found in policy", meta.InitialStorageClass)
 	}
 
 	tierOrder := make([]string, len(basePol.Tiers))
@@ -157,8 +217,7 @@ func handleOpt(args []string) error {
 		tierOrder[i] = t.StorageClass
 	}
 
-	_, err = viterbi.ComputeSummary(ds, cm, tierOrder, i0, meta.InitialStorageClass, windows, *outPath)
-	return err
+	return viterbi.ComputeSummary(ds, cm, tierOrder, i0, meta.InitialStorageClass, windows, outPath)
 }
 
 func handleSweep(args []string) error {
@@ -171,12 +230,12 @@ func handleSweep(args []string) error {
 		return err
 	}
 	if *expPath == "" || *optPath == "" || *outPath == "" {
-		return fmt.Errorf("both --experiment, --opt, and --out must be specified")
+		return fmt.Errorf("all of --experiment, --opt, and --out must be specified")
 	}
 
 	exp, err := config.Load(*expPath)
 	if err != nil {
-		return fmt.Errorf("failed to load experiment: %w", err)
+		return fmt.Errorf("sweep: failed to load experiment: %w", err)
 	}
 	if *traceOverride != "" {
 		exp.ResolvedTrace = *traceOverride
@@ -184,50 +243,71 @@ func handleSweep(args []string) error {
 
 	var optData artifact.OPTData
 	if err := artifact.ReadJSON(*optPath, &optData, artifact.SchemaOptV2); err != nil {
-		return fmt.Errorf("failed to read opt.json: %w", err)
+		return fmt.Errorf("sweep: failed to read opt.json: %w", err)
 	}
 
 	cm, err := cost.Load(exp.ResolvedCost)
 	if err != nil {
-		return fmt.Errorf("failed to load cost model: %w", err)
+		return fmt.Errorf("sweep: failed to load cost model: %w", err)
 	}
 
 	basePol, err := loadPolicy(exp.ResolvedBasePol)
 	if err != nil {
-		return fmt.Errorf("failed to load base policy: %w", err)
+		return fmt.Errorf("sweep: failed to load base policy: %w", err)
 	}
 
 	if err := cost.ValidateAgainstPolicy(cm, basePol); err != nil {
-		return fmt.Errorf("cost model does not match policy: %w", err)
+		return fmt.Errorf("sweep: cost model does not match policy: %w", err)
 	}
 
 	ds, err := loadAndAggregateDataset(exp)
 	if err != nil {
-		return fmt.Errorf("failed to load dataset: %w", err)
+		return fmt.Errorf("sweep: failed to load dataset: %w", err)
 	}
 
+	windows, err := exp.Windows(ds.TraceMeta)
+	if err != nil {
+		return fmt.Errorf("sweep: resolve windows: %w", err)
+	}
+
+	sweepData, err := executeSweep(exp, ds, cm, basePol, windows, &optData, *outPath)
+	if err != nil {
+		return fmt.Errorf("sweep: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "sweep: evaluated %d alphas, top_k candidates=%d\n",
+		len(sweepData.Alphas), len(sweepData.TopK))
+	return nil
+}
+
+func executeSweep(
+	exp *config.Experiment,
+	ds *aggregate.Dataset,
+	cm *cost.Model,
+	basePol policy.Policy,
+	windows config.Windows,
+	optData *artifact.OPTData,
+	outPath string,
+) (*artifact.SweepData, error) {
 	meta := ds.TraceMeta
 	i0 := basePol.TierOf(meta.InitialStorageClass)
 	if i0 < 0 {
-		return fmt.Errorf("initial storage class %q not found in policy", meta.InitialStorageClass)
-	}
-
-	windows, err := exp.Windows(meta)
-	if err != nil {
-		return fmt.Errorf("resolve windows: %w", err)
+		return nil, fmt.Errorf("initial storage class %q not found in policy", meta.InitialStorageClass)
 	}
 
 	thetaGrid, err := fast.BuildThetaGrid(exp.ThetaGrid, basePol)
 	if err != nil {
-		return fmt.Errorf("build theta grid: %w", err)
+		return nil, fmt.Errorf("build theta grid: %w", err)
 	}
 
-	sweepData, err := fast.Sweep(ds, cm, basePol, i0, windows, thetaGrid, exp, &optData)
+	sweepData, err := fast.Sweep(ds, cm, basePol, i0, windows, thetaGrid, exp, optData)
 	if err != nil {
-		return fmt.Errorf("sweep: %w", err)
+		return nil, err
 	}
 
-	return artifact.WriteJSON(*outPath, sweepData)
+	if err := artifact.WriteJSON(outPath, sweepData); err != nil {
+		return nil, fmt.Errorf("write %s: %w", outPath, err)
+	}
+	return sweepData, nil
 }
 
 func handleSimulate(args []string) error {
@@ -246,7 +326,7 @@ func handleSimulate(args []string) error {
 
 	exp, err := config.Load(*expPath)
 	if err != nil {
-		return fmt.Errorf("failed to load experiment: %w", err)
+		return fmt.Errorf("simulate: failed to load experiment: %w", err)
 	}
 	if *traceOverride != "" {
 		exp.ResolvedTrace = *traceOverride
@@ -254,51 +334,70 @@ func handleSimulate(args []string) error {
 
 	cm, err := cost.Load(exp.ResolvedCost)
 	if err != nil {
-		return fmt.Errorf("failed to load cost model: %w", err)
+		return fmt.Errorf("simulate: failed to load cost model: %w", err)
 	}
 
 	basePol, err := loadPolicy(exp.ResolvedBasePol)
 	if err != nil {
-		return fmt.Errorf("failed to load base policy: %w", err)
+		return fmt.Errorf("simulate: failed to load base policy: %w", err)
 	}
 
 	if err := cost.ValidateAgainstPolicy(cm, basePol); err != nil {
-		return fmt.Errorf("cost model mismatch with base policy: %w", err)
+		return fmt.Errorf("simulate: cost model mismatch with base policy: %w", err)
 	}
 
 	ds, err := loadAndAggregateDataset(exp)
 	if err != nil {
-		return fmt.Errorf("failed to load dataset: %w", err)
+		return fmt.Errorf("simulate: failed to load dataset: %w", err)
 	}
 
-	meta := ds.TraceMeta
-	i0 := basePol.TierOf(meta.InitialStorageClass)
-	if i0 < 0 {
-		return fmt.Errorf("initial storage class %q not found in policy", meta.InitialStorageClass)
-	}
-
-	windows, err := exp.Windows(meta)
+	windows, err := exp.Windows(ds.TraceMeta)
 	if err != nil {
-		return fmt.Errorf("windows error: %w", err)
+		return fmt.Errorf("simulate: windows error: %w", err)
 	}
 
 	var sweepData artifact.SweepData
 	if err := artifact.ReadJSON(*sweepPath, &sweepData, artifact.SchemaSweepV2); err != nil {
-		return fmt.Errorf("failed to read sweep.json: %w", err)
+		return fmt.Errorf("simulate: failed to read sweep.json: %w", err)
 	}
 
 	var optData artifact.OPTData
 	if err := artifact.ReadJSON(*optPath, &optData, artifact.SchemaOptV2); err != nil {
-		return fmt.Errorf("failed to read opt.json: %w", err)
+		return fmt.Errorf("simulate: failed to read opt.json: %w", err)
 	}
 
 	var labels map[string]string
-	if meta.LabelsFile != "" {
+	if ds.TraceMeta.LabelsFile != "" {
 		metaDir := filepath.Dir(exp.ResolvedTrace)
-		labels, err = trace.LoadLabels(metaDir, meta.LabelsFile)
+		labels, err = trace.LoadLabels(metaDir, ds.TraceMeta.LabelsFile)
 		if err != nil {
-			return fmt.Errorf("failed to load labels: %w", err)
+			return fmt.Errorf("simulate: failed to load labels: %w", err)
 		}
+	}
+
+	fullData, err := executeSimulate(exp, ds, cm, basePol, windows, &sweepData, &optData, labels, *outPath)
+	if err != nil {
+		return fmt.Errorf("simulate: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "simulate: completed %d candidates\n", len(fullData.Candidates))
+	return nil
+}
+
+func executeSimulate(
+	exp *config.Experiment,
+	ds *aggregate.Dataset,
+	cm *cost.Model,
+	basePol policy.Policy,
+	windows config.Windows,
+	sweepData *artifact.SweepData,
+	optData *artifact.OPTData,
+	labels map[string]string,
+	outPath string,
+) (*artifact.FullData, error) {
+	meta := ds.TraceMeta
+	i0 := basePol.TierOf(meta.InitialStorageClass)
+	if i0 < 0 {
+		return nil, fmt.Errorf("initial storage class %q not found in policy", meta.InitialStorageClass)
 	}
 
 	numTiers := len(basePol.Tiers)
@@ -360,7 +459,7 @@ func handleSimulate(args []string) error {
 
 	resolvedObj, err := config.ResolveObjective(exp, basePol)
 	if err != nil {
-		return fmt.Errorf("resolve objective: %w", err)
+		return nil, fmt.Errorf("resolve objective: %w", err)
 	}
 
 	tierNames := make([]string, numTiers)
@@ -373,7 +472,7 @@ func handleSimulate(args []string) error {
 		c := item.cand
 		resB, _, err := fullsim.RunCandidate(ds, pre, simCfg, c)
 		if err != nil {
-			return fmt.Errorf("simulation failed for candidate %s: %w", c.ID, err)
+			return nil, fmt.Errorf("simulation failed for candidate %s: %w", c.ID, err)
 		}
 
 		var ratioTrain *float64
@@ -395,7 +494,7 @@ func handleSimulate(args []string) error {
 
 		layerATrain, layerATest, err := fast.Evaluate(ds, cm, tierNames, i0, c.Alpha, c.Theta, c.MinObjectSizeBytes, windows)
 		if err != nil {
-			return fmt.Errorf("layer A evaluate failed for candidate %s: %w", c.ID, err)
+			return nil, fmt.Errorf("layer A evaluate failed for candidate %s: %w", c.ID, err)
 		}
 
 		deltaTrain := layerATrain.Total - trainWM.Total
@@ -437,7 +536,55 @@ func handleSimulate(args []string) error {
 		Candidates: candidatesB,
 	}
 
-	return artifact.WriteJSON(*outPath, &fullData)
+	if err := artifact.WriteJSON(outPath, &fullData); err != nil {
+		return nil, fmt.Errorf("write %s: %w", outPath, err)
+	}
+	return &fullData, nil
+}
+
+func handlePropose(args []string) error {
+	fs := flag.NewFlagSet("propose", flag.ContinueOnError)
+	expPath := fs.String("experiment", "", "path to experiment.json")
+	fullPath := fs.String("full", "", "path to full.json")
+	outDir := fs.String("out-dir", "", "output directory for proposal artifacts")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *expPath == "" || *fullPath == "" || *outDir == "" {
+		return fmt.Errorf("all of --experiment, --full, and --out-dir must be specified")
+	}
+
+	exp, err := config.Load(*expPath)
+	if err != nil {
+		return fmt.Errorf("propose: load experiment: %w", err)
+	}
+
+	basePol, err := loadPolicy(exp.ResolvedBasePol)
+	if err != nil {
+		return fmt.Errorf("propose: load base policy: %w", err)
+	}
+
+	var fullData artifact.FullData
+	if err := artifact.ReadJSON(*fullPath, &fullData, artifact.SchemaFullV2); err != nil {
+		return fmt.Errorf("propose: read full.json: %w", err)
+	}
+
+	propData, propPol, err := report.Propose(exp, &fullData, basePol)
+	if err != nil {
+		return fmt.Errorf("propose: %w", err)
+	}
+
+	if err := report.WriteProposal(*outDir, propData, propPol); err != nil {
+		return fmt.Errorf("propose: write proposal: %w", err)
+	}
+
+	chosenStr := "none"
+	if propData.ChosenID != nil {
+		chosenStr = *propData.ChosenID
+	}
+	fmt.Fprintf(os.Stderr, "propose: status=%s chosen_id=%s pareto=%d\n",
+		propData.Status, chosenStr, len(propData.Pareto))
+	return nil
 }
 
 func handleReport(args []string) error {
@@ -453,19 +600,14 @@ func handleReport(args []string) error {
 
 	mdContent, err := report.GenerateMarkdownReport(*runDir)
 	if err != nil {
-		return fmt.Errorf("failed to generate markdown report: %w", err)
+		return fmt.Errorf("generate report: %w", err)
 	}
 
-	if err := os.WriteFile(*outPath, []byte(mdContent), 0644); err != nil {
-		return fmt.Errorf("failed to write report.md: %w", err)
+	if err := writeAtomicFile(*outPath, []byte(mdContent)); err != nil {
+		return fmt.Errorf("write report: %w", err)
 	}
 
-	// Also generate report.html in run-dir
-	htmlContent, err := report.GenerateHTMLReport(*runDir, 20*1024*1024)
-	if err == nil {
-		_ = os.WriteFile(filepath.Join(*runDir, "report.html"), []byte(htmlContent), 0644)
-	}
-
+	fmt.Fprintf(os.Stderr, "report: wrote report to %s (%d bytes)\n", *outPath, len(mdContent))
 	return nil
 }
 
@@ -481,160 +623,199 @@ func handleRun(args []string) error {
 		return fmt.Errorf("both --experiment and --out-dir must be specified")
 	}
 
-	exp, err := config.Load(*expPath)
-	if err != nil {
-		return fmt.Errorf("failed to load experiment: %w", err)
-	}
-
-	if err := os.MkdirAll(*outDir, 0755); err != nil {
-		return fmt.Errorf("failed to create run out-dir: %w", err)
+	if err := checkOutDirEmpty(*outDir); err != nil {
+		return fmt.Errorf("run: %w", err)
 	}
 
 	runID := *runIDFlag
 	if runID == "" {
 		runID = time.Now().UTC().Format("20060102T150405Z")
 	}
+	if !runIDRegex.MatchString(runID) {
+		return fmt.Errorf("run: invalid run-id %q: must match ^[0-9A-Za-z._-]{1,64}$", runID)
+	}
 
-	// Step 1: Generate trace if generator_config specified
-	inputHashes := make(map[string]string)
+	if err := os.MkdirAll(*outDir, 0755); err != nil {
+		return fmt.Errorf("run: create out-dir: %w", err)
+	}
+	logsDir := filepath.Join(*outDir, "logs")
+	if err := os.MkdirAll(logsDir, 0755); err != nil {
+		return fmt.Errorf("run: create logs dir: %w", err)
+	}
+
+	exp, err := config.Load(*expPath)
+	if err != nil {
+		return fmt.Errorf("run: load experiment: %w", err)
+	}
+
+	// Step 1: Generate trace if synthetic
 	if exp.GeneratorConfig != "" {
 		traceDir := filepath.Join(*outDir, "trace")
 		if err := os.MkdirAll(traceDir, 0755); err != nil {
-			return err
+			return fmt.Errorf("run: create trace dir: %w", err)
 		}
 		gCfg, gSha, err := gen.LoadConfig(exp.ResolvedGenConfig)
 		if err != nil {
-			return err
+			return fmt.Errorf("run: load gen config: %w", err)
 		}
-		inputHashes["generator_config"] = gSha
 		meta, err := gen.Generate(gCfg, gSha, traceDir)
 		if err != nil {
-			return err
+			return fmt.Errorf("run: generate trace: %w", err)
 		}
-		inputHashes["trace_sha256"] = meta.TraceSHA256
 		exp.ResolvedTrace = filepath.Join(traceDir, "trace.csv.gz")
-	} else {
-		tSha, _ := fileSHA256(exp.ResolvedTrace)
-		inputHashes["trace_sha256"] = tSha
+
+		genLog := fmt.Sprintf("step: gen\nconfig: %s\nseed: %d\nobjects: %d\ndays: %d\nsha256: %s\n",
+			exp.ResolvedGenConfig, gCfg.Seed, gCfg.NObjects, meta.NDays, meta.TraceSHA256)
+		if err := os.WriteFile(filepath.Join(logsDir, "gen.log"), []byte(genLog), 0644); err != nil {
+			return fmt.Errorf("run: write gen.log: %w", err)
+		}
 	}
-
-	costSha, _ := fileSHA256(exp.ResolvedCost)
-	inputHashes["cost_file"] = exp.ResolvedCost
-	inputHashes["cost_sha256"] = costSha
-
-	basePolSha, _ := fileSHA256(exp.ResolvedBasePol)
-	inputHashes["base_policy_sha256"] = basePolSha
 
 	cm, err := cost.Load(exp.ResolvedCost)
 	if err != nil {
-		return err
+		return fmt.Errorf("run: load cost model: %w", err)
 	}
 
-	// Write manifest.json
-	manifest := report.RunManifest{
-		RunID:       runID,
-		GitCommit:   "a5b0e13f9c96f3b45f596a95ad098f51ca0ccce1",
-		GoVersion:   runtime.Version(),
-		InputHashes: inputHashes,
-		CostSource:  cm.Source,
-		CostUnit:    cm.Unit,
-		CostExample: cm.Example,
-	}
-	if err := writeJSON(filepath.Join(*outDir, "manifest.json"), manifest); err != nil {
-		return err
+	basePol, err := loadPolicy(exp.ResolvedBasePol)
+	if err != nil {
+		return fmt.Errorf("run: load base policy: %w", err)
 	}
 
-	// Step 2: OPT
-	optFile := filepath.Join(*outDir, "opt.json")
-	if err := handleOpt([]string{"--experiment", *expPath, "--trace", exp.ResolvedTrace, "--out", optFile}); err != nil {
-		return fmt.Errorf("OPT step failed: %w", err)
+	if err := cost.ValidateAgainstPolicy(cm, basePol); err != nil {
+		return fmt.Errorf("run: cost model mismatch with policy: %w", err)
 	}
 
-	// Step 3: Sweep
-	sweepFile := filepath.Join(*outDir, "sweep.json")
-	if err := handleSweep([]string{"--experiment", *expPath, "--opt", optFile, "--trace", exp.ResolvedTrace, "--out", sweepFile}); err != nil {
-		return fmt.Errorf("sweep step failed: %w", err)
+	// Step 2: Write manifest.json
+	traceMetaPath := filepath.Join(filepath.Dir(exp.ResolvedTrace), "trace.meta.json")
+	labelsPath := filepath.Join(filepath.Dir(exp.ResolvedTrace), "labels.csv")
+	manifestData, err := report.GenerateManifest(runID, *expPath, exp, cm, traceMetaPath, labelsPath)
+	if err != nil {
+		return fmt.Errorf("run: generate manifest: %w", err)
+	}
+	if err := artifact.WriteJSON(filepath.Join(*outDir, "manifest.json"), manifestData); err != nil {
+		return fmt.Errorf("run: write manifest.json: %w", err)
 	}
 
-	// Step 4: Simulate
-	fullFile := filepath.Join(*outDir, "full.json")
-	if err := handleSimulate([]string{"--experiment", *expPath, "--trace", exp.ResolvedTrace, "--sweep", sweepFile, "--opt", optFile, "--out", fullFile}); err != nil {
-		return fmt.Errorf("simulate step failed: %w", err)
+	// Step 3: Load dataset, write trace_summary.json and payback.json
+	ds, err := loadAndAggregateDataset(exp)
+	if err != nil {
+		return fmt.Errorf("run: load dataset: %w", err)
 	}
 
-	// Step 5: Propose
-	var fullData artifact.FullData
-	_ = artifact.ReadJSON(fullFile, &fullData, artifact.SchemaFullV2)
-	candResults := make([]fullsim.CandidateResult, len(fullData.Candidates))
-	for i, c := range fullData.Candidates {
-		candResults[i] = fullsim.CandidateResult{
-			Candidate: fullsim.Candidate{
-				ID:                 c.ID,
-				Alpha:              c.Alpha,
-				Theta:              c.Theta,
-				MinObjectSizeBytes: c.MinObjectSizeBytes,
-				IsBaseline:         c.IsBaseline,
-			},
-			Train: fullsim.WindowMetrics{
-				TotalCost:       c.Train.Total,
-				StorageCost:     c.Train.Storage,
-				AccessCost:      c.Train.Access,
-				MoveCost:        c.Train.Move,
-				EvalCost:        c.Train.Eval,
-				ColdAccessRatio: c.Train.ColdAccessRatio,
-				MeanLatencyMs:   c.Train.MeanLatencyMs,
-				Transitions:     c.Train.Transitions,
-				EvalJobs:        c.Train.EvalJobs,
-			},
-			Test: fullsim.WindowMetrics{
-				TotalCost:       c.Test.Total,
-				StorageCost:     c.Test.Storage,
-				AccessCost:      c.Test.Access,
-				MoveCost:        c.Test.Move,
-				EvalCost:        c.Test.Eval,
-				ColdAccessRatio: c.Test.ColdAccessRatio,
-				MeanLatencyMs:   c.Test.MeanLatencyMs,
-				Transitions:     c.Test.Transitions,
-				EvalJobs:        c.Test.EvalJobs,
-			},
-			JobsByPath: fullsim.JobPathCounts{
-				Recalc:     c.JobsByPath["recalc"],
-				Transition: c.JobsByPath["transition"],
-				K0:         c.JobsByPath["k0"],
-				TooSmall:   c.JobsByPath["too_small"],
-			},
-			Transitions:       c.Train.Transitions,
-			FinalTierFraction: c.FinalTierFraction,
-			ByClass:           c.ByClass,
+	windows, err := exp.Windows(ds.TraceMeta)
+	if err != nil {
+		return fmt.Errorf("run: resolve windows: %w", err)
+	}
+
+	var labels map[string]string
+	if ds.TraceMeta.LabelsFile != "" {
+		metaDir := filepath.Dir(exp.ResolvedTrace)
+		labels, err = trace.LoadLabels(metaDir, ds.TraceMeta.LabelsFile)
+		if err != nil {
+			return fmt.Errorf("run: load labels: %w", err)
 		}
 	}
 
-	basePol, _ := loadPolicy(exp.ResolvedBasePol)
-	propRes, err := report.Propose(candResults, basePol, exp.Objective)
-	if err == nil && propRes.Status == "FEASIBLE" {
-		_ = os.WriteFile(filepath.Join(*outDir, "proposed_policy.json"), []byte(propRes.ProposedPolicyJSON), 0644)
+	tsData := report.GenerateTraceSummary(ds, windows, labels)
+	if err := artifact.WriteJSON(filepath.Join(*outDir, "trace_summary.json"), tsData); err != nil {
+		return fmt.Errorf("run: write trace_summary.json: %w", err)
 	}
 
-	// Step 6: Report
-	reportMDFile := filepath.Join(*outDir, "report.md")
-	if err := handleReport([]string{"--run-dir", *outDir, "--out", reportMDFile}); err != nil {
-		return fmt.Errorf("report step failed: %w", err)
+	tierNames := make([]string, len(basePol.Tiers))
+	for i, t := range basePol.Tiers {
+		tierNames[i] = t.StorageClass
+	}
+	pbData := report.GeneratePaybackData(cm, tierNames)
+	if err := artifact.WriteJSON(filepath.Join(*outDir, "payback.json"), pbData); err != nil {
+		return fmt.Errorf("run: write payback.json: %w", err)
 	}
 
+	// Step 4: OPT
+	optPath := filepath.Join(*outDir, "opt.json")
+	optData, err := executeOpt(ds, cm, basePol, windows, optPath)
+	if err != nil {
+		return fmt.Errorf("run: opt step: %w", err)
+	}
+	optLog := fmt.Sprintf("step: opt\nobjects: %d\nwindows: train=[%d,%d) test=[%d,%d) full=[%d,%d)\ntrain_total: %.6g\ntest_total: %.6g\nfull_total: %.6g\n",
+		len(ds.Objects), windows.TrainStart, windows.Split, windows.Split, windows.End, windows.Start, windows.End,
+		optData.Train.Total, optData.Test.Total, optData.Full.Total)
+	if err := os.WriteFile(filepath.Join(logsDir, "opt.log"), []byte(optLog), 0644); err != nil {
+		return fmt.Errorf("run: write opt.log: %w", err)
+	}
+
+	// Step 5: Sweep
+	sweepPath := filepath.Join(*outDir, "sweep.json")
+	sweepData, err := executeSweep(exp, ds, cm, basePol, windows, optData, sweepPath)
+	if err != nil {
+		return fmt.Errorf("run: sweep step: %w", err)
+	}
+	sweepLog := fmt.Sprintf("step: sweep\nalphas_evaluated: %d\ngrid_points: %d\ntop_k: %d\n",
+		len(sweepData.Alphas), len(sweepData.ThetaGrid.Values), len(sweepData.TopK))
+	if err := os.WriteFile(filepath.Join(logsDir, "sweep.log"), []byte(sweepLog), 0644); err != nil {
+		return fmt.Errorf("run: write sweep.log: %w", err)
+	}
+
+	// Step 6: Simulate
+	fullPath := filepath.Join(*outDir, "full.json")
+	fullData, err := executeSimulate(exp, ds, cm, basePol, windows, sweepData, optData, labels, fullPath)
+	if err != nil {
+		return fmt.Errorf("run: simulate step: %w", err)
+	}
+	simLog := fmt.Sprintf("step: simulate\ncandidates_simulated: %d\ntiers: %d\n",
+		len(fullData.Candidates), len(fullData.Tiers))
+	if err := os.WriteFile(filepath.Join(logsDir, "simulate.log"), []byte(simLog), 0644); err != nil {
+		return fmt.Errorf("run: write simulate.log: %w", err)
+	}
+
+	// Step 7: Propose
+	propData, propPol, err := report.Propose(exp, fullData, basePol)
+	if err != nil {
+		return fmt.Errorf("run: propose step: %w", err)
+	}
+	if err := report.WriteProposal(*outDir, propData, propPol); err != nil {
+		return fmt.Errorf("run: write proposal: %w", err)
+	}
+	chosenIDStr := "none"
+	if propData.ChosenID != nil {
+		chosenIDStr = *propData.ChosenID
+	}
+	propLog := fmt.Sprintf("step: propose\nstatus: %s\nchosen_id: %s\npareto_count: %d\n",
+		propData.Status, chosenIDStr, len(propData.Pareto))
+	if err := os.WriteFile(filepath.Join(logsDir, "propose.log"), []byte(propLog), 0644); err != nil {
+		return fmt.Errorf("run: write propose.log: %w", err)
+	}
+
+	// Step 8: Report
+	reportPath := filepath.Join(*outDir, "report.md")
+	mdContent, err := report.GenerateMarkdownReport(*outDir)
+	if err != nil {
+		return fmt.Errorf("run: report step: %w", err)
+	}
+	if err := writeAtomicFile(reportPath, []byte(mdContent)); err != nil {
+		return fmt.Errorf("run: write report.md: %w", err)
+	}
+	reportLog := fmt.Sprintf("step: report\noutput: %s\nsize_bytes: %d\nstatus: complete\n",
+		reportPath, len(mdContent))
+	if err := os.WriteFile(filepath.Join(logsDir, "report.log"), []byte(reportLog), 0644); err != nil {
+		return fmt.Errorf("run: write report.log: %w", err)
+	}
+
+	fmt.Fprintf(os.Stderr, "run: complete, run_id=%s out_dir=%s status=%s chosen_id=%s\n",
+		runID, *outDir, propData.Status, chosenIDStr)
 	return nil
 }
 
 func loadPolicy(path string) (policy.Policy, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return policy.Policy{}, err
+		return policy.Policy{}, fmt.Errorf("read policy %s: %w", path, err)
 	}
 	var p policy.Policy
 	if err := json.Unmarshal(data, &p); err != nil {
-		return policy.Policy{}, err
+		return policy.Policy{}, fmt.Errorf("parse policy %s: %w", path, err)
 	}
 	if err := p.Validate(); err != nil {
-		return policy.Policy{}, err
+		return policy.Policy{}, fmt.Errorf("validate policy %s: %w", path, err)
 	}
 	return p, nil
 }
@@ -647,74 +828,17 @@ func loadAndAggregateDataset(exp *config.Experiment) (*aggregate.Dataset, error)
 	}
 	defer src.Close()
 
-	meta := src.Meta()
-	startDay := meta.StartDay
-	nDays := meta.NDays
-	if nDays <= 0 {
-		nDays = 400
-	}
-
 	aggCfg := aggregate.Config{
-		DaySeconds: exp.DaySeconds,
-		StartDay:   startDay,
-		NDays:      nDays,
-		MaxObjects: exp.MaxObjects,
+		DaySeconds:    exp.DaySeconds,
+		StartDay:      src.Meta().StartDay,
+		NDays:         src.Meta().NDays,
+		MaxObjects:    exp.MaxObjects,
+		MaxObjectDays: exp.MaxObjectDays,
 	}
 
-	return aggregate.Build(src, aggCfg)
-}
-
-func buildThetaGrid(recs []fast.Record, cfg config.ThetaGridConfig, basePol policy.Policy) []float64 {
-	gridMap := make(map[float64]bool)
-	if cfg.Min > 0 && cfg.Max > cfg.Min && cfg.RelStep > 0 {
-		K := int(math.Floor(math.Log(cfg.Max/cfg.Min)/math.Log(1.0+cfg.RelStep) + 1e-9))
-		for k := 0; k <= K; k++ {
-			val := cfg.Min * math.Pow(1.0+cfg.RelStep, float64(k))
-			gridMap[val] = true
-		}
-		gridMap[cfg.Max] = true
-	}
-	for _, extra := range cfg.Extra {
-		if extra > 0 {
-			gridMap[extra] = true
-		}
-	}
-	for _, tier := range basePol.Tiers {
-		if tier.MinScore > 0 {
-			gridMap[tier.MinScore] = true
-		}
-	}
-	var res []float64
-	for val := range gridMap {
-		if val > 0 {
-			res = append(res, val)
-		}
-	}
-	sort.Float64s(res)
-	return res
-}
-
-func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
+	ds, err := aggregate.Build(src, aggCfg)
 	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("failed to aggregate dataset: %w", err)
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func writeJSON(path string, val interface{}) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(val, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, b, 0644)
+	return ds, nil
 }

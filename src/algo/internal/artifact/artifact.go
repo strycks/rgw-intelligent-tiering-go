@@ -247,3 +247,122 @@ func ReadJSON(path string, v interface{}, expectedSchema string) error {
 	}
 	return nil
 }
+
+// PaybackRow describes cost differences and payback period for a tier transition.
+type PaybackRow struct {
+	SizeBytes      int64    `json:"size_bytes"`
+	From           string   `json:"from"`
+	To             string   `json:"to"`
+	MoveCost       float64  `json:"move_cost"`
+	MoveCostPerGiB float64  `json:"move_cost_per_gib"`
+	SavingPerDay   float64  `json:"saving_per_day"`
+	PaybackDays    *float64 `json:"payback_days"`
+}
+
+// PaybackData represents the payback/v1 artifact.
+type PaybackData struct {
+	Schema string       `json:"schema"`
+	Rows   []PaybackRow `json:"rows"`
+}
+
+func (p *PaybackData) GetSchema() string {
+	return p.Schema
+}
+
+type SizePercentiles struct {
+	P50 int64 `json:"p50"`
+	P90 int64 `json:"p90"`
+	P99 int64 `json:"p99"`
+	Max int64 `json:"max"`
+}
+
+type SizeBuckets struct {
+	Lt128KiB             int64 `json:"lt_128kib"`
+	Between128KiBAnd1MiB int64 `json:"between_128kib_and_1mib"`
+	Gte1MiB              int64 `json:"gte_1mib"`
+}
+
+type CreatedByWindow struct {
+	Warmup int64 `json:"warmup"`
+	Train  int64 `json:"train"`
+	Test   int64 `json:"test"`
+}
+
+// TraceSummaryData represents the trace_summary/v1 artifact.
+type TraceSummaryData struct {
+	Schema            string           `json:"schema"`
+	NObjects          int64            `json:"n_objects"`
+	StartDay          int64            `json:"start_day"`
+	NDays             int64            `json:"n_days"`
+	EventsByOp        map[string]int64 `json:"events_by_op"`
+	Counted           int64            `json:"counted"`
+	Uncounted         int64            `json:"uncounted"`
+	ReusedAfterDelete int64            `json:"reused_after_delete"`
+	DeletedObjects    int64            `json:"deleted_objects"`
+	CreatedByWindow   CreatedByWindow  `json:"created_by_window"`
+	ClassCounts       map[string]int64 `json:"class_counts,omitempty"`
+	SizeBytes         SizePercentiles  `json:"size_bytes"`
+	SizeBuckets       SizeBuckets      `json:"size_buckets"`
+}
+
+func (t *TraceSummaryData) GetSchema() string {
+	return t.Schema
+}
+
+type ViolatorItem struct {
+	ID        string        `json:"id"`
+	Violation float64       `json:"violation"`
+	Train     WindowMetrics `json:"train"`
+}
+
+type StabilityStats struct {
+	K        int     `json:"k"`
+	Spearman float64 `json:"spearman"`
+}
+
+type ChosenGap struct {
+	TrainTotal float64 `json:"train_total"`
+	TestTotal  float64 `json:"test_total"`
+}
+
+// ProposalData represents the proposal/v1 artifact.
+type ProposalData struct {
+	Schema       string          `json:"schema"`
+	Status       string          `json:"status"`
+	ChosenID     *string         `json:"chosen_id"`
+	Chosen       *CandidateB     `json:"chosen"`
+	BaselineID   string          `json:"baseline_id"`
+	TopViolators []ViolatorItem  `json:"top_violators,omitempty"`
+	Pareto       []string        `json:"pareto"`
+	Stability    *StabilityStats `json:"stability"`
+	ChosenGap    *ChosenGap      `json:"chosen_gap"`
+}
+
+func (p *ProposalData) GetSchema() string {
+	return p.Schema
+}
+
+type ManifestInputItem struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+}
+
+// ManifestData represents the manifest/v2 artifact.
+type ManifestData struct {
+	Schema             string                       `json:"schema"`
+	RunID              string                       `json:"run_id"`
+	SimulatorRevision  string                       `json:"simulator_revision"`
+	VCSModified        *bool                        `json:"vcs_modified"`
+	GoVersion          string                       `json:"go_version"`
+	ExperimentResolved interface{}                  `json:"experiment_resolved"`
+	Inputs             map[string]ManifestInputItem `json:"inputs"`
+	AgentsnapSnapshot  json.RawMessage              `json:"agentsnap_snapshot"`
+	CostSource         string                       `json:"cost_source"`
+	CostUnit           string                       `json:"cost_unit"`
+	CostUnitNote       string                       `json:"cost_unit_note"`
+	CostExample        bool                         `json:"cost_example"`
+}
+
+func (m *ManifestData) GetSchema() string {
+	return m.Schema
+}

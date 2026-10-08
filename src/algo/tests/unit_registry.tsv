@@ -83,3 +83,9 @@ U-TR-05	internal/trace	TestU_TR_05	Validation of trace metadata, labels, and day
 U-GEN-09	internal/gen	TestU_GEN_09	Validation of synthetic generator v2 configuration rules	active
 U-COST-05	internal/cost	TestU_COST_05	Validation of required cost model fields and integer prices	active
 U-COST-06	internal/cost	TestU_COST_06	Cross-checking cost model tiers against policy tiers	active
+U-PROP-01	internal/report	TestU_PROP_01	Candidate selection under multi-tier constraints and Pareto stability	active
+U-PROP-02	cmd/rgw-tiering-sim	TestU_PROP_02	Output directory non-empty check and stale policy collision rejection	active
+U-RPT-05	internal/report	TestU_RPT_05	Report reproducibility without external files and complete payback table	active
+U-RPT-06	internal/report	TestU_RPT_06	Manifest schema completeness without hardcoded hashes and embedded snapshot	active
+U-CLI-01	cmd/rgw-tiering-sim	TestU_CLI_01	CLI fail-closed behavior on unwritable outputs and corrupted inputs	active
+U-CLI-02	cmd/rgw-tiering-sim	TestU_CLI_02	CLI output filesystem isolation restricting modifications to specified targets	active

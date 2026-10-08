@@ -1,173 +1,301 @@
-// Package report generates Markdown and interactive HTML simulation reports and proposed policies.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §9.2, §13.3, §13.4, §13.5
+// Package report generates Markdown simulation reports and proposed policies.
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3
 // Key Invariant: A7: All numbers derived from JSON output; A8: proposed_policy.json passes policy.Validate.
-// Boundary: Report generation and agent policy proposal from simulation artifacts.
+// Boundary: Report generation and agent policy proposal from typed simulation artifacts.
 
 package report
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
 
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
+	"github.com/strycks/rgw-tiering-algo/internal/artifact"
 	"github.com/strycks/rgw-tiering-algo/internal/config"
-	"github.com/strycks/rgw-tiering-algo/internal/fullsim"
 )
 
-type ViolatingCandidate struct {
-	Candidate       fullsim.Candidate  `json:"candidate"`
-	TotalCostTrain  float64            `json:"total_cost_train"`
-	TotalViolation  float64            `json:"total_violation"`
-	ConstraintDiffs map[string]float64 `json:"constraint_diffs"`
+func candBetter(a, b artifact.CandidateB) bool {
+	if a.Feasible != b.Feasible {
+		return a.Feasible
+	}
+	if a.Feasible {
+		if a.Train.Total != b.Train.Total {
+			return a.Train.Total < b.Train.Total
+		}
+	} else {
+		if a.Violation != b.Violation {
+			return a.Violation < b.Violation
+		}
+		if a.Train.Total != b.Train.Total {
+			return a.Train.Total < b.Train.Total
+		}
+	}
+	if a.Alpha != b.Alpha {
+		return a.Alpha > b.Alpha
+	}
+	for i := 0; i < len(a.Theta) && i < len(b.Theta); i++ {
+		if a.Theta[i] != b.Theta[i] {
+			return a.Theta[i] > b.Theta[i]
+		}
+	}
+	return a.MinObjectSizeBytes < b.MinObjectSizeBytes
 }
 
-type ProposalResult struct {
-	Status                 string                   `json:"status"` // "FEASIBLE" or "NO_FEASIBLE_CANDIDATE"
-	ChosenCandidate        *fullsim.Candidate       `json:"chosen_candidate,omitempty"`
-	ChosenCandidateResult  *fullsim.CandidateResult `json:"chosen_candidate_result,omitempty"`
-	ProposedPolicy         *policy.Policy           `json:"proposed_policy,omitempty"`
-	ProposedPolicyJSON     string                   `json:"proposed_policy_json,omitempty"`
-	TopViolatingCandidates []ViolatingCandidate     `json:"top_violating_candidates,omitempty"`
-}
-
-// Propose selects the best feasible candidate based on train window total_cost and constraints.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §9.2
+// Propose selects the best candidate configuration from FullData according to FIX_v1 §9.1.
 func Propose(
-	candidates []fullsim.CandidateResult,
+	exp *config.Experiment,
+	full *artifact.FullData,
 	basePol policy.Policy,
-	objCfg config.ObjectiveConfig,
-) (*ProposalResult, error) {
-	if len(candidates) == 0 {
-		return nil, fmt.Errorf("no candidates provided to propose")
+) (*artifact.ProposalData, *policy.Policy, error) {
+	if len(full.Candidates) == 0 {
+		return nil, nil, fmt.Errorf("no candidates in full simulation output")
 	}
 
-	tierIndices := make(map[string]int)
-	for i, t := range basePol.Tiers {
-		tierIndices[t.StorageClass] = i
-	}
-
-	var feasibleResults []fullsim.CandidateResult
-	var violatingList []ViolatingCandidate
-
-	for _, candRes := range candidates {
-		isFeasible := true
-		var totalViol float64
-		diffs := make(map[string]float64)
-
-		for _, c := range objCfg.Constraints {
-			var val float64
-			switch c.Metric {
-			case "cold_access_ratio":
-				idx, ok := tierIndices[c.TierFrom]
-				if !ok || idx <= 0 || idx-1 >= len(candRes.Train.ColdAccessRatio) {
-					isFeasible = false
-					continue
-				}
-				val = candRes.Train.ColdAccessRatio[idx-1]
-			case "mean_latency_ms":
-				val = candRes.Train.MeanLatencyMs
-			}
-
-			if val > c.Max {
-				isFeasible = false
-				if c.Max > 0 {
-					totalViol += (val / c.Max) - 1.0
-				} else {
-					totalViol += val
-				}
-				diffs[c.Metric] = val - c.Max
-			}
-		}
-
-		if isFeasible {
-			feasibleResults = append(feasibleResults, candRes)
-		} else {
-			violatingList = append(violatingList, ViolatingCandidate{
-				Candidate:       candRes.Candidate,
-				TotalCostTrain:  candRes.Train.TotalCost,
-				TotalViolation:  totalViol,
-				ConstraintDiffs: diffs,
-			})
-		}
-	}
-
-	if len(feasibleResults) > 0 {
-		// Deterministic sort: total_cost ASC, then alpha DESC, then theta[0] DESC
-		sort.Slice(feasibleResults, func(i, j int) bool {
-			ci := feasibleResults[i]
-			cj := feasibleResults[j]
-			if math.Abs(ci.Train.TotalCost-cj.Train.TotalCost) > 1e-9 {
-				return ci.Train.TotalCost < cj.Train.TotalCost
-			}
-			if math.Abs(ci.Candidate.Alpha-cj.Candidate.Alpha) > 1e-9 {
-				return ci.Candidate.Alpha > cj.Candidate.Alpha
-			}
-			th0_i := 0.0
-			if len(ci.Candidate.Theta) > 0 {
-				th0_i = ci.Candidate.Theta[0]
-			}
-			th0_j := 0.0
-			if len(cj.Candidate.Theta) > 0 {
-				th0_j = cj.Candidate.Theta[0]
-			}
-			return th0_i > th0_j
-		})
-
-		best := feasibleResults[0]
-
-		// Construct proposed policy matching agent config format
-		propPol := basePol
-		propPol.Tiers = make([]policy.Tier, len(basePol.Tiers))
-		for i, t := range basePol.Tiers {
-			propPol.Tiers[i] = t
-			if len(t.AlsoMatches) > 0 {
-				propPol.Tiers[i].AlsoMatches = make([]string, len(t.AlsoMatches))
-				copy(propPol.Tiers[i].AlsoMatches, t.AlsoMatches)
-			}
-		}
-		propPol.EWMAAlpha = best.Candidate.Alpha
-		propPol.MinObjectSizeBytes = best.Candidate.MinObjectSizeBytes
-		propPol.DeferDays = basePol.DeferDays
-		propPol.MaxEvalHorizonDays = basePol.MaxEvalHorizonDays
-
-		nTiers := len(propPol.Tiers)
-		for i := 0; i < nTiers-1; i++ {
-			propPol.Tiers[i].MinScore = best.Candidate.Theta[i]
-		}
-		propPol.Tiers[nTiers-1].MinScore = 0.0
-
-		// Invariant: A8: proposed_policy.json always passes policy.Validate
-		if err := propPol.Validate(); err != nil {
-			return nil, fmt.Errorf("proposed policy failed validation: %w", err)
-		}
-
-		policyBytes, err := json.MarshalIndent(propPol, "", "  ")
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal proposed policy: %w", err)
-		}
-
-		return &ProposalResult{
-			Status:                "FEASIBLE",
-			ChosenCandidate:       &best.Candidate,
-			ChosenCandidateResult: &best,
-			ProposedPolicy:        &propPol,
-			ProposedPolicyJSON:    string(policyBytes),
-		}, nil
-	}
-
-	// No feasible candidates: return top 5 least violating
-	sort.Slice(violatingList, func(i, j int) bool {
-		return violatingList[i].TotalViolation < violatingList[j].TotalViolation
+	cands := make([]artifact.CandidateB, len(full.Candidates))
+	copy(cands, full.Candidates)
+	sort.SliceStable(cands, func(i, j int) bool {
+		return candBetter(cands[i], cands[j])
 	})
-	top5 := violatingList
-	if len(top5) > 5 {
-		top5 = top5[:5]
+
+	baselineID := ""
+	for _, c := range full.Candidates {
+		if c.IsBaseline {
+			baselineID = c.ID
+			break
+		}
+	}
+	if baselineID == "" && len(full.Candidates) > 0 {
+		baselineID = full.Candidates[0].ID
 	}
 
-	return &ProposalResult{
-		Status:                 "NO_FEASIBLE_CANDIDATE",
-		TopViolatingCandidates: top5,
-	}, nil
+	var status string
+	var chosenID *string
+	var chosenCopy *artifact.CandidateB
+	var chosenGap *artifact.ChosenGap
+	var topViolators []artifact.ViolatorItem
+	var propPol *policy.Policy
+
+	if cands[0].Feasible {
+		status = "FEASIBLE"
+		best := cands[0]
+		idStr := best.ID
+		chosenID = &idStr
+		chosenCopy = &best
+		chosenGap = &artifact.ChosenGap{
+			TrainTotal: best.Train.Total,
+			TestTotal:  best.Test.Total,
+		}
+
+		p := basePol
+		p.Tiers = make([]policy.Tier, len(basePol.Tiers))
+		for i, t := range basePol.Tiers {
+			p.Tiers[i] = t
+			if len(t.AlsoMatches) > 0 {
+				p.Tiers[i].AlsoMatches = make([]string, len(t.AlsoMatches))
+				copy(p.Tiers[i].AlsoMatches, t.AlsoMatches)
+			}
+		}
+		p.EWMAAlpha = best.Alpha
+		p.MinObjectSizeBytes = best.MinObjectSizeBytes
+		p.DeferDays = basePol.DeferDays
+		p.MaxEvalHorizonDays = basePol.MaxEvalHorizonDays
+
+		nTiers := len(p.Tiers)
+		for i := 0; i < nTiers-1 && i < len(best.Theta); i++ {
+			p.Tiers[i].MinScore = best.Theta[i]
+		}
+		p.Tiers[nTiers-1].MinScore = 0.0
+
+		if err := p.Validate(); err != nil {
+			return nil, nil, fmt.Errorf("proposed policy failed validation: %w", err)
+		}
+		propPol = &p
+	} else {
+		status = "NO_FEASIBLE_CANDIDATE"
+		count := 5
+		if len(cands) < count {
+			count = len(cands)
+		}
+		topViolators = make([]artifact.ViolatorItem, count)
+		for i := 0; i < count; i++ {
+			topViolators[i] = artifact.ViolatorItem{
+				ID:        cands[i].ID,
+				Violation: cands[i].Violation,
+				Train:     cands[i].Train,
+			}
+		}
+	}
+
+	// Compute Pareto front on (train.total, train.cold_access_ratio[0])
+	getCold0 := func(c artifact.CandidateB) float64 {
+		if len(c.Train.ColdAccessRatio) > 0 {
+			return c.Train.ColdAccessRatio[0]
+		}
+		return 0.0
+	}
+
+	var paretoCands []artifact.CandidateB
+	for i, ci := range full.Candidates {
+		dominated := false
+		costI := ci.Train.Total
+		coldI := getCold0(ci)
+		for j, cj := range full.Candidates {
+			if i == j {
+				continue
+			}
+			costJ := cj.Train.Total
+			coldJ := getCold0(cj)
+			if costJ <= costI && coldJ <= coldI && (costJ < costI || coldJ < coldI) {
+				dominated = true
+				break
+			}
+		}
+		if !dominated {
+			paretoCands = append(paretoCands, ci)
+		}
+	}
+	sort.SliceStable(paretoCands, func(i, j int) bool {
+		if paretoCands[i].Train.Total != paretoCands[j].Train.Total {
+			return paretoCands[i].Train.Total < paretoCands[j].Train.Total
+		}
+		return paretoCands[i].ID < paretoCands[j].ID
+	})
+	paretoIDs := make([]string, len(paretoCands))
+	for i, c := range paretoCands {
+		paretoIDs[i] = c.ID
+	}
+
+	// Compute Stability {k, spearman}
+	topKLimit := 10
+	if exp != nil && exp.TopK > 0 {
+		topKLimit = exp.TopK
+	}
+	k := len(full.Candidates)
+	if topKLimit < k {
+		k = topKLimit
+	}
+
+	var stability *artifact.StabilityStats
+	if k >= 2 {
+		byTrainTotal := make([]artifact.CandidateB, len(full.Candidates))
+		copy(byTrainTotal, full.Candidates)
+		sort.SliceStable(byTrainTotal, func(i, j int) bool {
+			if byTrainTotal[i].Train.Total != byTrainTotal[j].Train.Total {
+				return byTrainTotal[i].Train.Total < byTrainTotal[j].Train.Total
+			}
+			return byTrainTotal[i].ID < byTrainTotal[j].ID
+		})
+		topKList := byTrainTotal[:k]
+
+		trainRanks := computeRanks(topKList, func(c artifact.CandidateB) float64 { return c.Train.Total })
+		testRanks := computeRanks(topKList, func(c artifact.CandidateB) float64 { return c.Test.Total })
+
+		spearman, ok := computePearson(trainRanks, testRanks)
+		if ok {
+			stability = &artifact.StabilityStats{
+				K:        k,
+				Spearman: spearman,
+			}
+		}
+	}
+
+	propData := &artifact.ProposalData{
+		Schema:       artifact.SchemaProposalV1,
+		Status:       status,
+		ChosenID:     chosenID,
+		Chosen:       chosenCopy,
+		BaselineID:   baselineID,
+		TopViolators: topViolators,
+		Pareto:       paretoIDs,
+		Stability:    stability,
+		ChosenGap:    chosenGap,
+	}
+
+	return propData, propPol, nil
+}
+
+func computeRanks(items []artifact.CandidateB, valFn func(artifact.CandidateB) float64) []float64 {
+	n := len(items)
+	type pair struct {
+		idx int
+		val float64
+	}
+	pairs := make([]pair, n)
+	for i := 0; i < n; i++ {
+		pairs[i] = pair{idx: i, val: valFn(items[i])}
+	}
+	sort.SliceStable(pairs, func(i, j int) bool {
+		return pairs[i].val < pairs[j].val
+	})
+
+	ranks := make([]float64, n)
+	i := 0
+	for i < n {
+		j := i + 1
+		for j < n && pairs[j].val == pairs[i].val {
+			j++
+		}
+		// 1-based ranks from i+1 to j
+		avgRank := float64(i+1+j) / 2.0
+		for m := i; m < j; m++ {
+			ranks[pairs[m].idx] = avgRank
+		}
+		i = j
+	}
+	return ranks
+}
+
+func computePearson(x, y []float64) (float64, bool) {
+	n := float64(len(x))
+	if n < 2 {
+		return 0, false
+	}
+	var sumX, sumY float64
+	for i := range x {
+		sumX += x[i]
+		sumY += y[i]
+	}
+	meanX := sumX / n
+	meanY := sumY / n
+
+	var cov, varX, varY float64
+	for i := range x {
+		dx := x[i] - meanX
+		dy := y[i] - meanY
+		cov += dx * dy
+		varX += dx * dx
+		varY += dy * dy
+	}
+	if varX <= 1e-12 || varY <= 1e-12 {
+		return 0, false
+	}
+	return cov / math.Sqrt(varX*varY), true
+}
+
+// WriteProposal writes proposal.json and conditionally proposed_policy.json per FIX_v1 §9.1.
+func WriteProposal(outDir string, propData *artifact.ProposalData, propPol *policy.Policy) error {
+	polPath := filepath.Join(outDir, "proposed_policy.json")
+	if propData.Status != "FEASIBLE" {
+		if _, err := os.Stat(polPath); err == nil {
+			return fmt.Errorf("stale proposed_policy.json exists in %s", outDir)
+		}
+	}
+
+	propPath := filepath.Join(outDir, "proposal.json")
+	if err := artifact.WriteJSON(propPath, propData); err != nil {
+		return fmt.Errorf("write proposal.json: %w", err)
+	}
+
+	if propData.Status == "FEASIBLE" {
+		if propPol == nil {
+			return fmt.Errorf("proposed policy is nil for FEASIBLE status")
+		}
+		if err := artifact.WriteJSON(polPath, propPol); err != nil {
+			return fmt.Errorf("write proposed_policy.json: %w", err)
+		}
+	}
+	return nil
 }
