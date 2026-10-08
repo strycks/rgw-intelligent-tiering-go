@@ -74,14 +74,15 @@ func CheckBucketPlacementAndEmpty(ctx context.Context, bucketStatsRaw []byte, ch
 		return fmt.Errorf("bucket %q has placement rule %q, expected 'intelligent-tiering'", bucket, stats.PlacementRule)
 	}
 
-	if checker != nil {
-		empty, err := checker.IsBucketEmpty(ctx, bucket)
-		if err != nil {
-			return fmt.Errorf("failed to check if bucket %q is empty: %w", bucket, err)
-		}
-		if !empty {
-			return fmt.Errorf("bucket %q is not empty", bucket)
-		}
+	if checker == nil {
+		return fmt.Errorf("s3 bucket checker is required")
+	}
+	empty, err := checker.IsBucketEmpty(ctx, bucket)
+	if err != nil {
+		return fmt.Errorf("failed to check if bucket %q is empty: %w", bucket, err)
+	}
+	if !empty {
+		return fmt.Errorf("bucket %q is not empty", bucket)
 	}
 
 	return nil

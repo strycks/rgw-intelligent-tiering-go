@@ -128,10 +128,10 @@ func runPreflightCmd(ctx context.Context, args []string) int {
 		return config.ExitUsage
 	}
 
-	tempRunID := preflight.GenerateRunID()
-	r := runner.NewRunner(filepath.Join(cfg.EvidenceRoot, tempRunID))
-	runID, err := preflight.ExecutePreflight(ctx, cfg, r)
-	if err != nil {
+	runID := preflight.GenerateRunID()
+	runDir := filepath.Join(cfg.EvidenceRoot, runID)
+	r := runner.NewRunner(runDir)
+	if err := preflight.ExecutePreflight(ctx, cfg, r, runID, nil); err != nil {
 		fmt.Fprintf(os.Stderr, "preflight error: %v\n", err)
 		return config.ExitRuntime
 	}

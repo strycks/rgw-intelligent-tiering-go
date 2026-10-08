@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/strycks/rgw-tiering-bench/prom"
 	"github.com/strycks/rgw-tiering-bench/runner"
 	"github.com/strycks/rgw-tiering-bench/secret"
+	"github.com/strycks/rgw-tiering-bench/warp"
 )
 
 // GenerateRunID creates a UTC run ID in the format YYYYMMDDTHHMMSSZ
@@ -35,11 +37,15 @@ func BuildHostCmd(cfg *config.Config, hostAddress string, argv []string) []strin
 	return sshArgs
 }
 
-// CheckCephVersions validates that every daemon version in ceph versions -f json contains 18.2.5.
+// CheckCephVersions validates that overall map is non-empty and every version string contains 18.2.5.
 func CheckCephVersions(rawJSON []byte) error {
 	var verMap map[string]map[string]int
 	if err := json.Unmarshal(rawJSON, &verMap); err != nil {
 		return fmt.Errorf("failed to parse ceph versions json: %w", err)
+	}
+	overall, ok := verMap["overall"]
+	if !ok || len(overall) == 0 {
+		return fmt.Errorf("ceph versions json missing or empty 'overall' map")
 	}
 	for daemonType, versions := range verMap {
 		for vStr := range versions {
@@ -51,98 +57,101 @@ func CheckCephVersions(rawJSON []byte) error {
 	return nil
 }
 
-// ProvenanceMeta represents minimal provenance.json fields checked during preflight.
-type ProvenanceMeta struct {
-	Images map[string]struct {
-		ImageID string `json:"image_id"`
-	} `json:"images"`
+type ImageCheck struct {
+	Host              string  `json:"host"`
+	Component         string  `json:"component"`
+	ContainerID       string  `json:"container_id"`
+	RunningImageID    string  `json:"running_image_id"`
+	ProvenanceImageID *string `json:"provenance_image_id"`
+	Matches           bool    `json:"matches"`
 }
 
-// CheckImageProvenance verifies that inspected image IDs match provenance.json.
-func CheckImageProvenance(provenanceData []byte, component string, containerImageID string) error {
-	var meta ProvenanceMeta
-	if err := json.Unmarshal(provenanceData, &meta); err != nil {
-		return fmt.Errorf("failed to parse provenance.json: %w", err)
-	}
-	entry, exists := meta.Images[component]
-	if !exists {
-		// If key not in images, check if component matches direct tag
-		return nil
-	}
-	if entry.ImageID != "" && !strings.Contains(containerImageID, entry.ImageID) && !strings.Contains(entry.ImageID, containerImageID) {
-		return fmt.Errorf("image ID mismatch for %s: running %s != provenance %s", component, containerImageID, entry.ImageID)
-	}
-	return nil
-}
-
-// ExecutePreflight runs the complete preflight phase according to PLAN_v1 §8.1.
-func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner) (string, error) {
-	runID := GenerateRunID()
+// ExecutePreflight runs the complete preflight phase according to FIX_v1 §4.4.
+func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner, runID string, customChecker S3BucketChecker) error {
 	runDir := filepath.Join(cfg.EvidenceRoot, runID)
+	// 1. Evidence root run directory check
+	if _, err := os.Stat(runDir); err == nil {
+		return fmt.Errorf("run directory %q already exists", runDir)
+	}
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
-		return "", err
+		return fmt.Errorf("failed to create run directory: %w", err)
 	}
 
-	// 1. Copy bench.json into config/bench.json
+	// 2. Credential check
+	creds, err := warp.GetS3Credentials()
+	if err != nil {
+		return err
+	}
+
+	// Copy bench.json into config/bench.json
 	cfgDir := filepath.Join(runDir, "config")
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
-		return "", err
+		return err
 	}
 	cfgData, _ := json.MarshalIndent(cfg, "", "  ")
-	_ = os.WriteFile(filepath.Join(cfgDir, "bench.json"), cfgData, 0o644)
+	if err := os.WriteFile(filepath.Join(cfgDir, "bench.json"), cfgData, 0o644); err != nil {
+		return err
+	}
 
 	preDir := filepath.Join(runDir, "preflight")
 	if err := os.MkdirAll(preDir, 0o755); err != nil {
-		return "", err
+		return err
 	}
 
-	// 2. Ceph status & versions
+	// 3. Ceph versions and status commands
 	cephPrefix := cfg.CephCmd
 	cephVerCmd := append(append([]string{}, cephPrefix...), "ceph", "versions", "-f", "json")
 	resVer, err := r.Run(ctx, "ceph-versions", cephVerCmd)
-	if err == nil {
-		_ = os.WriteFile(filepath.Join(preDir, "ceph_versions.json"), resVer.Stdout, 0o644)
-		if err := CheckCephVersions(resVer.Stdout); err != nil {
-			return runID, fmt.Errorf("ceph version check failed: %w", err)
+	if err != nil {
+		return fmt.Errorf("ceph versions command failed: %w", err)
+	}
+	_ = os.WriteFile(filepath.Join(preDir, "ceph_versions.json"), resVer.Stdout, 0o644)
+	if err := CheckCephVersions(resVer.Stdout); err != nil {
+		return fmt.Errorf("ceph version check failed: %w", err)
+	}
+
+	saveCmds := []struct {
+		name     string
+		file     string
+		argsTail []string
+	}{
+		{"ceph-status", "ceph_status.json", []string{"ceph", "-s", "-f", "json"}},
+		{"ceph-health", "ceph_health.json", []string{"ceph", "health", "detail", "-f", "json"}},
+		{"ceph-df", "ceph_df.json", []string{"ceph", "df", "-f", "json"}},
+		{"ceph-pools", "ceph_pools.json", []string{"ceph", "osd", "pool", "ls", "detail", "-f", "json"}},
+		{"rgw-placement", "rgw_placement.json", []string{"radosgw-admin", "zonegroup", "placement", "list"}},
+	}
+	for _, sc := range saveCmds {
+		cmd := append(append([]string{}, cephPrefix...), sc.argsTail...)
+		res, err := r.Run(ctx, sc.name, cmd)
+		if err != nil {
+			return fmt.Errorf("command %s failed: %w", sc.name, err)
+		}
+		if err := os.WriteFile(filepath.Join(preDir, sc.file), res.Stdout, 0o644); err != nil {
+			return fmt.Errorf("failed to save %s: %w", sc.file, err)
 		}
 	}
 
-	cephStatusCmd := append(append([]string{}, cephPrefix...), "ceph", "-s", "-f", "json")
-	resStatus, _ := r.Run(ctx, "ceph-status", cephStatusCmd)
-	if resStatus != nil {
-		_ = os.WriteFile(filepath.Join(preDir, "ceph_status.json"), resStatus.Stdout, 0o644)
+	// 4. Host clock offsets
+	clockOffsets := make(map[string]float64)
+	for _, h := range cfg.Hosts {
+		tBefore := time.Now().UTC()
+		dateCmd := BuildHostCmd(cfg, h.Address, []string{"date", "+%s.%N"})
+		resDate, err := r.Run(ctx, fmt.Sprintf("date-%s", h.Name), dateCmd)
+		tAfter := time.Now().UTC()
+		if err != nil {
+			return fmt.Errorf("failed to get date from host %s: %w", h.Name, err)
+		}
+		dateStr := strings.TrimSpace(string(resDate.Stdout))
+		hostSec, err := strconv.ParseFloat(dateStr, 64)
+		if err != nil {
+			return fmt.Errorf("failed to parse host %s date output %q: %w", h.Name, dateStr, err)
+		}
+		midSec := float64(tBefore.UnixNano()+tAfter.UnixNano()) / 2.0 / 1e9
+		clockOffsets[h.Name] = hostSec - midSec
 	}
 
-	cephHealthCmd := append(append([]string{}, cephPrefix...), "ceph", "health", "detail", "-f", "json")
-	resHealth, _ := r.Run(ctx, "ceph-health", cephHealthCmd)
-	if resHealth != nil {
-		_ = os.WriteFile(filepath.Join(preDir, "ceph_health.json"), resHealth.Stdout, 0o644)
-	}
-
-	cephDfCmd := append(append([]string{}, cephPrefix...), "ceph", "df", "-f", "json")
-	resDf, _ := r.Run(ctx, "ceph-df", cephDfCmd)
-	if resDf != nil {
-		_ = os.WriteFile(filepath.Join(preDir, "ceph_df.json"), resDf.Stdout, 0o644)
-	}
-
-	cephPoolsCmd := append(append([]string{}, cephPrefix...), "ceph", "osd", "pool", "ls", "detail", "-f", "json")
-	resPools, _ := r.Run(ctx, "ceph-pools", cephPoolsCmd)
-	if resPools != nil {
-		_ = os.WriteFile(filepath.Join(preDir, "ceph_pools.json"), resPools.Stdout, 0o644)
-	}
-
-	placementCmd := append(append([]string{}, cephPrefix...), "radosgw-admin", "zonegroup", "placement", "list")
-	resPlacement, _ := r.Run(ctx, "rgw-placement", placementCmd)
-	if resPlacement != nil {
-		_ = os.WriteFile(filepath.Join(preDir, "rgw_placement.json"), resPlacement.Stdout, 0o644)
-	}
-
-	// 3. Hosts date & containers inspect
-	provData, err := os.ReadFile(cfg.ProvenanceFile)
-	if err != nil {
-		return runID, fmt.Errorf("failed to read provenance file %q: %w", cfg.ProvenanceFile, err)
-	}
-
+	// 5. Container inspect
 	type InspectState struct {
 		Running   bool      `json:"Running"`
 		StartedAt time.Time `json:"StartedAt"`
@@ -160,134 +169,220 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner)
 	}
 
 	nowUTC := time.Now().UTC()
-	for _, h := range cfg.Hosts {
-		dateCmd := BuildHostCmd(cfg, h.Address, []string{"date", "+%s.%N"})
-		_, _ = r.Run(ctx, fmt.Sprintf("date-%s", h.Name), dateCmd)
+	type containerInfo struct {
+		host      string
+		comp      string
+		cData     InspectContainer
+	}
+	var inspectedContainers []containerInfo
 
+	for _, h := range cfg.Hosts {
+		hostContDir := filepath.Join(preDir, "containers", h.Name)
+		if err := os.MkdirAll(hostContDir, 0o755); err != nil {
+			return err
+		}
 		for _, comp := range h.Components {
 			cName := "rgw-tiering-" + comp
 			inspectCmd := BuildHostCmd(cfg, h.Address, append(append([]string{}, cfg.DockerCmd...), "inspect", cName))
 			resInsp, err := r.Run(ctx, fmt.Sprintf("inspect-%s-%s", h.Name, comp), inspectCmd)
 			if err != nil {
-				return runID, fmt.Errorf("failed to inspect container %s on %s: %w", cName, h.Name, err)
+				return fmt.Errorf("failed to inspect container %s on %s: %w", cName, h.Name, err)
+			}
+			outPath := filepath.Join(hostContDir, cName+".json")
+			if err := os.WriteFile(outPath, resInsp.Stdout, 0o644); err != nil {
+				return fmt.Errorf("failed to save inspect output: %w", err)
 			}
 			var inspectList []InspectContainer
 			if err := json.Unmarshal(resInsp.Stdout, &inspectList); err != nil || len(inspectList) == 0 {
-				return runID, fmt.Errorf("invalid inspect output for container %s on %s", cName, h.Name)
+				return fmt.Errorf("invalid inspect output for container %s on %s", cName, h.Name)
 			}
 			cData := inspectList[0]
 
 			if !cData.State.Running {
-				return runID, fmt.Errorf("container %s on %s is not running", cName, h.Name)
+				return fmt.Errorf("container %s on %s is not running", cName, h.Name)
 			}
 			if cData.RestartCount != 0 {
-				return runID, fmt.Errorf("container %s on %s has restarted (RestartCount=%d)", cName, h.Name, cData.RestartCount)
+				return fmt.Errorf("container %s on %s has restarted (RestartCount=%d)", cName, h.Name, cData.RestartCount)
 			}
 			if cData.HostConfig.LogConfig.Type != "json-file" {
-				return runID, fmt.Errorf("container %s on %s does not use json-file log driver (uses %s)", cName, h.Name, cData.HostConfig.LogConfig.Type)
+				return fmt.Errorf("container %s on %s does not use json-file log driver (uses %s)", cName, h.Name, cData.HostConfig.LogConfig.Type)
 			}
 			if cfg.MaxContainerAgeS > 0 && !cData.State.StartedAt.IsZero() {
 				age := nowUTC.Sub(cData.State.StartedAt)
 				if age > time.Duration(cfg.MaxContainerAgeS)*time.Second {
-					return runID, fmt.Errorf("container %s on %s is too old (started %v ago, max %ds)", cName, h.Name, age, cfg.MaxContainerAgeS)
+					return fmt.Errorf("container %s on %s is too old (started %v ago, max %ds)", cName, h.Name, age, cfg.MaxContainerAgeS)
 				}
 			}
-
-			// Provenance check
-			if err := CheckImageProvenance(provData, comp, cData.Image); err != nil {
-				return runID, err
-			}
+			inspectedContainers = append(inspectedContainers, containerInfo{
+				host:  h.Name,
+				comp:  comp,
+				cData: cData,
+			})
 		}
 	}
 
-	// 4. Mode get: docker exec rgw-tiering-agent rgw-tiering-agent mode get --config <agent_config_in_container>
-	daySeconds := int64(86400)
-	if agHost := cfg.AgentHost(); agHost != nil {
-		modeCmd := BuildHostCmd(cfg, agHost.Address, append(append([]string{}, cfg.DockerCmd...), "exec", "rgw-tiering-agent", "rgw-tiering-agent", "mode", "get", "--config", cfg.AgentConfigInContainer))
-		resMode, err := r.Run(ctx, "agent-mode-get", modeCmd)
-		if err == nil {
-			var modeRes struct {
-				DaySeconds int64 `json:"day_seconds"`
-			}
-			if err := json.Unmarshal(resMode.Stdout, &modeRes); err == nil && modeRes.DaySeconds > 0 {
-				daySeconds = modeRes.DaySeconds
-			}
-		}
+	// 6. Provenance (F-D6)
+	provRaw, err := os.ReadFile(cfg.ProvenanceFile)
+	if err != nil {
+		return fmt.Errorf("failed to read provenance file %q: %w", cfg.ProvenanceFile, err)
+	}
+	var provParsed map[string]any
+	if err := json.Unmarshal(provRaw, &provParsed); err != nil {
+		return fmt.Errorf("failed to parse provenance file %q: %w", cfg.ProvenanceFile, err)
+	}
+	// Copy provenance.json verbatim
+	if err := os.WriteFile(filepath.Join(runDir, "provenance.json"), provRaw, 0o644); err != nil {
+		return fmt.Errorf("failed to copy provenance.json: %w", err)
 	}
 
-	// 5. Copy config from container and secret scan
+	// Build images check list
+	provImages, _ := provParsed["images"].(map[string]any)
+	var imageChecks []ImageCheck
+	for _, ci := range inspectedContainers {
+		var provImageID *string
+		matches := false
+		if provImages != nil {
+			if compEntry, ok := provImages[ci.comp].(map[string]any); ok {
+				if idVal, ok := compEntry["image_id"].(string); ok && idVal != "" {
+					provImageID = &idVal
+					// Exact string equality comparison
+					matches = (ci.cData.Image == idVal)
+				}
+			}
+		}
+
+		if !matches {
+			pStr := "null"
+			if provImageID != nil {
+				pStr = *provImageID
+			}
+			fmt.Fprintf(os.Stderr, "WARNING: image ID mismatch for %s on %s: running %s != provenance %s\n", ci.comp, ci.host, ci.cData.Image, pStr)
+		}
+
+		imageChecks = append(imageChecks, ImageCheck{
+			Host:              ci.host,
+			Component:         ci.comp,
+			ContainerID:       ci.cData.ID,
+			RunningImageID:    ci.cData.Image,
+			ProvenanceImageID: provImageID,
+			Matches:           matches,
+		})
+	}
+
+	// 7. mode get
+	agHost := cfg.AgentHost()
+	if agHost == nil {
+		return fmt.Errorf("no agent host configured")
+	}
+	modeCmd := BuildHostCmd(cfg, agHost.Address, append(append([]string{}, cfg.DockerCmd...), "exec", "rgw-tiering-agent", "rgw-tiering-agent", "mode", "get", "--config", cfg.AgentConfigInContainer))
+	resMode, err := r.Run(ctx, "agent-mode-get", modeCmd)
+	if err != nil {
+		return fmt.Errorf("agent mode get command failed: %w", err)
+	}
+	var modeRes struct {
+		DaySeconds int64 `json:"day_seconds"`
+	}
+	if err := json.Unmarshal(resMode.Stdout, &modeRes); err != nil {
+		return fmt.Errorf("failed to parse agent mode get JSON: %w", err)
+	}
+	if modeRes.DaySeconds <= 0 {
+		return fmt.Errorf("invalid day_seconds %d from agent mode get", modeRes.DaySeconds)
+	}
+	daySeconds := modeRes.DaySeconds
+
+	// 8. Copy config from containers & secret scan
 	secScanner := secret.NewScanner()
 	for _, h := range cfg.Hosts {
 		hostCfgDir := filepath.Join(cfgDir, h.Name)
-		_ = os.MkdirAll(hostCfgDir, 0o755)
+		if err := os.MkdirAll(hostCfgDir, 0o755); err != nil {
+			return err
+		}
 		for _, comp := range h.Components {
 			cName := "rgw-tiering-" + comp
 			cfgPathInContainer := "/etc/rgw-tiering/" + comp + ".json"
-			if comp == "transitiond" {
+			if comp == "agent" {
+				cfgPathInContainer = cfg.AgentConfigInContainer
+			} else if comp == "transitiond" {
 				cfgPathInContainer = "/opt/rgw-tiering/transition/config.json"
 			}
 			catCmd := BuildHostCmd(cfg, h.Address, append(append([]string{}, cfg.DockerCmd...), "exec", cName, "cat", cfgPathInContainer))
 			resCat, err := r.Run(ctx, fmt.Sprintf("cat-config-%s-%s", h.Name, comp), catCmd)
-			if err == nil && len(resCat.Stdout) > 0 {
-				dstFile := filepath.Join(hostCfgDir, comp+".json")
-				_ = os.WriteFile(dstFile, resCat.Stdout, 0o644)
-				hits, err := secScanner.ScanFile(dstFile)
-				if err != nil || len(hits) > 0 {
-					return runID, fmt.Errorf("secret scan failed for container config %s on %s", cName, h.Name)
-				}
+			if err != nil {
+				return fmt.Errorf("failed to cat config for %s on %s: %w", cName, h.Name, err)
+			}
+			if len(strings.TrimSpace(string(resCat.Stdout))) == 0 {
+				return fmt.Errorf("config for %s on %s is empty", cName, h.Name)
+			}
+			dstFile := filepath.Join(hostCfgDir, comp+".json")
+			if err := os.WriteFile(dstFile, resCat.Stdout, 0o644); err != nil {
+				return fmt.Errorf("failed to save config file: %w", err)
+			}
+			hits, err := secScanner.ScanFile(dstFile)
+			if err != nil || len(hits) > 0 {
+				return fmt.Errorf("secret scan failed for container config %s on %s (hits: %v)", cName, h.Name, hits)
 			}
 		}
 	}
 
-	// 6. Bucket check: placement and empty
+	// 9. Bucket check
 	bucketStatsCmd := append(append([]string{}, cephPrefix...), "radosgw-admin", "bucket", "stats", "--bucket", cfg.Bucket)
 	resBucket, err := r.Run(ctx, "bucket-stats", bucketStatsCmd)
 	if err != nil {
-		return runID, fmt.Errorf("bucket %q does not exist: %w", cfg.Bucket, err)
+		return fmt.Errorf("bucket stats failed for %q: %w", cfg.Bucket, err)
 	}
 	_ = os.WriteFile(filepath.Join(preDir, "bucket_stats.json"), resBucket.Stdout, 0o644)
 
-	// S3 empty check
-	ak := os.Getenv("AWS_ACCESS_KEY_ID")
-	sk := os.Getenv("AWS_SECRET_ACCESS_KEY")
-	var checker S3BucketChecker
-	if len(cfg.S3Endpoints) > 0 && ak != "" && sk != "" {
-		s3Client := DefaultS3Client(cfg.S3Endpoints[0], cfg.S3Region, ak, sk)
+	var checker S3BucketChecker = customChecker
+	if checker == nil {
+		s3Client := DefaultS3Client(cfg.S3Endpoints[0], cfg.S3Region, creds.AccessKeyID, creds.SecretAccessKey)
 		checker = NewDefaultS3BucketChecker(s3Client)
 	}
 	if err := CheckBucketPlacementAndEmpty(ctx, resBucket.Stdout, checker, cfg.Bucket); err != nil {
-		return runID, err
+		return err
 	}
 
-	// 7. Warp version check
+	// 10. Warp version check & Prometheus availability
 	warpVerCmd := append(append([]string{}, cfg.WarpCmd...), "--version")
 	resWarpVer, err := r.Run(ctx, "warp-version", warpVerCmd)
 	if err != nil {
-		return runID, fmt.Errorf("failed to run warp --version: %w", err)
+		return fmt.Errorf("failed to run warp --version: %w", err)
 	}
 	if err := CheckWarpVersion(string(resWarpVer.Stdout), cfg.WarpVersion); err != nil {
-		return runID, err
+		return err
 	}
 
-	// 8. Prometheus availability
 	promDir := filepath.Join(runDir, "prometheus")
 	promClient := prom.NewClient(cfg.PrometheusURL)
 	queries, _ := prom.LoadQueries()
 	_ = promClient.CheckAvailability(ctx, promDir, queries)
 
-	// Manifest initial write
+	// 11. Write manifest.json atomically
 	manifest := map[string]any{
-		"run_id":        runID,
-		"tool_version":  "1.0.0",
-		"start_time":    time.Now().UTC().Format(time.RFC3339Nano),
-		"bucket":        cfg.Bucket,
-		"day_seconds":   daySeconds,
-		"object_count":  cfg.ObjectCount,
-		"object_size":   cfg.ObjectSize,
-		"configuration": cfg,
+		"run_id":           runID,
+		"tool_version":     "1.0.0",
+		"start_time":       time.Now().UTC().Format(time.RFC3339Nano),
+		"bucket":           cfg.Bucket,
+		"day_seconds":      daySeconds,
+		"object_count":     cfg.ObjectCount,
+		"object_size":      cfg.ObjectSize,
+		"configuration":    cfg,
+		"clock_offsets_s":  clockOffsets,
+		"images":           imageChecks,
+		"provenance":       provParsed,
+		"warnings":         []any{},
 	}
-	mBytes, _ := json.MarshalIndent(manifest, "", "  ")
-	_ = os.WriteFile(filepath.Join(runDir, "manifest.json"), mBytes, 0o644)
+	mBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal manifest: %w", err)
+	}
+	tmpManifest := filepath.Join(runDir, fmt.Sprintf("manifest.json.tmp.%d", os.Getpid()))
+	if err := os.WriteFile(tmpManifest, mBytes, 0o644); err != nil {
+		return fmt.Errorf("failed to write temp manifest: %w", err)
+	}
+	if err := os.Rename(tmpManifest, filepath.Join(runDir, "manifest.json")); err != nil {
+		_ = os.Remove(tmpManifest)
+		return fmt.Errorf("failed to save manifest.json: %w", err)
+	}
 
-	return runID, nil
+	return nil
 }
