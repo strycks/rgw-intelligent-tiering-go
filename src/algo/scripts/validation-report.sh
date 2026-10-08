@@ -40,15 +40,15 @@ if [[ ! -f "${REGISTRY_FILE}" ]]; then
   exit 1
 fi
 
-python3 - <<EOF
+python3 - "${EVIDENCE_DIR}" "${RUNS_DIR}" "${REGISTRY_FILE}" <<'EOF'
 import os
 import sys
 import json
 import glob
 
-evidence_dir = "${EVIDENCE_DIR}"
-runs_dir = "${RUNS_DIR}"
-registry_file = "${REGISTRY_FILE}"
+evidence_dir = sys.argv[1]
+runs_dir = sys.argv[2]
+registry_file = sys.argv[3]
 
 # 1. Parse go test -json log
 test_status = {}
@@ -89,6 +89,8 @@ with open(registry_file, "r", encoding="utf-8") as f:
         parts = line.split("\t")
         if len(parts) >= 4:
             cid, pkg, fn, desc = parts[0], parts[1], parts[2], parts[3]
+            if cid.lower() == "id" and fn.lower() == "test_func":
+                continue
             status = test_status.get(fn, "NOT_RUN")
             if status == "PASS":
                 pass_count += 1
