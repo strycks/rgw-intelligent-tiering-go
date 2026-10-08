@@ -76,6 +76,25 @@ if [[ -z "$SRC_DIR" || -z "$REVISION" || -z "$OUT_DIR" ]]; then
   exit 2
 fi
 
+if [[ ! "$REVISION" =~ ^[0-9a-fA-F]{40}$ ]]; then
+  echo "Error: --revision must be a 40-character hex string: $REVISION" >&2
+  exit 2
+fi
+
+nl=$'\n'
+validate_path() {
+  local name="$1"
+  local val="$2"
+  if [[ -n "$val" ]]; then
+    if [[ "$val" != /* || "$val" == *'"'* || "$val" == *'\'* || "$val" == *"$nl"* ]]; then
+      echo "Error: $name must be an absolute path and must not contain quotes, backslashes, or newlines: $val" >&2
+      exit 2
+    fi
+  fi
+}
+validate_path "--rgw-module-path" "$RGW_MODULE_PATH"
+validate_path "--rgw-socket-path" "$RGW_SOCKET_PATH"
+
 # 1. Check --out before any build or tool dependencies
 if [[ -d "$OUT_DIR" ]]; then
   if [[ -n "$(ls -A "$OUT_DIR")" ]]; then
@@ -100,7 +119,7 @@ IMAGES_DIR="${OUT_DIR}/images"
 SENDER_DIR="${OUT_DIR}/sender"
 BIN_DIR="${OUT_DIR}/bin"
 LOGS_DIR="${OUT_DIR}/logs"
-mkdir -p "$CTX_DIR" "$IMAGES_DIR" "$SENDER_DIR" "$BIN_DIR" "$LOGS_DIR"
+mkdir -p "$CTX_DIR" "$IMAGES_DIR" "$BIN_DIR" "$LOGS_DIR"
 
 PROVENANCE_FILE="${OUT_DIR}/provenance.json"
 PROVENANCE_TMP="${OUT_DIR}/provenance.json.tmp"
@@ -363,19 +382,30 @@ export PROV_TRANS_TAR_SIZE="${TAR_SIZES[transitiond]}"
 export PROV_SENDER_SHA="$SENDER_SHA"
 export PROV_SENDER_SIZE="$SENDER_SIZE"
 export PROV_STRIP_FILE="${SENDER_DIR}/strip.json"
+export PROV_SKIP_SENDER="$SKIP_SENDER"
 
 python3 - <<'EOF' > "$PROVENANCE_TMP"
 import os
+import sys
 import json
 
-strip_data = None
-strip_file = os.environ.get("PROV_STRIP_FILE", "")
-if os.path.exists(strip_file):
-    try:
-        with open(strip_file, "r", encoding="utf-8") as f:
-            strip_data = json.load(f)
-    except Exception:
-        pass
+skip_sender = os.environ.get("PROV_SKIP_SENDER", "false").lower() == "true"
+if skip_sender:
+    sender_obj = None
+else:
+    strip_file = os.environ.get("PROV_STRIP_FILE", "")
+    with open(strip_file, "r", encoding="utf-8") as f:
+        strip_data = json.load(f)
+    if not isinstance(strip_data, dict):
+        sys.exit(1)
+    for k in ("size_before", "sha256_before", "size_after", "sha256_after"):
+        if k not in strip_data:
+            sys.exit(1)
+    sender_obj = {
+        "sha256": os.environ["PROV_SENDER_SHA"],
+        "size": int(os.environ["PROV_SENDER_SIZE"]),
+        "strip": strip_data
+    }
 
 provenance = {
     "revision": os.environ["PROV_REVISION"],
@@ -386,6 +416,7 @@ provenance = {
     "go_version": os.environ["PROV_GO_VER"],
     "docker_version": os.environ["PROV_DOCKER_VER"],
     "ceph_build_path": os.environ["PROV_CEPH_BUILD"],
+    "sender_skipped": skip_sender,
     "artifacts": {
         "rgw-tiering-agent": {
             "size_before": int(os.environ["PROV_AGENT_SIZE_BEFORE"]),
@@ -442,11 +473,7 @@ provenance = {
             "tar_size": int(os.environ["PROV_TRANS_TAR_SIZE"])
         }
     },
-    "sender": {
-        "sha256": os.environ["PROV_SENDER_SHA"],
-        "size": int(os.environ["PROV_SENDER_SIZE"]),
-        "strip": strip_data
-    }
+    "sender": sender_obj
 }
 
 print(json.dumps(provenance, indent=2))

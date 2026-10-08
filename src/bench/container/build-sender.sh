@@ -38,21 +38,59 @@ if [[ -z "$SRC_DIR" || -z "$OUT_DIR" ]]; then
   exit 2
 fi
 
-SRC_DIR=$(cd "$SRC_DIR" && pwd)
-mkdir -p "$OUT_DIR"
-OUT_DIR=$(cd "$OUT_DIR" && pwd)
+nl=$'\n'
+validate_path() {
+  local name="$1"
+  local val="$2"
+  if [[ -n "$val" ]]; then
+    if [[ "$val" != /* || "$val" == *'"'* || "$val" == *'\'* || "$val" == *"$nl"* ]]; then
+      echo "Error: $name must be an absolute path and must not contain quotes, backslashes, or newlines: $val" >&2
+      exit 2
+    fi
+  fi
+}
 
-LUA_SRC="${SRC_DIR}/src/ingress/lua"
-if [[ ! -d "$LUA_SRC" ]]; then
-  echo "Lua source directory not found: $LUA_SRC" >&2
-  exit 1
+validate_path "--rgw-module-path" "$RGW_MODULE_PATH"
+validate_path "--rgw-socket-path" "$RGW_SOCKET_PATH"
+
+if [[ -e "$OUT_DIR" ]]; then
+  if [[ ! -d "$OUT_DIR" ]]; then
+    echo "Error: --out path exists and is not a directory: $OUT_DIR" >&2
+    exit 1
+  fi
+  if [[ -n "$(ls -A "$OUT_DIR")" ]]; then
+    echo "Error: --out directory exists and is not empty: $OUT_DIR" >&2
+    exit 1
+  fi
 fi
 
-TMP_OUT="${OUT_DIR}/.sender_tmp_$$"
+PARENT_DIR=$(cd "$(dirname "$OUT_DIR")" 2>/dev/null && pwd || true)
+if [[ -z "$PARENT_DIR" ]]; then
+  mkdir -p "$(dirname "$OUT_DIR")"
+  PARENT_DIR=$(cd "$(dirname "$OUT_DIR")" && pwd)
+fi
+OUT_DIR="${PARENT_DIR}/$(basename "$OUT_DIR")"
+TMP_OUT="${PARENT_DIR}/.sender.tmp.$$"
+
 rm -rf "$TMP_OUT"
 mkdir -p "$TMP_OUT"
 
-trap 'rm -rf "$TMP_OUT"' EXIT
+cleanup() {
+  rm -rf "$TMP_OUT"
+}
+trap cleanup EXIT
+
+if [[ ! -d "$SRC_DIR" ]]; then
+  echo "Error: source directory not found: $SRC_DIR" >&2
+  exit 1
+fi
+
+SRC_DIR=$(cd "$SRC_DIR" && pwd)
+LUA_SRC="${SRC_DIR}/src/ingress/lua"
+if [[ ! -d "$LUA_SRC" ]]; then
+  echo "Error: Lua source directory not found: $LUA_SRC" >&2
+  exit 1
+fi
 
 USER_UID=$(id -u)
 USER_GID=$(id -g)
@@ -99,13 +137,33 @@ mod_arg="${RGW_MODULE_PATH:--}"
 sock_arg="${RGW_SOCKET_PATH:--}"
 python3 "${SCRIPT_DIR}/replace_trusted_config.py" "${TMP_OUT}/postrequest.lua" "$mod_arg" "$sock_arg"
 
-# Move verified outputs into OUT_DIR atomically
-cp "${TMP_OUT}/rgw_tiering_sender.so" "${OUT_DIR}/rgw_tiering_sender.so"
-cp "${TMP_OUT}/postrequest.lua" "${OUT_DIR}/postrequest.lua"
-cp "${TMP_OUT}/build-env.txt" "${OUT_DIR}/build-env.txt"
-cp "${TMP_OUT}/strip.json" "${OUT_DIR}/strip.json"
+# Verify all 4 required files exist and strip.json is valid
+for f in rgw_tiering_sender.so postrequest.lua build-env.txt strip.json; do
+  if [[ ! -f "${TMP_OUT}/${f}" ]]; then
+    echo "Error: missing expected artifact: ${f}" >&2
+    exit 1
+  fi
+done
+
+python3 -m json.tool "${TMP_OUT}/strip.json" >/dev/null
+
+python3 -c '
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    d = json.load(f)
+if not isinstance(d, dict):
+    sys.exit(1)
+for k in ("size_before", "sha256_before", "size_after", "sha256_after"):
+    if k not in d:
+        sys.exit(1)
+' "${TMP_OUT}/strip.json"
+
+# Publish output directory
+if [[ -d "$OUT_DIR" ]]; then
+  rmdir "$OUT_DIR"
+fi
+mv "$TMP_OUT" "$OUT_DIR"
 
 trap - EXIT
-rm -rf "$TMP_OUT"
 
 echo "Sender built successfully in: ${OUT_DIR}"
