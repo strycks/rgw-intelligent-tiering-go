@@ -398,3 +398,23 @@ func checkV15(evidenceDir string, notRun func(string, string, string) CheckResul
 
 	return CheckResult{ID: id, Name: name, Status: "PASS"}
 }
+
+// RunAndSaveChecks evaluates V-01 to V-15 and writes the results to verify/checks.json.
+func RunAndSaveChecks(evidenceDir string) ([]CheckResult, error) {
+	checks, err := RunChecks(evidenceDir)
+	if err != nil {
+		return nil, err
+	}
+	verifyDir := filepath.Join(evidenceDir, "verify")
+	if err := os.MkdirAll(verifyDir, 0o755); err != nil {
+		return nil, err
+	}
+	data, err := json.MarshalIndent(checks, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(verifyDir, "checks.json"), data, 0o644); err != nil {
+		return nil, err
+	}
+	return checks, nil
+}
