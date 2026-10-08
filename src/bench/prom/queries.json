@@ -94,5 +94,41 @@
     "expr": "rate(node_disk_io_time_seconds_total[1m])",
     "unit": "ratio",
     "description": "Node disk utilization"
+  },
+  {
+    "id": "node_disk_read_bytes",
+    "expr": "rate(node_disk_read_bytes_total[1m])",
+    "unit": "bytes/s",
+    "description": "Node disk read rate"
+  },
+  {
+    "id": "node_disk_write_bytes",
+    "expr": "rate(node_disk_written_bytes_total[1m])",
+    "unit": "bytes/s",
+    "description": "Node disk write rate"
+  },
+  {
+    "id": "node_disk_read_iops",
+    "expr": "rate(node_disk_reads_completed_total[1m])",
+    "unit": "iops",
+    "description": "Node disk read IOPS"
+  },
+  {
+    "id": "node_disk_write_iops",
+    "expr": "rate(node_disk_writes_completed_total[1m])",
+    "unit": "iops",
+    "description": "Node disk write IOPS"
+  },
+  {
+    "id": "node_net_rx_bytes",
+    "expr": "rate(node_network_receive_bytes_total[1m])",
+    "unit": "bytes/s",
+    "description": "Node network receive rate"
+  },
+  {
+    "id": "node_net_tx_bytes",
+    "expr": "rate(node_network_transmit_bytes_total[1m])",
+    "unit": "bytes/s",
+    "description": "Node network transmit rate"
   }
 ]
