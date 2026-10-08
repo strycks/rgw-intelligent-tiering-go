@@ -1,0 +1,48 @@
+{
+  "schema": "rgw-tiering-algo/experiment/v1",
+  "generator_config": "synthetic/archive-heavy.json",
+  "cost": "cost.aws-us-east-1.json",
+  "base_policy": "base_policy.json",
+  "day_seconds": 86400,
+  "warmup_days": 10,
+  "train_fraction": 0.6,
+  "objective": {
+    "minimize": "total_cost",
+    "constraints": [
+      {
+        "metric": "cold_access_ratio",
+        "tier_from": "COLD",
+        "max": 0.05
+      },
+      {
+        "metric": "mean_latency_ms",
+        "max": 50
+      }
+    ]
+  },
+  "alpha_grid": [0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7],
+  "refine_top": 2,
+  "refine_points": 5,
+  "refine_rounds": 1,
+  "theta_grid": {
+    "kind": "quantile",
+    "points": 32,
+    "extra": [1.0, 0.25]
+  },
+  "k_per_alpha": 5,
+  "top_k": 10,
+  "min_object_size_candidates": [0, 131072, 1048576],
+  "cd": {
+    "restarts": 3,
+    "max_rounds": 5,
+    "seed": 20261007
+  },
+  "workers": 4,
+  "max_objects": 50000,
+  "max_records": 1000000,
+  "plot": {
+    "plot_grid_max": 128,
+    "hist_bins": 50,
+    "max_html_bytes": 20971520
+  }
+}

@@ -1,0 +1,91 @@
+{
+  "schema": "rgw-tiering-algo/synthetic/v1",
+  "note": "Tiny synthetic workload for fast E2E test verification",
+  "seed": 101,
+  "n_objects": 50,
+  "start_day": 1000,
+  "n_days": 20,
+  "day_seconds": 86400,
+  "initial_storage_class": "STANDARD",
+  "preexisting_fraction": 0.4,
+  "preexisting_age_days": {
+    "lognormal": {
+      "mu": 2.0,
+      "sigma": 0.5
+    }
+  },
+  "zipf_s": 1.0,
+  "total_reads_per_day": 200,
+  "class_weights": {
+    "decay": 0.4,
+    "steady": 0.2,
+    "periodic": 0.2,
+    "write_once": 0.2
+  },
+  "decay": {
+    "tau_days": {
+      "lognormal": {
+        "mu": 2.0,
+        "sigma": 0.5
+      }
+    }
+  },
+  "periodic": {
+    "periods": [5, 10],
+    "peak_mult": 4.0,
+    "off_mult": 0.0
+  },
+  "write_once": {
+    "tau_days": {
+      "lognormal": {
+        "mu": 0.5,
+        "sigma": 0.2
+      }
+    }
+  },
+  "burst": {
+    "p_burst": 0.01,
+    "burst_len_mean": 2.0,
+    "burst_mult": 10.0
+  },
+  "size": {
+    "mix": [
+      {
+        "w": 0.8,
+        "lognormal": {
+          "mu": 12.0,
+          "sigma": 1.5
+        }
+      },
+      {
+        "w": 0.2,
+        "pareto": {
+          "xm": 524288,
+          "alpha": 1.2
+        }
+      }
+    ],
+    "min": 1024,
+    "max": 104857600
+  },
+  "p_overwrite": 0.01,
+  "delete": {
+    "delete_fraction": 0.1,
+    "lifetime_days": {
+      "lognormal": {
+        "mu": 3.0,
+        "sigma": 0.5
+      }
+    }
+  },
+  "noise": {
+    "p_head": 0.2,
+    "p_fail": 0.01,
+    "list_per_day": 2
+  },
+  "create_op_weights": {
+    "PUT": 0.8,
+    "COPY_DEST": 0.1,
+    "COMPLETE_MPU": 0.1
+  }
+}

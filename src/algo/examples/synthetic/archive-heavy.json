@@ -1,0 +1,91 @@
+{
+  "schema": "rgw-tiering-algo/synthetic/v1",
+  "note": "Archive-heavy preset with predominant write_once and rapid decay",
+  "seed": 43,
+  "n_objects": 2000,
+  "start_day": 20000,
+  "n_days": 180,
+  "day_seconds": 86400,
+  "initial_storage_class": "STANDARD",
+  "preexisting_fraction": 0.4,
+  "preexisting_age_days": {
+    "lognormal": {
+      "mu": 3.0,
+      "sigma": 1.0
+    }
+  },
+  "zipf_s": 1.1,
+  "total_reads_per_day": 3000,
+  "class_weights": {
+    "decay": 0.3,
+    "steady": 0.05,
+    "periodic": 0.05,
+    "write_once": 0.6
+  },
+  "decay": {
+    "tau_days": {
+      "lognormal": {
+        "mu": 1.5,
+        "sigma": 0.5
+      }
+    }
+  },
+  "periodic": {
+    "periods": [7, 30],
+    "peak_mult": 4.0,
+    "off_mult": 0.0
+  },
+  "write_once": {
+    "tau_days": {
+      "lognormal": {
+        "mu": 0.2,
+        "sigma": 0.2
+      }
+    }
+  },
+  "burst": {
+    "p_burst": 0.001,
+    "burst_len_mean": 2.0,
+    "burst_mult": 15.0
+  },
+  "size": {
+    "mix": [
+      {
+        "w": 0.7,
+        "lognormal": {
+          "mu": 14.0,
+          "sigma": 1.5
+        }
+      },
+      {
+        "w": 0.3,
+        "pareto": {
+          "xm": 2097152,
+          "alpha": 1.1
+        }
+      }
+    ],
+    "min": 1,
+    "max": 5368709120
+  },
+  "p_overwrite": 0.0005,
+  "delete": {
+    "delete_fraction": 0.1,
+    "lifetime_days": {
+      "lognormal": {
+        "mu": 5.0,
+        "sigma": 1.0
+      }
+    }
+  },
+  "noise": {
+    "p_head": 0.2,
+    "p_fail": 0.01,
+    "list_per_day": 10
+  },
+  "create_op_weights": {
+    "PUT": 0.85,
+    "COPY_DEST": 0.1,
+    "COMPLETE_MPU": 0.05
+  }
+}

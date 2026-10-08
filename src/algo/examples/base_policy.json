@@ -1,0 +1,11 @@
+{
+  "ewma_alpha": 0.5,
+  "tiers": [
+    {"storage_class": "STANDARD", "also_matches": [], "min_score": 1.0},
+    {"storage_class": "COLD", "also_matches": [], "min_score": 0.25},
+    {"storage_class": "GLACIER", "also_matches": [], "min_score": 0.0}
+  ],
+  "min_object_size_bytes": 0,
+  "defer_days": 1,
+  "max_eval_horizon_days": 365
+}

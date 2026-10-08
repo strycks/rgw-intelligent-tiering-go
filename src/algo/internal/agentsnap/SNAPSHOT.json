@@ -1,0 +1,10 @@
+{
+  "schema": "rgw-tiering-algo/agentsnap/v1",
+  "agent_commit": "e4d9130c43fce7e295b58e7d833c5c3d9116c74f",
+  "files": [
+    {"src": "src/agent/internal/ewma/ewma.go", "dst": "internal/agentsnap/ewma/ewma.go", "sha256": "4a3bb32ef715af44b48201db203cf02c26d76e31ce355239dc921ae67327c0f3"},
+    {"src": "src/agent/internal/ewma/ewma_test.go", "dst": "internal/agentsnap/ewma/ewma_test.go", "sha256": "4bebfc5ea4b87f0ee2a32f41a369270998c629b804cb989965507e3d383a88c9"},
+    {"src": "src/agent/internal/policy/policy.go", "dst": "internal/agentsnap/policy/policy.go", "sha256": "29bb8565b50d91146bbc80d9b4d718d455154932b489fa6fb29f41ba770665d4"},
+    {"src": "src/agent/internal/policy/policy_test.go", "dst": "internal/agentsnap/policy/policy_test.go", "sha256": "0c020218433432050f522b014829e6d511d38dad1c453729230f573278d05f80"}
+  ]
+}
