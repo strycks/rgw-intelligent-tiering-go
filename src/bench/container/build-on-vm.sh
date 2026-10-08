@@ -4,6 +4,8 @@ set -euo pipefail
 BASELINE="79058fd"
 REMOTE_HOST="build-host"
 REMOTE_ROOT="/scratch/bench"
+RGW_MODULE_PATH=""
+RGW_SOCKET_PATH=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -19,12 +21,33 @@ while [[ $# -gt 0 ]]; do
       REMOTE_ROOT="$2"
       shift 2
       ;;
+    --rgw-module-path)
+      RGW_MODULE_PATH="$2"
+      shift 2
+      ;;
+    --rgw-socket-path)
+      RGW_SOCKET_PATH="$2"
+      shift 2
+      ;;
     *)
       echo "Unknown option: $1" >&2
       exit 2
       ;;
   esac
 done
+
+# Validate --remote-root is absolute
+if [[ "$REMOTE_ROOT" != /* ]]; then
+  echo "ERROR: --remote-root must be an absolute path: $REMOTE_ROOT" >&2
+  exit 2
+fi
+
+# Canonical check on remote host via realpath -m
+CANONICAL_ROOT=$(ssh "$REMOTE_HOST" "realpath -m '$REMOTE_ROOT'")
+if [[ "$CANONICAL_ROOT" != "/scratch/bench" && "$CANONICAL_ROOT" != "/scratch/bench/"* ]]; then
+  echo "ERROR: Canonical remote root must be /scratch/bench or under it, got: $CANONICAL_ROOT" >&2
+  exit 2
+fi
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "${SCRIPT_DIR}/../../.." && pwd)
@@ -55,6 +78,13 @@ TAG="${REVISION:0:7}"
 REMOTE_SRC="${REMOTE_ROOT}/src/${TAG}"
 REMOTE_OUT="${REMOTE_ROOT}/out/${TAG}"
 
+# Check if REMOTE_OUT exists and is non-empty (refuse to overwrite)
+OUT_EXISTS=$(ssh "$REMOTE_HOST" "if [ -d '${REMOTE_OUT}' ] && [ -n \"\$(ls -A '${REMOTE_OUT}' 2>/dev/null)\" ]; then echo 'nonempty'; fi")
+if [[ "$OUT_EXISTS" == "nonempty" ]]; then
+  echo "ERROR: Output directory on remote host exists and is not empty: ${REMOTE_OUT}" >&2
+  exit 1
+fi
+
 echo "Syncing source trees to ${REMOTE_HOST}:${REMOTE_SRC}..."
 ssh "$REMOTE_HOST" "mkdir -p '${REMOTE_SRC}/src'"
 
@@ -68,8 +98,15 @@ rsync -a --delete \
   "${REPO_ROOT}/src/bench" \
   "${REMOTE_HOST}:${REMOTE_SRC}/src/"
 
+EXTRA_ARGS=""
+if [[ -n "$RGW_MODULE_PATH" ]]; then
+  EXTRA_ARGS="${EXTRA_ARGS} --rgw-module-path '${RGW_MODULE_PATH}'"
+fi
+if [[ -n "$RGW_SOCKET_PATH" ]]; then
+  EXTRA_ARGS="${EXTRA_ARGS} --rgw-socket-path '${RGW_SOCKET_PATH}'"
+fi
+
 echo "Running build-images.sh on ${REMOTE_HOST}..."
-ssh "$REMOTE_HOST" "if [[ '${REMOTE_OUT}' == '${REMOTE_ROOT}'/* ]]; then rm -rf '${REMOTE_OUT}'; fi"
 ssh "$REMOTE_HOST" "bash -euo pipefail '${REMOTE_SRC}/src/bench/container/build-images.sh' \
   --src '${REMOTE_SRC}' \
   --revision '${REVISION}' \
@@ -77,6 +114,7 @@ ssh "$REMOTE_HOST" "bash -euo pipefail '${REMOTE_SRC}/src/bench/container/build-
   --baseline '${BASELINE}' \
   --component-diff-empty \
   --bench-uncommitted '${BENCH_UNCOMMITTED}' \
-  --out '${REMOTE_OUT}'"
+  --out '${REMOTE_OUT}' \
+  ${EXTRA_ARGS}"
 
 echo "Build complete. Artifacts located at: ${REMOTE_HOST}:${REMOTE_OUT}"

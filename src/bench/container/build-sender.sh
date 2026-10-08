@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
 SRC_DIR=""
 OUT_DIR=""
 RGW_MODULE_PATH=""
@@ -66,7 +68,19 @@ docker run --rm \
     cmake -S /workspace/lua/native -B /tmp/build -DCMAKE_BUILD_TYPE=Release -DLUA_VERSION=5.4
     cmake --build /tmp/build
     ctest --test-dir /tmp/build --output-on-failure
+    size_before=\$(stat -c%s /tmp/build/rgw_tiering_sender.so)
+    sha_before=\$(sha256sum /tmp/build/rgw_tiering_sender.so | awk '{print \$1}')
     strip --strip-unneeded /tmp/build/rgw_tiering_sender.so
+    size_after=\$(stat -c%s /tmp/build/rgw_tiering_sender.so)
+    sha_after=\$(sha256sum /tmp/build/rgw_tiering_sender.so | awk '{print \$1}')
+    cat <<STRIP_EOF > /out/strip.json
+{
+  \"size_before\": \${size_before},
+  \"sha256_before\": \"\${sha_before}\",
+  \"size_after\": \${size_after},
+  \"sha256_after\": \"\${sha_after}\"
+}
+STRIP_EOF
     lua /workspace/lua/tests/run.lua /tmp/build/rgw_tiering_sender.so
     cp /tmp/build/rgw_tiering_sender.so /out/rgw_tiering_sender.so
 
@@ -78,51 +92,18 @@ docker run --rm \
     chown -R ${USER_UID}:${USER_GID} /out
 "
 
-# 2. Process postrequest.lua
+# 2. Process postrequest.lua using replace_trusted_config.py
 cp "${LUA_SRC}/postrequest.lua" "${TMP_OUT}/postrequest.lua"
 
-if [[ -n "$RGW_MODULE_PATH" || -n "$RGW_SOCKET_PATH" ]]; then
-  python3 - "${TMP_OUT}/postrequest.lua" "$RGW_MODULE_PATH" "$RGW_SOCKET_PATH" <<'EOF'
-import sys, re
+mod_arg="${RGW_MODULE_PATH:--}"
+sock_arg="${RGW_SOCKET_PATH:--}"
+python3 "${SCRIPT_DIR}/replace_trusted_config.py" "${TMP_OUT}/postrequest.lua" "$mod_arg" "$sock_arg"
 
-lua_file = sys.argv[1]
-mod_path = sys.argv[2]
-sock_path = sys.argv[3]
-
-with open(lua_file, 'r', encoding='utf-8') as f:
-    content = f.read()
-
-m = re.search(r'(-- BEGIN TRUSTED CONFIG)(.*?)(-- END TRUSTED CONFIG)', content, re.DOTALL)
-if not m:
-    print("Failed to locate TRUSTED CONFIG block", file=sys.stderr)
-    sys.exit(1)
-
-block = m.group(2)
-
-if mod_path:
-    new_block, count = re.subn(r'native_module_path\s*=\s*"[^"]*"', f'native_module_path = "{mod_path}"', block, count=1)
-    if count != 1:
-        print(f"Expected 1 replacement of native_module_path, got {count}", file=sys.stderr)
-        sys.exit(1)
-    block = new_block
-
-if sock_path:
-    new_block, count = re.subn(r'socket_path\s*=\s*"[^"]*"', f'socket_path = "{sock_path}"', block, count=1)
-    if count != 1:
-        print(f"Expected 1 replacement of socket_path, got {count}", file=sys.stderr)
-        sys.exit(1)
-    block = new_block
-
-new_content = content[:m.start(2)] + block + content[m.end(2):]
-with open(lua_file, 'w', encoding='utf-8') as f:
-    f.write(new_content)
-EOF
-fi
-
-# Move verified outputs into OUT_DIR
+# Move verified outputs into OUT_DIR atomically
 cp "${TMP_OUT}/rgw_tiering_sender.so" "${OUT_DIR}/rgw_tiering_sender.so"
 cp "${TMP_OUT}/postrequest.lua" "${OUT_DIR}/postrequest.lua"
 cp "${TMP_OUT}/build-env.txt" "${OUT_DIR}/build-env.txt"
+cp "${TMP_OUT}/strip.json" "${OUT_DIR}/strip.json"
 
 trap - EXIT
 rm -rf "$TMP_OUT"
