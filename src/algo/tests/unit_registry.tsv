@@ -33,6 +33,7 @@ U-SW-07	internal/fast	TestU_SW_07	Coordinate descent optimum bounded by 2D exhau
 U-SW-08	internal/fast	TestU_SW_08	Objects below minimum size remain in initial tier without tiering cost	active
 U-SW-09	internal/report	TestU_SW_09	Handling when no candidate satisfies constraints	active
 U-SW-13	internal/fast	TestU_SW_13	Vector cold access ratio constraint evaluation per tier from	active
+U-SW-14	tests	TestU_SW_14	Initial storage class COLD across Layer A, Layer B and OPT	active
 U-SW-10	internal/fast	TestU_SW_10	Coordinate descent handling under infeasible constraints	active
 U-SW-11	internal/fast	TestU_SW_11	Coordinate descent restart initialization and theta monotonicity	active
 U-SW-12	internal/fast	TestU_SW_12	Independent per alpha sweep and alpha grid order invariance	active
@@ -66,6 +67,10 @@ U-SIM-09	internal/fullsim	TestU_SIM_09	Deduplication of concurrent schedule entr
 U-SIM-10	internal/fullsim	TestU_SIM_10	Multi-tier jump in Layer B vs stepwise demotion in Layer A	active
 U-SIM-11	internal/fullsim	TestU_SIM_11	Direct k0 branch evaluation and same-day hint insertion	active
 U-SIM-12	internal/fullsim	TestU_SIM_12	Evaluation job cost accounting when per_job cost is active	active
+U-SIM-13	internal/fullsim	TestU_SIM_13	Initial storage class COLD simulation and cost agreement	active
+U-SIM-14	internal/fullsim	TestU_SIM_14	Label class breakdown metrics and global metric invariance	active
+U-SIM-15	internal/fullsim	TestU_SIM_15	Layer A candidate delta comparison against independent oracle	active
+U-SIM-16	internal/fullsim	TestU_SIM_16	Baseline candidate inclusion and base policy immutability	active
 U-CFG-01	internal/config	TestU_CFG_01	Fail-closed validation on invalid experiment configurations	active
 U-CFG-02	internal/report	TestU_CFG_02	Proposed policy generation and strict policy validation	active
 U-RPT-01	internal/report	TestU_RPT_01	Report generation from JSON artifacts and error on missing files	active

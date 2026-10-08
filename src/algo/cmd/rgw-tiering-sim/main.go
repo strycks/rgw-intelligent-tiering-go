@@ -73,7 +73,7 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "  gen      --config <synthetic.json> --out-dir <dir>\n")
 	fmt.Fprintf(os.Stderr, "  opt      --experiment <exp.json> --out <opt.json>\n")
 	fmt.Fprintf(os.Stderr, "  sweep    --experiment <exp.json> --out <sweep.json>\n")
-	fmt.Fprintf(os.Stderr, "  simulate --experiment <exp.json> --sweep <sweep.json> --out <full.json>\n")
+	fmt.Fprintf(os.Stderr, "  simulate --experiment <exp.json> --sweep <sweep.json> --opt <opt.json> --out <full.json>\n")
 	fmt.Fprintf(os.Stderr, "  report   --run-dir <dir> --out <report.md>\n")
 	fmt.Fprintf(os.Stderr, "  run      --experiment <exp.json> --out-dir <dir>\n")
 }
@@ -235,12 +235,13 @@ func handleSimulate(args []string) error {
 	expPath := fs.String("experiment", "", "path to experiment.json")
 	traceOverride := fs.String("trace", "", "optional path to trace file override")
 	sweepPath := fs.String("sweep", "", "path to sweep.json")
+	optPath := fs.String("opt", "", "path to opt.json")
 	outPath := fs.String("out", "", "output path for full.json")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *expPath == "" || *sweepPath == "" || *outPath == "" {
-		return fmt.Errorf("all of --experiment, --sweep, and --out must be specified")
+	if *expPath == "" || *sweepPath == "" || *optPath == "" || *outPath == "" {
+		return fmt.Errorf("all of --experiment, --sweep, --opt, and --out must be specified")
 	}
 
 	exp, err := config.Load(*expPath)
@@ -261,82 +262,182 @@ func handleSimulate(args []string) error {
 		return fmt.Errorf("failed to load base policy: %w", err)
 	}
 
+	if err := cost.ValidateAgainstPolicy(cm, basePol); err != nil {
+		return fmt.Errorf("cost model mismatch with base policy: %w", err)
+	}
+
 	ds, err := loadAndAggregateDataset(exp)
 	if err != nil {
 		return fmt.Errorf("failed to load dataset: %w", err)
 	}
 
-	var sweepData artifact.SweepData
-	sBytes, err := os.ReadFile(*sweepPath)
+	meta := ds.TraceMeta
+	i0 := basePol.TierOf(meta.InitialStorageClass)
+	if i0 < 0 {
+		return fmt.Errorf("initial storage class %q not found in policy", meta.InitialStorageClass)
+	}
+
+	windows, err := exp.Windows(meta)
 	if err != nil {
+		return fmt.Errorf("windows error: %w", err)
+	}
+
+	var sweepData artifact.SweepData
+	if err := artifact.ReadJSON(*sweepPath, &sweepData, artifact.SchemaSweepV2); err != nil {
 		return fmt.Errorf("failed to read sweep.json: %w", err)
 	}
-	if err := json.Unmarshal(sBytes, &sweepData); err != nil {
-		return fmt.Errorf("failed to parse sweep.json: %w", err)
+
+	var optData artifact.OPTData
+	if err := artifact.ReadJSON(*optPath, &optData, artifact.SchemaOptV2); err != nil {
+		return fmt.Errorf("failed to read opt.json: %w", err)
 	}
 
-	// Build candidate list: Top-K ∪ base policy ∪ min_size combinations
-	var candidates []fullsim.Candidate
-	seen := make(map[string]bool)
-
-	addCand := func(alpha float64, thetas []float64, minSize int64) {
-		key := fmt.Sprintf("%.6f|%v|%d", alpha, thetas, minSize)
-		if !seen[key] {
-			seen[key] = true
-			candidates = append(candidates, fullsim.Candidate{
-				Alpha:              alpha,
-				Theta:              thetas,
-				MinObjectSizeBytes: minSize,
-				DeferDays:          basePol.DeferDays,
-				MaxEvalHorizonDays: basePol.MaxEvalHorizonDays,
-			})
+	var labels map[string]string
+	if meta.LabelsFile != "" {
+		metaDir := filepath.Dir(exp.ResolvedTrace)
+		labels, err = trace.LoadLabels(metaDir, meta.LabelsFile)
+		if err != nil {
+			return fmt.Errorf("failed to load labels: %w", err)
 		}
 	}
 
-	// 1. Base policy baseline
-	baseThetas := make([]float64, len(basePol.Tiers))
-	for i, t := range basePol.Tiers {
-		baseThetas[i] = t.MinScore
+	numTiers := len(basePol.Tiers)
+	baseThetas := make([]float64, numTiers-1)
+	for j := 0; j < numTiers-1; j++ {
+		baseThetas[j] = basePol.Tiers[j].MinScore
 	}
+
+	type fullCand struct {
+		cand       fullsim.Candidate
+		isBaseline bool
+	}
+	var candidateList []fullCand
+	seen := make(map[string]bool)
+
+	addCandidate := func(alpha float64, theta []float64, m int64, isBase bool) {
+		id := fast.FormatCandidateID(alpha, theta, m)
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		candidateList = append(candidateList, fullCand{
+			cand: fullsim.Candidate{
+				ID:                 id,
+				Alpha:              alpha,
+				Theta:              theta,
+				MinObjectSizeBytes: m,
+				DeferDays:          basePol.DeferDays,
+				MaxEvalHorizonDays: basePol.MaxEvalHorizonDays,
+				IsBaseline:         isBase,
+			},
+			isBaseline: isBase,
+		})
+	}
+
+	// 1. Baseline: exact base policy
+	addCandidate(basePol.EWMAAlpha, baseThetas, basePol.MinObjectSizeBytes, true)
+
+	// 2. Top-K from sweep cross-product with min_object_size_candidates
 	minSizes := exp.MinObjectSizeCandidates
 	if len(minSizes) == 0 {
 		minSizes = []int64{0}
 	}
-
-	for _, sz := range minSizes {
-		addCand(basePol.EWMAAlpha, baseThetas, sz)
-	}
-
-	// 2. Top-K from sweep
 	for _, tk := range sweepData.TopK {
-		for _, sz := range minSizes {
-			addCand(tk.Alpha, tk.Theta, sz)
+		for _, m := range minSizes {
+			addCandidate(tk.Alpha, tk.Theta, m, false)
 		}
 	}
 
-	startDay := ds.Config.StartDay
-	endDay := ds.Config.StartDay + ds.Config.NDays
-	warmup := exp.WarmupDays
-	trainStart := startDay + warmup
-	splitDay := exp.SplitDay
-	if splitDay == 0 && exp.TrainFraction > 0 {
-		splitDay = trainStart + int64(float64(endDay-trainStart)*exp.TrainFraction)
-	}
-
+	pre := fullsim.Preprocess(ds)
 	simCfg := fullsim.SimulationConfig{
-		CostModel:           cm,
-		BasePolicy:          basePol,
-		WarmupDays:          exp.WarmupDays,
-		SplitDay:            splitDay,
-		InitialStorageClass: basePol.Tiers[0].StorageClass,
+		CostModel:   cm,
+		BasePolicy:  basePol,
+		WarmupDays:  exp.WarmupDays,
+		SplitDay:    windows.Split,
+		InitialTier: i0,
+		Labels:      labels,
 	}
 
-	fullOut, err := fullsim.Run(ds, simCfg, candidates)
+	resolvedObj, err := config.ResolveObjective(exp, basePol)
 	if err != nil {
-		return fmt.Errorf("simulation run failed: %w", err)
+		return fmt.Errorf("resolve objective: %w", err)
 	}
 
-	return writeJSON(*outPath, fullOut)
+	tierNames := make([]string, numTiers)
+	for t := 0; t < numTiers; t++ {
+		tierNames[t] = basePol.Tiers[t].StorageClass
+	}
+
+	candidatesB := make([]artifact.CandidateB, 0, len(candidateList))
+	for _, item := range candidateList {
+		c := item.cand
+		resB, _, err := fullsim.RunCandidate(ds, pre, simCfg, c)
+		if err != nil {
+			return fmt.Errorf("simulation failed for candidate %s: %w", c.ID, err)
+		}
+
+		var ratioTrain *float64
+		if optData.Train.Total > 0 {
+			r := resB.Train.TotalCost / optData.Train.Total
+			ratioTrain = &r
+		}
+		var ratioTest *float64
+		if optData.Test.Total > 0 {
+			r := resB.Test.TotalCost / optData.Test.Total
+			ratioTest = &r
+		}
+
+		trainWM := resB.Train.ToArtifact(ratioTrain)
+		testWM := resB.Test.ToArtifact(ratioTest)
+
+		feasible, violation := fast.CheckFeasibility(resolvedObj, trainWM)
+		feasibleTest, _ := fast.CheckFeasibility(resolvedObj, testWM)
+
+		layerATrain, layerATest, err := fast.Evaluate(ds, cm, tierNames, i0, c.Alpha, c.Theta, c.MinObjectSizeBytes, windows)
+		if err != nil {
+			return fmt.Errorf("layer A evaluate failed for candidate %s: %w", c.ID, err)
+		}
+
+		deltaTrain := layerATrain.Total - trainWM.Total
+		deltaTest := layerATest.Total - testWM.Total
+
+		candB := artifact.CandidateB{
+			ID:                 c.ID,
+			Alpha:              c.Alpha,
+			Theta:              c.Theta,
+			MinObjectSizeBytes: c.MinObjectSizeBytes,
+			IsBaseline:         item.isBaseline,
+			Feasible:           feasible,
+			Violation:          violation,
+			FeasibleTest:       feasibleTest,
+			Train:              trainWM,
+			Test:               testWM,
+			LayerA: artifact.LayerAMetrics{
+				Train: layerATrain,
+				Test:  layerATest,
+			},
+			DeltaTotalTrain:   deltaTrain,
+			DeltaTotalTest:    deltaTest,
+			JobsByPath:        resB.JobsByPath.ToMap(),
+			FinalTierFraction: resB.FinalTierFraction,
+			ByClass:           resB.ByClass,
+		}
+		candidatesB = append(candidatesB, candB)
+	}
+
+	fullData := artifact.FullData{
+		Schema:      artifact.SchemaFullV2,
+		Tiers:       tierNames,
+		InitialTier: meta.InitialStorageClass,
+		Windows: artifact.OPTWindows{
+			TrainStart: windows.TrainStart,
+			Split:      windows.Split,
+			End:        windows.End,
+		},
+		Candidates: candidatesB,
+	}
+
+	return artifact.WriteJSON(*outPath, &fullData)
 }
 
 func handleReport(args []string) error {
@@ -457,17 +558,59 @@ func handleRun(args []string) error {
 
 	// Step 4: Simulate
 	fullFile := filepath.Join(*outDir, "full.json")
-	if err := handleSimulate([]string{"--experiment", *expPath, "--trace", exp.ResolvedTrace, "--sweep", sweepFile, "--out", fullFile}); err != nil {
+	if err := handleSimulate([]string{"--experiment", *expPath, "--trace", exp.ResolvedTrace, "--sweep", sweepFile, "--opt", optFile, "--out", fullFile}); err != nil {
 		return fmt.Errorf("simulate step failed: %w", err)
 	}
 
 	// Step 5: Propose
-	var fullOut fullsim.FullSimulationOutput
-	fBytes, _ := os.ReadFile(fullFile)
-	_ = json.Unmarshal(fBytes, &fullOut)
+	var fullData artifact.FullData
+	_ = artifact.ReadJSON(fullFile, &fullData, artifact.SchemaFullV2)
+	candResults := make([]fullsim.CandidateResult, len(fullData.Candidates))
+	for i, c := range fullData.Candidates {
+		candResults[i] = fullsim.CandidateResult{
+			Candidate: fullsim.Candidate{
+				ID:                 c.ID,
+				Alpha:              c.Alpha,
+				Theta:              c.Theta,
+				MinObjectSizeBytes: c.MinObjectSizeBytes,
+				IsBaseline:         c.IsBaseline,
+			},
+			Train: fullsim.WindowMetrics{
+				TotalCost:       c.Train.Total,
+				StorageCost:     c.Train.Storage,
+				AccessCost:      c.Train.Access,
+				MoveCost:        c.Train.Move,
+				EvalCost:        c.Train.Eval,
+				ColdAccessRatio: c.Train.ColdAccessRatio,
+				MeanLatencyMs:   c.Train.MeanLatencyMs,
+				Transitions:     c.Train.Transitions,
+				EvalJobs:        c.Train.EvalJobs,
+			},
+			Test: fullsim.WindowMetrics{
+				TotalCost:       c.Test.Total,
+				StorageCost:     c.Test.Storage,
+				AccessCost:      c.Test.Access,
+				MoveCost:        c.Test.Move,
+				EvalCost:        c.Test.Eval,
+				ColdAccessRatio: c.Test.ColdAccessRatio,
+				MeanLatencyMs:   c.Test.MeanLatencyMs,
+				Transitions:     c.Test.Transitions,
+				EvalJobs:        c.Test.EvalJobs,
+			},
+			JobsByPath: fullsim.JobPathCounts{
+				Recalc:     c.JobsByPath["recalc"],
+				Transition: c.JobsByPath["transition"],
+				K0:         c.JobsByPath["k0"],
+				TooSmall:   c.JobsByPath["too_small"],
+			},
+			Transitions:       c.Train.Transitions,
+			FinalTierFraction: c.FinalTierFraction,
+			ByClass:           c.ByClass,
+		}
+	}
 
 	basePol, _ := loadPolicy(exp.ResolvedBasePol)
-	propRes, err := report.Propose(fullOut.Candidates, basePol, exp.Objective)
+	propRes, err := report.Propose(candResults, basePol, exp.Objective)
 	if err == nil && propRes.Status == "FEASIBLE" {
 		_ = os.WriteFile(filepath.Join(*outDir, "proposed_policy.json"), []byte(propRes.ProposedPolicyJSON), 0644)
 	}

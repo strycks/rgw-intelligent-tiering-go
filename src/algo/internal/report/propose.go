@@ -119,6 +119,14 @@ func Propose(
 
 		// Construct proposed policy matching agent config format
 		propPol := basePol
+		propPol.Tiers = make([]policy.Tier, len(basePol.Tiers))
+		for i, t := range basePol.Tiers {
+			propPol.Tiers[i] = t
+			if len(t.AlsoMatches) > 0 {
+				propPol.Tiers[i].AlsoMatches = make([]string, len(t.AlsoMatches))
+				copy(propPol.Tiers[i].AlsoMatches, t.AlsoMatches)
+			}
+		}
 		propPol.EWMAAlpha = best.Candidate.Alpha
 		propPol.MinObjectSizeBytes = best.Candidate.MinObjectSizeBytes
 		propPol.DeferDays = basePol.DeferDays

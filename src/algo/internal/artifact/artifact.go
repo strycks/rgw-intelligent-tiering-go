@@ -102,6 +102,52 @@ type AlphaArtifact struct {
 }
 
 // SweepData represents the sweep/v2 artifact.
+
+// LayerAMetrics contains train and test WindowMetrics from Layer A for comparison.
+type LayerAMetrics struct {
+	Train WindowMetrics `json:"train"`
+	Test  WindowMetrics `json:"test"`
+}
+
+// ClassWindowMetrics holds train and test metrics for a single label class.
+type ClassWindowMetrics struct {
+	Train WindowMetrics `json:"train"`
+	Test  WindowMetrics `json:"test"`
+}
+
+// CandidateB represents a fully simulated Layer B candidate.
+type CandidateB struct {
+	ID                 string                        `json:"id"`
+	Alpha              float64                       `json:"alpha"`
+	Theta              []float64                     `json:"theta"`
+	MinObjectSizeBytes int64                         `json:"min_object_size_bytes"`
+	IsBaseline         bool                          `json:"is_baseline"`
+	Feasible           bool                          `json:"feasible"`
+	Violation          float64                       `json:"violation"`
+	FeasibleTest       bool                          `json:"feasible_test"`
+	Train              WindowMetrics                 `json:"train"`
+	Test               WindowMetrics                 `json:"test"`
+	LayerA             LayerAMetrics                 `json:"layer_a"`
+	DeltaTotalTrain    float64                       `json:"delta_total_train"`
+	DeltaTotalTest     float64                       `json:"delta_total_test"`
+	JobsByPath         map[string]int64              `json:"jobs_by_path"`
+	FinalTierFraction  []float64                     `json:"final_tier_fraction"`
+	ByClass            map[string]ClassWindowMetrics `json:"by_class,omitempty"`
+}
+
+// FullData represents the full/v2 artifact.
+type FullData struct {
+	Schema      string       `json:"schema"`
+	Tiers       []string     `json:"tiers"`
+	InitialTier string       `json:"initial_tier"`
+	Windows     OPTWindows   `json:"windows"`
+	Candidates  []CandidateB `json:"candidates"`
+}
+
+func (f *FullData) GetSchema() string {
+	return f.Schema
+}
+
 type SweepData struct {
 	Schema      string            `json:"schema"`
 	Tiers       []string          `json:"tiers"`
