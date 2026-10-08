@@ -60,6 +60,8 @@ func (s *Scanner) ScanFile(filePath string) ([]SecretHit, error) {
 
 	var hits []SecretHit
 	scanner := bufio.NewScanner(f)
+	buf := make([]byte, 1024*1024)
+	scanner.Buffer(buf, 16*1024*1024)
 	lineNum := 0
 
 	isCephLog := strings.Contains(filePath, "ceph") && (strings.HasSuffix(filePath, ".log") || strings.Contains(filePath, "ceph-"))

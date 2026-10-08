@@ -332,7 +332,15 @@ func checkV14(evidenceDir string) CheckResult {
 
 	s := secret.NewScanner()
 	hits, err := s.ScanDir(evidenceDir)
-	if err != nil || len(hits) > 0 {
+	if err != nil {
+		return CheckResult{
+			ID:     id,
+			Name:   name,
+			Status: "FAIL",
+			Reason: fmt.Sprintf("secret scan error: %v", err),
+		}
+	}
+	if len(hits) > 0 {
 		return CheckResult{
 			ID:      id,
 			Name:    name,
