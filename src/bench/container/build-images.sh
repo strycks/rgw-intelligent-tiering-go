@@ -82,11 +82,12 @@ if [[ ! "$REVISION" =~ ^[0-9a-fA-F]{40}$ ]]; then
 fi
 
 nl=$'\n'
+cr=$'\r'
 validate_path() {
   local name="$1"
   local val="$2"
   if [[ -n "$val" ]]; then
-    if [[ "$val" != /* || "$val" == *'"'* || "$val" == *'\'* || "$val" == *"$nl"* ]]; then
+    if [[ "$val" != /* || "$val" == *'"'* || "$val" == *'\'* || "$val" == *"$nl"* || "$val" == *"$cr"* ]]; then
       echo "Error: $name must be an absolute path and must not contain quotes, backslashes, or newlines: $val" >&2
       exit 2
     fi
