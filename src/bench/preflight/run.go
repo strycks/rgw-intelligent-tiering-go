@@ -12,6 +12,7 @@ import (
 	"github.com/strycks/rgw-tiering-bench/config"
 	"github.com/strycks/rgw-tiering-bench/prom"
 	"github.com/strycks/rgw-tiering-bench/runner"
+	"github.com/strycks/rgw-tiering-bench/secret"
 )
 
 // GenerateRunID creates a UTC run ID in the format YYYYMMDDTHHMMSSZ
@@ -137,9 +138,105 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner)
 	}
 
 	// 3. Hosts date & containers inspect
+	provData, err := os.ReadFile(cfg.ProvenanceFile)
+	if err != nil {
+		return runID, fmt.Errorf("failed to read provenance file %q: %w", cfg.ProvenanceFile, err)
+	}
+
+	type InspectState struct {
+		Running   bool      `json:"Running"`
+		StartedAt time.Time `json:"StartedAt"`
+	}
+	type InspectContainer struct {
+		ID           string       `json:"Id"`
+		Image        string       `json:"Image"`
+		RestartCount int          `json:"RestartCount"`
+		State        InspectState `json:"State"`
+		HostConfig   struct {
+			LogConfig struct {
+				Type string `json:"Type"`
+			} `json:"LogConfig"`
+		} `json:"HostConfig"`
+	}
+
+	nowUTC := time.Now().UTC()
 	for _, h := range cfg.Hosts {
 		dateCmd := BuildHostCmd(cfg, h.Address, []string{"date", "+%s.%N"})
 		_, _ = r.Run(ctx, fmt.Sprintf("date-%s", h.Name), dateCmd)
+
+		for _, comp := range h.Components {
+			cName := "rgw-tiering-" + comp
+			inspectCmd := BuildHostCmd(cfg, h.Address, append(append([]string{}, cfg.DockerCmd...), "inspect", cName))
+			resInsp, err := r.Run(ctx, fmt.Sprintf("inspect-%s-%s", h.Name, comp), inspectCmd)
+			if err != nil {
+				return runID, fmt.Errorf("failed to inspect container %s on %s: %w", cName, h.Name, err)
+			}
+			var inspectList []InspectContainer
+			if err := json.Unmarshal(resInsp.Stdout, &inspectList); err != nil || len(inspectList) == 0 {
+				return runID, fmt.Errorf("invalid inspect output for container %s on %s", cName, h.Name)
+			}
+			cData := inspectList[0]
+
+			if !cData.State.Running {
+				return runID, fmt.Errorf("container %s on %s is not running", cName, h.Name)
+			}
+			if cData.RestartCount != 0 {
+				return runID, fmt.Errorf("container %s on %s has restarted (RestartCount=%d)", cName, h.Name, cData.RestartCount)
+			}
+			if cData.HostConfig.LogConfig.Type != "json-file" {
+				return runID, fmt.Errorf("container %s on %s does not use json-file log driver (uses %s)", cName, h.Name, cData.HostConfig.LogConfig.Type)
+			}
+			if cfg.MaxContainerAgeS > 0 && !cData.State.StartedAt.IsZero() {
+				age := nowUTC.Sub(cData.State.StartedAt)
+				if age > time.Duration(cfg.MaxContainerAgeS)*time.Second {
+					return runID, fmt.Errorf("container %s on %s is too old (started %v ago, max %ds)", cName, h.Name, age, cfg.MaxContainerAgeS)
+				}
+			}
+
+			// Provenance check
+			if err := CheckImageProvenance(provData, comp, cData.Image); err != nil {
+				return runID, err
+			}
+		}
+	}
+
+	// 4. Mode get: docker exec rgw-tiering-agent rgw-tiering-agent mode get --config <agent_config_in_container>
+	daySeconds := int64(86400)
+	if agHost := cfg.AgentHost(); agHost != nil {
+		modeCmd := BuildHostCmd(cfg, agHost.Address, append(append([]string{}, cfg.DockerCmd...), "exec", "rgw-tiering-agent", "rgw-tiering-agent", "mode", "get", "--config", cfg.AgentConfigInContainer))
+		resMode, err := r.Run(ctx, "agent-mode-get", modeCmd)
+		if err == nil {
+			var modeRes struct {
+				DaySeconds int64 `json:"day_seconds"`
+			}
+			if err := json.Unmarshal(resMode.Stdout, &modeRes); err == nil && modeRes.DaySeconds > 0 {
+				daySeconds = modeRes.DaySeconds
+			}
+		}
+	}
+
+	// 5. Copy config from container and secret scan
+	secScanner := secret.NewScanner()
+	for _, h := range cfg.Hosts {
+		hostCfgDir := filepath.Join(cfgDir, h.Name)
+		_ = os.MkdirAll(hostCfgDir, 0o755)
+		for _, comp := range h.Components {
+			cName := "rgw-tiering-" + comp
+			cfgPathInContainer := "/etc/rgw-tiering/" + comp + ".json"
+			if comp == "transitiond" {
+				cfgPathInContainer = "/opt/rgw-tiering/transition/config.json"
+			}
+			catCmd := BuildHostCmd(cfg, h.Address, append(append([]string{}, cfg.DockerCmd...), "exec", cName, "cat", cfgPathInContainer))
+			resCat, err := r.Run(ctx, fmt.Sprintf("cat-config-%s-%s", h.Name, comp), catCmd)
+			if err == nil && len(resCat.Stdout) > 0 {
+				dstFile := filepath.Join(hostCfgDir, comp+".json")
+				_ = os.WriteFile(dstFile, resCat.Stdout, 0o644)
+				hits, err := secScanner.ScanFile(dstFile)
+				if err != nil || len(hits) > 0 {
+					return runID, fmt.Errorf("secret scan failed for container config %s on %s", cName, h.Name)
+				}
+			}
+		}
 	}
 
 	// 6. Bucket check: placement and empty
@@ -184,6 +281,7 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner)
 		"tool_version":  "1.0.0",
 		"start_time":    time.Now().UTC().Format(time.RFC3339Nano),
 		"bucket":        cfg.Bucket,
+		"day_seconds":   daySeconds,
 		"object_count":  cfg.ObjectCount,
 		"object_size":   cfg.ObjectSize,
 		"configuration": cfg,
