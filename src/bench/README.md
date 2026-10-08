@@ -155,7 +155,6 @@ The configuration file is strictly validated. Unknown fields, null values, and t
   "put_tail_duration": "1s",
   "get_duration": "5m",
   "get_concurrent": 64,
-  "expected_gets": 50000,
   "list_interval_s": 300,
   "settle_timeout_s": 21600,
   "stall_window_s": 900,
@@ -174,9 +173,6 @@ The configuration file is strictly validated. Unknown fields, null values, and t
     {"name": "agent-1", "address": "rgw-1", "components": ["agent", "transitiond"]}
   ],
   "agent_config_in_container": "/etc/rgw-tiering/agent.json",
-  "control_pool": "tiering-control",
-  "base_namespace": "tiering-v1",
-  "inspect_sample": 1000,
   "prometheus_url": "http://prom-host:9095",
   "prometheus_step_s": 15,
   "grafana_url": "http://grafana-host:3000",
