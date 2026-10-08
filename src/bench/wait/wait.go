@@ -154,9 +154,9 @@ func (s *WaitState) CheckSample(sample *ListingSample, mode string, targetClass 
 func RunWait(ctx context.Context, cfg *config.Config, runDir string, r *runner.Runner, rec *phases.Recorder, sampler ListingSampler, mode string) error {
 	phase := "settle"
 	timeout := time.Duration(cfg.SettleTimeoutS) * time.Second
-	if mode == "quiet" {
-		phase = "quiet"
-		timeout = time.Duration(cfg.QuietTimeoutS) * time.Second
+	if mode == "quiet" || mode == "resettle" {
+		phase = mode
+		timeout = time.Duration(cfg.ResettleTimeoutS) * time.Second
 	}
 
 	waitDir := filepath.Join(runDir, "wait", phase)
@@ -174,30 +174,14 @@ func RunWait(ctx context.Context, cfg *config.Config, runDir string, r *runner.R
 	}
 	defer listingFile.Close()
 
-	healthFile, err := os.OpenFile(filepath.Join(waitDir, "health.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	defer healthFile.Close()
-
-	dfFile, err := os.OpenFile(filepath.Join(waitDir, "ceph_df.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	defer dfFile.Close()
-
 	listInterval := time.Duration(cfg.ListIntervalS) * time.Second
-	healthInterval := time.Duration(cfg.HealthIntervalS) * time.Second
-	quietWindow := time.Duration(cfg.QuietWindowS) * time.Second
+	quietWindow := time.Duration(cfg.StallWindowS) * time.Second
 
 	now := time.Now().UTC()
 	state := NewWaitState(now)
 
 	listTicker := time.NewTicker(listInterval)
 	defer listTicker.Stop()
-
-	healthTicker := time.NewTicker(healthInterval)
-	defer healthTicker.Stop()
 
 	// Perform initial sample
 	initialSample, err := sampler.Sample(ctx)
@@ -224,22 +208,7 @@ func RunWait(ctx context.Context, cfg *config.Config, runDir string, r *runner.R
 			_ = rec.EndPhase(phase, "INTERRUPTED")
 			return ctx.Err()
 
-		case <-healthTicker.C:
-			// Poll ceph health detail & ceph df
-			cephPrefix := cfg.CephCmd
-			ts := time.Now().UTC().Format(time.RFC3339Nano)
 
-			hRes, _ := r.Run(ctx, "ceph-health-wait", append(append([]string{}, cephPrefix...), "ceph", "health", "detail", "-f", "json"))
-			if hRes != nil {
-				hLine, _ := json.Marshal(map[string]any{"ts": ts, "raw": string(hRes.Stdout)})
-				_, _ = healthFile.Write(append(hLine, '\n'))
-			}
-
-			dfRes, _ := r.Run(ctx, "ceph-df-wait", append(append([]string{}, cephPrefix...), "ceph", "df", "-f", "json"))
-			if dfRes != nil {
-				dfLine, _ := json.Marshal(map[string]any{"ts": ts, "raw": string(dfRes.Stdout)})
-				_, _ = dfFile.Write(append(dfLine, '\n'))
-			}
 
 		case <-listTicker.C:
 			curNow := time.Now().UTC()

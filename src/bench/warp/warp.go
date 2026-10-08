@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -17,7 +16,6 @@ import (
 	"github.com/strycks/rgw-tiering-bench/config"
 	"github.com/strycks/rgw-tiering-bench/phases"
 	"github.com/strycks/rgw-tiering-bench/runner"
-	"github.com/strycks/rgw-tiering-bench/warpdata"
 )
 
 // FormatEndpoints strips schemes and checks if TLS is used.
@@ -214,12 +212,9 @@ func RunPut(ctx context.Context, cfg *config.Config, runDir string, r *runner.Ru
 	if err != nil {
 		return err
 	}
-
 	if err := rec.StartPhase("put"); err != nil {
 		return err
 	}
-	putStart := time.Now().UTC()
-
 	stdoutFile, err := os.Create(filepath.Join(putDir, "stdout.log"))
 	if err != nil {
 		return err
@@ -276,13 +271,7 @@ func RunPut(ctx context.Context, cfg *config.Config, runDir string, r *runner.Ru
 		}
 	}
 
-	// Parse benchdata --full
-	if benchdataFile != "" {
-		records, err := warpdata.ParseBenchdataFile(benchdataFile)
-		if err == nil {
-			_ = warpdata.WriteOutputs(putDir, records, putStart, true, cfg.ObjectCount, daySeconds)
-		}
-	}
+
 
 	if err := rec.EndPhase("put", "OK"); err != nil {
 		return err
@@ -311,7 +300,6 @@ func RunGet(ctx context.Context, cfg *config.Config, runDir string, r *runner.Ru
 	if err := rec.StartPhase("get"); err != nil {
 		return err
 	}
-	getStart := time.Now().UTC()
 
 	stdoutFile, err := os.Create(filepath.Join(getDir, "stdout.log"))
 	if err != nil {
@@ -348,13 +336,7 @@ func RunGet(ctx context.Context, cfg *config.Config, runDir string, r *runner.Ru
 		}
 	}
 
-	// Parse benchdata --full
-	if benchdataFile != "" {
-		records, err := warpdata.ParseBenchdataFile(benchdataFile)
-		if err == nil {
-			_ = warpdata.WriteOutputs(getDir, records, getStart, false, cfg.ObjectCount, daySeconds)
-		}
-	}
+
 
 	if err := rec.EndPhase("get", "OK"); err != nil {
 		return err

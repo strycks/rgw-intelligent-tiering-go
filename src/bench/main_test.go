@@ -40,12 +40,7 @@ func TestCLI_UsageAndValidation(t *testing.T) {
 		t.Errorf("export missing --evidence expected %d, got %d", config.ExitUsage, code)
 	}
 
-	// 7. Report missing --evidence -> ExitUsage (2)
-	if code := runCLI(ctx, []string{"report"}); code != config.ExitUsage {
-		t.Errorf("report missing --evidence expected %d, got %d", config.ExitUsage, code)
-	}
-
-	// 8. Mark missing --name -> ExitUsage (2)
+	// 7. Mark missing --name -> ExitUsage (2)
 	if code := runCLI(ctx, []string{"mark", "--config", "bench.json", "--run", "RUN_1"}); code != config.ExitUsage {
 		t.Errorf("mark missing --name expected %d, got %d", config.ExitUsage, code)
 	}

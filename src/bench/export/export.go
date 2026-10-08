@@ -14,8 +14,6 @@ import (
 
 	"github.com/strycks/rgw-tiering-bench/logparse"
 	"github.com/strycks/rgw-tiering-bench/phases"
-	"github.com/strycks/rgw-tiering-bench/sampler"
-	"github.com/strycks/rgw-tiering-bench/settle"
 )
 
 // ExportRun processes evidence in evidenceDir and writes exported graph CSVs and SCHEMA.md to outDir.
@@ -54,32 +52,16 @@ func ExportRun(evidenceDir string, outDir string) error {
 		return fmt.Errorf("failed to export phases.csv: %w", err)
 	}
 
-	// 3. Export warp_put_seconds.csv and warp_get_seconds.csv
-	_ = exportWarpSeconds(evidenceDir, outDir, "put", calcTs)
-	_ = exportWarpSeconds(evidenceDir, outDir, "get", calcTs)
-
-	// 4. Export get_reads_per_object.csv
-	_ = exportGetReadsPerObject(evidenceDir, outDir)
-
-	// 5. Export listing.csv
+	// 3. Export listing.csv
 	_ = exportListing(evidenceDir, outDir, calcTs)
 
-	// 6. Export ceph_df.csv
-	_ = exportCephDf(evidenceDir, outDir, calcTs)
-
-	// 7. Export health.csv
-	_ = exportHealth(evidenceDir, outDir, calcTs)
-
-	// 8. Export prom/<query_id>.csv
+	// 4. Export prom/<query_id>.csv
 	_ = exportProm(evidenceDir, outDir, calcTs)
 
-	// 9. Export components/<component>__<host>__<event>.csv
+	// 5. Export components/<component>__<host>__<event>.csv
 	_ = exportComponents(evidenceDir, outDir, calcTs)
 
-	// 10. Export settle_curve.csv
-	_ = exportSettleCurve(evidenceDir, outDir, putStart)
-
-	// 11. Generate SCHEMA.md
+	// 6. Generate SCHEMA.md
 	if err := generateSchemaMD(outDir); err != nil {
 		return fmt.Errorf("failed to write SCHEMA.md: %w", err)
 	}
@@ -106,112 +88,6 @@ func exportPhases(evidenceDir, outDir string, records []phases.PhaseRecord, calc
 	return nil
 }
 
-func exportWarpSeconds(evidenceDir, outDir, op string, calcTs func(time.Time) (string, string)) error {
-	inPath := filepath.Join(evidenceDir, "warp", op, "seconds.jsonl")
-	outPath := filepath.Join(outDir, fmt.Sprintf("warp_%s_seconds.csv", op))
-
-	fOut, err := os.Create(outPath)
-	if err != nil {
-		return err
-	}
-	defer fOut.Close()
-
-	w := csv.NewWriter(fOut)
-	defer w.Flush()
-
-	_ = w.Write([]string{"ts", "t_s", "ok", "err", "bytes", "p50_us", "p90_us", "p99_us", "max_us"})
-
-	fIn, err := os.Open(inPath)
-	if err != nil {
-		return nil
-	}
-	defer fIn.Close()
-
-	type SecRecord struct {
-		Ts    string  `json:"ts"`
-		TSec  float64 `json:"t_s"`
-		Ok    int64   `json:"ok"`
-		Err   int64   `json:"err"`
-		Bytes int64   `json:"bytes"`
-		P50Us int64   `json:"p50_us"`
-		P90Us int64   `json:"p90_us"`
-		P99Us int64   `json:"p99_us"`
-		MaxUs int64   `json:"max_us"`
-	}
-
-	var rows [][]string
-	scanner := bufio.NewScanner(fIn)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		var sr SecRecord
-		if err := json.Unmarshal(line, &sr); err == nil {
-			t, _ := time.Parse(time.RFC3339, sr.Ts)
-			tsStr, tSecStr := calcTs(t)
-			rows = append(rows, []string{
-				tsStr, tSecStr,
-				strconv.FormatInt(sr.Ok, 10),
-				strconv.FormatInt(sr.Err, 10),
-				strconv.FormatInt(sr.Bytes, 10),
-				strconv.FormatInt(sr.P50Us, 10),
-				strconv.FormatInt(sr.P90Us, 10),
-				strconv.FormatInt(sr.P99Us, 10),
-				strconv.FormatInt(sr.MaxUs, 10),
-			})
-		}
-	}
-
-	sort.Slice(rows, func(i, j int) bool { return rows[i][0] < rows[j][0] })
-	for _, r := range rows {
-		_ = w.Write(r)
-	}
-	return nil
-}
-
-func exportGetReadsPerObject(evidenceDir, outDir string) error {
-	inPath := filepath.Join(evidenceDir, "warp", "get", "reads_per_object.json")
-	outPath := filepath.Join(outDir, "get_reads_per_object.csv")
-
-	fOut, err := os.Create(outPath)
-	if err != nil {
-		return err
-	}
-	defer fOut.Close()
-
-	w := csv.NewWriter(fOut)
-	defer w.Flush()
-
-	_ = w.Write([]string{"reads", "objects"})
-
-	data, err := os.ReadFile(inPath)
-	if err != nil {
-		return nil
-	}
-
-	var rpo struct {
-		UnaccessedObjects int64            `json:"unaccessed_objects"`
-		ReadsHistogram    map[string]int64 `json:"reads_histogram"`
-	}
-	if err := json.Unmarshal(data, &rpo); err != nil {
-		return err
-	}
-
-	// Always write reads=0 row first
-	_ = w.Write([]string{"0", strconv.FormatInt(rpo.UnaccessedObjects, 10)})
-
-	var intKeys []int
-	for k := range rpo.ReadsHistogram {
-		val, _ := strconv.Atoi(k)
-		intKeys = append(intKeys, val)
-	}
-	sort.Ints(intKeys)
-
-	for _, k := range intKeys {
-		kStr := strconv.Itoa(k)
-		_ = w.Write([]string{kStr, strconv.FormatInt(rpo.ReadsHistogram[kStr], 10)})
-	}
-
-	return nil
-}
 
 func exportListing(evidenceDir, outDir string, calcTs func(time.Time) (string, string)) error {
 	outPath := filepath.Join(outDir, "listing.csv")
@@ -272,118 +148,6 @@ func exportListing(evidenceDir, outDir string, calcTs func(time.Time) (string, s
 	return nil
 }
 
-func exportCephDf(evidenceDir, outDir string, calcTs func(time.Time) (string, string)) error {
-	outPath := filepath.Join(outDir, "ceph_df.csv")
-	fOut, err := os.Create(outPath)
-	if err != nil {
-		return err
-	}
-	defer fOut.Close()
-
-	w := csv.NewWriter(fOut)
-	defer w.Flush()
-
-	_ = w.Write([]string{"ts", "t_s", "phase", "pool", "objects", "stored_bytes"})
-
-	for _, ph := range []string{"settle", "quiet"} {
-		inPath := filepath.Join(evidenceDir, "wait", ph, "ceph_df.jsonl")
-		fIn, err := os.Open(inPath)
-		if err != nil {
-			continue
-		}
-
-		type dfEntry struct {
-			Ts  string `json:"ts"`
-			Raw string `json:"raw"`
-		}
-
-		scanner := bufio.NewScanner(fIn)
-		for scanner.Scan() {
-			var de dfEntry
-			if err := json.Unmarshal(scanner.Bytes(), &de); err == nil {
-				t, _ := time.Parse(time.RFC3339Nano, de.Ts)
-				tsStr, tSecStr := calcTs(t)
-				tSec, _ := strconv.ParseFloat(tSecStr, 64)
-
-				records, err := sampler.ParseCephDf(tsStr, tSec, ph, []byte(de.Raw))
-				if err == nil {
-					sort.Slice(records, func(i, j int) bool { return records[i].Pool < records[j].Pool })
-					for _, r := range records {
-						_ = w.Write([]string{
-							r.Ts,
-							fmt.Sprintf("%.3f", r.TSec),
-							r.Phase,
-							r.Pool,
-							strconv.FormatInt(r.Objects, 10),
-							strconv.FormatInt(r.StoredBytes, 10),
-						})
-					}
-				}
-			}
-		}
-		_ = fIn.Close()
-	}
-
-	return nil
-}
-
-func exportHealth(evidenceDir, outDir string, calcTs func(time.Time) (string, string)) error {
-	outPath := filepath.Join(outDir, "health.csv")
-	fOut, err := os.Create(outPath)
-	if err != nil {
-		return err
-	}
-	defer fOut.Close()
-
-	w := csv.NewWriter(fOut)
-	defer w.Flush()
-
-	_ = w.Write([]string{"ts", "t_s", "phase", "status", "checks"})
-
-	for _, ph := range []string{"settle", "quiet"} {
-		inPath := filepath.Join(evidenceDir, "wait", ph, "health.jsonl")
-		fIn, err := os.Open(inPath)
-		if err != nil {
-			continue
-		}
-
-		type healthLine struct {
-			Ts  string `json:"ts"`
-			Raw string `json:"raw"`
-		}
-
-		type healthDetail struct {
-			Status string                 `json:"status"`
-			Checks map[string]any `json:"checks"`
-		}
-
-		scanner := bufio.NewScanner(fIn)
-		for scanner.Scan() {
-			var hl healthLine
-			if err := json.Unmarshal(scanner.Bytes(), &hl); err == nil {
-				t, _ := time.Parse(time.RFC3339Nano, hl.Ts)
-				tsStr, tSecStr := calcTs(t)
-
-				var hd healthDetail
-				status := "UNKNOWN"
-				checksStr := ""
-				if err := json.Unmarshal([]byte(hl.Raw), &hd); err == nil {
-					status = hd.Status
-					var checkNames []string
-					for k := range hd.Checks {
-						checkNames = append(checkNames, k)
-					}
-					sort.Strings(checkNames)
-					checksStr = strings.Join(checkNames, ";")
-				}
-				_ = w.Write([]string{tsStr, tSecStr, ph, status, checksStr})
-			}
-		}
-		_ = fIn.Close()
-	}
-
-	return nil
-}
 
 func exportProm(evidenceDir, outDir string, calcTs func(time.Time) (string, string)) error {
 	promInDir := filepath.Join(evidenceDir, "prometheus")
@@ -610,82 +374,17 @@ func flattenMap(prefix string, m map[string]any, dest map[string]string) {
 	}
 }
 
-func exportSettleCurve(evidenceDir, outDir string, putStart time.Time) error {
-	logsDir := filepath.Join(evidenceDir, "logs")
-	var agentLog string
-	_ = filepath.Walk(logsDir, func(path string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() && strings.Contains(path, "agent.stdout.log") {
-			agentLog = path
-		}
-		return nil
-	})
-
-	outPath := filepath.Join(outDir, "settle_curve.csv")
-	fOut, err := os.Create(outPath)
-	if err != nil {
-		return err
-	}
-	defer fOut.Close()
-
-	if agentLog == "" {
-		_, _ = fOut.WriteString("t_s,keys_at_target,pct\n")
-		return nil
-	}
-
-	fIn, err := os.Open(agentLog)
-	if err != nil {
-		_, _ = fOut.WriteString("t_s,keys_at_target,pct\n")
-		return nil
-	}
-	defer fIn.Close()
-
-	// Read N from manifest.json if available
-	var totalN int64 = 100000
-	var targetClass = "GLACIER"
-	manifestData, err := os.ReadFile(filepath.Join(evidenceDir, "manifest.json"))
-	if err == nil {
-		var m struct {
-			ObjectCount   int64 `json:"object_count"`
-			Configuration struct {
-				TargetStorageClass string `json:"target_storage_class"`
-			} `json:"configuration"`
-		}
-		_ = json.Unmarshal(manifestData, &m)
-		if m.ObjectCount > 0 {
-			totalN = m.ObjectCount
-		}
-		if m.Configuration.TargetStorageClass != "" {
-			targetClass = m.Configuration.TargetStorageClass
-		}
-	}
-
-	points, err := settle.BuildSettleCurve(fIn, targetClass, totalN, putStart)
-	if err != nil {
-		_, _ = fOut.WriteString("t_s,keys_at_target,pct\n")
-		return nil
-	}
-
-	_, _ = fOut.WriteString(settle.FormatCSV(points))
-	return nil
-}
-
 func generateSchemaMD(outDir string) error {
 	const content = `# Export Data Schema (rgw-tiering-bench export)
 
-This document describes all CSV files exported under ` + "`graphs/`" + ` according to PLAN_v1 §8.10.
+This document describes all CSV files exported under ` + "`graphs/`" + ` according to FIX_v1 §4.9.
 
 | File | Columns | Source |
 |---|---|---|
 | ` + "`phases.csv`" + ` | ` + "`ts,t_s,phase,event,status,name`" + ` | ` + "`phases.jsonl`" + ` |
-| ` + "`warp_put_seconds.csv`" + ` | ` + "`ts,t_s,ok,err,bytes,p50_us,p90_us,p99_us,max_us`" + ` | ` + "`warp/put/seconds.jsonl`" + ` |
-| ` + "`warp_get_seconds.csv`" + ` | ` + "`ts,t_s,ok,err,bytes,p50_us,p90_us,p99_us,max_us`" + ` | ` + "`warp/get/seconds.jsonl`" + ` |
-| ` + "`get_reads_per_object.csv`" + ` | ` + "`reads,objects`" + ` | ` + "`warp/get/reads_per_object.json`" + ` |
 | ` + "`listing.csv`" + ` | ` + "`ts_start,ts_end,t_s,phase,storage_class,count`" + ` | ` + "`wait/*/listing.jsonl`" + ` |
-| ` + "`ceph_df.csv`" + ` | ` + "`ts,t_s,phase,pool,objects,stored_bytes`" + ` | ` + "`wait/*/ceph_df.jsonl`" + ` |
-| ` + "`health.csv`" + ` | ` + "`ts,t_s,phase,status,checks`" + ` | ` + "`wait/*/health.jsonl`" + ` |
 | ` + "`prom/<query_id>.csv`" + ` | ` + "`ts,t_s,series,value`" + ` | ` + "`prometheus/<query_id>.json`" + ` |
 | ` + "`components/<component>__<host>__<event>.csv`" + ` | ` + "`ts,t_s,<flattened_keys...>`" + ` | ` + "`logs/*/*.stdout.log`" + ` |
-| ` + "`settle_curve.csv`" + ` | ` + "`t_s,keys_at_target,pct`" + ` | ` + "`logs/*/rgw-tiering-agent.stdout.log`" + ` |
 | ` + "`SCHEMA.md`" + ` | Self-describing schema documentation | Auto-generated |
 `
 	return os.WriteFile(filepath.Join(outDir, "SCHEMA.md"), []byte(content), 0o644)

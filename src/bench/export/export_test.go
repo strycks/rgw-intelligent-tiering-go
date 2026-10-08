@@ -86,14 +86,8 @@ func TestUB21_ExportOutputAndHeaders(t *testing.T) {
 	}
 
 	expectedHeaders := map[string][]string{
-		"phases.csv":            {"ts", "t_s", "phase", "event", "status", "name"},
-		"warp_put_seconds.csv":  {"ts", "t_s", "ok", "err", "bytes", "p50_us", "p90_us", "p99_us", "max_us"},
-		"warp_get_seconds.csv":  {"ts", "t_s", "ok", "err", "bytes", "p50_us", "p90_us", "p99_us", "max_us"},
-		"get_reads_per_object.csv": {"reads", "objects"},
-		"listing.csv":           {"ts_start", "ts_end", "t_s", "phase", "storage_class", "count"},
-		"ceph_df.csv":           {"ts", "t_s", "phase", "pool", "objects", "stored_bytes"},
-		"health.csv":            {"ts", "t_s", "phase", "status", "checks"},
-		"settle_curve.csv":      {"t_s", "keys_at_target", "pct"},
+		"phases.csv":  {"ts", "t_s", "phase", "event", "status", "name"},
+		"listing.csv": {"ts_start", "ts_end", "t_s", "phase", "storage_class", "count"},
 	}
 
 	for fileName, expHeader := range expectedHeaders {

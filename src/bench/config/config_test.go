@@ -22,12 +22,10 @@ const validConfigJSON = `{
   "put_tail_duration": "1s",
   "get_duration": "5m",
   "get_concurrent": 64,
-  "expected_gets": 50000,
   "list_interval_s": 300,
   "settle_timeout_s": 21600,
-  "quiet_window_s": 900,
-  "quiet_timeout_s": 7200,
-  "health_interval_s": 60,
+  "stall_window_s": 180,
+  "resettle_timeout_s": 900,
   "max_container_age_s": 3600,
   "ceph_cmd": ["cephadm", "shell", "--"],
   "docker_cmd": ["docker"],
@@ -39,17 +37,14 @@ const validConfigJSON = `{
     {"name": "agent-1", "address": "rgw-1", "components": ["agent", "transitiond"]}
   ],
   "agent_config_in_container": "/etc/rgw-tiering/agent.json",
-  "control_pool": "tiering-control",
-  "base_namespace": "tiering-v1",
-  "inspect_sample": 1000,
   "prometheus_url": "http://prom-host:9095",
   "prometheus_step_s": 15,
   "grafana_url": "http://grafana-host:3000",
   "provenance_file": "/root/rgw-tiering/provenance.json"
 }`
 
-// U-B-01: Valid config parses every field correctly
-func TestUB01_ValidConfig(t *testing.T) {
+// U-01: Valid config (new fields) parses every field correctly
+func TestU01_ValidConfig(t *testing.T) {
 	cfg, err := ParseConfig([]byte(validConfigJSON))
 	if err != nil {
 		t.Fatalf("unexpected error parsing valid config: %v", err)
@@ -79,6 +74,18 @@ func TestUB01_ValidConfig(t *testing.T) {
 	if cfg.GetDurationVal() != 5*time.Minute {
 		t.Errorf("unexpected get_duration: %v", cfg.GetDurationVal())
 	}
+	if cfg.ListIntervalS != 300 {
+		t.Errorf("unexpected list_interval_s: %d", cfg.ListIntervalS)
+	}
+	if cfg.SettleTimeoutS != 21600 {
+		t.Errorf("unexpected settle_timeout_s: %d", cfg.SettleTimeoutS)
+	}
+	if cfg.StallWindowS != 180 {
+		t.Errorf("unexpected stall_window_s: %d", cfg.StallWindowS)
+	}
+	if cfg.ResettleTimeoutS != 900 {
+		t.Errorf("unexpected resettle_timeout_s: %d", cfg.ResettleTimeoutS)
+	}
 	if cfg.AgentHost() == nil || cfg.AgentHost().Name != "agent-1" {
 		t.Errorf("expected agent host 'agent-1', got %v", cfg.AgentHost())
 	}
@@ -90,8 +97,8 @@ func TestUB01_ValidConfig(t *testing.T) {
 	}
 }
 
-// U-B-02: Unknown field, null, trailing token, duration with wrong syntax, endpoint has no scheme, 0 or 2 agent hosts -> error, exit 2
-func TestUB02_InvalidConfigs(t *testing.T) {
+// U-02: Unknown field, null, trailing token, bad duration, endpoint without a scheme, 0 or 2 agent hosts, has a removed field (quiet_window_s), missing stall_window_s → error exit 2
+func TestU02_InvalidConfigs(t *testing.T) {
 	cases := []struct {
 		name        string
 		modifyJSON  func(string) string
@@ -152,6 +159,20 @@ func TestUB02_InvalidConfigs(t *testing.T) {
 				return strings.Replace(orig, `{"name": "rgw-2", "address": "rgw-2", "components": ["ingress"]}`, `{"name": "rgw-2", "address": "rgw-2", "components": ["ingress", "agent"]}`, 1)
 			},
 			errContains: "exactly 1 host must have 'agent' component",
+		},
+		{
+			name: "has deleted field quiet_window_s",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"stall_window_s": 180,`, `"quiet_window_s": 900, "stall_window_s": 180,`, 1)
+			},
+			errContains: "unknown field",
+		},
+		{
+			name: "missing stall_window_s",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"stall_window_s": 180,`, ``, 1)
+			},
+			errContains: "stall_window_s",
 		},
 	}
 

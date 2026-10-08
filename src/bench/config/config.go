@@ -72,21 +72,16 @@ type Config struct {
 	PutTailDuration        string       `json:"put_tail_duration"`
 	GetDuration            string       `json:"get_duration"`
 	GetConcurrent          int          `json:"get_concurrent"`
-	ExpectedGets           int64        `json:"expected_gets"`
 	ListIntervalS          int          `json:"list_interval_s"`
 	SettleTimeoutS         int          `json:"settle_timeout_s"`
-	QuietWindowS           int          `json:"quiet_window_s"`
-	QuietTimeoutS          int          `json:"quiet_timeout_s"`
-	HealthIntervalS        int          `json:"health_interval_s"`
+	StallWindowS           int          `json:"stall_window_s"`
+	ResettleTimeoutS       int          `json:"resettle_timeout_s"`
 	MaxContainerAgeS       int          `json:"max_container_age_s"`
 	CephCmd                []string     `json:"ceph_cmd"`
 	DockerCmd              []string     `json:"docker_cmd"`
 	SSH                    SSHConfig    `json:"ssh"`
 	Hosts                  []HostConfig `json:"hosts"`
 	AgentConfigInContainer string       `json:"agent_config_in_container"`
-	ControlPool            string       `json:"control_pool"`
-	BaseNamespace          string       `json:"base_namespace"`
-	InspectSample          int          `json:"inspect_sample"`
 	PrometheusURL          string       `json:"prometheus_url"`
 	PrometheusStepS        int          `json:"prometheus_step_s"`
 	GrafanaURL             string       `json:"grafana_url"`
@@ -294,23 +289,17 @@ func validateConfig(cfg *Config) error {
 	if cfg.GetConcurrent <= 0 {
 		return NewConfigError("get_concurrent must be > 0, got %d", cfg.GetConcurrent)
 	}
-	if cfg.ExpectedGets <= 0 {
-		return NewConfigError("expected_gets must be > 0, got %d", cfg.ExpectedGets)
-	}
 	if cfg.ListIntervalS <= 0 {
 		return NewConfigError("list_interval_s must be > 0, got %d", cfg.ListIntervalS)
 	}
 	if cfg.SettleTimeoutS <= 0 {
 		return NewConfigError("settle_timeout_s must be > 0, got %d", cfg.SettleTimeoutS)
 	}
-	if cfg.QuietWindowS <= 0 {
-		return NewConfigError("quiet_window_s must be > 0, got %d", cfg.QuietWindowS)
+	if cfg.StallWindowS <= 0 {
+		return NewConfigError("stall_window_s must be > 0, got %d", cfg.StallWindowS)
 	}
-	if cfg.QuietTimeoutS <= 0 {
-		return NewConfigError("quiet_timeout_s must be > 0, got %d", cfg.QuietTimeoutS)
-	}
-	if cfg.HealthIntervalS <= 0 {
-		return NewConfigError("health_interval_s must be > 0, got %d", cfg.HealthIntervalS)
+	if cfg.ResettleTimeoutS <= 0 {
+		return NewConfigError("resettle_timeout_s must be > 0, got %d", cfg.ResettleTimeoutS)
 	}
 	if cfg.MaxContainerAgeS <= 0 {
 		return NewConfigError("max_container_age_s must be > 0, got %d", cfg.MaxContainerAgeS)
@@ -380,15 +369,6 @@ func validateConfig(cfg *Config) error {
 
 	if strings.TrimSpace(cfg.AgentConfigInContainer) == "" {
 		return NewConfigError("agent_config_in_container must not be empty")
-	}
-	if strings.TrimSpace(cfg.ControlPool) == "" {
-		return NewConfigError("control_pool must not be empty")
-	}
-	if strings.TrimSpace(cfg.BaseNamespace) == "" {
-		return NewConfigError("base_namespace must not be empty")
-	}
-	if cfg.InspectSample <= 0 {
-		return NewConfigError("inspect_sample must be > 0, got %d", cfg.InspectSample)
 	}
 
 	if cfg.PrometheusURL != "" {

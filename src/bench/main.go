@@ -17,9 +17,7 @@ import (
 	"github.com/strycks/rgw-tiering-bench/pack"
 	"github.com/strycks/rgw-tiering-bench/phases"
 	"github.com/strycks/rgw-tiering-bench/preflight"
-	"github.com/strycks/rgw-tiering-bench/report"
 	"github.com/strycks/rgw-tiering-bench/runner"
-	"github.com/strycks/rgw-tiering-bench/verify"
 	"github.com/strycks/rgw-tiering-bench/wait"
 	"github.com/strycks/rgw-tiering-bench/warp"
 )
@@ -58,12 +56,8 @@ func runCLI(ctx context.Context, args []string) int {
 		return runWaitCmd(ctx, rest)
 	case "collect":
 		return runCollectCmd(ctx, rest)
-	case "verify":
-		return runVerifyCmd(ctx, rest)
 	case "pack":
 		return runPackCmd(ctx, rest)
-	case "report":
-		return runReportCmd(ctx, rest)
 	case "export":
 		return runExportCmd(ctx, rest)
 	case "mark":
@@ -84,9 +78,7 @@ Subcommands:
   warp get     Execute warp get benchmark phase
   wait         Wait until cluster is settled or quiet (--until settled|quiet)
   collect      Collect container logs, inspect details, and Prometheus data
-  verify       Evaluate verification checks V-01..V-15
   pack         Perform secret scan and package evidence archive
-  report       Generate report.md from evidence directory
   export       Export evidence to graphs CSV files
   mark         Record a manual mark event in phases.jsonl
 `)
@@ -275,42 +267,6 @@ func runCollectCmd(ctx context.Context, args []string) int {
 	return config.ExitOK
 }
 
-func runVerifyCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	var evidenceDir string
-	fs.StringVar(&evidenceDir, "evidence", "", "Evidence directory")
-	cfgPath, runID, _ := parseCommonFlags(fs, args, false)
-
-	targetDir := evidenceDir
-	if targetDir == "" && runID != "" {
-		cfg, err := config.LoadConfig(cfgPath)
-		if err == nil {
-			targetDir = filepath.Join(cfg.EvidenceRoot, runID)
-		}
-	}
-	if targetDir == "" {
-		fmt.Fprintln(os.Stderr, "Either --evidence <dir> or --run <RUN_ID> is required")
-		return config.ExitUsage
-	}
-
-	checks, err := verify.RunAndSaveChecks(targetDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "verify error: %v\n", err)
-		return config.ExitRuntime
-	}
-
-	failed := false
-	for _, c := range checks {
-		if c.Status == "FAIL" {
-			failed = true
-			fmt.Fprintf(os.Stderr, "CHECK FAIL: %s - %s: %s\n", c.ID, c.Name, c.Reason)
-		}
-	}
-	if failed {
-		return config.ExitRuntime
-	}
-	return config.ExitOK
-}
 
 func runPackCmd(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("pack", flag.ContinueOnError)
@@ -339,25 +295,6 @@ func runPackCmd(ctx context.Context, args []string) int {
 	return config.ExitOK
 }
 
-func runReportCmd(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("report", flag.ContinueOnError)
-	var evidenceDir, outPath string
-	fs.StringVar(&evidenceDir, "evidence", "", "Evidence directory")
-	fs.StringVar(&outPath, "out", "", "Output report.md path")
-	if err := fs.Parse(args); err != nil {
-		return config.ExitUsage
-	}
-	if evidenceDir == "" {
-		fmt.Fprintln(os.Stderr, "--evidence <dir> is required")
-		return config.ExitUsage
-	}
-
-	if err := report.GenerateReport(evidenceDir, outPath); err != nil {
-		fmt.Fprintf(os.Stderr, "report error: %v\n", err)
-		return config.ExitRuntime
-	}
-	return config.ExitOK
-}
 
 func runExportCmd(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
