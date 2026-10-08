@@ -1,0 +1,54 @@
+name: rgw-tiering
+
+services:
+  transitiond:
+    profiles:
+      - agent
+    container_name: rgw-tiering-transitiond
+    image: rgw-tiering-transitiond:${TAG}
+    user: "${TIERING_UID:-10001}:${TIERING_GID:-10001}"
+    restart: "no"
+    stop_grace_period: 2m
+    logging:
+      driver: json-file
+    volumes:
+      - ./config/transitiond.json:/opt/rgw-tiering/transition/config.json:ro
+      - ${CEPH_CONF}:/etc/ceph/ceph.conf:ro
+      - ${TRANSITIOND_KEYRING}:/etc/ceph/ceph.client.rgw-tier-transition.keyring:ro
+      - ${TRANSITION_SOCKET_DIR}:/run/rgw-tiering-transition
+
+  agent:
+    profiles:
+      - agent
+    container_name: rgw-tiering-agent
+    image: rgw-tiering-agent:${TAG}
+    user: "${TIERING_UID:-10001}:${TIERING_GID:-10001}"
+    restart: "no"
+    stop_grace_period: 2m
+    depends_on:
+      - transitiond
+    logging:
+      driver: json-file
+    volumes:
+      - ./config/agent.json:/etc/rgw-tiering/agent.json:ro
+      - ./config/ingress-ids:/etc/rgw-tiering/ingress-ids:ro
+      - ${CEPH_CONF}:/etc/ceph/ceph.conf:ro
+      - ${AGENT_KEYRING}:/etc/ceph/ceph.client.rgw-tiering-agent.keyring:ro
+      - ${TRANSITION_SOCKET_DIR}:/run/rgw-tiering-transition
+
+  ingress:
+    profiles:
+      - ingress
+    container_name: rgw-tiering-ingress
+    image: rgw-tiering-ingress:${TAG}
+    user: "${TIERING_UID:-10001}:${TIERING_GID:-10001}"
+    restart: "no"
+    stop_grace_period: 1m
+    logging:
+      driver: json-file
+    volumes:
+      - ./config/ingress.json:/etc/rgw-tiering/ingress.json:ro
+      - ${INGRESS_ID_FILE}:/etc/rgw-tiering/ingress-id:ro
+      - ${CEPH_CONF}:/etc/ceph/ceph.conf:ro
+      - ${INGRESS_KEYRING}:/etc/ceph/ceph.client.rgw-tiering-ingress.keyring:ro
+      - ${INGRESS_SOCKET_DIR}:/run/rgw-tiering-ingress

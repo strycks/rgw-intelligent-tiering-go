@@ -1,0 +1,43 @@
+{
+  "ceph_cluster": "ceph",
+  "ceph_conf": "/etc/ceph/ceph.conf",
+  "ceph_identity": "client.rgw-tiering-agent",
+  "keyring_path": "/etc/ceph/ceph.client.rgw-tiering-agent.keyring",
+  "rados_osd_op_timeout_seconds": 30,
+  "rados_mon_op_timeout_seconds": 5,
+  "state_pool": "tiering-state",
+  "control_pool": "tiering-control",
+  "counter_pool": "tiering-cnt",
+  "schedule_pool": "tiering-schedule",
+  "base_namespace": "tiering-v1",
+  "ingress_ids_file": "/etc/rgw-tiering/ingress-ids",
+  "transition_socket": "/run/rgw-tiering-transition/transition.sock",
+  "transition_dial_timeout_ms": 5000,
+  "discover_rpc_timeout_ms": 10000,
+  "transition_rpc_timeout_ms": 300000,
+  "lease_ms": 330000,
+  "transition_max_attempts": 3,
+  "retry_base_ms": 200,
+  "retry_max_ms": 5000,
+  "worker_count": 2,
+  "queue_capacity": 64,
+  "scheduler_tick_ms": 5000,
+  "schedule_page_size": 256,
+  "close_grace_ms": 10000,
+  "reconcile_ops_per_sec": 100,
+  "metrics_interval_ms": 10000,
+  "shutdown_grace_ms": 30000,
+  "gc_after_days": 1,
+  "gc_spread_days": 1,
+  "policy": {
+    "ewma_alpha": 0.5,
+    "tiers": [
+      {"storage_class": "STANDARD", "also_matches": [], "min_score": 1.0},
+      {"storage_class": "COLD", "also_matches": [], "min_score": 0.25},
+      {"storage_class": "GLACIER", "also_matches": [], "min_score": 0.0}
+    ],
+    "min_object_size_bytes": 0,
+    "defer_days": 1,
+    "max_eval_horizon_days": 3650
+  }
+}

@@ -1,0 +1,9 @@
+services:
+  transitiond:
+    network_mode: host
+
+  agent:
+    network_mode: host
+
+  ingress:
+    network_mode: host

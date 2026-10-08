@@ -1,0 +1,184 @@
+package compose
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// U-B-24: compose | Read src/bench/compose/config/*: parse JSON;
+// transitiond.allowed_storage_classes = the set of storage_class in agent.policy.tiers;
+// transitiond.worker_threads >= agent.worker_count;
+// agent.transition_socket = transitiond.socket_path;
+// ingress-ids are valid numbers under the §4 rules; every config path is inside a mount of compose.yaml
+func TestUB24_ComposeConfigsAndMounts(t *testing.T) {
+	configDir := filepath.Join(".", "config")
+
+	// 1. Read agent.json
+	agentBytes, err := os.ReadFile(filepath.Join(configDir, "agent.json"))
+	if err != nil {
+		t.Fatalf("failed to read agent.json: %v", err)
+	}
+	var agentCfg struct {
+		WorkerCount      int    `json:"worker_count"`
+		TransitionSocket string `json:"transition_socket"`
+		CephConf         string `json:"ceph_conf"`
+		KeyringPath      string `json:"keyring_path"`
+		IngressIDsFile   string `json:"ingress_ids_file"`
+		Policy           struct {
+			Tiers []struct {
+				StorageClass string `json:"storage_class"`
+			} `json:"tiers"`
+		} `json:"policy"`
+	}
+	if err := json.Unmarshal(agentBytes, &agentCfg); err != nil {
+		t.Fatalf("failed to parse agent.json: %v", err)
+	}
+
+	// 2. Read transitiond.json
+	transBytes, err := os.ReadFile(filepath.Join(configDir, "transitiond.json"))
+	if err != nil {
+		t.Fatalf("failed to read transitiond.json: %v", err)
+	}
+	var transCfg struct {
+		WorkerThreads         int      `json:"worker_threads"`
+		SocketPath            string   `json:"socket_path"`
+		LockPath              string   `json:"lock_path"`
+		AdminSocketPath       string   `json:"admin_socket_path"`
+		CephConf              string   `json:"ceph_conf"`
+		KeyringPath           string   `json:"keyring_path"`
+		AllowedStorageClasses []string `json:"allowed_storage_classes"`
+	}
+	if err := json.Unmarshal(transBytes, &transCfg); err != nil {
+		t.Fatalf("failed to parse transitiond.json: %v", err)
+	}
+
+	// 3. Read ingress.json
+	ingressBytes, err := os.ReadFile(filepath.Join(configDir, "ingress.json"))
+	if err != nil {
+		t.Fatalf("failed to read ingress.json: %v", err)
+	}
+	var ingressCfg struct {
+		IngressIDFile string `json:"ingress_id_file"`
+		SocketPath    string `json:"socket_path"`
+		LockPath      string `json:"lock_path"`
+		CephConf      string `json:"ceph_conf"`
+		KeyringPath   string `json:"keyring_path"`
+	}
+	if err := json.Unmarshal(ingressBytes, &ingressCfg); err != nil {
+		t.Fatalf("failed to parse ingress.json: %v", err)
+	}
+
+	// 4. Check transitiond.allowed_storage_classes = set of agent.policy.tiers
+	agentTiers := make(map[string]bool)
+	for _, tr := range agentCfg.Policy.Tiers {
+		agentTiers[tr.StorageClass] = true
+	}
+	transClasses := make(map[string]bool)
+	for _, sc := range transCfg.AllowedStorageClasses {
+		transClasses[sc] = true
+	}
+	if len(agentTiers) != len(transClasses) {
+		t.Errorf("tier count mismatch: agent has %d, transitiond has %d", len(agentTiers), len(transClasses))
+	}
+	for sc := range agentTiers {
+		if !transClasses[sc] {
+			t.Errorf("storage class %q in agent.policy.tiers but not in transitiond.allowed_storage_classes", sc)
+		}
+	}
+
+	// 5. Check transitiond.worker_threads >= agent.worker_count
+	if transCfg.WorkerThreads < agentCfg.WorkerCount {
+		t.Errorf("worker_threads (%d) < agent.worker_count (%d)", transCfg.WorkerThreads, agentCfg.WorkerCount)
+	}
+
+	// 6. Check agent.transition_socket = transitiond.socket_path
+	if agentCfg.TransitionSocket != transCfg.SocketPath {
+		t.Errorf("transition_socket mismatch: agent=%q, transitiond=%q", agentCfg.TransitionSocket, transCfg.SocketPath)
+	}
+
+	// 7. Check ingress-ids
+	idsBytes, err := os.ReadFile(filepath.Join(configDir, "ingress-ids"))
+	if err != nil {
+		t.Fatalf("failed to read ingress-ids: %v", err)
+	}
+	lines := strings.Split(string(idsBytes), "\n")
+	foundIDs := 0
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		foundIDs++
+		// Validate decimal number 1..4294967295 without leading zeros
+		if len(l) > 1 && l[0] == '0' {
+			t.Errorf("invalid ingress-id %q: leading zeros not allowed", l)
+		}
+		val, err := strconv.ParseUint(l, 10, 64)
+		if err != nil || val < 1 || val > 4294967295 {
+			t.Errorf("invalid ingress-id %q: must be decimal 1..4294967295", l)
+		}
+	}
+	if foundIDs == 0 {
+		t.Errorf("no ingress-ids found")
+	}
+
+	// 8. Check compose.yaml volume mounts cover all in-container config paths
+	composeBytes, err := os.ReadFile(filepath.Join(".", "compose.yaml"))
+	if err != nil {
+		t.Fatalf("failed to read compose.yaml: %v", err)
+	}
+	composeStr := string(composeBytes)
+
+	// Extract mount targets
+	isCovered := func(path string) bool {
+		// Checks if path or parent dir of path is mounted in compose.yaml
+		for p := path; p != "" && p != "/" && p != "."; p = filepath.Dir(p) {
+			if strings.Contains(composeStr, ":"+p) {
+				return true
+			}
+		}
+		return false
+	}
+
+	agentPaths := []string{
+		agentCfg.CephConf,
+		agentCfg.KeyringPath,
+		agentCfg.IngressIDsFile,
+		agentCfg.TransitionSocket,
+	}
+	for _, p := range agentPaths {
+		if !isCovered(p) {
+			t.Errorf("agent config path %q is not covered by compose.yaml volume mounts", p)
+		}
+	}
+
+	transPaths := []string{
+		transCfg.CephConf,
+		transCfg.KeyringPath,
+		transCfg.SocketPath,
+		transCfg.LockPath,
+		transCfg.AdminSocketPath,
+	}
+	for _, p := range transPaths {
+		if !isCovered(p) {
+			t.Errorf("transitiond config path %q is not covered by compose.yaml volume mounts", p)
+		}
+	}
+
+	ingressPaths := []string{
+		ingressCfg.CephConf,
+		ingressCfg.KeyringPath,
+		ingressCfg.IngressIDFile,
+		ingressCfg.SocketPath,
+		ingressCfg.LockPath,
+	}
+	for _, p := range ingressPaths {
+		if !isCovered(p) {
+			t.Errorf("ingress config path %q is not covered by compose.yaml volume mounts", p)
+		}
+	}
+}
