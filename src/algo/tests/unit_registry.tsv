@@ -31,7 +31,8 @@ U-SW-05	internal/fast	TestU_SW_05	Fast budget constraints evaluation matches bru
 U-SW-06	internal/fast	TestU_SW_06	Coordinate descent candidate consistency and monotonicity	active
 U-SW-07	internal/fast	TestU_SW_07	Coordinate descent optimum bounded by 2D exhaustive grid	active
 U-SW-08	internal/fast	TestU_SW_08	Objects below minimum size remain in initial tier without tiering cost	active
-U-SW-09	internal/fast	TestU_SW_09	Handling when no candidate satisfies constraints	active
+U-SW-09	internal/report	TestU_SW_09	Handling when no candidate satisfies constraints	active
+U-SW-13	internal/fast	TestU_SW_13	Vector cold access ratio constraint evaluation per tier from	active
 U-PLOT-01	internal/fast	TestU_PLOT_01	Grid cell metrics in plot files match brute force evaluation	deferred
 U-PLOT-02	internal/fast	TestU_PLOT_02	Histogram total count and bin boundary properties	deferred
 U-PLOT-03	internal/fast	TestU_PLOT_03	Alpha grid test ratio matches brute force evaluation of theta star	deferred

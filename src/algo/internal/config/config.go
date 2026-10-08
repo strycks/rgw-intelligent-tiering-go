@@ -94,6 +94,12 @@ type Windows struct {
 
 // Windows computes trainStart, split, and end window boundaries per FIX_v1 §5.2.
 func (exp *Experiment) Windows(meta trace.Meta) (Windows, error) {
+	if exp.HasSplitDay && exp.TrainFraction > 0 {
+		return Windows{}, fmt.Errorf("train_fraction and split_day cannot both be specified")
+	}
+	if !exp.HasSplitDay && exp.TrainFraction <= 0 {
+		return Windows{}, fmt.Errorf("must specify either train_fraction or split_day")
+	}
 	trainStart := meta.StartDay + exp.WarmupDays
 	end := meta.StartDay + meta.NDays
 	var split int64

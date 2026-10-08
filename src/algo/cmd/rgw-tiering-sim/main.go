@@ -271,22 +271,6 @@ func handleSweep(args []string) error {
 		return err
 	}
 
-	// Also generate plot files if run directory or plots directory exists
-	outDir := filepath.Dir(*outPath)
-	_ = fast.GeneratePlots(
-		allTrainRecs, allTestRecs,
-		allTrainTrans, allTestTrans,
-		sweepRes,
-		thetaGrid,
-		cm,
-		tierOrder,
-		objCfg,
-		0, 0,
-		128,
-		50,
-		outDir,
-	)
-
 	return nil
 }
 

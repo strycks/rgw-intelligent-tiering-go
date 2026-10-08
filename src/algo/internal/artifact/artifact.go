@@ -25,6 +25,35 @@ const (
 )
 
 // OPTWindows represents window boundaries in opt.json.
+
+// WindowMetrics holds all metrics for a single simulation window.
+type WindowMetrics struct {
+	Total           float64          `json:"total"`
+	Storage         float64          `json:"storage"`
+	Access          float64          `json:"access"`
+	Move            float64          `json:"move"`
+	Eval            float64          `json:"eval"`
+	ColdAccessRatio []float64        `json:"cold_access_ratio"`
+	MeanLatencyMs   float64          `json:"mean_latency_ms"`
+	Transitions     map[string]int64 `json:"transitions"`
+	EvalJobs        int64            `json:"eval_jobs"`
+	TierFraction    []float64        `json:"tier_fraction"`
+	RatioToOpt      *float64         `json:"ratio_to_opt"`
+}
+
+// CandidateA represents a evaluated threshold candidate from Layer A.
+type CandidateA struct {
+	ID                 string        `json:"id"`
+	Alpha              float64       `json:"alpha"`
+	Theta              []float64     `json:"theta"`
+	MinObjectSizeBytes int64         `json:"min_object_size_bytes"`
+	Feasible           bool          `json:"feasible"`
+	Violation          float64       `json:"violation"`
+	FeasibleTest       bool          `json:"feasible_test"`
+	Train              WindowMetrics `json:"train"`
+	Test               WindowMetrics `json:"test"`
+}
+
 type OPTWindows struct {
 	TrainStart int64 `json:"train_start"`
 	Split      int64 `json:"split"`

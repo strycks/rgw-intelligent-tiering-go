@@ -191,10 +191,17 @@ func TestU_SIM_02(t *testing.T) {
 	tierOrder := []string{"STANDARD", "COLD", "GLACIER"}
 
 	// Find record for day 3
+	pol := policy.Policy{
+		Tiers: []policy.Tier{
+			{StorageClass: tierOrder[0], MinScore: thetas[0]},
+			{StorageClass: tierOrder[1], MinScore: thetas[1]},
+			{StorageClass: tierOrder[2], MinScore: 0.0},
+		},
+	}
 	var layerATierDay3 string
 	for _, r := range recs {
 		if r.Day == 3 {
-			tierIdx := fast.TierForScore(r.Score, thetas, len(tierOrder))
+			tierIdx := pol.Desired(r.Score)
 			layerATierDay3 = tierOrder[tierIdx]
 			break
 		}
@@ -771,10 +778,18 @@ func TestU_SIM_10(t *testing.T) {
 	// Day 3: S_2 = 0.5 -> GLACIER (since 0.5 < 0.9) -> move 2 (COLD->GLACIER)
 	thetas := []float64{1.5, 0.9}
 	recs, _, _, _ := fast.ReplayObjectAlpha(obj, 0.5, 0, 0, 10, 10, 0)
+	tierOrder := []string{"STANDARD", "COLD", "GLACIER"}
+	pol := policy.Policy{
+		Tiers: []policy.Tier{
+			{StorageClass: tierOrder[0], MinScore: thetas[0]},
+			{StorageClass: tierOrder[1], MinScore: thetas[1]},
+			{StorageClass: tierOrder[2], MinScore: 0.0},
+		},
+	}
 	layerAMoves := 0
 	curTier := 0 // 0 = STANDARD
 	for _, r := range recs {
-		tIdx := fast.TierForScore(r.Score, thetas, 3)
+		tIdx := pol.Desired(r.Score)
 		if tIdx != curTier {
 			layerAMoves++
 			curTier = tIdx

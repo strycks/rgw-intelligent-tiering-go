@@ -12,6 +12,7 @@ import (
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/ewma"
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
 	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
+	"github.com/strycks/rgw-tiering-algo/internal/config"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
 	"github.com/strycks/rgw-tiering-algo/internal/fast"
 	tp "github.com/strycks/rgw-tiering-transition/protocol"
@@ -837,36 +838,28 @@ func computeLayerADeltas(
 	for i, t := range pol.Tiers {
 		tierOrder[i] = t.StorageClass
 	}
-	var allTrainRecs, allTestRecs []fast.Record
-	var allTrainTrans, allTestTrans []fast.TransitionRecord
-
-	for _, obj := range ds.Objects {
-		recsTrain, recsTest, transTrain, transTest := fast.ReplayObjectAlpha(
-			obj,
-			cand.Alpha,
-			ds.Config.StartDay,
-			cfg.WarmupDays,
-			cfg.SplitDay,
-			ds.Config.StartDay+ds.Config.NDays,
-			cand.MinObjectSizeBytes,
-		)
-		allTrainRecs = append(allTrainRecs, recsTrain...)
-		allTestRecs = append(allTestRecs, recsTest...)
-		allTrainTrans = append(allTrainTrans, transTrain...)
-		allTestTrans = append(allTestTrans, transTest...)
-	}
-
 	thetas := cand.Theta
 	if len(thetas) == len(tierOrder) {
 		thetas = thetas[:len(thetas)-1]
 	}
 
-	_, _, _, _, layerATrainCost, _, _ := fast.BruteForceMetrics(
-		allTrainRecs, allTrainTrans, thetas, cfg.CostModel, tierOrder,
-	)
-	_, _, _, _, layerATestCost, _, _ := fast.BruteForceMetrics(
-		allTestRecs, allTestTrans, thetas, cfg.CostModel, tierOrder,
-	)
+	w := config.Windows{
+		Start:      ds.Config.StartDay,
+		TrainStart: ds.Config.StartDay + cfg.WarmupDays,
+		Split:      cfg.SplitDay,
+		End:        ds.Config.StartDay + ds.Config.NDays,
+	}
+	i0 := pol.TierOf(cfg.InitialStorageClass)
+	if i0 < 0 {
+		i0 = 0
+	}
+
+	trainMetrics, testMetrics, err := fast.Evaluate(ds, cfg.CostModel, tierOrder, i0, cand.Alpha, thetas, cand.MinObjectSizeBytes, w)
+	var layerATrainCost, layerATestCost float64
+	if err == nil {
+		layerATrainCost = trainMetrics.Total
+		layerATestCost = testMetrics.Total
+	}
 
 	return layerATrainCost - layerBTrainCost, layerATestCost - layerBTestCost
 }
