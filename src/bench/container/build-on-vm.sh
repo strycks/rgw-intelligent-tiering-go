@@ -60,7 +60,7 @@ ssh "$REMOTE_HOST" "mkdir -p '${REMOTE_SRC}/src'"
 
 rsync -a --delete \
   --exclude '.git' \
-  --exclude 'build*' \
+  --exclude 'build*/' \
   --exclude '__pycache__' \
   "${REPO_ROOT}/src/agent" \
   "${REPO_ROOT}/src/ingress" \
