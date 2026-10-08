@@ -128,10 +128,15 @@ func GetLastPhaseBounds(records []PhaseRecord, phase string) (start time.Time, e
 		if r.Event == "start" {
 			lastStart = r.Ts
 			hasStart = true
+			hasEnd = false
+			lastEnd = time.Time{}
+			lastStatus = ""
 		} else if r.Event == "end" {
-			lastEnd = r.Ts
-			lastStatus = r.Status
-			hasEnd = true
+			if hasStart {
+				lastEnd = r.Ts
+				lastStatus = r.Status
+				hasEnd = true
+			}
 		}
 	}
 

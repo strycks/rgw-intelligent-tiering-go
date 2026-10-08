@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -53,10 +55,29 @@ type Runner struct {
 	seq         atomic.Int64
 }
 
+// NewRunner initializes a Runner and scans commands/ for the maximum existing sequence number.
 func NewRunner(evidenceDir string) *Runner {
-	return &Runner{
+	r := &Runner{
 		evidenceDir: evidenceDir,
 	}
+	cmdsDir := filepath.Join(evidenceDir, "commands")
+	entries, err := os.ReadDir(cmdsDir)
+	if err == nil {
+		var maxSeq int64 = 0
+		for _, e := range entries {
+			name := e.Name()
+			parts := strings.SplitN(name, "-", 2)
+			if len(parts) == 2 {
+				if s, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
+					if s > maxSeq {
+						maxSeq = s
+					}
+				}
+			}
+		}
+		r.seq.Store(maxSeq)
+	}
+	return r
 }
 
 type RunResult struct {
@@ -84,7 +105,6 @@ func (r *Runner) Run(ctx context.Context, name string, argv []string, opts ...Ru
 		opt = opts[0]
 	}
 
-	seq := r.seq.Add(1)
 	start := time.Now().UTC()
 
 	var cmdCtx context.Context = ctx
@@ -131,9 +151,7 @@ func (r *Runner) Run(ctx context.Context, name string, argv []string, opts ...Ru
 	stdoutBytes := stdoutBuf.Bytes()
 	stderrBytes := stderrBuf.Bytes()
 
-	// Write transcript
 	transcript := CommandTranscript{
-		Seq:      seq,
 		Name:     name,
 		Argv:     RedactArgv(argv),
 		Start:    start,
@@ -147,25 +165,72 @@ func (r *Runner) Run(ctx context.Context, name string, argv []string, opts ...Ru
 		return nil, fmt.Errorf("failed to create commands directory: %w", err)
 	}
 
-	baseName := fmt.Sprintf("%03d-%s", seq, name)
-	if len(stdoutBytes) > maxInlineStdoutBytes {
-		outFile := baseName + ".out"
-		outPath := filepath.Join(cmdsDir, outFile)
-		if err := os.WriteFile(outPath, stdoutBytes, 0o644); err != nil {
-			return nil, fmt.Errorf("failed to write stdout file %s: %w", outPath, err)
-		}
-		transcript.StdoutFile = outFile
-	} else {
-		transcript.Stdout = string(stdoutBytes)
-	}
+	var finalSeq int64
+	for {
+		seq := r.seq.Add(1)
+		baseName := fmt.Sprintf("%04d-%s", seq, name)
+		transcriptPath := filepath.Join(cmdsDir, baseName+".json")
+		var outPath string
+		var outFile string
 
-	transcriptPath := filepath.Join(cmdsDir, baseName+".json")
-	data, errMarshal := json.MarshalIndent(transcript, "", "  ")
-	if errMarshal != nil {
-		return nil, fmt.Errorf("failed to marshal command transcript: %w", errMarshal)
-	}
-	if err := os.WriteFile(transcriptPath, data, 0o644); err != nil {
-		return nil, fmt.Errorf("failed to write transcript: %w", err)
+		if len(stdoutBytes) > maxInlineStdoutBytes {
+			outFile = baseName + ".out"
+			outPath = filepath.Join(cmdsDir, outFile)
+			fOut, err := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+			if err != nil {
+				if os.IsExist(err) {
+					continue
+				}
+				return nil, fmt.Errorf("failed to create stdout file %s: %w", outPath, err)
+			}
+			if _, err := fOut.Write(stdoutBytes); err != nil {
+				_ = fOut.Close()
+				return nil, fmt.Errorf("failed to write stdout file %s: %w", outPath, err)
+			}
+			if err := fOut.Close(); err != nil {
+				return nil, fmt.Errorf("failed to close stdout file %s: %w", outPath, err)
+			}
+		}
+
+		fJson, err := os.OpenFile(transcriptPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			if os.IsExist(err) {
+				if outPath != "" {
+					_ = os.Remove(outPath)
+				}
+				continue
+			}
+			if outPath != "" {
+				_ = os.Remove(outPath)
+			}
+			return nil, fmt.Errorf("failed to create transcript %s: %w", transcriptPath, err)
+		}
+
+		transcript.Seq = seq
+		if outFile != "" {
+			transcript.StdoutFile = outFile
+			transcript.Stdout = ""
+		} else {
+			transcript.Stdout = string(stdoutBytes)
+			transcript.StdoutFile = ""
+		}
+
+		data, errMarshal := json.MarshalIndent(transcript, "", "  ")
+		if errMarshal != nil {
+			_ = fJson.Close()
+			return nil, fmt.Errorf("failed to marshal command transcript: %w", errMarshal)
+		}
+
+		if _, err := fJson.Write(data); err != nil {
+			_ = fJson.Close()
+			return nil, fmt.Errorf("failed to write transcript %s: %w", transcriptPath, err)
+		}
+		if err := fJson.Close(); err != nil {
+			return nil, fmt.Errorf("failed to close transcript %s: %w", transcriptPath, err)
+		}
+
+		finalSeq = seq
+		break
 	}
 
 	res := &RunResult{
@@ -183,7 +248,7 @@ func (r *Runner) Run(ctx context.Context, name string, argv []string, opts ...Ru
 			}
 		}
 		if !isAllowed {
-			return res, fmt.Errorf("command %s (seq %d) exited with code %d: %s", name, seq, exitCode, string(stderrBytes))
+			return res, fmt.Errorf("command %s (seq %d) exited with code %d: %s", name, finalSeq, exitCode, string(stderrBytes))
 		}
 	}
 
