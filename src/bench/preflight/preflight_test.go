@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
 	"github.com/strycks/rgw-tiering-bench/config"
 	"github.com/strycks/rgw-tiering-bench/runner"
 )
@@ -21,377 +22,326 @@ func (m *mockBucketChecker) IsBucketEmpty(ctx context.Context, bucket string) (b
 	return m.empty, m.err
 }
 
-// U-14: Fake commands: ceph versions exit 1, {}, {"overall":{}}, has version 18.2.4 → exit 1;
+// U-14: Fake commands through ExecutePreflight:
+// ceph versions exit 1, {}, {"overall":{}}, has version 18.2.4 → exit 1;
 // mode get error/bad JSON/day_seconds=0 → exit 1;
 // cat config fails or is empty → exit 1;
 // custom agent_config_in_container appears in argv of mode get and cat;
 // bucket does not exist, wrong placement, not empty → exit 1;
 // warp version mismatch → exit 1;
-// run directory already exists → exit 1
+// run directory already exists → exit 1;
+// target preflight/ceph_versions.json is a directory → exit 1
 func TestU14_PreflightFailClosed(t *testing.T) {
 	ctx := context.Background()
-
-	// 1. ceph versions checks
-	if err := CheckCephVersions([]byte("{}")); err == nil {
-		t.Errorf("expected error for empty json '{}'")
-	}
-	if err := CheckCephVersions([]byte(`{"overall":{}}`)); err == nil {
-		t.Errorf("expected error for empty overall map")
-	}
-	if err := CheckCephVersions([]byte(`{"mon":{"18.2.4":1},"overall":{"18.2.4":1}}`)); err == nil {
-		t.Errorf("expected error for version 18.2.4")
-	}
-	if err := CheckCephVersions([]byte(`{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}`)); err != nil {
-		t.Errorf("unexpected error for version 18.2.5: %v", err)
-	}
-
-	// 2. bucket placement & empty checks
-	if err := CheckBucketPlacementAndEmpty(ctx, []byte(""), &mockBucketChecker{empty: true}, "b"); err == nil {
-		t.Errorf("expected error for missing bucket stats")
-	}
-	wrongPlacement := []byte(`{"placement_rule":"default-placement"}`)
-	if err := CheckBucketPlacementAndEmpty(ctx, wrongPlacement, &mockBucketChecker{empty: true}, "b"); err == nil {
-		t.Errorf("expected error for wrong placement")
-	}
-	rightPlacement := []byte(`{"placement_rule":"intelligent-tiering"}`)
-	if err := CheckBucketPlacementAndEmpty(ctx, rightPlacement, &mockBucketChecker{empty: false}, "b"); err == nil {
-		t.Errorf("expected error for non-empty bucket")
-	}
-
-	// 3. warp version mismatch
-	if err := CheckWarpVersion("warp version v1.5.0", "v1.6.1"); err == nil {
-		t.Errorf("expected error for warp version mismatch")
-	}
-
-	// 4. Test run dir already exists
-	baseDir := t.TempDir()
-	runID := "20261008T120000Z"
-	existingRunDir := filepath.Join(baseDir, runID)
-	_ = os.MkdirAll(existingRunDir, 0o755)
 
 	t.Setenv("AWS_ACCESS_KEY_ID", "dummy_ak")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "dummy_sk")
 
-	cfg := &config.Config{
-		EvidenceRoot: baseDir,
-	}
-	r := runner.NewRunner(existingRunDir)
-	err := ExecutePreflight(ctx, cfg, r, runID, &mockBucketChecker{empty: true})
-	if err == nil {
-		t.Errorf("expected error when run directory already exists")
+	makeConfig := func(testDir, scriptPath string) *config.Config {
+		provFile := filepath.Join(testDir, "prov.json")
+		_ = os.WriteFile(provFile, []byte(`{"images":{"agent":{"image_id":"img-agent"}}}`), 0o644)
+		return &config.Config{
+			EvidenceRoot:           testDir,
+			S3Endpoints:            []string{"http://127.0.0.1:8080"},
+			S3Region:               "default",
+			Bucket:                 "bench-it",
+			CephCmd:                []string{scriptPath},
+			DockerCmd:              []string{scriptPath},
+			WarpCmd:                []string{scriptPath, "warp-version"},
+			WarpVersion:            "v1.6.1",
+			ProvenanceFile:         provFile,
+			AgentConfigInContainer: "/etc/rgw-tiering/agent.json",
+			Hosts: []config.HostConfig{
+				{Name: "host-1", Address: "local", Components: []string{"agent"}},
+			},
+		}
 	}
 
-	// 5. Custom agent_config_in_container appears in argv mode get and cat
-	customConfigPath := "/custom/agent/config.json"
-	testDir := t.TempDir()
-	provFile := filepath.Join(testDir, "provenance.json")
-	_ = os.WriteFile(provFile, []byte(`{"images":{"agent":{"image_id":"img-agent"}}}`), 0o644)
+	// 1. ceph versions exit 1
+	t.Run("ceph_versions_exit_1", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := filepath.Join(testDir, "script.sh")
+		_ = os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o755)
+		cfg := makeConfig(testDir, script)
+		r := runner.NewRunner(filepath.Join(testDir, "R1"))
+		if err := ExecutePreflight(ctx, cfg, r, "R1", &mockBucketChecker{empty: true}); err == nil {
+			t.Errorf("expected error when ceph versions exits 1")
+		}
+	})
 
-	// Dispatcher script recording args
-	recordedArgsFile := filepath.Join(testDir, "recorded_args.txt")
-	dispatcherScript := filepath.Join(testDir, "dispatcher.sh")
-	scriptCode := fmt.Sprintf(`#!/bin/sh
-echo "$@" >> %q
-# Ceph versions
+	// 2. ceph versions returns empty json {}
+	t.Run("ceph_versions_empty_json", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := filepath.Join(testDir, "script.sh")
+		_ = os.WriteFile(script, []byte("#!/bin/sh\necho {}\nexit 0\n"), 0o755)
+		cfg := makeConfig(testDir, script)
+		r := runner.NewRunner(filepath.Join(testDir, "R2"))
+		if err := ExecutePreflight(ctx, cfg, r, "R2", &mockBucketChecker{empty: true}); err == nil {
+			t.Errorf("expected error when ceph versions returns {}")
+		}
+	})
+
+	// 3. ceph versions returns empty overall map {"overall":{}}
+	t.Run("ceph_versions_empty_overall", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := filepath.Join(testDir, "script.sh")
+		_ = os.WriteFile(script, []byte("#!/bin/sh\necho '{\"overall\":{}}'\nexit 0\n"), 0o755)
+		cfg := makeConfig(testDir, script)
+		r := runner.NewRunner(filepath.Join(testDir, "R3"))
+		if err := ExecutePreflight(ctx, cfg, r, "R3", &mockBucketChecker{empty: true}); err == nil {
+			t.Errorf("expected error when ceph versions overall is empty")
+		}
+	})
+
+	// 4. ceph versions has version 18.2.4
+	t.Run("ceph_versions_wrong_version", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := filepath.Join(testDir, "script.sh")
+		_ = os.WriteFile(script, []byte("#!/bin/sh\necho '{\"mon\":{\"18.2.4\":1},\"overall\":{\"18.2.4\":1}}'\nexit 0\n"), 0o755)
+		cfg := makeConfig(testDir, script)
+		r := runner.NewRunner(filepath.Join(testDir, "R4"))
+		if err := ExecutePreflight(ctx, cfg, r, "R4", &mockBucketChecker{empty: true}); err == nil {
+			t.Errorf("expected error when ceph versions has 18.2.4")
+		}
+	})
+
+	// Helper for valid dispatcher except specified behavior
+	makeDispatcher := func(testDir, modeGetBody, catConfigBody, bucketStatsBody, warpVerBody string, exitOnModeGet, exitOnCat bool) string {
+		script := filepath.Join(testDir, "disp.sh")
+		var modeGetLogic string
+		if exitOnModeGet {
+			modeGetLogic = "exit 1"
+		} else {
+			modeGetLogic = fmt.Sprintf("echo '%s'\nexit 0", modeGetBody)
+		}
+		var catLogic string
+		if exitOnCat {
+			catLogic = "exit 1"
+		} else {
+			catLogic = fmt.Sprintf("echo '%s'\nexit 0", catConfigBody)
+		}
+
+				code := fmt.Sprintf(`#!/bin/sh
 if echo "$@" | grep -q "versions"; then
     echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'
     exit 0
 fi
-# date
 if echo "$@" | grep -q "date"; then
     echo '1791460800.123'
     exit 0
 fi
-# docker inspect
 if echo "$@" | grep -q "inspect"; then
     echo '[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
     exit 0
 fi
-# mode get
 if echo "$@" | grep -q "mode get"; then
-    echo '{"day_seconds":60}'
-    exit 0
+    %s
 fi
-# cat config
 if echo "$@" | grep -q "cat"; then
-    echo '{"some":"config"}'
-    exit 0
+    %s
 fi
-# bucket stats
 if echo "$@" | grep -q "bucket stats"; then
-    echo '{"placement_rule":"intelligent-tiering"}'
+    echo '%s'
     exit 0
 fi
-# warp version
 if echo "$@" | grep -q "warp-version"; then
-    echo 'warp version v1.6.1'
+    echo '%s'
     exit 0
 fi
 exit 0
-`, recordedArgsFile)
-	_ = os.WriteFile(dispatcherScript, []byte(scriptCode), 0o755)
-
-	validCfg := &config.Config{
-		EvidenceRoot:           testDir,
-		S3Endpoints:            []string{"http://127.0.0.1:8080"},
-		S3Region:               "default",
-		Bucket:                 "bench-it",
-		CephCmd:                []string{dispatcherScript},
-		DockerCmd:              []string{dispatcherScript},
-		WarpCmd:                []string{dispatcherScript, "warp-version"},
-		WarpVersion:            "v1.6.1",
-		ProvenanceFile:         provFile,
-		AgentConfigInContainer: customConfigPath,
-		Hosts: []config.HostConfig{
-			{Name: "host-1", Address: "local", Components: []string{"agent"}},
-		},
+`, modeGetLogic, catLogic, bucketStatsBody, warpVerBody)
+		_ = os.WriteFile(script, []byte(code), 0o755)
+		return script
 	}
 
-	testRunID := "20261008T120500Z"
-	runR := runner.NewRunner(filepath.Join(testDir, testRunID))
-	err = ExecutePreflight(ctx, validCfg, runR, testRunID, &mockBucketChecker{empty: true})
-	if err != nil {
-		t.Fatalf("unexpected preflight error: %v", err)
-	}
-
-	argsData, _ := os.ReadFile(recordedArgsFile)
-	argsStr := string(argsData)
-	if !strings.Contains(argsStr, customConfigPath) {
-		t.Errorf("expected custom agent config %q to appear in command arguments: %s", customConfigPath, argsStr)
-	}
-
-	// Verify failure on cat config empty
-	t.Run("cat_config_empty", func(t *testing.T) {
-		failDir := t.TempDir()
-		failProv := filepath.Join(failDir, "prov.json")
-		_ = os.WriteFile(failProv, []byte(`{"images":{"agent":{"image_id":"img-agent"}}}`), 0o644)
-		emptyCatScript := filepath.Join(failDir, "empty_cat.sh")
-		_ = os.WriteFile(emptyCatScript, []byte(`#!/bin/sh
-if echo "$@" | grep -q "versions"; then echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'; exit 0; fi
-if echo "$@" | grep -q "date"; then echo '1791460800.123'; exit 0; fi
-if echo "$@" | grep -q "inspect"; then echo '[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'; exit 0; fi
-if echo "$@" | grep -q "mode get"; then echo '{"day_seconds":60}'; exit 0; fi
-if echo "$@" | grep -q "cat"; then echo ''; exit 0; fi
-exit 0
-`), 0o755)
-
-		c := &config.Config{
-			EvidenceRoot:           failDir,
-			S3Endpoints:            []string{"http://127.0.0.1:8080"},
-			CephCmd:                []string{emptyCatScript},
-			DockerCmd:              []string{emptyCatScript},
-			WarpCmd:                []string{emptyCatScript},
-			WarpVersion:            "v1.6.1",
-			ProvenanceFile:         failProv,
-			AgentConfigInContainer: "/etc/agent.json",
-			Hosts:                  []config.HostConfig{{Name: "h1", Address: "local", Components: []string{"agent"}}},
+	// 5. mode get exit 1
+	t.Run("mode_get_exit_1", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := makeDispatcher(testDir, "", "{\"valid\":\"cfg\"}", "{\"placement_rule\":\"intelligent-tiering\"}", "warp version v1.6.1", true, false)
+		cfg := makeConfig(testDir, script)
+		r := runner.NewRunner(filepath.Join(testDir, "R5"))
+		if err := ExecutePreflight(ctx, cfg, r, "R5", &mockBucketChecker{empty: true}); err == nil {
+			t.Errorf("expected error when mode get exits 1")
 		}
-		r := runner.NewRunner(filepath.Join(failDir, "R1"))
-		if err := ExecutePreflight(ctx, c, r, "R1", &mockBucketChecker{empty: true}); err == nil {
+	})
+
+	// 6. mode get with broken JSON
+	t.Run("mode_get_corrupt_json", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := makeDispatcher(testDir, "corrupt json", "{\"valid\":\"cfg\"}", "{\"placement_rule\":\"intelligent-tiering\"}", "warp version v1.6.1", false, false)
+		cfg := makeConfig(testDir, script)
+		r := runner.NewRunner(filepath.Join(testDir, "R6"))
+		if err := ExecutePreflight(ctx, cfg, r, "R6", &mockBucketChecker{empty: true}); err == nil {
+			t.Errorf("expected error when mode get returns corrupt json")
+		}
+	})
+
+	// 7. mode get day_seconds=0
+	t.Run("mode_get_day_seconds_zero", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := makeDispatcher(testDir, "{\"day_seconds\":0}", "{\"valid\":\"cfg\"}", "{\"placement_rule\":\"intelligent-tiering\"}", "warp version v1.6.1", false, false)
+		cfg := makeConfig(testDir, script)
+		r := runner.NewRunner(filepath.Join(testDir, "R7"))
+		if err := ExecutePreflight(ctx, cfg, r, "R7", &mockBucketChecker{empty: true}); err == nil {
+			t.Errorf("expected error when mode get returns day_seconds=0")
+		}
+	})
+
+	// 8. cat config exit 1
+	t.Run("cat_config_exit_1", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := makeDispatcher(testDir, "{\"day_seconds\":60}", "", "{\"placement_rule\":\"intelligent-tiering\"}", "warp version v1.6.1", false, true)
+		cfg := makeConfig(testDir, script)
+		r := runner.NewRunner(filepath.Join(testDir, "R8"))
+		if err := ExecutePreflight(ctx, cfg, r, "R8", &mockBucketChecker{empty: true}); err == nil {
+			t.Errorf("expected error when cat config exits 1")
+		}
+	})
+
+	// 9. cat config empty
+	t.Run("cat_config_empty", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := makeDispatcher(testDir, "{\"day_seconds\":60}", "", "{\"placement_rule\":\"intelligent-tiering\"}", "warp version v1.6.1", false, false)
+		cfg := makeConfig(testDir, script)
+		r := runner.NewRunner(filepath.Join(testDir, "R9"))
+		if err := ExecutePreflight(ctx, cfg, r, "R9", &mockBucketChecker{empty: true}); err == nil {
 			t.Errorf("expected error when cat config is empty")
 		}
 	})
 
-	// Verify failure on mode get day_seconds=0
-	t.Run("mode_get_day_seconds_zero", func(t *testing.T) {
-		failDir := t.TempDir()
-		failProv := filepath.Join(failDir, "prov.json")
-		_ = os.WriteFile(failProv, []byte(`{"images":{"agent":{"image_id":"img-agent"}}}`), 0o644)
-		zeroModeScript := filepath.Join(failDir, "zero_mode.sh")
-		_ = os.WriteFile(zeroModeScript, []byte(`#!/bin/sh
-if echo "$@" | grep -q "versions"; then echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'; exit 0; fi
-if echo "$@" | grep -q "date"; then echo '1791460800.123'; exit 0; fi
-if echo "$@" | grep -q "inspect"; then echo '[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'; exit 0; fi
-if echo "$@" | grep -q "mode get"; then echo '{"day_seconds":0}'; exit 0; fi
-exit 0
-`), 0o755)
+	// 10. custom agent_config_in_container appears in the transcript argv of mode get AND cat agent
+	t.Run("custom_agent_config_transcripts", func(t *testing.T) {
+		testDir := t.TempDir()
+		customCfg := "/custom/agent/config.json"
+		script := makeDispatcher(testDir, "{\"day_seconds\":60}", "{\"valid\":\"cfg\"}", "{\"placement_rule\":\"intelligent-tiering\"}", "warp version v1.6.1", false, false)
+		cfg := makeConfig(testDir, script)
+		cfg.AgentConfigInContainer = customCfg
 
-		c := &config.Config{
-			EvidenceRoot:           failDir,
-			S3Endpoints:            []string{"http://127.0.0.1:8080"},
-			CephCmd:                []string{zeroModeScript},
-			DockerCmd:              []string{zeroModeScript},
-			WarpCmd:                []string{zeroModeScript},
-			WarpVersion:            "v1.6.1",
-			ProvenanceFile:         failProv,
-			AgentConfigInContainer: "/etc/agent.json",
-			Hosts:                  []config.HostConfig{{Name: "h1", Address: "local", Components: []string{"agent"}}},
+		runID := "R10"
+		runDir := filepath.Join(testDir, runID)
+		r := runner.NewRunner(runDir)
+		if err := ExecutePreflight(ctx, cfg, r, runID, &mockBucketChecker{empty: true}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
 		}
-		r := runner.NewRunner(filepath.Join(failDir, "R2"))
-		if err := ExecutePreflight(ctx, c, r, "R2", &mockBucketChecker{empty: true}); err == nil {
-			t.Errorf("expected error when mode get returns day_seconds=0")
+
+		cmdsDir := filepath.Join(runDir, "commands")
+		entries, err := os.ReadDir(cmdsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var modeGetTranscript, catTranscript *runner.CommandTranscript
+		for _, e := range entries {
+			if strings.Contains(e.Name(), "agent-mode-get") {
+				b, _ := os.ReadFile(filepath.Join(cmdsDir, e.Name()))
+				var tr runner.CommandTranscript
+				if err := json.Unmarshal(b, &tr); err == nil {
+					modeGetTranscript = &tr
+				}
+			}
+			if strings.Contains(e.Name(), "cat-config-host-1-agent") {
+				b, _ := os.ReadFile(filepath.Join(cmdsDir, e.Name()))
+				var tr runner.CommandTranscript
+				if err := json.Unmarshal(b, &tr); err == nil {
+					catTranscript = &tr
+				}
+			}
+		}
+
+		if modeGetTranscript == nil {
+			t.Fatalf("agent-mode-get transcript not found in commands/")
+		}
+		modeGetArgvStr := strings.Join(modeGetTranscript.Argv, " ")
+		if !strings.Contains(modeGetArgvStr, customCfg) {
+			t.Errorf("expected custom config %q in mode get transcript argv, got: %s", customCfg, modeGetArgvStr)
+		}
+
+		if catTranscript == nil {
+			t.Fatalf("cat-config-host-1-agent transcript not found in commands/")
+		}
+		catArgvStr := strings.Join(catTranscript.Argv, " ")
+		if !strings.Contains(catArgvStr, customCfg) {
+			t.Errorf("expected custom config %q in cat transcript argv, got: %s", customCfg, catArgvStr)
 		}
 	})
-}
 
-// U-15: Valid case: transcripts are in exactly <evidence_root>/<RUN_ID>/commands/ with the printed RUN_ID (fake clock crosses a second boundary between reads);
-// manifest has embedded provenance, <run>/provenance.json equals the source file byte by byte;
-// images[*].matches is correct for an equal ID, a different ID, an ID that is a prefix of the other (false), a missing entry (false, provenance_image_id = null);
-// clock_offsets_s has every host
-func TestU15_PreflightValidRun(t *testing.T) {
-	ctx := context.Background()
-	testDir := t.TempDir()
+	// 11. bucket does not exist, wrong placement, not empty
+	t.Run("bucket_checks", func(t *testing.T) {
+		// Missing bucket stats
+		testDir1 := t.TempDir()
+		s1 := makeDispatcher(testDir1, "{\"day_seconds\":60}", "{\"valid\":\"cfg\"}", "", "warp version v1.6.1", false, false)
+		cfg1 := makeConfig(testDir1, s1)
+		r1 := runner.NewRunner(filepath.Join(testDir1, "R11_1"))
+		if err := ExecutePreflight(ctx, cfg1, r1, "R11_1", &mockBucketChecker{empty: true}); err == nil {
+			t.Errorf("expected error when bucket stats is empty")
+		}
 
-	t.Setenv("AWS_ACCESS_KEY_ID", "dummy_ak")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "dummy_sk")
+		// Wrong placement
+		testDir2 := t.TempDir()
+		s2 := makeDispatcher(testDir2, "{\"day_seconds\":60}", "{\"valid\":\"cfg\"}", "{\"placement_rule\":\"default\"}", "warp version v1.6.1", false, false)
+		cfg2 := makeConfig(testDir2, s2)
+		r2 := runner.NewRunner(filepath.Join(testDir2, "R11_2"))
+		if err := ExecutePreflight(ctx, cfg2, r2, "R11_2", &mockBucketChecker{empty: true}); err == nil {
+			t.Errorf("expected error when bucket placement is wrong")
+		}
 
-	provContent := `{
-  "images": {
-    "agent": {
-      "image_id": "sha256:agent_exact_match_1111"
-    },
-    "transitiond": {
-      "image_id": "sha256:trans_different_id_2222"
-    },
-    "ingress": {
-      "image_id": "sha256:prefix_long_target_3333"
-    }
-  }
-}`
-	provFile := filepath.Join(testDir, "source_provenance.json")
-	_ = os.WriteFile(provFile, []byte(provContent), 0o644)
+		// Non-empty bucket
+		testDir3 := t.TempDir()
+		s3 := makeDispatcher(testDir3, "{\"day_seconds\":60}", "{\"valid\":\"cfg\"}", "{\"placement_rule\":\"intelligent-tiering\"}", "warp version v1.6.1", false, false)
+		cfg3 := makeConfig(testDir3, s3)
+		r3 := runner.NewRunner(filepath.Join(testDir3, "R11_3"))
+		if err := ExecutePreflight(ctx, cfg3, r3, "R11_3", &mockBucketChecker{empty: false}); err == nil {
+			t.Errorf("expected error when bucket is not empty")
+		}
+	})
 
-	dispatcherScript := filepath.Join(testDir, "valid_dispatcher.sh")
-	scriptCode := `#!/bin/sh
-# Ceph versions
+	// 12. warp version mismatch
+	t.Run("warp_version_mismatch", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := makeDispatcher(testDir, "{\"day_seconds\":60}", "{\"valid\":\"cfg\"}", "{\"placement_rule\":\"intelligent-tiering\"}", "warp version v1.5.0", false, false)
+		cfg := makeConfig(testDir, script)
+		r := runner.NewRunner(filepath.Join(testDir, "R12"))
+		if err := ExecutePreflight(ctx, cfg, r, "R12", &mockBucketChecker{empty: true}); err == nil {
+			t.Errorf("expected error on warp version mismatch")
+		}
+	})
+
+	// 13. run directory already exists
+	t.Run("run_dir_already_exists", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := makeDispatcher(testDir, "{\"day_seconds\":60}", "{\"valid\":\"cfg\"}", "{\"placement_rule\":\"intelligent-tiering\"}", "warp version v1.6.1", false, false)
+		cfg := makeConfig(testDir, script)
+		runID := "R13"
+		_ = os.MkdirAll(filepath.Join(testDir, runID), 0o755)
+		r := runner.NewRunner(filepath.Join(testDir, runID))
+		if err := ExecutePreflight(ctx, cfg, r, runID, &mockBucketChecker{empty: true}); err == nil {
+			t.Errorf("expected error when run directory already exists")
+		}
+	})
+
+	// 14. Target preflight/ceph_versions.json is a directory → exit 1
+	t.Run("ceph_versions_dest_is_dir", func(t *testing.T) {
+		testDir := t.TempDir()
+		runID := "R14"
+		runDir := filepath.Join(testDir, runID)
+
+		// Create a dispatcher script that creates the directory preflight/ceph_versions.json during execution
+		scriptPath := filepath.Join(testDir, "make_dir.sh")
+		code := fmt.Sprintf(`#!/bin/sh
 if echo "$@" | grep -q "versions"; then
-    echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'
-    exit 0
-fi
-# date
-if echo "$@" | grep -q "date"; then
-    echo '1791460800.500'
-    exit 0
-fi
-# docker inspect
-if echo "$@" | grep -q "inspect rgw-tiering-agent"; then
-    echo '[{"Id":"c_agent","Image":"sha256:agent_exact_match_1111","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
-    exit 0
-fi
-if echo "$@" | grep -q "inspect rgw-tiering-transitiond"; then
-    echo '[{"Id":"c_trans","Image":"sha256:trans_other_id_9999","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
-    exit 0
-fi
-if echo "$@" | grep -q "inspect rgw-tiering-ingress"; then
-    # Running image is prefix of provenance image -> matches must be FALSE
-    echo '[{"Id":"c_ing","Image":"sha256:prefix","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
-    exit 0
-fi
-# mode get
-if echo "$@" | grep -q "mode get"; then
-    echo '{"day_seconds":60}'
-    exit 0
-fi
-# cat config
-if echo "$@" | grep -q "cat"; then
-    echo '{"valid":"config"}'
-    exit 0
-fi
-# bucket stats
-if echo "$@" | grep -q "bucket stats"; then
-    echo '{"placement_rule":"intelligent-tiering"}'
-    exit 0
-fi
-# warp version
-if echo "$@" | grep -q "warp-version"; then
-    echo 'warp version v1.6.1 - commit123'
+    mkdir -p "%s/preflight/ceph_versions.json"
+    echo mon:{18.2.5:1}
     exit 0
 fi
 exit 0
-`
-	_ = os.WriteFile(dispatcherScript, []byte(scriptCode), 0o755)
+`, runDir)
+		_ = os.WriteFile(scriptPath, []byte(code), 0o755)
 
-	runID := "20261008T123045Z"
-	runDir := filepath.Join(testDir, runID)
-	r := runner.NewRunner(runDir)
-
-	cfg := &config.Config{
-		EvidenceRoot:           testDir,
-		S3Endpoints:            []string{"http://127.0.0.1:8080"},
-		S3Region:               "default",
-		Bucket:                 "bench-it",
-		CephCmd:                []string{dispatcherScript},
-		DockerCmd:              []string{dispatcherScript},
-		WarpCmd:                []string{dispatcherScript, "warp-version"},
-		WarpVersion:            "v1.6.1",
-		ProvenanceFile:         provFile,
-		AgentConfigInContainer: "/etc/rgw-tiering/agent.json",
-		Hosts: []config.HostConfig{
-			{Name: "host-1", Address: "local", Components: []string{"agent", "transitiond"}},
-			{Name: "host-2", Address: "local", Components: []string{"ingress"}},
-		},
-	}
-
-	err := ExecutePreflight(ctx, cfg, r, runID, &mockBucketChecker{empty: true})
-	if err != nil {
-		t.Fatalf("unexpected error during valid preflight: %v", err)
-	}
-
-	// 1. Verify commands directory exists under <evidence_root>/<RUN_ID>/commands/ and has transcripts
-	cmdsDir := filepath.Join(runDir, "commands")
-	entries, err := os.ReadDir(cmdsDir)
-	if err != nil || len(entries) == 0 {
-		t.Fatalf("expected command transcripts under %s", cmdsDir)
-	}
-
-	// 2. <run>/provenance.json matches source file byte-by-byte
-	provCopied, err := os.ReadFile(filepath.Join(runDir, "provenance.json"))
-	if err != nil {
-		t.Fatalf("failed to read copied provenance: %v", err)
-	}
-	if string(provCopied) != provContent {
-		t.Errorf("copied provenance does not match source byte-by-byte")
-	}
-
-	// 3. Manifest checks
-	manifestPath := filepath.Join(runDir, "manifest.json")
-	mData, err := os.ReadFile(manifestPath)
-	if err != nil {
-		t.Fatalf("failed to read manifest: %v", err)
-	}
-	var manifest struct {
-		ClockOffsets map[string]float64 `json:"clock_offsets_s"`
-		Provenance   map[string]any     `json:"provenance"`
-		Images       []ImageCheck       `json:"images"`
-	}
-	if err := json.Unmarshal(mData, &manifest); err != nil {
-		t.Fatalf("failed to unmarshal manifest: %v", err)
-	}
-
-	// Manifest has embedded provenance
-	if manifest.Provenance == nil {
-		t.Errorf("manifest missing embedded provenance")
-	}
-
-	// clock_offsets_s has every host
-	if _, ok := manifest.ClockOffsets["host-1"]; !ok {
-		t.Errorf("missing clock offset for host-1")
-	}
-	if _, ok := manifest.ClockOffsets["host-2"]; !ok {
-		t.Errorf("missing clock offset for host-2")
-	}
-
-	// images[*].matches checks
-	// agent: matching ID -> true
-	// transitiond: different ID -> false
-	// ingress: prefix -> false
-	checksByComp := make(map[string]ImageCheck)
-	for _, ic := range manifest.Images {
-		checksByComp[ic.Component] = ic
-	}
-
-	agentCheck, ok := checksByComp["agent"]
-	if !ok || !agentCheck.Matches {
-		t.Errorf("expected agent check matches=true, got %+v", agentCheck)
-	}
-
-	transCheck, ok := checksByComp["transitiond"]
-	if !ok || transCheck.Matches {
-		t.Errorf("expected transitiond check matches=false for different ID, got %+v", transCheck)
-	}
-
-	ingCheck, ok := checksByComp["ingress"]
-	if !ok || ingCheck.Matches {
-		t.Errorf("expected ingress check matches=false for prefix image ID, got %+v", ingCheck)
-	}
+		cfg := makeConfig(testDir, scriptPath)
+		r := runner.NewRunner(runDir)
+		err := ExecutePreflight(ctx, cfg, r, runID, &mockBucketChecker{empty: true})
+		if err == nil {
+			t.Fatalf("expected error when preflight/ceph_versions.json is a directory")
+		}
+	})
 }

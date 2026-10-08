@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -19,16 +20,22 @@ import (
 var embeddedQueriesJSON []byte
 
 type QueryDef struct {
-	ID          string `json:"id"`
-	Expr        string `json:"expr"`
-	Unit        string `json:"unit"`
-	Description string `json:"description"`
+	ID          string   `json:"id"`
+	Expr        string   `json:"expr"`
+	Unit        string   `json:"unit"`
+	Description string   `json:"description"`
+	Metrics     []string `json:"metrics"`
 }
 
 func LoadQueries() ([]QueryDef, error) {
 	var queries []QueryDef
 	if err := json.Unmarshal(embeddedQueriesJSON, &queries); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal embedded queries.json: %w", err)
+	}
+	for i, q := range queries {
+		if len(q.Metrics) == 0 {
+			return nil, fmt.Errorf("query %q at index %d has missing or empty metrics", q.ID, i)
+		}
 	}
 	return queries, nil
 }
@@ -47,90 +54,168 @@ func NewClient(baseURL string) *Client {
 	}
 }
 
-// CheckAvailability queries /api/v1/label/__name__/values and verifies metrics.
+type QueryAvailability struct {
+	Status  string   `json:"status"`
+	Missing []string `json:"missing"`
+	Reason  string   `json:"reason"`
+}
+
+type BuildInfoStatus struct {
+	Status string `json:"status"`
+	Reason string `json:"reason"`
+}
+
+type AvailabilityReport struct {
+	BuildInfo BuildInfoStatus              `json:"buildinfo"`
+	Queries   map[string]QueryAvailability `json:"queries"`
+}
+
+// CheckAvailability queries /api/v1/status/buildinfo and /api/v1/label/__name__/values.
 func (c *Client) CheckAvailability(ctx context.Context, outDir string, queries []QueryDef) error {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return err
+		return fmt.Errorf("failed to create directory %s: %w", outDir, err)
 	}
 
 	availPath := filepath.Join(outDir, "availability.json")
 	if c.baseURL == "" {
 		skipped := map[string]string{"status": "SKIPPED", "reason": "prometheus disabled"}
-		data, _ := json.MarshalIndent(skipped, "", "  ")
-		return os.WriteFile(availPath, data, 0o644)
+		data, err := json.MarshalIndent(skipped, "", "  ")
+		if err != nil {
+			return err
+		}
+		tmpPath := filepath.Join(outDir, fmt.Sprintf(".availability.json.tmp.%d", os.Getpid()))
+		if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+			return fmt.Errorf("failed to write %s: %w", tmpPath, err)
+		}
+		if err := os.Rename(tmpPath, availPath); err != nil {
+			if remErr := os.Remove(tmpPath); remErr != nil {}
+			return fmt.Errorf("failed to save %s: %w", availPath, err)
+		}
+		return nil
 	}
 
-	reqURL := c.baseURL + "/api/v1/label/__name__/values"
-	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
+	// 1. GET /api/v1/status/buildinfo -> save body verbatim to prometheus/buildinfo.json
+	buildStatus := BuildInfoStatus{Status: "OK", Reason: ""}
+	buildURL := c.baseURL + "/api/v1/status/buildinfo"
+	reqBuild, err := http.NewRequestWithContext(ctx, "GET", buildURL, nil)
+	var buildBody []byte
 	if err != nil {
-		return err
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		errMap := map[string]string{"status": "ERROR", "error": err.Error()}
-		data, _ := json.MarshalIndent(errMap, "", "  ")
-		_ = os.WriteFile(availPath, data, 0o644)
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		errMap := map[string]string{"status": "ERROR", "error": fmt.Sprintf("HTTP %d", resp.StatusCode)}
-		data, _ := json.MarshalIndent(errMap, "", "  ")
-		_ = os.WriteFile(availPath, data, 0o644)
-		return fmt.Errorf("prometheus label query returned status %d", resp.StatusCode)
-	}
-
-	var labelResp struct {
-		Status string   `json:"status"`
-		Data   []string `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&labelResp); err != nil {
-		return err
-	}
-
-	availableSet := make(map[string]bool)
-	for _, name := range labelResp.Data {
-		availableSet[name] = true
-	}
-
-	results := make(map[string]string)
-	for _, q := range queries {
-		// Extract metric identifier (first word of expr before rate/avg or symbol)
-		metricName := extractMetricName(q.Expr)
-		if metricName != "" && !availableSet[metricName] {
-			results[q.ID] = "MISSING"
+		buildStatus.Status = "ERROR"
+		buildStatus.Reason = err.Error()
+	} else {
+		respBuild, errDo := c.httpClient.Do(reqBuild)
+		if errDo != nil {
+			buildStatus.Status = "ERROR"
+			buildStatus.Reason = errDo.Error()
 		} else {
-			results[q.ID] = "AVAILABLE"
+			defer respBuild.Body.Close()
+			buildBody, _ = io.ReadAll(respBuild.Body)
+			if respBuild.StatusCode != http.StatusOK {
+				buildStatus.Status = "ERROR"
+				buildStatus.Reason = fmt.Sprintf("HTTP %d", respBuild.StatusCode)
+			}
 		}
 	}
 
-	data, err := json.MarshalIndent(results, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(availPath, data, 0o644)
-}
-
-func extractMetricName(expr string) string {
-	// Simple extractor for ceph_ or node_ metric name
-	idx := strings.Index(expr, "ceph_")
-	if idx == -1 {
-		idx = strings.Index(expr, "node_")
-	}
-	if idx == -1 {
-		return ""
-	}
-	end := idx
-	for end < len(expr) {
-		ch := expr[end]
-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
-			end++
-		} else {
-			break
+	if len(buildBody) > 0 {
+		tmpBuild := filepath.Join(outDir, fmt.Sprintf(".buildinfo.json.tmp.%d", os.Getpid()))
+		if err := os.WriteFile(tmpBuild, buildBody, 0o644); err != nil {
+			return fmt.Errorf("failed to write %s: %w", tmpBuild, err)
+		}
+		buildPath := filepath.Join(outDir, "buildinfo.json")
+		if err := os.Rename(tmpBuild, buildPath); err != nil {
+			if remErr := os.Remove(tmpBuild); remErr != nil {}
+			return fmt.Errorf("failed to save %s: %w", buildPath, err)
 		}
 	}
-	return expr[idx:end]
+
+	// 2. GET /api/v1/label/__name__/values
+	queryResults := make(map[string]QueryAvailability)
+	labelURL := c.baseURL + "/api/v1/label/__name__/values"
+	reqLabel, err := http.NewRequestWithContext(ctx, "GET", labelURL, nil)
+	var labelErr error
+	var availableSet map[string]bool
+
+	if err != nil {
+		labelErr = err
+	} else {
+		respLabel, errDo := c.httpClient.Do(reqLabel)
+		if errDo != nil {
+			labelErr = errDo
+		} else {
+			defer respLabel.Body.Close()
+			if respLabel.StatusCode != http.StatusOK {
+				labelErr = fmt.Errorf("HTTP %d", respLabel.StatusCode)
+			} else {
+				var labelResp struct {
+					Status string   `json:"status"`
+					Data   []string `json:"data"`
+				}
+				if err := json.NewDecoder(respLabel.Body).Decode(&labelResp); err != nil {
+					labelErr = fmt.Errorf("failed to decode label values JSON: %w", err)
+				} else {
+					availableSet = make(map[string]bool)
+					for _, name := range labelResp.Data {
+						availableSet[name] = true
+					}
+				}
+			}
+		}
+	}
+
+	if labelErr != nil {
+		for _, q := range queries {
+			queryResults[q.ID] = QueryAvailability{
+				Status:  "ERROR",
+				Missing: []string{},
+				Reason:  labelErr.Error(),
+			}
+		}
+	} else {
+		for _, q := range queries {
+			var missing []string
+			for _, m := range q.Metrics {
+				if !availableSet[m] {
+					missing = append(missing, m)
+				}
+			}
+			sort.Strings(missing)
+			if len(missing) > 0 {
+				queryResults[q.ID] = QueryAvailability{
+					Status:  "MISSING",
+					Missing: missing,
+					Reason:  "",
+				}
+			} else {
+				queryResults[q.ID] = QueryAvailability{
+					Status:  "AVAILABLE",
+					Missing: []string{},
+					Reason:  "",
+				}
+			}
+		}
+	}
+
+	report := AvailabilityReport{
+		BuildInfo: buildStatus,
+		Queries:   queryResults,
+	}
+
+	data, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal availability report: %w", err)
+	}
+
+	tmpAvail := filepath.Join(outDir, fmt.Sprintf(".availability.json.tmp.%d", os.Getpid()))
+	if err := os.WriteFile(tmpAvail, data, 0o644); err != nil {
+		return fmt.Errorf("failed to write %s: %w", tmpAvail, err)
+	}
+	if err := os.Rename(tmpAvail, availPath); err != nil {
+		if remErr := os.Remove(tmpAvail); remErr != nil {}
+		return fmt.Errorf("failed to save %s: %w", availPath, err)
+	}
+
+	return nil
 }
 
 // QueryRange queries Prometheus query_range endpoint and returns verbatim response.
@@ -190,10 +275,14 @@ func (c *Client) CollectAll(ctx context.Context, outDir string, start, end time.
 		targetFile := filepath.Join(outDir, q.ID+".json")
 		if err != nil {
 			errJSON := fmt.Sprintf(`{"status": "ERROR", "error": %q, "body": %q}`, err.Error(), string(body))
-			_ = os.WriteFile(targetFile, []byte(errJSON), 0o644)
+			if writeErr := os.WriteFile(targetFile, []byte(errJSON), 0o644); writeErr != nil {
+				return fmt.Errorf("failed to save %s: %w", targetFile, writeErr)
+			}
 			continue
 		}
-		_ = os.WriteFile(targetFile, body, 0o644)
+		if writeErr := os.WriteFile(targetFile, body, 0o644); writeErr != nil {
+			return fmt.Errorf("failed to save %s: %w", targetFile, writeErr)
+		}
 	}
 
 	return nil

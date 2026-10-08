@@ -3,132 +3,208 @@
     "id": "pool_objects",
     "expr": "ceph_pool_objects * on(pool_id) group_left(name) ceph_pool_metadata",
     "unit": "objects",
-    "description": "Total objects per pool"
+    "description": "Total objects per pool",
+    "metrics": [
+      "ceph_pool_metadata",
+      "ceph_pool_objects"
+    ]
   },
   {
     "id": "pool_stored",
     "expr": "ceph_pool_stored * on(pool_id) group_left(name) ceph_pool_metadata",
     "unit": "bytes",
-    "description": "Stored bytes per pool"
+    "description": "Stored bytes per pool",
+    "metrics": [
+      "ceph_pool_metadata",
+      "ceph_pool_stored"
+    ]
   },
   {
     "id": "pool_rd_ops",
     "expr": "rate(ceph_pool_rd[1m]) * on(pool_id) group_left(name) ceph_pool_metadata",
     "unit": "ops/s",
-    "description": "Read ops per second per pool"
+    "description": "Read ops per second per pool",
+    "metrics": [
+      "ceph_pool_metadata",
+      "ceph_pool_rd"
+    ]
   },
   {
     "id": "pool_wr_ops",
     "expr": "rate(ceph_pool_wr[1m]) * on(pool_id) group_left(name) ceph_pool_metadata",
     "unit": "ops/s",
-    "description": "Write ops per second per pool"
+    "description": "Write ops per second per pool",
+    "metrics": [
+      "ceph_pool_metadata",
+      "ceph_pool_wr"
+    ]
   },
   {
     "id": "pool_rd_bytes",
     "expr": "rate(ceph_pool_rd_bytes[1m]) * on(pool_id) group_left(name) ceph_pool_metadata",
     "unit": "bytes/s",
-    "description": "Read bytes per second per pool"
+    "description": "Read bytes per second per pool",
+    "metrics": [
+      "ceph_pool_metadata",
+      "ceph_pool_rd_bytes"
+    ]
   },
   {
     "id": "pool_wr_bytes",
     "expr": "rate(ceph_pool_wr_bytes[1m]) * on(pool_id) group_left(name) ceph_pool_metadata",
     "unit": "bytes/s",
-    "description": "Write bytes per second per pool"
+    "description": "Write bytes per second per pool",
+    "metrics": [
+      "ceph_pool_metadata",
+      "ceph_pool_wr_bytes"
+    ]
   },
   {
     "id": "rgw_req",
     "expr": "rate(ceph_rgw_req[1m])",
     "unit": "ops/s",
-    "description": "RGW requests per second"
+    "description": "RGW requests per second",
+    "metrics": [
+      "ceph_rgw_req"
+    ]
   },
   {
     "id": "rgw_get_lat",
     "expr": "rate(ceph_rgw_get_initial_lat_sum[1m]) / rate(ceph_rgw_get_initial_lat_count[1m])",
     "unit": "s",
-    "description": "RGW GET initial latency"
+    "description": "RGW GET initial latency",
+    "metrics": [
+      "ceph_rgw_get_initial_lat_count",
+      "ceph_rgw_get_initial_lat_sum"
+    ]
   },
   {
     "id": "rgw_put_lat",
     "expr": "rate(ceph_rgw_put_initial_lat_sum[1m]) / rate(ceph_rgw_put_initial_lat_count[1m])",
     "unit": "s",
-    "description": "RGW PUT initial latency"
+    "description": "RGW PUT initial latency",
+    "metrics": [
+      "ceph_rgw_put_initial_lat_count",
+      "ceph_rgw_put_initial_lat_sum"
+    ]
   },
   {
     "id": "osd_r_lat",
     "expr": "rate(ceph_osd_op_r_latency_sum[1m]) / rate(ceph_osd_op_r_latency_count[1m])",
     "unit": "s",
-    "description": "OSD read latency"
+    "description": "OSD read latency",
+    "metrics": [
+      "ceph_osd_op_r_latency_count",
+      "ceph_osd_op_r_latency_sum"
+    ]
   },
   {
     "id": "osd_w_lat",
     "expr": "rate(ceph_osd_op_w_latency_sum[1m]) / rate(ceph_osd_op_w_latency_count[1m])",
     "unit": "s",
-    "description": "OSD write latency"
+    "description": "OSD write latency",
+    "metrics": [
+      "ceph_osd_op_w_latency_count",
+      "ceph_osd_op_w_latency_sum"
+    ]
   },
   {
     "id": "osd_commit_lat",
     "expr": "ceph_osd_commit_latency_ms",
     "unit": "ms",
-    "description": "OSD commit latency ms"
+    "description": "OSD commit latency ms",
+    "metrics": [
+      "ceph_osd_commit_latency_ms"
+    ]
   },
   {
     "id": "health",
     "expr": "ceph_health_status",
     "unit": "status",
-    "description": "Ceph cluster health status (0=OK, 1=WARN, 2=ERR)"
+    "description": "Ceph cluster health status (0=OK, 1=WARN, 2=ERR)",
+    "metrics": [
+      "ceph_health_status"
+    ]
   },
   {
     "id": "node_cpu",
     "expr": "1 - avg by(instance)(rate(node_cpu_seconds_total{mode=\"idle\"}[1m]))",
     "unit": "ratio",
-    "description": "Node CPU utilization"
+    "description": "Node CPU utilization",
+    "metrics": [
+      "node_cpu_seconds_total"
+    ]
   },
   {
     "id": "node_mem_avail",
     "expr": "node_memory_MemAvailable_bytes",
     "unit": "bytes",
-    "description": "Node memory available in bytes"
+    "description": "Node memory available in bytes",
+    "metrics": [
+      "node_memory_MemAvailable_bytes"
+    ]
   },
   {
     "id": "node_disk_util",
     "expr": "rate(node_disk_io_time_seconds_total[1m])",
     "unit": "ratio",
-    "description": "Node disk utilization"
+    "description": "Node disk utilization",
+    "metrics": [
+      "node_disk_io_time_seconds_total"
+    ]
   },
   {
     "id": "node_disk_read_bytes",
     "expr": "rate(node_disk_read_bytes_total[1m])",
     "unit": "bytes/s",
-    "description": "Node disk read rate"
+    "description": "Node disk read rate",
+    "metrics": [
+      "node_disk_read_bytes_total"
+    ]
   },
   {
     "id": "node_disk_write_bytes",
     "expr": "rate(node_disk_written_bytes_total[1m])",
     "unit": "bytes/s",
-    "description": "Node disk write rate"
+    "description": "Node disk write rate",
+    "metrics": [
+      "node_disk_written_bytes_total"
+    ]
   },
   {
     "id": "node_disk_read_iops",
     "expr": "rate(node_disk_reads_completed_total[1m])",
     "unit": "iops",
-    "description": "Node disk read IOPS"
+    "description": "Node disk read IOPS",
+    "metrics": [
+      "node_disk_reads_completed_total"
+    ]
   },
   {
     "id": "node_disk_write_iops",
     "expr": "rate(node_disk_writes_completed_total[1m])",
     "unit": "iops",
-    "description": "Node disk write IOPS"
+    "description": "Node disk write IOPS",
+    "metrics": [
+      "node_disk_writes_completed_total"
+    ]
   },
   {
     "id": "node_net_rx_bytes",
     "expr": "rate(node_network_receive_bytes_total[1m])",
     "unit": "bytes/s",
-    "description": "Node network receive rate"
+    "description": "Node network receive rate",
+    "metrics": [
+      "node_network_receive_bytes_total"
+    ]
   },
   {
     "id": "node_net_tx_bytes",
     "expr": "rate(node_network_transmit_bytes_total[1m])",
     "unit": "bytes/s",
-    "description": "Node network transmit rate"
+    "description": "Node network transmit rate",
+    "metrics": [
+      "node_network_transmit_bytes_total"
+    ]
   }
 ]

@@ -17,9 +17,21 @@ import (
 	"github.com/strycks/rgw-tiering-bench/warp"
 )
 
+var nowFunc = time.Now
+
+// SetNowFunc overrides the clock for GenerateRunID (for testing).
+func SetNowFunc(fn func() time.Time) {
+	nowFunc = fn
+}
+
+// ResetNowFunc restores the default clock for GenerateRunID.
+func ResetNowFunc() {
+	nowFunc = time.Now
+}
+
 // GenerateRunID creates a UTC run ID in the format YYYYMMDDTHHMMSSZ
 func GenerateRunID() string {
-	return time.Now().UTC().Format("20060102T150405Z")
+	return nowFunc().UTC().Format("20060102T150405Z")
 }
 
 // BuildHostCmd constructs argv for running a command locally or over SSH.
@@ -105,7 +117,9 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 	if err != nil {
 		return fmt.Errorf("ceph versions command failed: %w", err)
 	}
-	_ = os.WriteFile(filepath.Join(preDir, "ceph_versions.json"), resVer.Stdout, 0o644)
+	if err := os.WriteFile(filepath.Join(preDir, "ceph_versions.json"), resVer.Stdout, 0o644); err != nil {
+		return fmt.Errorf("failed to save ceph_versions.json: %w", err)
+	}
 	if err := CheckCephVersions(resVer.Stdout); err != nil {
 		return fmt.Errorf("ceph version check failed: %w", err)
 	}
@@ -330,7 +344,9 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 	if err != nil {
 		return fmt.Errorf("bucket stats failed for %q: %w", cfg.Bucket, err)
 	}
-	_ = os.WriteFile(filepath.Join(preDir, "bucket_stats.json"), resBucket.Stdout, 0o644)
+	if err := os.WriteFile(filepath.Join(preDir, "bucket_stats.json"), resBucket.Stdout, 0o644); err != nil {
+		return fmt.Errorf("failed to save bucket_stats.json: %w", err)
+	}
 
 	var checker S3BucketChecker = customChecker
 	if checker == nil {
@@ -353,8 +369,13 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 
 	promDir := filepath.Join(runDir, "prometheus")
 	promClient := prom.NewClient(cfg.PrometheusURL)
-	queries, _ := prom.LoadQueries()
-	_ = promClient.CheckAvailability(ctx, promDir, queries)
+	queries, err := prom.LoadQueries()
+	if err != nil {
+		return fmt.Errorf("failed to load queries: %w", err)
+	}
+	if err := promClient.CheckAvailability(ctx, promDir, queries); err != nil {
+		return fmt.Errorf("prometheus availability check failed: %w", err)
+	}
 
 	// 11. Write manifest.json atomically
 	manifest := map[string]any{
@@ -380,7 +401,7 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 		return fmt.Errorf("failed to write temp manifest: %w", err)
 	}
 	if err := os.Rename(tmpManifest, filepath.Join(runDir, "manifest.json")); err != nil {
-		_ = os.Remove(tmpManifest)
+		if remErr := os.Remove(tmpManifest); remErr != nil {}
 		return fmt.Errorf("failed to save manifest.json: %w", err)
 	}
 
