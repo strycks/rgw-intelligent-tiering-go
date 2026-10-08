@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -214,9 +215,48 @@ func TestU21_ComposeConfigsAndMounts(t *testing.T) {
 			t.Errorf("README.md contains forbidden string %q", forbidden)
 		}
 	}
-}
 
-func TestUB24_ComposeConfigsAndMounts(t *testing.T) {
-	TestU21_ComposeConfigsAndMounts(t)
+	// 11. Check image tar naming pattern in README.md matches build-images.sh format
+	tarRegex := regexp.MustCompile(`images/rgw-tiering[^\s` + "`" + `"'\)]*\.tar\.gz`)
+	matches := tarRegex.FindAllString(readmeStr, -1)
+	if len(matches) < 3 {
+		t.Errorf("expected at least 3 image tar references in README.md, found %d", len(matches))
+	}
+	expectedTarPattern := regexp.MustCompile(`^images/rgw-tiering-(agent|ingress|transitiond)-<tag>\.tar\.gz$`)
+	for _, m := range matches {
+		if !expectedTarPattern.MatchString(m) {
+			t.Errorf("image tar path in README %q does not match expected pattern rgw-tiering-(agent|ingress|transitiond)-<tag>.tar.gz", m)
+		}
+	}
+
+	// Check build-images.sh has matching hyphenated pattern
+	if !strings.Contains(string(buildImgBytes), "rgw-tiering-${comp}-${TAG}.tar.gz") {
+		t.Errorf("build-images.sh does not use hyphenated pattern rgw-tiering-${comp}-${TAG}.tar.gz")
+	}
+
+	// 12. Check --profile agent down and --profile ingress down stand BEFORE mode set in README.md
+	idxAgentDown := strings.Index(readmeStr, "--profile agent down")
+	idxIngressDown := strings.Index(readmeStr, "--profile ingress down")
+	idxModeSet := strings.Index(readmeStr, "mode set")
+	if idxAgentDown == -1 {
+		t.Errorf("README.md missing --profile agent down")
+	}
+	if idxIngressDown == -1 {
+		t.Errorf("README.md missing --profile ingress down")
+	}
+	if idxModeSet == -1 {
+		t.Errorf("README.md missing mode set")
+	}
+	if idxAgentDown != -1 && idxModeSet != -1 && idxAgentDown > idxModeSet {
+		t.Errorf("--profile agent down appears AFTER mode set in README.md")
+	}
+	if idxIngressDown != -1 && idxModeSet != -1 && idxIngressDown > idxModeSet {
+		t.Errorf("--profile ingress down appears AFTER mode set in README.md")
+	}
+
+	// 13. Check README does NOT contain "parsed during export"
+	if strings.Contains(readmeStr, "parsed during export") {
+		t.Errorf("README.md must not contain 'parsed during export'")
+	}
 }
 

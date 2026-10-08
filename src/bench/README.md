@@ -41,9 +41,9 @@ extra_container_args:
    ./src/bench/container/build-on-vm.sh
    ```
    Artifacts generated under `build-host:/scratch/bench/out/<tag>/`:
-   - `images/rgw-tiering-agent.<tag>.tar.gz`
-   - `images/rgw-tiering-ingress.<tag>.tar.gz`
-   - `images/rgw-tiering-transitiond.<tag>.tar.gz`
+   - `images/rgw-tiering-agent-<tag>.tar.gz`
+   - `images/rgw-tiering-ingress-<tag>.tar.gz`
+   - `images/rgw-tiering-transitiond-<tag>.tar.gz`
    - `sender/rgw_tiering_sender.so`
    - `bin/rgw-tiering-bench`
    - `provenance.json`
@@ -53,12 +53,12 @@ extra_container_args:
 1. **Load Container Images:**
    - On the agent host:
      ```bash
-     docker load -i images/rgw-tiering-agent.<tag>.tar.gz
-     docker load -i images/rgw-tiering-transitiond.<tag>.tar.gz
+     docker load -i images/rgw-tiering-agent-<tag>.tar.gz
+     docker load -i images/rgw-tiering-transitiond-<tag>.tar.gz
      ```
    - On each RGW host (1..3):
      ```bash
-     docker load -i images/rgw-tiering-ingress.<tag>.tar.gz
+     docker load -i images/rgw-tiering-ingress-<tag>.tar.gz
      ```
 2. **CephX Credentials and Permissions:**
    - Create CephX service identities and keyrings (see [§5 CephX Setup](#5-cephx-identity-setup)).
@@ -74,22 +74,37 @@ extra_container_args:
    - On each host, configure `.env` based on `compose/env.example` specifying `TAG`, `CEPH_CONF`, and keyring paths.
    - On each RGW host, assign a distinct ingress ID (`1`, `2`, `3`) via `INGRESS_ID_FILE`.
    - Update `policy.tiers` in `config/agent.json` and `allowed_storage_classes` in `config/transitiond.json` to match the target cluster placement.
-5. **Initialize Bucket & Set Agent Mode:**
+5. **Initialize Bucket & Service Lifecycle Management:**
    - Create the target bucket configured with the `intelligent-tiering` placement rule:
      ```bash
      aws --endpoint-url http://<rgw-endpoint> s3api create-bucket --bucket <bucket> --create-bucket-configuration LocationConstraint=<zonegroup_api_name>:intelligent-tiering
      radosgw-admin bucket stats --bucket <bucket>
      ```
      Confirm that `placement_rule` is `intelligent-tiering`.
-   - Ensure **all tiering services are stopped**, then configure the agent logical day duration:
-     ```bash
-     docker compose --profile agent run --rm --no-deps agent mode set --config /etc/rgw-tiering/agent.json --day-seconds 60
-     ```
-   - Start services:
-     ```bash
-     docker compose --profile agent up -d
-     docker compose --profile ingress up -d
-     ```
+   - Service startup sequence (commands executed on the respective host with cwd set to the directory containing the copied `compose.yaml`):
+     1. Stop any existing services:
+        - Host agent:
+          ```bash
+          docker compose --profile agent down
+          ```
+        - Each RGW host (1..3):
+          ```bash
+          docker compose --profile ingress down
+          ```
+     2. When all services are down, configure the agent logical day duration on host agent:
+        ```bash
+        docker compose --profile agent run --rm --no-deps agent mode set --config /etc/rgw-tiering/agent.json --day-seconds 60
+        ```
+     3. Start services:
+        - Host agent:
+          ```bash
+          docker compose --profile agent up -d
+          ```
+        - Each RGW host (`.env` of that host pointing `INGRESS_ID_FILE` to its distinct ID file 1/2/3):
+          ```bash
+          docker compose --profile ingress up -d
+          ```
+     4. Note: Repeat steps 1–3 before each benchmark run to ensure clean containers and fresh logs; preflight rejects containers older than `max_container_age_s`.
 
 ### 1.4. Executing the Benchmark Run Pipeline
 Run the benchmark orchestration subcommands sequentially:
@@ -197,7 +212,7 @@ All commands accept `--config bench.json`. Commands operating on a run accept `-
   - `--phase resettle`: Blocks until access-induced promotions settle back into `target_storage_class`.
 - `warp get`: Generates S3 GET access workload using `warp get --list-existing --full`.
 - `collect`: Gathers stdout/stderr container logs, Docker inspect state, post-run container check, and queries Prometheus metric time ranges.
-- `pack`: Scans the run evidence directory for sensitive tokens (CephX keys, AWS secrets, private keys). Upon passing, compresses evidence into `<RUN_ID>.tar.gz` and calculates SHA256 checksums.
+- `pack`: Scans the run evidence directory for sensitive tokens (CephX keys, AWS secrets, private keys). Warp benchdata files (`warp/put/warp-put.csv.zst` and `warp/get/warp-get.csv.zst`) are exempted from secret scanning because Warp does not record credentials into benchdata; all other files in the run directory are scanned. Upon passing, compresses evidence into `<RUN_ID>.tar.gz` and calculates SHA256 checksums.
 - `export`: Reads evidence locally and generates deterministic, sorted CSV series into `graphs/` for plotting.
 - `mark`: Appends manual operational events (e.g. restarts or configuration changes) into `phases.jsonl`.
 
@@ -283,5 +298,5 @@ idx	thread	op	client_id	n_objects	bytes	endpoint	file	error	start	first_byte	las
   Operation: PUT. Concurrency: 0
   Skipping PUT too few samples. Longer benchmark run required for reliable results.
   ```
-  While Warp's internal analyzer skips statistical throughput analysis for the preparation phase, all records are stored in `<run>/warp/put/warp-put.csv.zst` and parsed during export.
+  While Warp's internal analyzer skips statistical throughput analysis for the preparation phase, records are kept verbatim in `<run>/warp/put/warp-put.csv.zst`; the tool does not parse them, and `export` does not read them.
 - Warp appends a small duration of GET requests (tail GETs) during the prepare phase. These tail GET operations are documented in `analyze.json`.
