@@ -3,7 +3,6 @@ package warp
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -114,7 +113,7 @@ func TestU03_WarpArgv(t *testing.T) {
 
 // U-04: The parent environment has WARP_ACCESS_KEY/WARP_SECRET_KEY different from the AWS values → the fake warp (writes env to a file) receives the AWS values;
 // each AWS variable missing → error exit 2 and phases.jsonl has no entry; the transcript contains no credential value
-func TestU04_WarpEnvAndCredentials(t *testing.T) {
+func TestU04_WarpEnvPropagation(t *testing.T) {
 	parentWarpAK := "PARENT_WRONG_AK"
 	parentWarpSK := "PARENT_WRONG_SK"
 	awsAK := "CORRECT_AWS_AK"
@@ -172,30 +171,7 @@ func TestU04_WarpEnvAndCredentials(t *testing.T) {
 		t.Errorf("transcript contains secret key: %s", string(tData))
 	}
 
-	// Missing each AWS variable -> exit 2 and phases.jsonl has no entry
-	for _, unsetKey := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} {
-		t.Run("missing_"+unsetKey, func(t *testing.T) {
-			testDir := t.TempDir()
-			t.Setenv("AWS_ACCESS_KEY_ID", awsAK)
-			t.Setenv("AWS_SECRET_ACCESS_KEY", awsSK)
-			t.Setenv(unsetKey, "")
-
-			creds, err := GetS3Credentials()
-			if err == nil {
-				t.Fatalf("expected error when %s is empty, got creds: %+v", unsetKey, creds)
-			}
-			var cfgErr *config.ConfigError
-			if !errors.As(err, &cfgErr) || cfgErr.ExitCode() != config.ExitUsage {
-				t.Errorf("expected *config.ConfigError with exit 2, got %T: %v", err, err)
-			}
-
-			// Verify phases.jsonl has no entry
-			phasesPath := filepath.Join(testDir, "phases.jsonl")
-			if _, err := os.Stat(phasesPath); !os.IsNotExist(err) {
-				t.Errorf("phases.jsonl should not exist for credential failure")
-			}
-		})
-	}
+// Credential checks through CLI subcommands are tested in TestU04_CredentialsThroughCLI in main_test.go.
 }
 
 // U-05: Fake warp exit 1 → phase FAILED, exit 1

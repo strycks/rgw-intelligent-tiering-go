@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -305,5 +307,194 @@ exit 0
 	// Stderr has warning for transitiond
 	if !strings.Contains(bufErr.String(), "WARNING: image ID mismatch for transitiond") {
 		t.Errorf("expected stderr warning for transitiond image ID mismatch, got:\n%s", bufErr.String())
+	}
+}
+
+// U-04: Replace the current "missing credential" branch: for each subcommand preflight, warp put, warp get, wait --phase settle,
+// call runCLI (the function main uses) with each AWS variable empty → returns 2; compare before/after: the run's phases.jsonl (created beforehand with
+// manifest.json for warp/wait) is identical byte by byte, no new file in commands/; for preflight there is no
+// new run directory under evidence_root.
+func TestU04_CredentialsThroughCLI(t *testing.T) {
+	ctx := context.Background()
+	evidenceRoot := t.TempDir()
+
+	cfgPath := filepath.Join(evidenceRoot, "bench.json")
+	benchCfg := map[string]any{
+		"run_id_prefix":             "bench",
+		"evidence_root":             evidenceRoot,
+		"bucket":                    "test-bucket",
+		"target_storage_class":      "GLACIER",
+		"storage_classes":           []string{"STANDARD", "GLACIER"},
+		"s3_endpoints":              []string{"http://127.0.0.1:8000"},
+		"s3_region":                 "us-east-1",
+		"warp_cmd":                  []string{"warp"},
+		"warp_version":              "v1.6.1",
+		"object_size":               "4KiB",
+		"object_count":              10,
+		"put_concurrent":            1,
+		"put_tail_duration":         "1s",
+		"get_duration":              "1s",
+		"get_concurrent":            1,
+		"list_interval_s":           1,
+		"settle_timeout_s":          10,
+		"stall_window_s":            5,
+		"resettle_timeout_s":        10,
+		"max_container_age_s":       3600,
+		"ceph_cmd":                  []string{"ceph"},
+		"docker_cmd":                []string{"docker"},
+		"hosts": []map[string]any{
+			{"name": "rgw-1", "address": "127.0.0.1", "components": []string{"ingress"}},
+			{"name": "agent-1", "address": "127.0.0.1", "components": []string{"agent", "transitiond"}},
+		},
+		"agent_config_in_container": "/etc/rgw-tiering/agent.json",
+		"prometheus_url":            "",
+		"provenance_file":           filepath.Join(evidenceRoot, "prov.json"),
+	}
+	cfgBytes, err := json.MarshalIndent(benchCfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	subcommands := []struct {
+		name        string
+		args        []string
+		requiresRun bool
+	}{
+		{name: "preflight", args: []string{"preflight", "--config", cfgPath}, requiresRun: false},
+		{name: "warp_put", args: []string{"warp", "put", "--config", cfgPath, "--run", "RUN_U04"}, requiresRun: true},
+		{name: "warp_get", args: []string{"warp", "get", "--config", cfgPath, "--run", "RUN_U04"}, requiresRun: true},
+		{name: "wait_settle", args: []string{"wait", "--config", cfgPath, "--run", "RUN_U04", "--phase", "settle"}, requiresRun: true},
+	}
+
+	for _, sc := range subcommands {
+		for _, unsetVar := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} {
+			t.Run(sc.name+"_missing_"+unsetVar, func(t *testing.T) {
+				t.Setenv("AWS_ACCESS_KEY_ID", "valid_key")
+				t.Setenv("AWS_SECRET_ACCESS_KEY", "valid_secret")
+				t.Setenv(unsetVar, "")
+
+				var runDir string
+				var initialPhases []byte
+				var initialCommands []string
+
+				if sc.requiresRun {
+					runDir = filepath.Join(evidenceRoot, "RUN_U04")
+					_ = os.RemoveAll(runDir)
+					if err := os.MkdirAll(runDir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					// Write manifest.json
+					mPath := filepath.Join(runDir, "manifest.json")
+					if err := os.WriteFile(mPath, []byte(`{"run_id":"RUN_U04","day_seconds":60}`), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					// Write phases.jsonl
+					pPath := filepath.Join(runDir, "phases.jsonl")
+					initialPhases = []byte(`{"seq":1,"phase":"init","event":"start","time":"2026-10-08T00:00:00Z"}` + "\n")
+					if err := os.WriteFile(pPath, initialPhases, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					// Create commands/
+					cDir := filepath.Join(runDir, "commands")
+					if err := os.MkdirAll(cDir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					initialCommands = []string{}
+				}
+
+				entriesBefore, err := os.ReadDir(evidenceRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				code := runCLI(ctx, sc.args)
+				if code != config.ExitUsage {
+					t.Errorf("expected exit code %d (ExitUsage), got %d", config.ExitUsage, code)
+				}
+
+				if !sc.requiresRun {
+					// preflight: no new run directory under evidence_root
+					entriesAfter, err := os.ReadDir(evidenceRoot)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(entriesAfter) != len(entriesBefore) {
+						t.Errorf("preflight created new entry under evidence_root: before=%d after=%d", len(entriesBefore), len(entriesAfter))
+					}
+				} else {
+					// warp/wait: phases.jsonl byte-by-byte identical
+					pPath := filepath.Join(runDir, "phases.jsonl")
+					afterPhases, err := os.ReadFile(pPath)
+					if err != nil {
+						t.Fatalf("failed to read phases.jsonl: %v", err)
+					}
+					if !bytes.Equal(afterPhases, initialPhases) {
+						t.Errorf("phases.jsonl was modified: before=%q after=%q", string(initialPhases), string(afterPhases))
+					}
+
+					// commands/: no new files
+					cDir := filepath.Join(runDir, "commands")
+					cmdEntries, err := os.ReadDir(cDir)
+					if err != nil {
+						t.Fatalf("failed to read commands dir: %v", err)
+					}
+					if len(cmdEntries) != len(initialCommands) {
+						t.Errorf("new files created in commands/: found %d", len(cmdEntries))
+					}
+				}
+			})
+		}
+	}
+}
+
+// U-26: lint: scan every .go file that is not _test.go under src/bench;
+// no line matches _\s*=\s*(os\.(WriteFile|MkdirAll|Remove|RemoveAll|Rename)|[A-Za-z_.]*EndPhase|[A-Za-z_.]*StartPhase|[A-Za-z_.]*UpdateManifest|[A-Za-z_.]*CheckAvailability)\(
+// or ,\s*_\s*:?=\s*(json\.Marshal|json\.MarshalIndent|prom\.LoadQueries|phases\.ReadAll)\(;
+// report the violating file:line
+func TestU26_LintIgnoredErrors(t *testing.T) {
+	rePattern1 := regexp.MustCompile(`_\s*=\s*(os\.(WriteFile|MkdirAll|Remove|RemoveAll|Rename)|[A-Za-z_.]*EndPhase|[A-Za-z_.]*StartPhase|[A-Za-z_.]*UpdateManifest|[A-Za-z_.]*CheckAvailability)\(`)
+	rePattern2 := regexp.MustCompile(`,\s*_\s*:?=\s*(json\.Marshal|json\.MarshalIndent|prom\.LoadQueries|phases\.ReadAll)\(`)
+
+	root := "."
+	var violations []string
+
+	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+
+		lines := strings.Split(string(data), "\n")
+		for i, line := range lines {
+			lineno := i + 1
+			if rePattern1.MatchString(line) {
+				violations = append(violations, fmt.Sprintf("%s:%d: %s", path, lineno, strings.TrimSpace(line)))
+			}
+			if rePattern2.MatchString(line) {
+				violations = append(violations, fmt.Sprintf("%s:%d: %s", path, lineno, strings.TrimSpace(line)))
+			}
+		}
+		return nil
+	})
+
+	if err != nil {
+		t.Fatalf("filepath.Walk failed: %v", err)
+	}
+
+	if len(violations) > 0 {
+		t.Errorf("found %d ignored-error lint violations:\n%s", len(violations), strings.Join(violations, "\n"))
 	}
 }

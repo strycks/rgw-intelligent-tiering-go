@@ -100,7 +100,10 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
 		return err
 	}
-	cfgData, _ := json.MarshalIndent(cfg, "", "  ")
+	cfgData, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal config: %w", err)
+	}
 	if err := os.WriteFile(filepath.Join(cfgDir, "bench.json"), cfgData, 0o644); err != nil {
 		return err
 	}

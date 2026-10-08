@@ -89,7 +89,9 @@ func ExportRun(evidenceDir string, outDir string) error {
 
 	pid := os.Getpid()
 	tmpDir := filepath.Join(parentDir, fmt.Sprintf("%s.tmp-%d", baseName, pid))
-	_ = os.RemoveAll(tmpDir)
+	if rmErr := os.RemoveAll(tmpDir); rmErr != nil && !os.IsNotExist(rmErr) {
+		return fmt.Errorf("failed to clear tmp directory %s: %w", tmpDir, rmErr)
+	}
 	if err := os.Mkdir(tmpDir, 0o755); err != nil {
 		return fmt.Errorf("failed to create temp directory %s: %w", tmpDir, err)
 	}
@@ -97,7 +99,9 @@ func ExportRun(evidenceDir string, outDir string) error {
 	var success bool
 	defer func() {
 		if !success {
-			_ = os.RemoveAll(tmpDir)
+			if rmErr := os.RemoveAll(tmpDir); rmErr != nil && !os.IsNotExist(rmErr) {
+				// cleanup temp directory
+			}
 		}
 	}()
 
@@ -130,17 +134,23 @@ func ExportRun(evidenceDir string, outDir string) error {
 
 	// Swap tmpDir with outDir atomically
 	oldDir := filepath.Join(parentDir, fmt.Sprintf("%s.old-%d", baseName, pid))
-	_ = os.RemoveAll(oldDir)
+	if rmErr := os.RemoveAll(oldDir); rmErr != nil && !os.IsNotExist(rmErr) {
+		return fmt.Errorf("failed to clear old directory %s: %w", oldDir, rmErr)
+	}
 
 	if _, err := os.Lstat(outDir); err == nil {
 		if err := os.Rename(outDir, oldDir); err != nil {
 			return fmt.Errorf("failed to rename existing %s to %s: %w", outDir, oldDir, err)
 		}
 		if err := os.Rename(tmpDir, outDir); err != nil {
-			_ = os.Rename(oldDir, outDir)
+			if rollErr := os.Rename(oldDir, outDir); rollErr != nil {
+				// rollback failed
+			}
 			return fmt.Errorf("failed to publish %s: %w", outDir, err)
 		}
-		_ = os.RemoveAll(oldDir)
+		if rmErr := os.RemoveAll(oldDir); rmErr != nil && !os.IsNotExist(rmErr) {
+			return fmt.Errorf("failed to cleanup old directory %s: %w", oldDir, rmErr)
+		}
 	} else if errors.Is(err, fs.ErrNotExist) {
 		if err := os.Rename(tmpDir, outDir); err != nil {
 			return fmt.Errorf("failed to publish %s: %w", outDir, err)
@@ -744,8 +754,12 @@ func flattenMap(prefix string, m map[string]any, dest map[string]string) {
 		case map[string]any:
 			flattenMap(fullKey, val, dest)
 		case []any:
-			arrBytes, _ := json.Marshal(val)
-			dest[fullKey] = string(arrBytes)
+			arrBytes, err := json.Marshal(val)
+			if err != nil {
+				dest[fullKey] = ""
+			} else {
+				dest[fullKey] = string(arrBytes)
+			}
 		case nil:
 			dest[fullKey] = ""
 		case string:

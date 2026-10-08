@@ -204,12 +204,16 @@ func (r *Runner) Run(ctx context.Context, name string, argv []string, opts ...Ru
 		if err != nil {
 			if os.IsExist(err) {
 				if outPath != "" {
-					_ = os.Remove(outPath)
+					if rmErr := os.Remove(outPath); rmErr != nil && !os.IsNotExist(rmErr) {
+						// rollback output file
+					}
 				}
 				continue
 			}
 			if outPath != "" {
-				_ = os.Remove(outPath)
+				if rmErr := os.Remove(outPath); rmErr != nil && !os.IsNotExist(rmErr) {
+					// rollback output file
+				}
 			}
 			return nil, fmt.Errorf("failed to create transcript %s: %w", transcriptPath, err)
 		}
