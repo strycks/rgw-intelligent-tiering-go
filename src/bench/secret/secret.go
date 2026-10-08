@@ -2,6 +2,8 @@ package secret
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -81,31 +83,42 @@ func (s *Scanner) AddEnvSecret(val string) {
 // ScanFile scans an individual file, decompressing zstd if needed.
 func (s *Scanner) ScanFile(filePath string) ([]SecretHit, []UnscannableFile, error) {
 	base := filepath.Base(filePath)
+	lower := strings.ToLower(base)
 
-	// Other compressed formats are unscannable per §4.10
-	if strings.HasSuffix(base, ".tar.gz") || strings.HasSuffix(base, ".gz") || strings.HasSuffix(base, ".zip") || strings.HasSuffix(base, ".bz2") {
+	// Unsupported archives per FIX_v2 §2.1
+	if strings.HasSuffix(lower, ".gz") || strings.HasSuffix(lower, ".tgz") || strings.HasSuffix(lower, ".tar") ||
+		strings.HasSuffix(lower, ".zip") || strings.HasSuffix(lower, ".xz") || strings.HasSuffix(lower, ".bz2") {
 		return nil, []UnscannableFile{{FilePath: filePath, Reason: "unsupported archive format"}}, nil
 	}
 
-	if strings.HasSuffix(base, ".zst") {
+	if strings.HasSuffix(lower, ".zst") {
 		f, err := os.Open(filePath)
 		if err != nil {
 			return nil, []UnscannableFile{{FilePath: filePath, Reason: err.Error()}}, nil
 		}
 		defer f.Close()
 
+		var magic [4]byte
+		n, err := io.ReadFull(f, magic[:])
+		if err != nil || n < 4 || magic[0] != 0x28 || magic[1] != 0xb5 || magic[2] != 0x2f || magic[3] != 0xfd {
+			return nil, []UnscannableFile{{FilePath: filePath, Reason: "bad zstd magic"}}, nil
+		}
+
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, []UnscannableFile{{FilePath: filePath, Reason: err.Error()}}, nil
+		}
+
 		zr, err := zstd.NewReader(f)
 		if err != nil {
-			return nil, []UnscannableFile{{FilePath: filePath, Reason: fmt.Sprintf("zstd reader creation failed: %v", err)}}, nil
+			return nil, []UnscannableFile{{FilePath: filePath, Reason: "zstd decompression failed"}}, nil
 		}
 		defer zr.Close()
 
-		limitedReader := io.LimitReader(zr, 64*1024*1024)
-		hits, scanErr := s.scanReader(limitedReader, filePath)
+		hits, unscannables, scanErr := s.scanReader(zr, filePath, true)
 		if scanErr != nil {
-			return nil, []UnscannableFile{{FilePath: filePath, Reason: fmt.Sprintf("zstd decompression failed: %v", scanErr)}}, nil
+			return nil, nil, scanErr
 		}
-		return hits, nil, nil
+		return hits, unscannables, nil
 	}
 
 	// Regular file
@@ -115,14 +128,14 @@ func (s *Scanner) ScanFile(filePath string) ([]SecretHit, []UnscannableFile, err
 	}
 	defer f.Close()
 
-	hits, scanErr := s.scanReader(f, filePath)
+	hits, unscannables, scanErr := s.scanReader(f, filePath, false)
 	if scanErr != nil {
-		return nil, []UnscannableFile{{FilePath: filePath, Reason: fmt.Sprintf("read error: %v", scanErr)}}, nil
+		return nil, nil, scanErr
 	}
-	return hits, nil, nil
+	return hits, unscannables, nil
 }
 
-func (s *Scanner) scanReader(r io.Reader, filePath string) ([]SecretHit, error) {
+func (s *Scanner) scanReader(r io.Reader, filePath string, isZstd bool) ([]SecretHit, []UnscannableFile, error) {
 	var hits []SecretHit
 	scanner := bufio.NewScanner(r)
 	buf := make([]byte, 64*1024)
@@ -133,11 +146,11 @@ func (s *Scanner) scanReader(r io.Reader, filePath string) ([]SecretHit, error) 
 
 	for scanner.Scan() {
 		lineNum++
-		line := scanner.Text()
+		lineBytes := scanner.Bytes()
 
 		// 1. Check exact match for env secrets (any length > 0)
 		for _, sec := range s.envSecrets {
-			if sec != "" && strings.Contains(line, sec) {
+			if sec != "" && bytes.Contains(lineBytes, []byte(sec)) {
 				hits = append(hits, SecretHit{
 					FilePath:  filePath,
 					LineNum:   lineNum,
@@ -151,7 +164,7 @@ func (s *Scanner) scanReader(r io.Reader, filePath string) ([]SecretHit, error) 
 			if pat.ID == "CLIENT_KEYRING_HEADER" && isCephLog {
 				continue
 			}
-			if pat.Regex.MatchString(line) {
+			if pat.Regex.Match(lineBytes) {
 				hits = append(hits, SecretHit{
 					FilePath:  filePath,
 					LineNum:   lineNum,
@@ -162,15 +175,27 @@ func (s *Scanner) scanReader(r io.Reader, filePath string) ([]SecretHit, error) 
 	}
 
 	if err := scanner.Err(); err != nil {
-		return hits, err
+		if errors.Is(err, bufio.ErrTooLong) {
+			return nil, []UnscannableFile{{FilePath: filePath, Reason: "line exceeds 16 MiB"}}, nil
+		}
+		if isZstd {
+			return nil, []UnscannableFile{{FilePath: filePath, Reason: "zstd decompression failed"}}, nil
+		}
+		return nil, []UnscannableFile{{FilePath: filePath, Reason: fmt.Sprintf("read error: %v", err)}}, nil
 	}
-	return hits, nil
+	return hits, nil, nil
 }
 
-// ScanDir walks the directory and scans every file.
-func (s *Scanner) ScanDir(dirPath string) ([]SecretHit, []UnscannableFile, error) {
+// ScanDir walks the directory and scans every file, skipping exemptPaths.
+// exemptPaths are matched relative to dirPath exactly.
+func (s *Scanner) ScanDir(dirPath string, exemptPaths []string) ([]SecretHit, []UnscannableFile, error) {
 	var allHits []SecretHit
 	var allUnscannable []UnscannableFile
+
+	exemptMap := make(map[string]bool)
+	for _, p := range exemptPaths {
+		exemptMap[filepath.ToSlash(filepath.Clean(p))] = true
+	}
 
 	err := filepath.WalkDir(dirPath, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -182,6 +207,15 @@ func (s *Scanner) ScanDir(dirPath string) ([]SecretHit, []UnscannableFile, error
 			}
 			return nil
 		}
+		rel, err := filepath.Rel(dirPath, path)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(filepath.Clean(rel))
+		if exemptMap[relSlash] {
+			return nil
+		}
+
 		hits, unscannable, scanErr := s.ScanFile(path)
 		if scanErr != nil {
 			return scanErr

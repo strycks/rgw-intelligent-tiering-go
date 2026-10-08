@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -27,9 +28,21 @@ func PackRun(runDir string, destDir string) (string, error) {
 		return "", fmt.Errorf("failed to create destination dir: %w", err)
 	}
 
-	// 1. Secret scan entire run dir
+	// 1. Secret scan entire run dir with warp benchdata exemption per FIX_v2 §2.1 (F2-D1)
+	exempt := []string{
+		"warp/put/warp-put.csv.zst",
+		"warp/get/warp-get.csv.zst",
+	}
+
+	for _, ex := range exempt {
+		exPath := filepath.Join(runDir, filepath.FromSlash(ex))
+		if info, statErr := os.Stat(exPath); statErr == nil && !info.IsDir() {
+			fmt.Fprintf(os.Stderr, "%s:exempt:warp benchdata\n", filepath.ToSlash(ex))
+		}
+	}
+
 	scanner := secret.NewScanner()
-	hits, unscannables, err := scanner.ScanDir(runDir)
+	hits, unscannables, err := scanner.ScanDir(runDir, exempt)
 	if err != nil {
 		return "", fmt.Errorf("failed during secret scan: %w", err)
 	}
@@ -105,19 +118,28 @@ func PackRun(runDir string, destDir string) (string, error) {
 	})
 
 	if err != nil {
-		_ = os.Remove(tarPath)
+		if rmErr := os.Remove(tarPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			return "", errors.Join(err, rmErr)
+		}
 		return "", fmt.Errorf("failed to package archive: %w", err)
 	}
 
 	if err := tarWriter.Close(); err != nil {
-		_ = os.Remove(tarPath)
+		if rmErr := os.Remove(tarPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			return "", errors.Join(err, rmErr)
+		}
 		return "", err
 	}
 	if err := gzWriter.Close(); err != nil {
-		_ = os.Remove(tarPath)
+		if rmErr := os.Remove(tarPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			return "", errors.Join(err, rmErr)
+		}
 		return "", err
 	}
 	if err := tarFile.Close(); err != nil {
+		if rmErr := os.Remove(tarPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			return "", errors.Join(err, rmErr)
+		}
 		return "", err
 	}
 
