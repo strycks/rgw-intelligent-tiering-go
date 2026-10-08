@@ -8,64 +8,90 @@ The benchmark tool orchestrates end-to-end evaluation runs of RGW with intellige
 
 ## 1. Operator Runbook (§14)
 
-### 1.1. Prerequisites & Build on Build VM
+### 1.1. Path & Socket Conventions
+
+The benchmark deployment uses a unified set of host and container paths across all components:
+
+| Item | Value |
+|---|---|
+| Socket directory on RGW host | `/run/rgw-tiering-ingress` (`install -d -o 10001 -g 10001 -m 0755`) |
+| Mount into RGW container | `/run/rgw-tiering-ingress` (same path) |
+| Mount into ingress container | `/run/rgw-tiering-ingress` (`INGRESS_SOCKET_DIR` in `.env`) |
+| Access socket path | `/run/rgw-tiering-ingress/access.sock` (= `socket_path` in `compose/config/ingress.json` = build default) |
+| Native `.so` in RGW container | `/opt/rgw-tiering/sender/rgw_tiering_sender.so` |
+
+Example cephadm RGW spec snippet demonstrating `extra_container_args` mounts (example only; operators must check and adapt to their cluster configuration):
+
+```yaml
+service_type: rgw
+service_id: rgw.example
+placement:
+  hosts:
+    - rgw-1
+extra_container_args:
+  - "-v"
+  - "/run/rgw-tiering-ingress:/run/rgw-tiering-ingress"
+  - "-v"
+  - "/opt/rgw-tiering/sender:/opt/rgw-tiering/sender:ro"
+```
+
+### 1.2. Build on Build VM
 1. From development repository root, build container images and sender Lua module:
    ```bash
    ./src/bench/container/build-on-vm.sh
    ```
-   Artifacts will be produced at `build-host:/scratch/bench/out/<tag>/`:
-   - Stripped container image archives: `rgw-tiering-agent.<tag>.tar.gz`, `rgw-tiering-ingress.<tag>.tar.gz`, `rgw-tiering-transitiond.<tag>.tar.gz`
-   - Stripped Lua sender library: `sender/rgw_tiering_sender.so`
-   - Provenance manifest: `provenance.json`
-   - Stripped benchmark orchestrator binary: `bin/rgw-tiering-bench`
-2. Copy `images/*.tar.gz`, `provenance.json`, `sender/rgw_tiering_sender.so`, `src/bench/compose/`, and `rgw-tiering-bench` to the target cluster nodes.
+   Artifacts generated under `build-host:/scratch/bench/out/<tag>/`:
+   - `images/rgw-tiering-agent.<tag>.tar.gz`
+   - `images/rgw-tiering-ingress.<tag>.tar.gz`
+   - `images/rgw-tiering-transitiond.<tag>.tar.gz`
+   - `sender/rgw_tiering_sender.so`
+   - `bin/rgw-tiering-bench`
+   - `provenance.json`
+2. Copy `images/*.tar.gz`, `provenance.json`, `sender/`, `src/bench/compose/`, and `bin/rgw-tiering-bench` to target cluster nodes.
 
-### 1.2. Host & Container Preparation on Cluster
-1. **Load Images:**
+### 1.3. Host & Container Preparation on Cluster
+1. **Load Container Images:**
    - On the agent host:
      ```bash
-     docker load -i rgw-tiering-agent.<tag>.tar.gz
-     docker load -i rgw-tiering-transitiond.<tag>.tar.gz
+     docker load -i images/rgw-tiering-agent.<tag>.tar.gz
+     docker load -i images/rgw-tiering-transitiond.<tag>.tar.gz
      ```
    - On each RGW host (1..3):
      ```bash
-     docker load -i rgw-tiering-ingress.<tag>.tar.gz
+     docker load -i images/rgw-tiering-ingress.<tag>.tar.gz
      ```
 2. **CephX Credentials and Permissions:**
-   - Generate CephX identities and keyrings (see [§5 CephX Setup](#5-cephx-identity-setup-66)).
-   - Set up host socket directories and permissions (see [§4 Permissions & Socket Setup](#4-permissions--socket-setup-65)).
+   - Create CephX service identities and keyrings (see [§5 CephX Setup](#5-cephx-identity-setup)).
+   - Set up host socket directories and permissions (see [§4 Permissions & Socket Setup](#4-permissions--socket-setup)).
 3. **Lua Postrequest Script:**
-   - Place `rgw_tiering_sender.so` into the RGW host luarocks/library search path.
+   - Place `rgw_tiering_sender.so` at `/opt/rgw-tiering/sender/rgw_tiering_sender.so` (mounted into RGW container).
    - Upload the Lua postrequest script:
      ```bash
      radosgw-admin script put --context=postrequest --infile=/path/to/postrequest.lua
      ```
-   - Ensure the module path and unix datagram socket path configured in the script match the container socket mount `/run/rgw-tiering-ingress/ingress.sock`.
+   - Ensure the module path (`/opt/rgw-tiering/sender/rgw_tiering_sender.so`) and socket path (`/run/rgw-tiering-ingress/access.sock`) inside the trusted config block match the in-container mounts.
 4. **Deploy Containers via Docker Compose:**
    - On each host, configure `.env` based on `compose/env.example` specifying `TAG`, `CEPH_CONF`, and keyring paths.
-   - On agent host:
+   - On each RGW host, assign a distinct ingress ID (`1`, `2`, `3`) via `INGRESS_ID_FILE`.
+   - Update `policy.tiers` in `config/agent.json` and `allowed_storage_classes` in `config/transitiond.json` to match the target cluster placement.
+5. **Initialize Bucket & Set Agent Mode:**
+   - Create the target bucket configured with the `intelligent-tiering` placement rule:
      ```bash
-     cd compose
-     docker compose --profile agent down
-     docker compose --profile agent up -d
+     aws --endpoint-url http://<rgw-endpoint> s3api create-bucket --bucket <bucket> --create-bucket-configuration LocationConstraint=<zonegroup_api_name>:intelligent-tiering
+     radosgw-admin bucket stats --bucket <bucket>
      ```
-   - On each RGW host:
+     Confirm that `placement_rule` is `intelligent-tiering`.
+   - Ensure **all tiering services are stopped**, then configure the agent logical day duration:
      ```bash
-     cd compose
-     docker compose --profile ingress down
+     docker compose --profile agent run --rm --no-deps agent mode set --config /etc/rgw-tiering/agent.json --day-seconds 60
+     ```
+   - Start services:
+     ```bash
+     docker compose --profile agent up -d
      docker compose --profile ingress up -d
      ```
-5. **Initialize Bucket & Set Agent Logical Day:**
-   - Create the target bucket with `intelligent-tiering` placement:
-     ```bash
-     aws --endpoint-url http://<rgw-endpoint> s3 mb s3://bench-it
-     ```
-   - Set logic day compression (e.g. 60s per logical day for test runs):
-     ```bash
-     docker exec rgw-tiering-agent rgw-tiering-agent mode set --config /etc/rgw-tiering/agent.json --day-seconds 60
-     ```
 
-### 1.3. Executing the Benchmark Run Pipeline
+### 1.4. Executing the Benchmark Run Pipeline
 Run the benchmark orchestration subcommands sequentially:
 
 ```bash
@@ -76,34 +102,34 @@ rgw-tiering-bench preflight --config bench.json
 # 2. Upload N objects (PUT phase)
 rgw-tiering-bench warp put --config bench.json --run <RUN_ID>
 
-# 3. Wait for all objects to transition to target tier (GLACIER)
-rgw-tiering-bench wait --config bench.json --run <RUN_ID> --until settled
+# 3. Wait for all objects to transition to target tier
+rgw-tiering-bench wait --config bench.json --run <RUN_ID> --phase settle
 
 # 4. Generate access traffic (GET phase)
 rgw-tiering-bench warp get --config bench.json --run <RUN_ID>
 
-# 5. Wait for access-induced demotions / promotions to quiet down
-rgw-tiering-bench wait --config bench.json --run <RUN_ID> --until quiet
+# 5. Wait for access-induced promotions to settle back down
+rgw-tiering-bench wait --config bench.json --run <RUN_ID> --phase resettle
 
 # 6. Collect all logs and post-run state
 rgw-tiering-bench collect --config bench.json --run <RUN_ID>
 
-# 7. Run automated verification checks (V-01..V-15)
-rgw-tiering-bench verify --config bench.json --run <RUN_ID>
+# 7. Capture Grafana dashboards per grafana/links.txt and store in grafana/screenshots/
 
 # 8. Scan for credentials and package evidence into tar.gz
 rgw-tiering-bench pack --config bench.json --run <RUN_ID>
 ```
 
-### 1.4. Analysis on Development Machine
+#### Important Operational Notes:
+- **Tail GETs during PUT Phase:** The preparation phase of `warp put` records tail GET requests in raw benchdata (`warp-put.csv.zst`) and `analyze.json`. Objects touched by tail GETs experience access activity and therefore settle more slowly.
+- **`NO_PROMOTION` Status:** During `wait --phase resettle`, if all objects remain in the target storage class throughout the entire `stall_window_s` without any observed promotion (target object count never drops below observed count), the command terminates with `NO_PROMOTION` (exit 3). This indicates GET requests did not generate hot access events or ingress events were lost.
+
+### 1.5. Analysis on Development Machine
 Copy `<RUN_ID>.tar.gz` to development workstation and extract to `docs/PLANS/benchmark/evidence/<RUN_ID>/`:
 
 ```bash
-# Generate CSV series for graphs
+# Export CSV series for graphs
 rgw-tiering-bench export --evidence docs/PLANS/benchmark/evidence/<RUN_ID>
-
-# Generate comprehensive markdown report
-rgw-tiering-bench report --evidence docs/PLANS/benchmark/evidence/<RUN_ID>
 ```
 
 ---
@@ -132,9 +158,8 @@ The configuration file is strictly validated. Unknown fields, null values, and t
   "expected_gets": 50000,
   "list_interval_s": 300,
   "settle_timeout_s": 21600,
-  "quiet_window_s": 900,
-  "quiet_timeout_s": 7200,
-  "health_interval_s": 60,
+  "stall_window_s": 900,
+  "resettle_timeout_s": 7200,
   "max_container_age_s": 3600,
   "ceph_cmd": ["cephadm", "shell", "--"],
   "docker_cmd": ["docker"],
@@ -169,17 +194,15 @@ The configuration file is strictly validated. Unknown fields, null values, and t
 
 All commands accept `--config bench.json`. Commands operating on a run accept `--run <RUN_ID>`.
 
-- `preflight`: Performs cluster health, daemon version (Reef 18.2.5), bucket state, container uptime, and Prometheus metric availability checks. Emits a new `RUN_ID`.
+- `preflight`: Performs cluster daemon version (Reef 18.2.5), bucket state, container uptime, clock offset, and Prometheus metric availability checks. Emits a new `RUN_ID`.
 - `warp put`: Uploads exactly `object_count` objects via Warp prepare phase with fixed flags (`--objects`, `--noclear`, `--full`). Records listing and tail GET metrics.
-- `wait`: Polls bucket object distribution every `list_interval_s` and cluster health/df every `health_interval_s`.
-  - `--until settled`: Blocks until all `object_count` objects reach `target_storage_class`.
-  - `--until quiet`: Blocks until storage class counts remain stable across `quiet_window_s`.
-- `warp get`: Generates S3 GET access workload using `warp get --list-existing --full`. Parses per-second metrics and reads-per-object distributions.
-- `collect`: Gathers stdout/stderr container logs, Docker inspect state, post-run Ceph DF and status, and queries Prometheus metric time ranges.
-- `verify`: Executes the fixed 15-point verification registry (V-01 through V-15).
+- `wait`: Polls bucket object distribution every `list_interval_s`.
+  - `--phase settle`: Blocks until all observed objects reach `target_storage_class`.
+  - `--phase resettle`: Blocks until access-induced promotions settle back into `target_storage_class`.
+- `warp get`: Generates S3 GET access workload using `warp get --list-existing --full`.
+- `collect`: Gathers stdout/stderr container logs, Docker inspect state, post-run container check, and queries Prometheus metric time ranges.
 - `pack`: Scans the run evidence directory for sensitive tokens (CephX keys, AWS secrets, private keys). Upon passing, compresses evidence into `<RUN_ID>.tar.gz` and calculates SHA256 checksums.
 - `export`: Reads evidence locally and generates deterministic, sorted CSV series into `graphs/` for plotting.
-- `report`: Synthesizes all run evidence and graph data into `report.md` covering all 10 specification sections (§13).
 - `mark`: Appends manual operational events (e.g. restarts or configuration changes) into `phases.jsonl`.
 
 ---
@@ -195,7 +218,7 @@ To allow unprivileged container operation without compromising host isolation:
   install -d -o 10001 -g 10001 -m 0755 /run/rgw-tiering-transition
   ```
 - **Socket Permissions:**
-  - `ingress` automatically sets permission `0666` on its Unix datagram socket. This allows the RGW daemon (running as user `ceph` inside its container) to forward access event datagrams.
+  - `ingress` automatically sets permission `0666` on its Unix datagram socket `/run/rgw-tiering-ingress/access.sock`. This allows the RGW daemon (running as user `ceph` inside its container) to forward access event datagrams.
   - `transitiond` binds a Unix domain socket with permissions `0660`. Because `agent` runs under the same UID/GID (`10001:10001`), communication between agent and transitiond succeeds without root privileges.
 - **Keyrings:**
   Host CephX keyrings must be readable by GID 10001:
@@ -259,10 +282,10 @@ idx	thread	op	client_id	n_objects	bytes	endpoint	file	error	start	first_byte	las
 ### 6.3. Prepare Phase PUT Operations
 - In `warp get --objects N --benchdata ... --full`, Warp executes a preparation phase where it uploads `N` objects before starting the GET benchmark.
 - **Probe Finding:** All prepare-phase PUT requests **are fully recorded** in the raw `--full` TSV records.
-- In stdout, Warp reports:
+- In stdout, Warp outputs:
   ```text
   Operation: PUT. Concurrency: 0
   Skipping PUT too few samples. Longer benchmark run required for reliable results.
   ```
-  While Warp's internal analyzer skips statistical throughput analysis for the preparation phase, `rgw-tiering-bench` parses every individual PUT record from the raw TSV stream, computing exact per-second throughput and latency percentiles.
-- Warp appends a small duration of GET requests (tail GETs) during the prepare phase. These tail GET operations are isolated and recorded separately in `tail_gets.json` to monitor their impact on tiering settlement.
+  While Warp's internal analyzer skips statistical throughput analysis for the preparation phase, all records are stored in `<run>/warp/put/warp-put.csv.zst` and parsed during export.
+- Warp appends a small duration of GET requests (tail GETs) during the prepare phase. These tail GET operations are documented in `analyze.json`.

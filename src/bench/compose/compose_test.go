@@ -9,12 +9,10 @@ import (
 	"testing"
 )
 
-// U-B-24: compose | Read src/bench/compose/config/*: parse JSON;
-// transitiond.allowed_storage_classes = the set of storage_class in agent.policy.tiers;
-// transitiond.worker_threads >= agent.worker_count;
-// agent.transition_socket = transitiond.socket_path;
-// ingress-ids are valid numbers under the §4 rules; every config path is inside a mount of compose.yaml
-func TestUB24_ComposeConfigsAndMounts(t *testing.T) {
+// U-21: compose | Cross constraints of PLAN_v1 U-B-24 (content unchanged);
+// added: socket_path of ingress.json = default value of --rgw-socket-path in build-images.sh
+// and appears in the README; the README does not contain ingress.sock, verify, report, --until
+func TestU21_ComposeConfigsAndMounts(t *testing.T) {
 	configDir := filepath.Join(".", "config")
 
 	// 1. Read agent.json
@@ -181,4 +179,44 @@ func TestUB24_ComposeConfigsAndMounts(t *testing.T) {
 			t.Errorf("ingress config path %q is not covered by compose.yaml volume mounts", p)
 		}
 	}
+
+	// 9. Check socket_path of ingress.json = default --rgw-socket-path in build-images.sh
+	buildImgBytes, err := os.ReadFile(filepath.Join("..", "container", "build-images.sh"))
+	if err != nil {
+		t.Fatalf("failed to read build-images.sh: %v", err)
+	}
+	var defaultSocketPath string
+	for _, line := range strings.Split(string(buildImgBytes), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, `RGW_SOCKET_PATH="`) && strings.HasSuffix(line, `"`) {
+			defaultSocketPath = strings.TrimSuffix(strings.TrimPrefix(line, `RGW_SOCKET_PATH="`), `"`)
+			break
+		}
+	}
+	if defaultSocketPath == "" {
+		t.Fatalf("failed to find default RGW_SOCKET_PATH in build-images.sh")
+	}
+	if ingressCfg.SocketPath != defaultSocketPath {
+		t.Errorf("ingress.json socket_path %q != default in build-images.sh %q", ingressCfg.SocketPath, defaultSocketPath)
+	}
+
+	// 10. Check README.md contains socket_path and does NOT contain forbidden strings
+	readmeBytes, err := os.ReadFile(filepath.Join("..", "README.md"))
+	if err != nil {
+		t.Fatalf("failed to read README.md: %v", err)
+	}
+	readmeStr := string(readmeBytes)
+	if !strings.Contains(readmeStr, ingressCfg.SocketPath) {
+		t.Errorf("README.md does not contain ingress socket_path %q", ingressCfg.SocketPath)
+	}
+	for _, forbidden := range []string{"ingress.sock", "verify", "report", "--until"} {
+		if strings.Contains(strings.ToLower(readmeStr), forbidden) {
+			t.Errorf("README.md contains forbidden string %q", forbidden)
+		}
+	}
 }
+
+func TestUB24_ComposeConfigsAndMounts(t *testing.T) {
+	TestU21_ComposeConfigsAndMounts(t)
+}
+
