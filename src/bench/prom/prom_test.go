@@ -344,4 +344,105 @@ func TestU28_PrometheusAvailability(t *testing.T) {
 			t.Fatalf("expected error when availability.json is a directory")
 		}
 	})
+
+	// 6. FIX_v3: Buildinfo body truncated -> ERROR reason "failed to read body", buildinfo.json has received body
+	t.Run("buildinfo_body_truncated", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/status/buildinfo" {
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, bufrw, err := hj.Hijack()
+					if err == nil {
+						_, _ = bufrw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\ntruncated body")
+						_ = bufrw.Flush()
+						_ = conn.Close()
+						return
+					}
+				}
+				w.Header().Set("Content-Length", "100")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("truncated body"))
+				return
+			}
+			if r.URL.Path == "/api/v1/label/__name__/values" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"success","data":[]}`))
+				return
+			}
+		}))
+		defer srv.Close()
+
+		tmpDir := t.TempDir()
+		c := NewClient(srv.URL)
+		if err := c.CheckAvailability(ctx, tmpDir, queries); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		bBytes, err := os.ReadFile(filepath.Join(tmpDir, "buildinfo.json"))
+		if err != nil {
+			t.Fatalf("expected buildinfo.json to exist with received bytes: %v", err)
+		}
+		if string(bBytes) != "truncated body" {
+			t.Errorf("expected received body 'truncated body', got %q", string(bBytes))
+		}
+
+		aBytes, err := os.ReadFile(filepath.Join(tmpDir, "availability.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep AvailabilityReport
+		if err := json.Unmarshal(aBytes, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.BuildInfo.Status != "ERROR" {
+			t.Errorf("expected buildinfo.status ERROR, got %s", rep.BuildInfo.Status)
+		}
+		if !strings.Contains(rep.BuildInfo.Reason, "failed to read body") {
+			t.Errorf("expected reason to contain 'failed to read body', got %q", rep.BuildInfo.Reason)
+		}
+	})
+
+	// 7. FIX_v3: HTTP 200 body empty -> ERROR reason "empty body", buildinfo.json exists and is empty
+	t.Run("buildinfo_body_empty_200", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/status/buildinfo" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.URL.Path == "/api/v1/label/__name__/values" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"success","data":[]}`))
+				return
+			}
+		}))
+		defer srv.Close()
+
+		tmpDir := t.TempDir()
+		c := NewClient(srv.URL)
+		if err := c.CheckAvailability(ctx, tmpDir, queries); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		bBytes, err := os.ReadFile(filepath.Join(tmpDir, "buildinfo.json"))
+		if err != nil {
+			t.Fatalf("expected buildinfo.json to exist: %v", err)
+		}
+		if len(bBytes) != 0 {
+			t.Errorf("expected empty buildinfo.json, got %q", string(bBytes))
+		}
+
+		aBytes, err := os.ReadFile(filepath.Join(tmpDir, "availability.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rep AvailabilityReport
+		if err := json.Unmarshal(aBytes, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.BuildInfo.Status != "ERROR" {
+			t.Errorf("expected buildinfo.status ERROR, got %s", rep.BuildInfo.Status)
+		}
+		if rep.BuildInfo.Reason != "empty body" {
+			t.Errorf("expected reason 'empty body', got %q", rep.BuildInfo.Reason)
+		}
+	})
 }

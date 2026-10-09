@@ -428,4 +428,53 @@ exit 0
 			t.Errorf("expected stale agent stdout log to be removed after failed logs command, but still exists")
 		}
 	})
+
+	// 9. FIX_v3: bounds error + Prometheus off + directory at prometheus/<id>.json → that query is ERROR, reason starts with failed to write response:, the other queries are SKIPPED, exit 1
+	t.Run("phase_bounds_err_prom_disabled_query_dest_is_dir", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cfg := setupBasicRun(t, tmpDir, false)
+		cfg.PrometheusURL = ""
+		// Break phase bounds by deleting phases.jsonl
+		_ = os.Remove(filepath.Join(tmpDir, "phases.jsonl"))
+
+		// Create directory at prometheus/pool_objects.json
+		promDir := filepath.Join(tmpDir, "prometheus")
+		_ = os.MkdirAll(promDir, 0o755)
+		dirQuery := filepath.Join(promDir, "pool_objects.json")
+		if err := os.Mkdir(dirQuery, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		r := runner.NewRunner(tmpDir)
+		err := RunCollect(ctx, cfg, tmpDir, r)
+		if err == nil {
+			t.Fatalf("expected collect error when destination is dir and bounds error, got nil")
+		}
+
+		// Read status.json
+		stData, err := os.ReadFile(filepath.Join(promDir, "status.json"))
+		if err != nil {
+			t.Fatalf("failed to read status.json: %v", err)
+		}
+		var qStatuses []QueryStatus
+		if err := json.Unmarshal(stData, &qStatuses); err != nil {
+			t.Fatal(err)
+		}
+		foundDirQuery := false
+		for _, qs := range qStatuses {
+			if qs.ID == "pool_objects" {
+				foundDirQuery = true
+				if qs.Status != "ERROR" || !strings.HasPrefix(qs.Reason, "failed to write response:") {
+					t.Errorf("expected ERROR status with reason starting with 'failed to write response:', got %+v", qs)
+				}
+			} else {
+				if qs.Status != "SKIPPED" {
+					t.Errorf("expected SKIPPED for other query %s, got %+v", qs.ID, qs)
+				}
+			}
+		}
+		if !foundDirQuery {
+			t.Errorf("query pool_objects not found in status.json")
+		}
+	})
 }

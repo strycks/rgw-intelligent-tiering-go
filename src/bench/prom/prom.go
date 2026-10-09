@@ -4,8 +4,10 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -88,8 +90,11 @@ func (c *Client) CheckAvailability(ctx context.Context, outDir string, queries [
 			return fmt.Errorf("failed to write %s: %w", tmpPath, err)
 		}
 		if err := os.Rename(tmpPath, availPath); err != nil {
-			if remErr := os.Remove(tmpPath); remErr != nil {}
-			return fmt.Errorf("failed to save %s: %w", availPath, err)
+			var rerr error = fmt.Errorf("failed to save %s: %w", availPath, err)
+			if remErr := os.Remove(tmpPath); remErr != nil && !errors.Is(remErr, fs.ErrNotExist) {
+				rerr = errors.Join(rerr, fmt.Errorf("remove %s: %w", tmpPath, remErr))
+			}
+			return rerr
 		}
 		return nil
 	}
@@ -99,6 +104,7 @@ func (c *Client) CheckAvailability(ctx context.Context, outDir string, queries [
 	buildURL := c.baseURL + "/api/v1/status/buildinfo"
 	reqBuild, err := http.NewRequestWithContext(ctx, "GET", buildURL, nil)
 	var buildBody []byte
+	gotResponse := false
 	if err != nil {
 		buildStatus.Status = "ERROR"
 		buildStatus.Reason = err.Error()
@@ -108,24 +114,40 @@ func (c *Client) CheckAvailability(ctx context.Context, outDir string, queries [
 			buildStatus.Status = "ERROR"
 			buildStatus.Reason = errDo.Error()
 		} else {
+			gotResponse = true
 			defer respBuild.Body.Close()
-			buildBody, _ = io.ReadAll(respBuild.Body)
+			var readErr error
+			buildBody, readErr = io.ReadAll(respBuild.Body)
+
+			var reasons []string
 			if respBuild.StatusCode != http.StatusOK {
+				reasons = append(reasons, fmt.Sprintf("HTTP %d", respBuild.StatusCode))
+			}
+			if readErr != nil {
+				reasons = append(reasons, fmt.Sprintf("failed to read body: %v", readErr))
+			} else if respBuild.StatusCode == http.StatusOK && len(buildBody) == 0 {
+				reasons = append(reasons, "empty body")
+			}
+
+			if len(reasons) > 0 {
 				buildStatus.Status = "ERROR"
-				buildStatus.Reason = fmt.Sprintf("HTTP %d", respBuild.StatusCode)
+				buildStatus.Reason = strings.Join(reasons, "; ")
 			}
 		}
 	}
 
-	if len(buildBody) > 0 {
+	if gotResponse {
 		tmpBuild := filepath.Join(outDir, fmt.Sprintf(".buildinfo.json.tmp.%d", os.Getpid()))
 		if err := os.WriteFile(tmpBuild, buildBody, 0o644); err != nil {
 			return fmt.Errorf("failed to write %s: %w", tmpBuild, err)
 		}
 		buildPath := filepath.Join(outDir, "buildinfo.json")
 		if err := os.Rename(tmpBuild, buildPath); err != nil {
-			if remErr := os.Remove(tmpBuild); remErr != nil {}
-			return fmt.Errorf("failed to save %s: %w", buildPath, err)
+			var rerr error = fmt.Errorf("failed to save %s: %w", buildPath, err)
+			if remErr := os.Remove(tmpBuild); remErr != nil && !errors.Is(remErr, fs.ErrNotExist) {
+				rerr = errors.Join(rerr, fmt.Errorf("remove %s: %w", tmpBuild, remErr))
+			}
+			return rerr
 		}
 	}
 
@@ -211,8 +233,11 @@ func (c *Client) CheckAvailability(ctx context.Context, outDir string, queries [
 		return fmt.Errorf("failed to write %s: %w", tmpAvail, err)
 	}
 	if err := os.Rename(tmpAvail, availPath); err != nil {
-		if remErr := os.Remove(tmpAvail); remErr != nil {}
-		return fmt.Errorf("failed to save %s: %w", availPath, err)
+		var rerr error = fmt.Errorf("failed to save %s: %w", availPath, err)
+		if remErr := os.Remove(tmpAvail); remErr != nil && !errors.Is(remErr, fs.ErrNotExist) {
+			rerr = errors.Join(rerr, fmt.Errorf("remove %s: %w", tmpAvail, remErr))
+		}
+		return rerr
 	}
 
 	return nil
