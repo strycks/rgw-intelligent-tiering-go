@@ -17,6 +17,12 @@ import (
 	"github.com/strycks/rgw-tiering-bench/config"
 	"github.com/strycks/rgw-tiering-bench/logparse"
 	"github.com/strycks/rgw-tiering-bench/phases"
+	"github.com/strycks/rgw-tiering-bench/prom"
+)
+
+var (
+	rename    = os.Rename
+	removeAll = os.RemoveAll
 )
 
 // ExportRun processes evidence in evidenceDir and writes exported graph CSVs and SCHEMA.md to outDir.
@@ -89,77 +95,82 @@ func ExportRun(evidenceDir string, outDir string) error {
 
 	pid := os.Getpid()
 	tmpDir := filepath.Join(parentDir, fmt.Sprintf("%s.tmp-%d", baseName, pid))
-	if rmErr := os.RemoveAll(tmpDir); rmErr != nil && !os.IsNotExist(rmErr) {
+	if rmErr := removeAll(tmpDir); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
 		return fmt.Errorf("failed to clear tmp directory %s: %w", tmpDir, rmErr)
 	}
 	if err := os.Mkdir(tmpDir, 0o755); err != nil {
 		return fmt.Errorf("failed to create temp directory %s: %w", tmpDir, err)
 	}
 
-	var success bool
-	defer func() {
-		if !success {
-			if rmErr := os.RemoveAll(tmpDir); rmErr != nil && !os.IsNotExist(rmErr) {
-				// cleanup temp directory
-			}
+	cleanTmp := func(origErr error) error {
+		if rmErr := removeAll(tmpDir); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			return errors.Join(origErr, fmt.Errorf("failed to remove tmp directory %s: %w", tmpDir, rmErr))
 		}
-	}()
+		return origErr
+	}
 
 	// 3. Export phases.csv into tmpDir
 	if err := exportPhases(tmpDir, phaseRecords, calcTs); err != nil {
-		return fmt.Errorf("failed to export phases.csv: %w", err)
+		return cleanTmp(fmt.Errorf("failed to export phases.csv: %w", err))
 	}
 
 	// 4. Export listing.csv into tmpDir
 	missingWarpPut, missingSettle, missingResettle, err := exportListing(evidenceDir, tmpDir, benchCfg.StorageClasses, calcTs)
 	if err != nil {
-		return fmt.Errorf("failed to export listing.csv: %w", err)
+		return cleanTmp(fmt.Errorf("failed to export listing.csv: %w", err))
 	}
 
 	// 5. Export prom/<query_id>.csv and prom/_status.csv into tmpDir
 	missingProm, missingPromStatus, err := exportProm(evidenceDir, tmpDir, calcTs)
 	if err != nil {
-		return fmt.Errorf("failed to export prometheus metrics: %w", err)
+		return cleanTmp(fmt.Errorf("failed to export prometheus metrics: %w", err))
 	}
 
 	// 6. Export components/<component>__<host>__<event>.csv and unparsable.csv into tmpDir
 	if err := exportComponents(evidenceDir, tmpDir, calcTs); err != nil {
-		return fmt.Errorf("failed to export component logs: %w", err)
+		return cleanTmp(fmt.Errorf("failed to export component logs: %w", err))
 	}
 
 	// 7. Generate SCHEMA.md into tmpDir
 	if err := generateSchemaMD(tmpDir, missingWarpPut, missingSettle, missingResettle, missingProm, missingPromStatus); err != nil {
-		return fmt.Errorf("failed to write SCHEMA.md: %w", err)
+		return cleanTmp(fmt.Errorf("failed to write SCHEMA.md: %w", err))
 	}
 
-	// Swap tmpDir with outDir atomically
+	// Directory swap per FIX_v3 §2.5
 	oldDir := filepath.Join(parentDir, fmt.Sprintf("%s.old-%d", baseName, pid))
-	if rmErr := os.RemoveAll(oldDir); rmErr != nil && !os.IsNotExist(rmErr) {
-		return fmt.Errorf("failed to clear old directory %s: %w", oldDir, rmErr)
-	}
-
+	hasOldOut := false
 	if _, err := os.Lstat(outDir); err == nil {
-		if err := os.Rename(outDir, oldDir); err != nil {
-			return fmt.Errorf("failed to rename existing %s to %s: %w", outDir, oldDir, err)
-		}
-		if err := os.Rename(tmpDir, outDir); err != nil {
-			if rollErr := os.Rename(oldDir, outDir); rollErr != nil {
-				// rollback failed
-			}
-			return fmt.Errorf("failed to publish %s: %w", outDir, err)
-		}
-		if rmErr := os.RemoveAll(oldDir); rmErr != nil && !os.IsNotExist(rmErr) {
-			return fmt.Errorf("failed to cleanup old directory %s: %w", oldDir, rmErr)
-		}
-	} else if errors.Is(err, fs.ErrNotExist) {
-		if err := os.Rename(tmpDir, outDir); err != nil {
-			return fmt.Errorf("failed to publish %s: %w", outDir, err)
-		}
-	} else {
-		return fmt.Errorf("failed to stat %s: %w", outDir, err)
+		hasOldOut = true
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return cleanTmp(fmt.Errorf("failed to stat %s: %w", outDir, err))
 	}
 
-	success = true
+	// 2. If <out> exists: rename <out> → <out>.old-<pid>. On error → remove the temp directory, exit 1.
+	if hasOldOut {
+		if err := rename(outDir, oldDir); err != nil {
+			return cleanTmp(fmt.Errorf("failed to rename %s to %s: %w", outDir, oldDir, err))
+		}
+	}
+
+	// 3. Rename <out>.tmp-<pid> → <out>. Commit point.
+	// On error → rename <out>.old-<pid> back to <out>; if the restore fails, keep both <out>.old-<pid> and the temp directory, return a joined error naming both paths; exit 1.
+	if err := rename(tmpDir, outDir); err != nil {
+		publishErr := fmt.Errorf("failed to publish %s: %w", outDir, err)
+		if hasOldOut {
+			if rollErr := rename(oldDir, outDir); rollErr != nil {
+				return errors.Join(publishErr, fmt.Errorf("failed to restore backup %s to %s (tmp left at %s): %w", oldDir, outDir, tmpDir, rollErr))
+			}
+		}
+		return cleanTmp(publishErr)
+	}
+
+	// 4. After commit: RemoveAll(<out>.old-<pid>); error → warn per §2.0, exit 0.
+	if hasOldOut {
+		if rmErr := removeAll(oldDir); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "warning: failed to remove %s: %v\n", oldDir, rmErr)
+		}
+	}
+
 	return nil
 }
 
@@ -435,26 +446,28 @@ func exportProm(evidenceDir, outDir string, calcTs func(time.Time) (string, stri
 		}
 	}
 
-	matches, err := filepath.Glob(filepath.Join(promInDir, "*.json"))
+	queries, err := prom.LoadQueries()
 	if err != nil {
-		return false, false, fmt.Errorf("glob %s: %w", promInDir, err)
+		return false, false, fmt.Errorf("failed to load embedded queries: %w", err)
 	}
-	sort.Strings(matches) // Sort for determinism
+	sort.Slice(queries, func(i, j int) bool {
+		return queries[i].ID < queries[j].ID
+	})
 
-	for _, m := range matches {
-		base := filepath.Base(m)
-		if base == "availability.json" || base == "status.json" {
-			continue
-		}
+	for _, q := range queries {
+		m := filepath.Join(promInDir, q.ID+".json")
 		stM, err := os.Stat(m)
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			return false, false, fmt.Errorf("failed to stat %s: %w", m, err)
 		}
 		if stM.IsDir() {
 			return false, false, fmt.Errorf("failed to read %s: path is a directory", m)
 		}
 
-		queryID := strings.TrimSuffix(base, ".json")
+		queryID := q.ID
 		data, err := os.ReadFile(m)
 		if err != nil {
 			return false, false, fmt.Errorf("failed to read %s: %w", m, err)
