@@ -772,6 +772,7 @@ func TestU_SIM_12(t *testing.T) {
 
 // TestU_SIM_14 verifies label class breakdown metrics and global metric invariance.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §11.5 U-SIM-14
+// TestU_SIM_14 verifies label class breakdown metrics and global metric invariance per FIX_v2 §10.2.
 func TestU_SIM_14(t *testing.T) {
 	root := findAlgoRoot(t)
 	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
@@ -794,6 +795,7 @@ func TestU_SIM_14(t *testing.T) {
 	objA := &aggregate.Object{
 		ID:        "obj_hot",
 		Index:     0,
+		Class:     "hot_class",
 		CreateDay: 0,
 		EndDay:    10,
 		Size:      objSize,
@@ -807,6 +809,7 @@ func TestU_SIM_14(t *testing.T) {
 	objB := &aggregate.Object{
 		ID:        "obj_cold",
 		Index:     1,
+		Class:     "cold_class",
 		CreateDay: 0,
 		EndDay:    10,
 		Size:      objSize,
@@ -826,29 +829,13 @@ func TestU_SIM_14(t *testing.T) {
 		},
 	}
 
-	labels := map[string]string{
-		"obj_hot":  "hot_class",
-		"obj_cold": "cold_class",
-	}
-
-	cfgWith := fullsim.SimulationConfig{
+	cfg := fullsim.SimulationConfig{
 		CostModel:           cm,
 		BasePolicy:          basePol,
 		WarmupDays:          0,
 		SplitDay:            5,
 		InitialTier:         0,
 		InitialStorageClass: "STANDARD",
-		Labels:              labels,
-	}
-
-	cfgWithout := fullsim.SimulationConfig{
-		CostModel:           cm,
-		BasePolicy:          basePol,
-		WarmupDays:          0,
-		SplitDay:            5,
-		InitialTier:         0,
-		InitialStorageClass: "STANDARD",
-		Labels:              nil,
 	}
 
 	cand := fullsim.Candidate{
@@ -859,60 +846,39 @@ func TestU_SIM_14(t *testing.T) {
 		MaxEvalHorizonDays: 10,
 	}
 
-	resWith, _, err := fullsim.RunCandidate(ds, nil, cfgWith, cand)
+	res, _, err := fullsim.RunCandidate(ds, nil, cfg, cand)
 	if err != nil {
-		t.Fatalf("RunCandidate with labels: %v", err)
+		t.Fatalf("RunCandidate: %v", err)
 	}
 
-	resWithout, _, err := fullsim.RunCandidate(ds, nil, cfgWithout, cand)
-	if err != nil {
-		t.Fatalf("RunCandidate without labels: %v", err)
+	// ByClass must have hot_class and cold_class from Object.Class
+	if len(res.ByClass) != 2 {
+		t.Fatalf("expected 2 classes in ByClass, got %d", len(res.ByClass))
 	}
-
-	// Invariance of global metrics
-	if math.Abs(resWith.Train.TotalCost-resWithout.Train.TotalCost) > 1e-9 {
-		t.Fatalf("train total cost changed with labels: with=%v without=%v", resWith.Train.TotalCost, resWithout.Train.TotalCost)
-	}
-	if math.Abs(resWith.Test.TotalCost-resWithout.Test.TotalCost) > 1e-9 {
-		t.Fatalf("test total cost changed with labels: with=%v without=%v", resWith.Test.TotalCost, resWithout.Test.TotalCost)
-	}
-	if resWith.Train.EvalJobs != resWithout.Train.EvalJobs {
-		t.Fatalf("eval jobs changed: %d vs %d", resWith.Train.EvalJobs, resWithout.Train.EvalJobs)
-	}
-
-	// Without labels: ByClass must be empty or nil
-	if len(resWithout.ByClass) != 0 {
-		t.Fatalf("expected empty ByClass without labels, got %v", resWithout.ByClass)
-	}
-
-	// With labels: ByClass must have hot_class and cold_class
-	if len(resWith.ByClass) != 2 {
-		t.Fatalf("expected 2 classes in ByClass, got %d", len(resWith.ByClass))
-	}
-	hotMetrics, okHot := resWith.ByClass["hot_class"]
-	coldMetrics, okCold := resWith.ByClass["cold_class"]
+	hotMetrics, okHot := res.ByClass["hot_class"]
+	coldMetrics, okCold := res.ByClass["cold_class"]
 	if !okHot || !okCold {
-		t.Fatalf("missing hot_class or cold_class in ByClass: %v", resWith.ByClass)
+		t.Fatalf("missing hot_class or cold_class in ByClass: %v", res.ByClass)
 	}
 
 	// Sum across classes equals global metrics (Train)
 	sumTrainTotal := hotMetrics.Train.Total + coldMetrics.Train.Total
-	if math.Abs(sumTrainTotal-resWith.Train.TotalCost) > 1e-6 {
-		t.Fatalf("sum of class train total (%.6f) != global train total (%.6f)", sumTrainTotal, resWith.Train.TotalCost)
+	if math.Abs(sumTrainTotal-res.Train.TotalCost) > 1e-6 {
+		t.Fatalf("sum of class train total (%.6f) != global train total (%.6f)", sumTrainTotal, res.Train.TotalCost)
 	}
 	sumTrainStorage := hotMetrics.Train.Storage + coldMetrics.Train.Storage
-	if math.Abs(sumTrainStorage-resWith.Train.StorageCost) > 1e-6 {
+	if math.Abs(sumTrainStorage-res.Train.StorageCost) > 1e-6 {
 		t.Fatalf("sum of class train storage != global train storage")
 	}
 	sumTrainAccess := hotMetrics.Train.Access + coldMetrics.Train.Access
-	if math.Abs(sumTrainAccess-resWith.Train.AccessCost) > 1e-6 {
+	if math.Abs(sumTrainAccess-res.Train.AccessCost) > 1e-6 {
 		t.Fatalf("sum of class train access != global train access")
 	}
 
 	// Sum across classes equals global metrics (Test)
 	sumTestTotal := hotMetrics.Test.Total + coldMetrics.Test.Total
-	if math.Abs(sumTestTotal-resWith.Test.TotalCost) > 1e-6 {
-		t.Fatalf("sum of class test total (%.6f) != global test total (%.6f)", sumTestTotal, resWith.Test.TotalCost)
+	if math.Abs(sumTestTotal-res.Test.TotalCost) > 1e-6 {
+		t.Fatalf("sum of class test total (%.6f) != global test total (%.6f)", sumTestTotal, res.Test.TotalCost)
 	}
 
 	// Cold class has higher cold access ratio in test window

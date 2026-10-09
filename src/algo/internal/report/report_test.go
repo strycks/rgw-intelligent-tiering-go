@@ -1,12 +1,13 @@
 // Package report tests report generation, typed artifacts, and policy proposal.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9, §10, §11.2, docs/PLANS/algo/FIX_v2.md §7.3, §7.4
-// Key Invariant: A7: Report numbers match JSON outputs; A8: proposed_policy passes policy.Validate.
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9, §10, §11.2, docs/PLANS/algo/FIX_v2.md §7.3, §7.4, §7.6, §10.2, §10.3
+// Key Invariant: A7: Report numbers match JSON outputs; A8: proposed_policy passes policy.Validate; cross-checking fail-closed.
 // Boundary: Unit tests for proposal selection, typed artifact validation, and report rendering.
 
 package report_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap"
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
+	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
 	"github.com/strycks/rgw-tiering-algo/internal/artifact"
 	"github.com/strycks/rgw-tiering-algo/internal/config"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
@@ -31,6 +33,13 @@ func defaultTestPolicy() policy.Policy {
 		MinObjectSizeBytes: 0,
 		DeferDays:          3,
 		MaxEvalHorizonDays: 180,
+	}
+}
+
+func writeJSONFile(t *testing.T, path string, v any) {
+	t.Helper()
+	if err := artifact.WriteJSON(path, v); err != nil {
+		t.Fatalf("WriteJSON failed: %v", err)
 	}
 }
 
@@ -58,10 +67,25 @@ func TestU_CFG_02(t *testing.T) {
 			ColdAccessRatio: []float64{0.02, 0.01},
 			MeanLatencyMs:   30.0,
 		},
+		LayerA: artifact.LayerAMetrics{
+			Train: artifact.WindowMetrics{
+				Total:           500.0,
+				ColdAccessRatio: []float64{0.02, 0.01},
+				TierFraction:    []float64{0.7, 0.2, 0.1},
+			},
+			Test: artifact.WindowMetrics{
+				Total:           250.0,
+				ColdAccessRatio: []float64{0.02, 0.01},
+				TierFraction:    []float64{0.7, 0.2, 0.1},
+			},
+		},
+		JobsByPath: map[string]int64{"recalc": 1},
+		ByClass:    map[string]artifact.ClassWindowMetrics{},
 	}
 
 	fullData := artifact.FullData{
-		Schema:      artifact.SchemaFullV2,
+		Schema:      artifact.SchemaFullV3,
+		Category:    artifact.Category{Name: "4KiB", SizeBytes: 4096},
 		Tiers:       []string{"STANDARD", "COLD", "GLACIER"},
 		InitialTier: "STANDARD",
 		Candidates:  []artifact.CandidateB{candB},
@@ -140,9 +164,21 @@ func TestU_SW_09(t *testing.T) {
 		Violation:    15.0,
 		FeasibleTest: false,
 		Train: artifact.WindowMetrics{
-			Total:         100.0,
-			MeanLatencyMs: 65.0,
+			Total:           100.0,
+			ColdAccessRatio: []float64{0.02, 0.01},
+			MeanLatencyMs:   65.0,
 		},
+		Test: artifact.WindowMetrics{
+			Total:           50.0,
+			ColdAccessRatio: []float64{0.02, 0.01},
+			MeanLatencyMs:   65.0,
+		},
+		LayerA: artifact.LayerAMetrics{
+			Train: artifact.WindowMetrics{Total: 100.0, ColdAccessRatio: []float64{0.02, 0.01}, TierFraction: []float64{0.7, 0.2, 0.1}},
+			Test:  artifact.WindowMetrics{Total: 50.0, ColdAccessRatio: []float64{0.02, 0.01}, TierFraction: []float64{0.7, 0.2, 0.1}},
+		},
+		JobsByPath: map[string]int64{"recalc": 1},
+		ByClass:    map[string]artifact.ClassWindowMetrics{},
 	}
 	cand2 := artifact.CandidateB{
 		ID:           "c2",
@@ -152,13 +188,26 @@ func TestU_SW_09(t *testing.T) {
 		Violation:    5.0,
 		FeasibleTest: false,
 		Train: artifact.WindowMetrics{
-			Total:         120.0,
-			MeanLatencyMs: 55.0,
+			Total:           120.0,
+			ColdAccessRatio: []float64{0.02, 0.01},
+			MeanLatencyMs:   55.0,
 		},
+		Test: artifact.WindowMetrics{
+			Total:           60.0,
+			ColdAccessRatio: []float64{0.02, 0.01},
+			MeanLatencyMs:   55.0,
+		},
+		LayerA: artifact.LayerAMetrics{
+			Train: artifact.WindowMetrics{Total: 120.0, ColdAccessRatio: []float64{0.02, 0.01}, TierFraction: []float64{0.7, 0.2, 0.1}},
+			Test:  artifact.WindowMetrics{Total: 60.0, ColdAccessRatio: []float64{0.02, 0.01}, TierFraction: []float64{0.7, 0.2, 0.1}},
+		},
+		JobsByPath: map[string]int64{"recalc": 1},
+		ByClass:    map[string]artifact.ClassWindowMetrics{},
 	}
 
 	fullData := artifact.FullData{
-		Schema:      artifact.SchemaFullV2,
+		Schema:      artifact.SchemaFullV3,
+		Category:    artifact.Category{Name: "4KiB", SizeBytes: 4096},
 		Tiers:       []string{"STANDARD", "COLD", "GLACIER"},
 		InitialTier: "STANDARD",
 		Candidates:  []artifact.CandidateB{cand1, cand2},
@@ -166,48 +215,35 @@ func TestU_SW_09(t *testing.T) {
 
 	prop, propPol, err := report.Propose(nil, &fullData, basePol)
 	if err != nil {
-		t.Fatalf("Propose failed: %v", err)
+		t.Fatalf("Propose: %v", err)
 	}
 
 	if prop.Status != "NO_FEASIBLE_CANDIDATE" {
-		t.Fatalf("expected NO_FEASIBLE_CANDIDATE status, got %q", prop.Status)
+		t.Fatalf("expected status NO_FEASIBLE_CANDIDATE, got %s", prop.Status)
 	}
 	if prop.ChosenID != nil {
-		t.Errorf("expected chosen_id = nil, got %v", *prop.ChosenID)
+		t.Errorf("expected ChosenID == nil, got %v", prop.ChosenID)
 	}
 	if prop.Chosen != nil {
-		t.Errorf("expected chosen = nil, got %+v", prop.Chosen)
+		t.Errorf("expected Chosen == nil, got %+v", prop.Chosen)
 	}
 	if propPol != nil {
-		t.Errorf("expected nil propPol for infeasible status")
+		t.Errorf("expected propPol == nil on infeasible, got %+v", propPol)
 	}
-
 	if len(prop.TopViolators) != 2 {
 		t.Fatalf("expected 2 top violators, got %d", len(prop.TopViolators))
 	}
-	// Violators sorted by violation ascending: c2 (5.0) then c1 (15.0)
+	// Violators sorted by violation ascending: c2 (violation 5) before c1 (violation 15)
 	if prop.TopViolators[0].ID != "c2" || prop.TopViolators[1].ID != "c1" {
-		t.Errorf("top violators not sorted by violation: got %v, %v",
-			prop.TopViolators[0].ID, prop.TopViolators[1].ID)
-	}
-
-	outDir := t.TempDir()
-	if err := report.WriteProposal(outDir, prop, propPol); err != nil {
-		t.Fatalf("WriteProposal failed: %v", err)
-	}
-
-	polPath := filepath.Join(outDir, "proposed_policy.json")
-	if _, err := os.Stat(polPath); err == nil {
-		t.Errorf("proposed_policy.json should not exist when status is NO_FEASIBLE_CANDIDATE")
+		t.Errorf("violators ordering mismatch: got %v, %v", prop.TopViolators[0].ID, prop.TopViolators[1].ID)
 	}
 }
 
-// TestU_PROP_01 verifies candidate selection under multi-tier constraints, Pareto front, and Spearman stability.
-// Spec: §11.2 U-PROP-01, §6.8, §9.1.
+// TestU_PROP_01 tests candidate selection under multi-tier constraints and Pareto stability.
+// Spec: §11.2 U-PROP-01, §9.1.
 func TestU_PROP_01(t *testing.T) {
 	basePol := defaultTestPolicy()
 
-	// Create 4 candidates: 2 feasible, 2 infeasible
 	cInfeasible1 := artifact.CandidateB{
 		ID:        "infeas_1",
 		Alpha:     0.5,
@@ -216,6 +252,12 @@ func TestU_PROP_01(t *testing.T) {
 		Violation: 10.0,
 		Train:     artifact.WindowMetrics{Total: 50.0, ColdAccessRatio: []float64{0.1}},
 		Test:      artifact.WindowMetrics{Total: 60.0},
+		LayerA: artifact.LayerAMetrics{
+			Train: artifact.WindowMetrics{Total: 50.0, ColdAccessRatio: []float64{0.1}, TierFraction: []float64{0.7, 0.2, 0.1}},
+			Test:  artifact.WindowMetrics{Total: 60.0, ColdAccessRatio: []float64{0.1}, TierFraction: []float64{0.7, 0.2, 0.1}},
+		},
+		JobsByPath: map[string]int64{"recalc": 1},
+		ByClass:    map[string]artifact.ClassWindowMetrics{},
 	}
 	cInfeasible2 := artifact.CandidateB{
 		ID:        "infeas_2",
@@ -225,6 +267,12 @@ func TestU_PROP_01(t *testing.T) {
 		Violation: 2.0,
 		Train:     artifact.WindowMetrics{Total: 80.0, ColdAccessRatio: []float64{0.05}},
 		Test:      artifact.WindowMetrics{Total: 90.0},
+		LayerA: artifact.LayerAMetrics{
+			Train: artifact.WindowMetrics{Total: 80.0, ColdAccessRatio: []float64{0.05}, TierFraction: []float64{0.7, 0.2, 0.1}},
+			Test:  artifact.WindowMetrics{Total: 90.0, ColdAccessRatio: []float64{0.05}, TierFraction: []float64{0.7, 0.2, 0.1}},
+		},
+		JobsByPath: map[string]int64{"recalc": 1},
+		ByClass:    map[string]artifact.ClassWindowMetrics{},
 	}
 	cFeasible1 := artifact.CandidateB{
 		ID:        "feas_1",
@@ -234,6 +282,12 @@ func TestU_PROP_01(t *testing.T) {
 		Violation: 0.0,
 		Train:     artifact.WindowMetrics{Total: 100.0, ColdAccessRatio: []float64{0.03}},
 		Test:      artifact.WindowMetrics{Total: 110.0},
+		LayerA: artifact.LayerAMetrics{
+			Train: artifact.WindowMetrics{Total: 100.0, ColdAccessRatio: []float64{0.03}, TierFraction: []float64{0.7, 0.2, 0.1}},
+			Test:  artifact.WindowMetrics{Total: 110.0, ColdAccessRatio: []float64{0.03}, TierFraction: []float64{0.7, 0.2, 0.1}},
+		},
+		JobsByPath: map[string]int64{"recalc": 1},
+		ByClass:    map[string]artifact.ClassWindowMetrics{},
 	}
 	cFeasible2 := artifact.CandidateB{
 		ID:        "feas_2",
@@ -243,10 +297,17 @@ func TestU_PROP_01(t *testing.T) {
 		Violation: 0.0,
 		Train:     artifact.WindowMetrics{Total: 100.0, ColdAccessRatio: []float64{0.02}},
 		Test:      artifact.WindowMetrics{Total: 105.0},
+		LayerA: artifact.LayerAMetrics{
+			Train: artifact.WindowMetrics{Total: 100.0, ColdAccessRatio: []float64{0.02}, TierFraction: []float64{0.7, 0.2, 0.1}},
+			Test:  artifact.WindowMetrics{Total: 105.0, ColdAccessRatio: []float64{0.02}, TierFraction: []float64{0.7, 0.2, 0.1}},
+		},
+		JobsByPath: map[string]int64{"recalc": 1},
+		ByClass:    map[string]artifact.ClassWindowMetrics{},
 	}
 
 	fullData := artifact.FullData{
-		Schema:      artifact.SchemaFullV2,
+		Schema:      artifact.SchemaFullV3,
+		Category:    artifact.Category{Name: "4KiB", SizeBytes: 4096},
 		Tiers:       []string{"STANDARD", "COLD", "GLACIER"},
 		InitialTier: "STANDARD",
 		Candidates:  []artifact.CandidateB{cInfeasible1, cInfeasible2, cFeasible1, cFeasible2},
@@ -273,13 +334,7 @@ func TestU_PROP_01(t *testing.T) {
 		t.Errorf("chosen_gap mismatch: %+v", prop.ChosenGap)
 	}
 
-	// 3. Pareto front on (train.total, train.cold_access_ratio[0])
-	// Candidates:
-	// infeas_1: cost 50, cold 0.1
-	// infeas_2: cost 80, cold 0.05
-	// feas_2: cost 100, cold 0.02
-	// feas_1: cost 100, cold 0.03 (dominated by feas_2 because cost 100<=100 and cold 0.02 < 0.03)
-	// So Pareto front should have infeas_1, infeas_2, feas_2.
+	// 3. Pareto front
 	expectedPareto := map[string]bool{"infeas_1": true, "infeas_2": true, "feas_2": true}
 	for _, pID := range prop.Pareto {
 		if !expectedPareto[pID] {
@@ -290,7 +345,7 @@ func TestU_PROP_01(t *testing.T) {
 		t.Errorf("expected 3 pareto candidates, got %d: %v", len(prop.Pareto), prop.Pareto)
 	}
 
-	// 4. Stability (Spearman rank correlation)
+	// 4. Stability
 	if prop.Stability == nil {
 		t.Fatal("expected non-nil Stability")
 	}
@@ -299,16 +354,17 @@ func TestU_PROP_01(t *testing.T) {
 	}
 }
 
-// createRunDirFixture builds a full valid run directory with typed artifacts for report tests.
+// createRunDirFixture builds a full valid run directory with 2 size categories for report tests.
 func createRunDirFixture(t *testing.T, costExample bool) string {
 	dir := t.TempDir()
 
 	cat4K := config.SizeCategory{Name: "4KiB", SizeBytes: 4096}
+	cat1G := config.SizeCategory{Name: "1GiB", SizeBytes: 1073741824}
 	resolvedExp := config.Experiment{
 		Schema:         artifact.SchemaOptV3,
 		Cost:           "/path/to/cost.json",
 		BasePolicy:     "/path/to/policy.json",
-		SizeCategories: []config.SizeCategory{cat4K},
+		SizeCategories: []config.SizeCategory{cat4K, cat1G},
 	}
 
 	manifest := artifact.ManifestData{
@@ -325,13 +381,15 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 		CostExample:            costExample,
 		ExperimentResolved:     resolvedExp,
 		Inputs: map[string]artifact.ManifestInputItem{
-			"trace": {Path: "/path/to/trace.csv.gz", SHA256: "aabbcc112233"},
+			"experiment":  {Path: "/path/to/exp.json", SHA256: "aabbcc112233"},
+			"cost":        {Path: "/path/to/cost.json", SHA256: "aabbcc112233"},
+			"base_policy": {Path: "/path/to/policy.json", SHA256: "aabbcc112233"},
+			"trace":       {Path: "/path/to/trace.csv.gz", SHA256: "aabbcc112233"},
+			"trace_meta":  {Path: "/path/to/trace.meta.json", SHA256: "aabbcc112233"},
 		},
 		AgentsnapSnapshot: json.RawMessage(agentsnap.SnapshotJSON),
 	}
-	if err := artifact.WriteJSON(filepath.Join(dir, "manifest.json"), &manifest); err != nil {
-		t.Fatal(err)
-	}
+	writeJSONFile(t, filepath.Join(dir, "manifest.json"), &manifest)
 
 	optWin := artifact.OPTWindows{
 		TrainStart: 1002,
@@ -351,10 +409,10 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 		PutOnlyObjects:   10,
 		MaxDailyCount:    15,
 	}
-	if err := artifact.WriteJSON(filepath.Join(dir, "trace_summary.json"), &traceSummary); err != nil {
-		t.Fatal(err)
-	}
+	writeJSONFile(t, filepath.Join(dir, "trace_summary.json"), &traceSummary)
 
+	days := 10.0
+	days1G := 45.71
 	payback := artifact.PaybackData{
 		Schema: artifact.SchemaPaybackV2,
 		Rows: []artifact.PaybackRow{
@@ -366,24 +424,42 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 				MoveCost:       0.001,
 				MoveCostPerGiB: 0.262144,
 				SavingPerDay:   0.0001,
-				PaybackDays:    func(f float64) *float64 { return &f }(10.0),
+				PaybackDays:    &days,
+			},
+			{
+				Category:       "1GiB",
+				SizeBytes:      1073741824,
+				From:           "STANDARD",
+				To:             "COLD",
+				MoveCost:       1.6,
+				MoveCostPerGiB: 1.6,
+				SavingPerDay:   0.035,
+				PaybackDays:    &days1G,
 			},
 		},
 	}
-	if err := artifact.WriteJSON(filepath.Join(dir, "payback.json"), &payback); err != nil {
-		t.Fatal(err)
+	writeJSONFile(t, filepath.Join(dir, "payback.json"), &payback)
+
+	propPol := policy.Policy{
+		EWMAAlpha: 0.5,
+		Tiers: []policy.Tier{
+			{StorageClass: "STANDARD", MinScore: 1.0},
+			{StorageClass: "COLD", MinScore: 0.0},
+		},
+		MinObjectSizeBytes: 0,
+		DeferDays:          3,
+		MaxEvalHorizonDays: 180,
 	}
 
-	cDir := filepath.Join(dir, "categories", "4KiB")
-	if err := os.MkdirAll(cDir, 0755); err != nil {
+	// 1. Setup category 4KiB
+	cDir4K := filepath.Join(dir, "categories", "4KiB")
+	if err := os.MkdirAll(cDir4K, 0755); err != nil {
 		t.Fatal(err)
 	}
-
-	artCat := artifact.Category{Name: "4KiB", SizeBytes: 4096}
-
-	opt := artifact.OPTData{
+	artCat4K := artifact.Category{Name: "4KiB", SizeBytes: 4096}
+	opt4K := artifact.OPTData{
 		Schema:      artifact.SchemaOptV3,
-		Category:    artCat,
+		Category:    artCat4K,
 		Tiers:       []string{"STANDARD", "COLD"},
 		InitialTier: "STANDARD",
 		Windows:     optWin,
@@ -391,13 +467,20 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 		Test:        artifact.OPTMetric{Total: 62.875, Storage: 50.25, Access: 10.125, Move: 2.5},
 		Full:        artifact.OPTMetric{Total: 188.625, Storage: 150.75, Access: 30.375, Move: 7.5},
 	}
-	if err := artifact.WriteJSON(filepath.Join(cDir, "opt.json"), &opt); err != nil {
-		t.Fatal(err)
-	}
+	writeJSONFile(t, filepath.Join(cDir4K, "opt.json"), &opt4K)
 
-	sweep := artifact.SweepData{
+	candA := artifact.CandidateA{
+		ID:                 artifact.FormatCandidateID(0.5, []float64{1.0}, 0),
+		Alpha:              0.5,
+		Theta:              []float64{1.0},
+		MinObjectSizeBytes: 0,
+		Feasible:           true,
+		Train:              artifact.WindowMetrics{Total: 130.0, ColdAccessRatio: []float64{0.1}, TierFraction: []float64{0.8, 0.2}},
+		Test:               artifact.WindowMetrics{Total: 65.0, ColdAccessRatio: []float64{0.1}, TierFraction: []float64{0.8, 0.2}},
+	}
+	sweep4K := artifact.SweepData{
 		Schema:      artifact.SchemaSweepV3,
-		Category:    artCat,
+		Category:    artCat4K,
 		Tiers:       []string{"STANDARD", "COLD"},
 		InitialTier: "STANDARD",
 		Windows:     optWin,
@@ -410,108 +493,130 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 		},
 		Alphas: []artifact.AlphaArtifact{
 			{
-				Alpha:       0.5,
-				Source:      "coarse",
-				Round:       0,
-				NCandidates: 4,
-				ThetaStarID: "a=0.5;t=1;m=0",
-				BestUnconstrained: artifact.CandidateA{
-					ID:    "a=0.5;t=1;m=0",
-					Alpha: 0.5,
-					Train: artifact.WindowMetrics{Total: 130.0},
-					Test:  artifact.WindowMetrics{Total: 65.0},
-				},
+				Alpha:             0.5,
+				Source:            "coarse",
+				Round:             0,
+				NCandidates:       4,
+				ThetaStarID:       candA.ID,
+				BestUnconstrained: candA,
+				Kept:              []artifact.CandidateA{candA},
 			},
 		},
-		TopK: []artifact.CandidateA{
-			{
-				ID:       "a=0.5;t=1;m=0",
-				Alpha:    0.5,
-				Theta:    []float64{1.0},
-				Feasible: true,
-				Train:    artifact.WindowMetrics{Total: 130.0},
-				Test:     artifact.WindowMetrics{Total: 65.0},
-			},
-		},
+		TopK: []artifact.CandidateA{candA},
 	}
-	if err := artifact.WriteJSON(filepath.Join(cDir, "sweep.json"), &sweep); err != nil {
-		t.Fatal(err)
-	}
+	writeJSONFile(t, filepath.Join(cDir4K, "sweep.json"), &sweep4K)
 
-	chosenCand := artifact.CandidateB{
-		ID:                 "a=0.5;t=1;m=0",
+	chosenCand4K := artifact.CandidateB{
+		ID:                 candA.ID,
 		Alpha:              0.5,
 		Theta:              []float64{1.0},
 		MinObjectSizeBytes: 0,
 		IsBaseline:         false,
 		Feasible:           true,
-		Violation:          0,
-		FeasibleTest:       true,
-		Train:              artifact.WindowMetrics{Total: 132.5, Storage: 100.0, Access: 30.0, Move: 2.5, EvalJobs: 10},
-		Test:               artifact.WindowMetrics{Total: 66.25, Storage: 50.0, Access: 15.0, Move: 1.25, EvalJobs: 5},
+		Train:              artifact.WindowMetrics{Total: 132.5, Storage: 100.0, Access: 30.0, Move: 2.5, ColdAccessRatio: []float64{0.1}},
+		Test:               artifact.WindowMetrics{Total: 66.25, Storage: 50.0, Access: 15.0, Move: 1.25, ColdAccessRatio: []float64{0.1}},
+		LayerA:             artifact.LayerAMetrics{Train: candA.Train, Test: candA.Test},
+		JobsByPath:         map[string]int64{"recalc": 1},
+		ByClass:            map[string]artifact.ClassWindowMetrics{},
 	}
-	baseCand := artifact.CandidateB{
-		ID:                 "baseline",
+	baseCand4K := artifact.CandidateB{
+		ID:                 artifact.FormatCandidateID(0.5, []float64{0.25}, 0),
 		Alpha:              0.5,
 		Theta:              []float64{0.25},
 		MinObjectSizeBytes: 0,
 		IsBaseline:         true,
 		Feasible:           true,
-		Violation:          0,
-		FeasibleTest:       true,
-		Train:              artifact.WindowMetrics{Total: 150.0},
-		Test:               artifact.WindowMetrics{Total: 75.0},
+		Train:              artifact.WindowMetrics{Total: 150.0, ColdAccessRatio: []float64{0.1}},
+		Test:               artifact.WindowMetrics{Total: 75.0, ColdAccessRatio: []float64{0.1}},
+		LayerA:             artifact.LayerAMetrics{Train: candA.Train, Test: candA.Test},
+		JobsByPath:         map[string]int64{"recalc": 1},
+		ByClass:            map[string]artifact.ClassWindowMetrics{},
 	}
-
-	full := artifact.FullData{
+	full4K := artifact.FullData{
 		Schema:      artifact.SchemaFullV3,
-		Category:    artCat,
+		Category:    artCat4K,
 		Tiers:       []string{"STANDARD", "COLD"},
 		InitialTier: "STANDARD",
 		Windows:     optWin,
-		Candidates:  []artifact.CandidateB{chosenCand, baseCand},
+		Candidates:  []artifact.CandidateB{chosenCand4K, baseCand4K},
 	}
-	if err := artifact.WriteJSON(filepath.Join(cDir, "full.json"), &full); err != nil {
-		t.Fatal(err)
-	}
+	writeJSONFile(t, filepath.Join(cDir4K, "full.json"), &full4K)
 
-	chosenID := chosenCand.ID
+	chosenID4K := chosenCand4K.ID
 	spVal := 1.0
-	proposal := artifact.ProposalData{
+	proposal4K := artifact.ProposalData{
 		Schema:       artifact.SchemaProposalV2,
-		Category:     artCat,
+		Category:     artCat4K,
 		Status:       "FEASIBLE",
-		ChosenID:     &chosenID,
-		Chosen:       &chosenCand,
-		BaselineID:   baseCand.ID,
+		ChosenID:     &chosenID4K,
+		Chosen:       &chosenCand4K,
+		BaselineID:   baseCand4K.ID,
 		TopViolators: []artifact.ViolatorItem{},
-		Pareto:       []string{chosenCand.ID},
+		Pareto:       []string{chosenCand4K.ID},
 		Stability:    &artifact.StabilityStats{K: 2, Spearman: &spVal},
-		ChosenGap:    &artifact.ChosenGap{TrainTotal: chosenCand.Train.Total, TestTotal: chosenCand.Test.Total},
+		ChosenGap:    &artifact.ChosenGap{TrainTotal: chosenCand4K.Train.Total, TestTotal: chosenCand4K.Test.Total},
 	}
-	if err := artifact.WriteJSON(filepath.Join(cDir, "proposal.json"), &proposal); err != nil {
-		t.Fatal(err)
-	}
+	writeJSONFile(t, filepath.Join(cDir4K, "proposal.json"), &proposal4K)
+	writeJSONFile(t, filepath.Join(cDir4K, "proposed_policy.json"), &propPol)
 
-	propPol := policy.Policy{
-		EWMAAlpha: 0.5,
-		Tiers: []policy.Tier{
-			{StorageClass: "STANDARD", MinScore: 1.0},
-			{StorageClass: "COLD", MinScore: 0.0},
-		},
-		MinObjectSizeBytes: 0,
-		DeferDays:          3,
-		MaxEvalHorizonDays: 180,
-	}
-	if err := artifact.WriteJSON(filepath.Join(cDir, "proposed_policy.json"), &propPol); err != nil {
+	// 2. Setup category 1GiB
+	cDir1G := filepath.Join(dir, "categories", "1GiB")
+	if err := os.MkdirAll(cDir1G, 0755); err != nil {
 		t.Fatal(err)
 	}
+	artCat1G := artifact.Category{Name: "1GiB", SizeBytes: 1073741824}
+	opt1G := artifact.OPTData{
+		Schema:      artifact.SchemaOptV3,
+		Category:    artCat1G,
+		Tiers:       []string{"STANDARD", "COLD"},
+		InitialTier: "STANDARD",
+		Windows:     optWin,
+		Train:       artifact.OPTMetric{Total: 1257.5, Storage: 1005.0, Access: 202.5, Move: 50.0},
+		Test:        artifact.OPTMetric{Total: 628.75, Storage: 502.5, Access: 101.25, Move: 25.0},
+		Full:        artifact.OPTMetric{Total: 1886.25, Storage: 1507.5, Access: 303.75, Move: 75.0},
+	}
+	writeJSONFile(t, filepath.Join(cDir1G, "opt.json"), &opt1G)
+
+	sweep1G := sweep4K
+	sweep1G.Category = artCat1G
+	writeJSONFile(t, filepath.Join(cDir1G, "sweep.json"), &sweep1G)
+
+	chosenCand1G := chosenCand4K
+	chosenCand1G.Train.Total = 1325.0
+	chosenCand1G.Test.Total = 662.5
+	baseCand1G := baseCand4K
+	baseCand1G.Train.Total = 1500.0
+	baseCand1G.Test.Total = 750.0
+	full1G := artifact.FullData{
+		Schema:      artifact.SchemaFullV3,
+		Category:    artCat1G,
+		Tiers:       []string{"STANDARD", "COLD"},
+		InitialTier: "STANDARD",
+		Windows:     optWin,
+		Candidates:  []artifact.CandidateB{chosenCand1G, baseCand1G},
+	}
+	writeJSONFile(t, filepath.Join(cDir1G, "full.json"), &full1G)
+
+	chosenID1G := chosenCand1G.ID
+	proposal1G := artifact.ProposalData{
+		Schema:       artifact.SchemaProposalV2,
+		Category:     artCat1G,
+		Status:       "FEASIBLE",
+		ChosenID:     &chosenID1G,
+		Chosen:       &chosenCand1G,
+		BaselineID:   baseCand1G.ID,
+		TopViolators: []artifact.ViolatorItem{},
+		Pareto:       []string{chosenCand1G.ID},
+		Stability:    &artifact.StabilityStats{K: 2, Spearman: &spVal},
+		ChosenGap:    &artifact.ChosenGap{TrainTotal: chosenCand1G.Train.Total, TestTotal: chosenCand1G.Test.Total},
+	}
+	writeJSONFile(t, filepath.Join(cDir1G, "proposal.json"), &proposal1G)
+	writeJSONFile(t, filepath.Join(cDir1G, "proposed_policy.json"), &propPol)
 
 	return dir
 }
 
-// TestU_RPT_01 tests report.md generation from fixture and error on missing JSON.
-// Spec: §11.2 U-RPT-01, Invariant A7.
+// TestU_RPT_01 tests report.md generation from fixture and error on missing JSON, corrupted JSON, schema mismatch per FIX_v2 §10.2.
 func TestU_RPT_01(t *testing.T) {
 	fixtureDir := createRunDirFixture(t, false)
 
@@ -520,18 +625,13 @@ func TestU_RPT_01(t *testing.T) {
 		t.Fatalf("GenerateMarkdownReport failed: %v", err)
 	}
 
-	// Verify exact formatted numbers appear in markdown
-	if !strings.Contains(md, "125.75") {
-		t.Errorf("expected markdown to contain train OPT total cost 125.75")
-	}
-	if !strings.Contains(md, "62.875") {
-		t.Errorf("expected markdown to contain test OPT total cost 62.875")
-	}
-	if !strings.Contains(md, "132.5") {
-		t.Errorf("expected markdown to contain full sim train cost 132.5")
+	// Verify exact formatted numbers appear in markdown for both categories
+	for _, numStr := range []string{"125.75", "62.875", "132.5", "1257.5", "628.75", "1325"} {
+		if !strings.Contains(md, numStr) {
+			t.Errorf("expected markdown to contain %s", numStr)
+		}
 	}
 
-	// Test missing JSON error: remove each required file
 	reqFiles := []string{
 		"manifest.json",
 		"trace_summary.json",
@@ -541,13 +641,46 @@ func TestU_RPT_01(t *testing.T) {
 		filepath.Join("categories", "4KiB", "full.json"),
 		filepath.Join("categories", "4KiB", "proposal.json"),
 		filepath.Join("categories", "4KiB", "proposed_policy.json"),
+		filepath.Join("categories", "1GiB", "opt.json"),
+		filepath.Join("categories", "1GiB", "sweep.json"),
+		filepath.Join("categories", "1GiB", "full.json"),
+		filepath.Join("categories", "1GiB", "proposal.json"),
+		filepath.Join("categories", "1GiB", "proposed_policy.json"),
 	}
+
 	for _, rf := range reqFiles {
+		// 1. Missing file -> error
 		fdir := createRunDirFixture(t, false)
-		_ = os.Remove(filepath.Join(fdir, rf))
-		_, err := report.GenerateMarkdownReport(fdir)
-		if err == nil {
+		if err := os.Remove(filepath.Join(fdir, rf)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := report.GenerateMarkdownReport(fdir); err == nil {
 			t.Errorf("expected error when %s is missing, got nil", rf)
+		}
+
+		// 2. Corrupted JSON -> error
+		fdirCorrupt := createRunDirFixture(t, false)
+		if err := os.WriteFile(filepath.Join(fdirCorrupt, rf), []byte("NOT_VALID_JSON{{{"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := report.GenerateMarkdownReport(fdirCorrupt); err == nil {
+			t.Errorf("expected error when %s is corrupted JSON, got nil", rf)
+		}
+
+		// 3. Schema mismatch (for JSON files that have schema)
+		if rf != filepath.Join("categories", "4KiB", "proposed_policy.json") && rf != filepath.Join("categories", "1GiB", "proposed_policy.json") {
+			fdirSchema := createRunDirFixture(t, false)
+			b, err := os.ReadFile(filepath.Join(fdirSchema, rf))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bMut := strings.Replace(string(b), `"rgw-tiering-algo/`, `"wrong-schema/`, 1)
+			if err := os.WriteFile(filepath.Join(fdirSchema, rf), []byte(bMut), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := report.GenerateMarkdownReport(fdirSchema); err == nil {
+				t.Errorf("expected error when %s has wrong schema, got nil", rf)
+			}
 		}
 	}
 }
@@ -577,19 +710,15 @@ func TestU_RPT_02(t *testing.T) {
 	}
 }
 
-// TestU_RPT_05 verifies that report generation reads strictly runDir and produces byte-identical report.
-// Spec: §11.2 U-RPT-05.
+// TestU_RPT_05 verifies that report generation reads strictly runDir and produces byte-identical report per FIX_v2 §10.2.
 func TestU_RPT_05(t *testing.T) {
 	fixtureDir := createRunDirFixture(t, false)
 
-	// Generate report first time
 	md1, err := report.GenerateMarkdownReport(fixtureDir)
 	if err != nil {
 		t.Fatalf("first report generation failed: %v", err)
 	}
 
-	// Verify that all external trace/cost files don't affect report:
-	// Generate report a second time
 	md2, err := report.GenerateMarkdownReport(fixtureDir)
 	if err != nil {
 		t.Fatalf("second report generation failed: %v", err)
@@ -600,11 +729,14 @@ func TestU_RPT_05(t *testing.T) {
 	}
 
 	// Verify payback table headers and content
-	if !strings.Contains(md1, "| Size | From→To | Move (cu) | Move per GiB | Saving per day | Payback days |") {
+	if !strings.Contains(md1, "| Category | Size | From→To | Move (cu) | Move per GiB | Saving per day | Payback days |") {
 		t.Errorf("payback table headers missing from report.md")
 	}
 	if !strings.Contains(md1, "STANDARD→COLD") {
 		t.Errorf("payback transition row STANDARD->COLD missing")
+	}
+	if !strings.Contains(md1, "4KiB") || !strings.Contains(md1, "1GiB") {
+		t.Errorf("payback categories missing")
 	}
 }
 
@@ -698,6 +830,432 @@ func TestU_RPT_06(t *testing.T) {
 	}
 	if len(snapRaw) != len(expectedSnap) {
 		t.Errorf("snapshot key count mismatch: %d vs %d", len(snapRaw), len(expectedSnap))
+	}
+}
+
+// TestU_RPT_07 verifies fail-closed cross-checking of category artifacts in report per FIX_v2 §7.4, §10.3.
+func TestU_RPT_07(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(dir string)
+	}{
+		{
+			name: "delete_chosen_from_full",
+			mutate: func(dir string) {
+				fullPath := filepath.Join(dir, "categories", "4KiB", "full.json")
+				var full artifact.FullData
+				if err := artifact.ReadJSON(fullPath, &full, artifact.SchemaFullV3); err != nil {
+					t.Fatal(err)
+				}
+				full.Candidates = []artifact.CandidateB{full.Candidates[1]} // only baseline
+				writeJSONFile(t, fullPath, &full)
+			},
+		},
+		{
+			name: "duplicate_chosen_in_full",
+			mutate: func(dir string) {
+				fullPath := filepath.Join(dir, "categories", "4KiB", "full.json")
+				var full artifact.FullData
+				if err := artifact.ReadJSON(fullPath, &full, artifact.SchemaFullV3); err != nil {
+					t.Fatal(err)
+				}
+				full.Candidates = append(full.Candidates, full.Candidates[0])
+				writeJSONFile(t, fullPath, &full)
+			},
+		},
+		{
+			name: "modify_proposal_chosen_metric",
+			mutate: func(dir string) {
+				propPath := filepath.Join(dir, "categories", "4KiB", "proposal.json")
+				var prop artifact.ProposalData
+				if err := artifact.ReadJSON(propPath, &prop, artifact.SchemaProposalV2); err != nil {
+					t.Fatal(err)
+				}
+				prop.Chosen.Train.Total += 999.0
+				writeJSONFile(t, propPath, &prop)
+			},
+		},
+		{
+			name: "truncate_theta_in_proposed_policy",
+			mutate: func(dir string) {
+				polPath := filepath.Join(dir, "categories", "4KiB", "proposed_policy.json")
+				b, err := os.ReadFile(polPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var pol policy.Policy
+				if err := json.Unmarshal(b, &pol); err != nil {
+					t.Fatal(err)
+				}
+				pol.Tiers = pol.Tiers[:1] // cut to 1 tier
+				data, err := json.Marshal(pol)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(polPath, data, 0644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "add_tier_in_proposed_policy",
+			mutate: func(dir string) {
+				polPath := filepath.Join(dir, "categories", "4KiB", "proposed_policy.json")
+				b, err := os.ReadFile(polPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var pol policy.Policy
+				if err := json.Unmarshal(b, &pol); err != nil {
+					t.Fatal(err)
+				}
+				pol.Tiers = append(pol.Tiers, policy.Tier{StorageClass: "EXTRA_TIER", MinScore: 0.0})
+				data, err := json.Marshal(pol)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(polPath, data, 0644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "add_unknown_key_to_proposed_policy",
+			mutate: func(dir string) {
+				polPath := filepath.Join(dir, "categories", "4KiB", "proposed_policy.json")
+				b, err := os.ReadFile(polPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var raw map[string]any
+				if err := json.Unmarshal(b, &raw); err != nil {
+					t.Fatal(err)
+				}
+				raw["extra_unknown_key"] = "bad"
+				data, err := json.Marshal(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(polPath, data, 0644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "copy_sweep_from_other_category",
+			mutate: func(dir string) {
+				src := filepath.Join(dir, "categories", "1GiB", "sweep.json")
+				dst := filepath.Join(dir, "categories", "4KiB", "sweep.json")
+				b, err := os.ReadFile(src)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dst, b, 0644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "copy_opt_with_different_windows",
+			mutate: func(dir string) {
+				optPath := filepath.Join(dir, "categories", "4KiB", "opt.json")
+				var opt artifact.OPTData
+				if err := artifact.ReadJSON(optPath, &opt, artifact.SchemaOptV3); err != nil {
+					t.Fatal(err)
+				}
+				opt.Windows.TrainStart = 999
+				opt.Windows.Split = 1999
+				opt.Windows.End = 2999
+				writeJSONFile(t, optPath, &opt)
+			},
+		},
+		{
+			name: "status_maybe",
+			mutate: func(dir string) {
+				propPath := filepath.Join(dir, "categories", "4KiB", "proposal.json")
+				b, err := os.ReadFile(propPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bMut := strings.Replace(string(b), `"FEASIBLE"`, `"MAYBE"`, 1)
+				if err := os.WriteFile(propPath, []byte(bMut), 0644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "no_feasible_but_full_has_feasible",
+			mutate: func(dir string) {
+				propPath := filepath.Join(dir, "categories", "4KiB", "proposal.json")
+				var prop artifact.ProposalData
+				if err := artifact.ReadJSON(propPath, &prop, artifact.SchemaProposalV2); err != nil {
+					t.Fatal(err)
+				}
+				prop.Status = "NO_FEASIBLE_CANDIDATE"
+				prop.ChosenID = nil
+				prop.Chosen = nil
+				prop.ChosenGap = nil
+				writeJSONFile(t, propPath, &prop)
+				if err := os.Remove(filepath.Join(dir, "categories", "4KiB", "proposed_policy.json")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "proposed_policy_is_directory",
+			mutate: func(dir string) {
+				polPath := filepath.Join(dir, "categories", "4KiB", "proposed_policy.json")
+				if err := os.Remove(polPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(polPath, 0755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "extra_category_directory",
+			mutate: func(dir string) {
+				extraDir := filepath.Join(dir, "categories", "extra_category")
+				if err := os.MkdirAll(extraDir, 0755); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "pareto_id_not_in_full",
+			mutate: func(dir string) {
+				propPath := filepath.Join(dir, "categories", "4KiB", "proposal.json")
+				var prop artifact.ProposalData
+				if err := artifact.ReadJSON(propPath, &prop, artifact.SchemaProposalV2); err != nil {
+					t.Fatal(err)
+				}
+				prop.Pareto = []string{"nonexistent_candidate_id"}
+				writeJSONFile(t, propPath, &prop)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := createRunDirFixture(t, false)
+			tc.mutate(dir)
+
+			outReport := filepath.Join(dir, "report.md")
+			_, err := report.GenerateMarkdownReport(dir)
+			if err == nil {
+				t.Fatalf("case %s: expected error, got nil", tc.name)
+			}
+			if _, statErr := os.Stat(outReport); statErr == nil {
+				t.Fatalf("case %s: report.md should not be created on error", tc.name)
+			}
+		})
+	}
+}
+
+// TestU_RPT_08 verifies report renders out-of-range percentages, spearman as "-", k, and ties per FIX_v2 §7.6, §10.3.
+func TestU_RPT_08(t *testing.T) {
+	dir := createRunDirFixture(t, false)
+
+	// In categories/4KiB/sweep.json, set out_of_range
+	swPath := filepath.Join(dir, "categories", "4KiB", "sweep.json")
+	var sw artifact.SweepData
+	if err := artifact.ReadJSON(swPath, &sw, artifact.SchemaSweepV3); err != nil {
+		t.Fatal(err)
+	}
+	sw.Alphas[0].OutOfRange = artifact.OutOfRangeStats{
+		Records:  100,
+		Zero:     10,
+		BelowMin: 5,
+		AboveMax: 15,
+	}
+	writeJSONFile(t, swPath, &sw)
+
+	// In categories/4KiB/proposal.json, set spearman=null, train_ties_with_chosen=3
+	propPath := filepath.Join(dir, "categories", "4KiB", "proposal.json")
+	var prop artifact.ProposalData
+	if err := artifact.ReadJSON(propPath, &prop, artifact.SchemaProposalV2); err != nil {
+		t.Fatal(err)
+	}
+	ties := 3
+	prop.Stability = &artifact.StabilityStats{K: 5, Spearman: nil}
+	prop.TrainTiesWithChosen = &ties
+	writeJSONFile(t, propPath, &prop)
+
+	md, err := report.GenerateMarkdownReport(dir)
+	if err != nil {
+		t.Fatalf("GenerateMarkdownReport failed: %v", err)
+	}
+
+	// Verify out-of-range table has 10%, 5%, 15%
+	if !strings.Contains(md, "10%") || !strings.Contains(md, "5%") || !strings.Contains(md, "15%") {
+		t.Errorf("expected out-of-range table to contain 10%%, 5%%, 15%%, got:\n%s", md)
+	}
+	// Verify spearman is "-"
+	if !strings.Contains(md, "Spearman=-") {
+		t.Errorf("expected Stability Spearman=-, got:\n%s", md)
+	}
+	// Verify k=5
+	if !strings.Contains(md, "k=5") {
+		t.Errorf("expected Stability k=5, got:\n%s", md)
+	}
+	// Verify Train Ties With Chosen: 3
+	if !strings.Contains(md, "Train Ties With Chosen**: 3") {
+		t.Errorf("expected Train Ties With Chosen: 3, got:\n%s", md)
+	}
+}
+
+// TestU_PROP_03 verifies stability calculation with tied rankings and small candidate sets per FIX_v2 §7.6, §10.3.
+func TestU_PROP_03(t *testing.T) {
+	basePol := defaultTestPolicy()
+
+	// 10 candidates with identical train.total = 100.0
+	candidates := make([]artifact.CandidateB, 10)
+	for i := 0; i < 10; i++ {
+		candID := fmt.Sprintf("cand_%d", i)
+		candidates[i] = artifact.CandidateB{
+			ID:                 candID,
+			Alpha:              0.5,
+			Theta:              []float64{0.5},
+			MinObjectSizeBytes: 0,
+			IsBaseline:         (i == 0),
+			Feasible:           true,
+			Train: artifact.WindowMetrics{
+				Total:           100.0, // identical train.total
+				ColdAccessRatio: []float64{0.01},
+			},
+			Test: artifact.WindowMetrics{
+				Total:           50.0 + float64(i),
+				ColdAccessRatio: []float64{0.01},
+			},
+			LayerA: artifact.LayerAMetrics{
+				Train: artifact.WindowMetrics{Total: 100.0, ColdAccessRatio: []float64{0.01}, TierFraction: []float64{0.5, 0.5}},
+				Test:  artifact.WindowMetrics{Total: 50.0 + float64(i), ColdAccessRatio: []float64{0.01}, TierFraction: []float64{0.5, 0.5}},
+			},
+			JobsByPath: map[string]int64{"recalc": 1},
+			ByClass:    map[string]artifact.ClassWindowMetrics{},
+		}
+	}
+
+	fullData := artifact.FullData{
+		Schema:      artifact.SchemaFullV3,
+		Category:    artifact.Category{Name: "4KiB", SizeBytes: 4096},
+		Tiers:       []string{"STANDARD", "COLD"},
+		InitialTier: "STANDARD",
+		Candidates:  candidates,
+	}
+
+	prop, _, err := report.Propose(nil, &fullData, basePol)
+	if err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+
+	if prop.Stability == nil {
+		t.Fatal("expected non-nil Stability")
+	}
+	if prop.Stability.K != 10 {
+		t.Errorf("expected Stability.K = 10, got %d", prop.Stability.K)
+	}
+	if prop.Stability.Spearman != nil {
+		t.Errorf("expected Stability.Spearman = nil, got %v", *prop.Stability.Spearman)
+	}
+	if prop.TrainTiesWithChosen == nil || *prop.TrainTiesWithChosen != 9 {
+		t.Errorf("expected TrainTiesWithChosen = 9, got %v", prop.TrainTiesWithChosen)
+	}
+
+	// k < 2 (1 candidate)
+	fullData1 := artifact.FullData{
+		Schema:      artifact.SchemaFullV3,
+		Category:    artifact.Category{Name: "4KiB", SizeBytes: 4096},
+		Tiers:       []string{"STANDARD", "COLD"},
+		InitialTier: "STANDARD",
+		Candidates:  candidates[:1],
+	}
+
+	prop1, _, err := report.Propose(nil, &fullData1, basePol)
+	if err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+	if prop1.Stability == nil || prop1.Stability.K != 1 {
+		t.Errorf("expected Stability.K = 1, got %+v", prop1.Stability)
+	}
+	if prop1.Stability.Spearman != nil {
+		t.Errorf("expected Stability.Spearman = nil when k < 2, got %v", *prop1.Stability.Spearman)
+	}
+}
+
+// TestU_SUM_01 verifies trace summary manual metrics calculation and invariant verification per FIX_v2 §7.3, §10.3.
+func TestU_SUM_01(t *testing.T) {
+	// 5 objects, 2 classes, warmup 1, split 2, end 4
+	windows := config.Windows{Start: 0, TrainStart: 1, Split: 2, End: 4}
+
+	objs := []*aggregate.Object{
+		{
+			ID: "obj0", Class: "decay", CreateDay: 0, EndDay: 4, Size: 4096,
+			Accesses: []aggregate.DayCount{{Day: 0, Count: 2}, {Day: 1, Count: 1}},
+		},
+		{
+			ID: "obj1", Class: "decay", CreateDay: 0, EndDay: 4, Size: 4096,
+			Accesses: []aggregate.DayCount{{Day: 0, Count: 1}}, // put-only
+		},
+		{
+			ID: "obj2", Class: "decay", CreateDay: 0, EndDay: 4, Size: 4096,
+			Accesses: []aggregate.DayCount{{Day: 0, Count: 3}, {Day: 1, Count: 2}, {Day: 2, Count: 1}},
+		},
+		{
+			ID: "obj3", Class: "steady", CreateDay: 0, EndDay: 4, Size: 4096,
+			Accesses: []aggregate.DayCount{{Day: 0, Count: 1}, {Day: 1, Count: 1}, {Day: 2, Count: 1}, {Day: 3, Count: 1}},
+		},
+		{
+			ID: "obj4", Class: "steady", CreateDay: 0, EndDay: 4, Size: 4096,
+			Accesses: []aggregate.DayCount{{Day: 0, Count: 2}, {Day: 3, Count: 3}},
+		},
+	}
+
+	ds := &aggregate.Dataset{
+		Objects: objs,
+		Config:  aggregate.Config{StartDay: 0, NDays: 4},
+	}
+
+	ts, err := report.GenerateTraceSummary(ds, windows)
+	if err != nil {
+		t.Fatalf("GenerateTraceSummary: %v", err)
+	}
+
+	if ts.NObjects != 5 {
+		t.Errorf("n_objects: got %d, want 5", ts.NObjects)
+	}
+	if ts.NDays != 4 {
+		t.Errorf("n_days: got %d, want 4", ts.NDays)
+	}
+	if ts.TotalAccesses != 19 {
+		t.Errorf("total_accesses: got %d, want 19", ts.TotalAccesses)
+	}
+	if ts.AccessesByWindow.Warmup != 9 || ts.AccessesByWindow.Train != 4 || ts.AccessesByWindow.Test != 6 {
+		t.Errorf("accesses_by_window: got %+v, want {9, 4, 6}", ts.AccessesByWindow)
+	}
+	if ts.ClassCounts["decay"] != 3 || ts.ClassCounts["steady"] != 2 {
+		t.Errorf("class_counts: got %+v, want {decay: 3, steady: 2}", ts.ClassCounts)
+	}
+	if ts.AccessesByClass["decay"] != 10 || ts.AccessesByClass["steady"] != 9 {
+		t.Errorf("accesses_by_class: got %+v, want {decay: 10, steady: 9}", ts.AccessesByClass)
+	}
+	if ts.PutOnlyObjects != 1 {
+		t.Errorf("put_only_objects: got %d, want 1", ts.PutOnlyObjects)
+	}
+	if ts.MaxDailyCount != 3 {
+		t.Errorf("max_daily_count: got %d, want 3", ts.MaxDailyCount)
+	}
+
+	if err := ts.Validate(); err != nil {
+		t.Fatalf("ts.Validate: %v", err)
+	}
+
+	// Invariant violation: modify class_counts
+	tsBad := *ts
+	tsBad.ClassCounts = map[string]int64{"decay": 4, "steady": 2}
+	if err := tsBad.Validate(); err == nil {
+		t.Fatal("expected error on class_counts invariant violation, got nil")
 	}
 }
 

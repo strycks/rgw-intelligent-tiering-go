@@ -1,17 +1,20 @@
 // Package artifact manages typed input and output JSON artifacts for the tiering simulator.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §9.5, §10, docs/PLANS/algo/FIX_v2.md §7.1, §7.2
-// Key Invariant: Typed schemas; fail-closed on unknown fields and trailing data; atomic file writes.
+// Key Invariant: Fail-closed presence checking on raw JSON tree; strict type decoding; typed semantic validation.
 // Boundary: Simulation pipeline artifact reading, writing, and schema validation.
 
 package artifact
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 )
@@ -50,8 +53,6 @@ type Category struct {
 	SizeBytes int64  `json:"size_bytes"`
 }
 
-// OPTWindows represents window boundaries in opt.json.
-
 // WindowMetrics holds all metrics for a single simulation window.
 type WindowMetrics struct {
 	Total           float64          `json:"total"`
@@ -61,13 +62,13 @@ type WindowMetrics struct {
 	Eval            float64          `json:"eval"`
 	ColdAccessRatio []float64        `json:"cold_access_ratio"`
 	MeanLatencyMs   float64          `json:"mean_latency_ms"`
-	Transitions     map[string]int64 `json:"transitions"`
+	Transitions     map[string]int64 `json:"transitions" nullable:"true"`
 	EvalJobs        int64            `json:"eval_jobs"`
-	TierFraction    []float64        `json:"tier_fraction"`
-	RatioToOpt      *float64         `json:"ratio_to_opt"`
+	TierFraction    []float64        `json:"tier_fraction" nullable:"true"`
+	RatioToOpt      *float64         `json:"ratio_to_opt" nullable:"true"`
 }
 
-// CandidateA represents a evaluated threshold candidate from Layer A.
+// CandidateA represents an evaluated threshold candidate from Layer A.
 type CandidateA struct {
 	ID                 string        `json:"id"`
 	Alpha              float64       `json:"alpha"`
@@ -95,15 +96,13 @@ type OPTMetric struct {
 	Transitions int64   `json:"transitions"`
 }
 
-// OPTData represents the opt/v2 artifact.
-
 // ThetaGridArtifact stores the evaluated theta grid configuration and computed values.
 type ThetaGridArtifact struct {
 	Min       float64   `json:"min"`
 	Max       float64   `json:"max"`
 	RelStep   float64   `json:"rel_step"`
 	MaxPoints int       `json:"max_points"`
-	Extra     []float64 `json:"extra"`
+	Extra     []float64 `json:"extra" nullable:"true"`
 	Values    []float64 `json:"values"`
 }
 
@@ -141,8 +140,6 @@ type AlphaArtifact struct {
 	BestUnconstrained CandidateA      `json:"best_unconstrained"`
 	ThetaStarID       string          `json:"theta_star_id"`
 }
-
-// SweepData represents the sweep/v2 artifact.
 
 // LayerAMetrics contains train and test WindowMetrics from Layer A for comparison.
 type LayerAMetrics struct {
@@ -240,12 +237,12 @@ func WriteJSON(path string, v interface{}) error {
 	tmpName := tmpFile.Name()
 
 	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpName)
+		tmpFile.Close()
+		os.Remove(tmpName)
 		return fmt.Errorf("write temp file for %s: %w", path, err)
 	}
 	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpName)
+		os.Remove(tmpName)
 		return fmt.Errorf("close temp file for %s: %w", path, err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
@@ -255,31 +252,43 @@ func WriteJSON(path string, v interface{}) error {
 	return nil
 }
 
-// ReadJSON strictly decodes a JSON artifact, failing on unknown fields, trailing data, or schema mismatch.
+// ReadJSON strictly decodes a JSON artifact, failing on missing required fields, nulls, unknown fields, trailing data, or schema/validation mismatch per FIX_v2 §7.1.
 func ReadJSON(path string, v interface{}, expectedSchema string) error {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("read json %s: %w", path, err)
+		return err
 	}
-	defer f.Close()
-
-	fi, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat json %s: %w", path, err)
-	}
-	if fi.Size() == 0 {
+	if len(data) == 0 {
 		return fmt.Errorf("read json %s: file is empty", path)
 	}
 
-	dec := json.NewDecoder(f)
+	decRaw := json.NewDecoder(bytes.NewReader(data))
+	decRaw.UseNumber()
+	var rawTree any
+	if err := decRaw.Decode(&rawTree); err != nil {
+		return fmt.Errorf("decode json %s: %w", path, err)
+	}
+	if decRaw.More() {
+		return fmt.Errorf("decode json %s: trailing data after JSON", path)
+	}
+	var extra any
+	if err := decRaw.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("decode json %s: trailing data after JSON", path)
+	}
+
+	vType := reflect.TypeOf(v)
+	if vType == nil || vType.Kind() != reflect.Pointer {
+		return fmt.Errorf("v must be a pointer to struct, got %T", v)
+	}
+
+	if err := validatePresence(rawTree, vType.Elem(), "", false); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("decode json %s: %w", path, err)
-	}
-
-	var trailing json.RawMessage
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return fmt.Errorf("decode json %s: trailing data after JSON", path)
 	}
 
 	if expectedSchema != "" {
@@ -287,6 +296,170 @@ func ReadJSON(path string, v interface{}, expectedSchema string) error {
 			if sh.GetSchema() != expectedSchema {
 				return fmt.Errorf("schema mismatch in %s: expected %q, got %q", path, expectedSchema, sh.GetSchema())
 			}
+		}
+	}
+
+	if val, ok := v.(interface{ Validate() error }); ok {
+		if err := val.Validate(); err != nil {
+			return fmt.Errorf("validate %s: %w", path, err)
+		}
+	}
+
+	return nil
+}
+
+func validatePresence(raw any, t reflect.Type, path string, nullable bool) error {
+	if t.Kind() == reflect.Pointer {
+		if raw == nil {
+			if !nullable {
+				return fmt.Errorf("%s: field cannot be null", path)
+			}
+			return nil
+		}
+		return validatePresence(raw, t.Elem(), path, false)
+	}
+
+	if t.Kind() == reflect.Struct {
+		if raw == nil {
+			if !nullable {
+				return fmt.Errorf("%s: field cannot be null", path)
+			}
+			return nil
+		}
+		rawMap, ok := raw.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s: expected object, got %T", path, raw)
+		}
+
+		type fieldInfo struct {
+			fType    reflect.Type
+			nullable bool
+		}
+		fields := make(map[string]fieldInfo, t.NumField())
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			tag := f.Tag.Get("json")
+			if tag == "-" {
+				continue
+			}
+			jsonName := strings.Split(tag, ",")[0]
+			if jsonName == "" {
+				jsonName = f.Name
+			}
+			isNullable := f.Tag.Get("nullable") == "true"
+			fields[jsonName] = fieldInfo{
+				fType:    f.Type,
+				nullable: isNullable,
+			}
+		}
+
+		// Unknown keys
+		for k := range rawMap {
+			if _, exists := fields[k]; !exists {
+				childPath := k
+				if path != "" {
+					childPath = path + "." + k
+				}
+				return fmt.Errorf("%s: unknown field", childPath)
+			}
+		}
+
+		// Required fields presence and non-null
+		for jsonName, fi := range fields {
+			childPath := jsonName
+			if path != "" {
+				childPath = path + "." + jsonName
+			}
+			val, exists := rawMap[jsonName]
+			if !exists {
+				return fmt.Errorf("%s: missing required field", childPath)
+			}
+			if val == nil {
+				if !fi.nullable {
+					return fmt.Errorf("%s: field cannot be null", childPath)
+				}
+				continue
+			}
+			if err := validatePresence(val, fi.fType, childPath, fi.nullable); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if t.Kind() == reflect.Slice {
+		if t == reflect.TypeOf(json.RawMessage{}) {
+			if raw == nil && !nullable {
+				return fmt.Errorf("%s: field cannot be null", path)
+			}
+			return nil
+		}
+		if raw == nil {
+			if !nullable {
+				return fmt.Errorf("%s: field cannot be null", path)
+			}
+			return nil
+		}
+		rawSlice, ok := raw.([]any)
+		if !ok {
+			return fmt.Errorf("%s: expected array, got %T", path, raw)
+		}
+		elemType := t.Elem()
+		elemNullable := (elemType.Kind() == reflect.Pointer || elemType.Kind() == reflect.Slice || elemType.Kind() == reflect.Map)
+		for i, elemVal := range rawSlice {
+			elemPath := fmt.Sprintf("%s[%d]", path, i)
+			if elemVal == nil && !elemNullable {
+				return fmt.Errorf("%s: element cannot be null", elemPath)
+			}
+			if elemVal != nil {
+				if err := validatePresence(elemVal, elemType, elemPath, false); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	if t.Kind() == reflect.Map {
+		if raw == nil {
+			if !nullable {
+				return fmt.Errorf("%s: field cannot be null", path)
+			}
+			return nil
+		}
+		rawMap, ok := raw.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%s: expected object for map, got %T", path, raw)
+		}
+		valType := t.Elem()
+		valNullable := (valType.Kind() == reflect.Pointer || valType.Kind() == reflect.Slice || valType.Kind() == reflect.Map)
+		for k, mapVal := range rawMap {
+			elemPath := fmt.Sprintf("%s[%s]", path, k)
+			if mapVal == nil && !valNullable {
+				return fmt.Errorf("%s: map value cannot be null", elemPath)
+			}
+			if mapVal != nil {
+				if err := validatePresence(mapVal, valType, elemPath, false); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	if t.Kind() == reflect.Interface {
+		if raw == nil && !nullable {
+			return fmt.Errorf("%s: field cannot be null", path)
+		}
+		return nil
+	}
+
+	if raw == nil {
+		if !nullable {
+			return fmt.Errorf("%s: field cannot be null", path)
 		}
 	}
 	return nil
@@ -304,7 +477,7 @@ type PaybackRow struct {
 	PaybackDays    *float64 `json:"payback_days" nullable:"true"`
 }
 
-// PaybackData represents the payback/v1 artifact.
+// PaybackData represents the payback/v2 artifact.
 type PaybackData struct {
 	Schema string       `json:"schema"`
 	Rows   []PaybackRow `json:"rows"`
@@ -312,19 +485,6 @@ type PaybackData struct {
 
 func (p *PaybackData) GetSchema() string {
 	return p.Schema
-}
-
-type SizePercentiles struct {
-	P50 int64 `json:"p50"`
-	P90 int64 `json:"p90"`
-	P99 int64 `json:"p99"`
-	Max int64 `json:"max"`
-}
-
-type SizeBuckets struct {
-	Lt128KiB             int64 `json:"lt_128kib"`
-	Between128KiBAnd1MiB int64 `json:"between_128kib_and_1mib"`
-	Gte1MiB              int64 `json:"gte_1mib"`
 }
 
 type AccessesByWindow struct {
@@ -412,4 +572,287 @@ type ManifestData struct {
 
 func (m *ManifestData) GetSchema() string {
 	return m.Schema
+}
+
+// Artifact semantic validations per FIX_v2 §7.1
+
+func validateCategory(c Category, prefix string) error {
+	if c.SizeBytes < 1 {
+		return fmt.Errorf("%s.size_bytes must be >= 1, got %d", prefix, c.SizeBytes)
+	}
+	if c.Name == "" {
+		return fmt.Errorf("%s.name cannot be empty", prefix)
+	}
+	return nil
+}
+
+func validateTiersAndInitial(tiers []string, initialTier string, prefix string) (int, error) {
+	T := len(tiers)
+	if T < 2 {
+		return 0, fmt.Errorf("%s.tiers must have >= 2 elements, got %d", prefix, T)
+	}
+	seen := make(map[string]bool, T)
+	for i, t := range tiers {
+		if t == "" {
+			return 0, fmt.Errorf("%s.tiers[%d] cannot be empty", prefix, i)
+		}
+		if seen[t] {
+			return 0, fmt.Errorf("%s.tiers has duplicate element %q", prefix, t)
+		}
+		seen[t] = true
+	}
+	if initialTier != tiers[0] {
+		return 0, fmt.Errorf("%s.initial_tier %q must equal tiers[0] %q", prefix, initialTier, tiers[0])
+	}
+	return T, nil
+}
+
+func validateWindows(w OPTWindows, prefix string) error {
+	if !(w.TrainStart < w.Split && w.Split < w.End) {
+		return fmt.Errorf("%s: train_start=%d < split=%d < end=%d not satisfied", prefix, w.TrainStart, w.Split, w.End)
+	}
+	return nil
+}
+
+func validateCandidateA(c CandidateA, T int, prefix string) error {
+	expectedID := FormatCandidateID(c.Alpha, c.Theta, c.MinObjectSizeBytes)
+	if c.ID != expectedID {
+		return fmt.Errorf("%s.id %q does not match format %q", prefix, c.ID, expectedID)
+	}
+	if len(c.Theta) != T-1 {
+		return fmt.Errorf("%s.theta length %d != T-1 (%d)", prefix, len(c.Theta), T-1)
+	}
+	for j, th := range c.Theta {
+		if th <= 0 || math.IsNaN(th) || math.IsInf(th, 0) {
+			return fmt.Errorf("%s.theta[%d] must be > 0 and finite, got %g", prefix, j, th)
+		}
+		if j > 0 && th >= c.Theta[j-1] {
+			return fmt.Errorf("%s.theta not strictly decreasing at %d", prefix, j)
+		}
+	}
+	if len(c.Train.ColdAccessRatio) != T-1 {
+		return fmt.Errorf("%s.train.cold_access_ratio length %d != T-1 (%d)", prefix, len(c.Train.ColdAccessRatio), T-1)
+	}
+	if len(c.Test.ColdAccessRatio) != T-1 {
+		return fmt.Errorf("%s.test.cold_access_ratio length %d != T-1 (%d)", prefix, len(c.Test.ColdAccessRatio), T-1)
+	}
+	if len(c.Train.TierFraction) != T {
+		return fmt.Errorf("%s.train.tier_fraction length %d != T (%d)", prefix, len(c.Train.TierFraction), T)
+	}
+	if len(c.Test.TierFraction) != T {
+		return fmt.Errorf("%s.test.tier_fraction length %d != T (%d)", prefix, len(c.Test.TierFraction), T)
+	}
+	return nil
+}
+
+func validateCandidateB(c CandidateB, T int, prefix string) error {
+	expectedID := FormatCandidateID(c.Alpha, c.Theta, c.MinObjectSizeBytes)
+	if c.ID != expectedID {
+		return fmt.Errorf("%s.id %q does not match format %q", prefix, c.ID, expectedID)
+	}
+	if len(c.Theta) != T-1 {
+		return fmt.Errorf("%s.theta length %d != T-1 (%d)", prefix, len(c.Theta), T-1)
+	}
+	for j, th := range c.Theta {
+		if th <= 0 || math.IsNaN(th) || math.IsInf(th, 0) {
+			return fmt.Errorf("%s.theta[%d] must be > 0 and finite, got %g", prefix, j, th)
+		}
+		if j > 0 && th >= c.Theta[j-1] {
+			return fmt.Errorf("%s.theta not strictly decreasing at %d", prefix, j)
+		}
+	}
+	if len(c.Train.ColdAccessRatio) != T-1 {
+		return fmt.Errorf("%s.train.cold_access_ratio length %d != T-1 (%d)", prefix, len(c.Train.ColdAccessRatio), T-1)
+	}
+	if len(c.Test.ColdAccessRatio) != T-1 {
+		return fmt.Errorf("%s.test.cold_access_ratio length %d != T-1 (%d)", prefix, len(c.Test.ColdAccessRatio), T-1)
+	}
+	if c.Train.TierFraction != nil {
+		return fmt.Errorf("%s.train.tier_fraction must be null for layer B", prefix)
+	}
+	if c.Test.TierFraction != nil {
+		return fmt.Errorf("%s.test.tier_fraction must be null for layer B", prefix)
+	}
+	if len(c.LayerA.Train.ColdAccessRatio) != T-1 {
+		return fmt.Errorf("%s.layer_a.train.cold_access_ratio length %d != T-1 (%d)", prefix, len(c.LayerA.Train.ColdAccessRatio), T-1)
+	}
+	if len(c.LayerA.Test.ColdAccessRatio) != T-1 {
+		return fmt.Errorf("%s.layer_a.test.cold_access_ratio length %d != T-1 (%d)", prefix, len(c.LayerA.Test.ColdAccessRatio), T-1)
+	}
+	if len(c.LayerA.Train.TierFraction) != T {
+		return fmt.Errorf("%s.layer_a.train.tier_fraction length %d != T (%d)", prefix, len(c.LayerA.Train.TierFraction), T)
+	}
+	if len(c.LayerA.Test.TierFraction) != T {
+		return fmt.Errorf("%s.layer_a.test.tier_fraction length %d != T (%d)", prefix, len(c.LayerA.Test.TierFraction), T)
+	}
+	return nil
+}
+
+func (o *OPTData) Validate() error {
+	if o.Schema != SchemaOptV3 {
+		return fmt.Errorf("schema mismatch: got %q, expected %q", o.Schema, SchemaOptV3)
+	}
+	if err := validateCategory(o.Category, "category"); err != nil {
+		return err
+	}
+	if _, err := validateTiersAndInitial(o.Tiers, o.InitialTier, "root"); err != nil {
+		return err
+	}
+	if err := validateWindows(o.Windows, "windows"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *SweepData) Validate() error {
+	if s.Schema != SchemaSweepV3 {
+		return fmt.Errorf("schema mismatch: got %q, expected %q", s.Schema, SchemaSweepV3)
+	}
+	if err := validateCategory(s.Category, "category"); err != nil {
+		return err
+	}
+	T, err := validateTiersAndInitial(s.Tiers, s.InitialTier, "root")
+	if err != nil {
+		return err
+	}
+	if err := validateWindows(s.Windows, "windows"); err != nil {
+		return err
+	}
+	for i, a := range s.Alphas {
+		prefix := fmt.Sprintf("alphas[%d]", i)
+		if err := validateCandidateA(a.BestUnconstrained, T, prefix+".best_unconstrained"); err != nil {
+			return err
+		}
+		for k, kept := range a.Kept {
+			if err := validateCandidateA(kept, T, fmt.Sprintf("%s.kept[%d]", prefix, k)); err != nil {
+				return err
+			}
+		}
+	}
+	for i, tk := range s.TopK {
+		if err := validateCandidateA(tk, T, fmt.Sprintf("top_k[%d]", i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *FullData) Validate() error {
+	if f.Schema != SchemaFullV3 {
+		return fmt.Errorf("schema mismatch: got %q, expected %q", f.Schema, SchemaFullV3)
+	}
+	if err := validateCategory(f.Category, "category"); err != nil {
+		return err
+	}
+	T, err := validateTiersAndInitial(f.Tiers, f.InitialTier, "root")
+	if err != nil {
+		return err
+	}
+	if err := validateWindows(f.Windows, "windows"); err != nil {
+		return err
+	}
+	for i, c := range f.Candidates {
+		if err := validateCandidateB(c, T, fmt.Sprintf("candidates[%d]", i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *ProposalData) Validate() error {
+	if p.Schema != SchemaProposalV2 {
+		return fmt.Errorf("schema mismatch: got %q, expected %q", p.Schema, SchemaProposalV2)
+	}
+	if err := validateCategory(p.Category, "category"); err != nil {
+		return err
+	}
+	if p.Status != "FEASIBLE" && p.Status != "NO_FEASIBLE_CANDIDATE" {
+		return fmt.Errorf("status must be FEASIBLE or NO_FEASIBLE_CANDIDATE, got %q", p.Status)
+	}
+	if p.Status == "FEASIBLE" {
+		if p.ChosenID == nil || p.Chosen == nil {
+			return fmt.Errorf("chosen_id and chosen must be non-null when status is FEASIBLE")
+		}
+		if p.Chosen.ID != *p.ChosenID {
+			return fmt.Errorf("chosen.id %q != chosen_id %q", p.Chosen.ID, *p.ChosenID)
+		}
+		T := len(p.Chosen.Theta) + 1
+		if err := validateCandidateB(*p.Chosen, T, "chosen"); err != nil {
+			return err
+		}
+	} else {
+		if p.ChosenID != nil || p.Chosen != nil || p.ChosenGap != nil {
+			return fmt.Errorf("chosen fields must be null when status is NO_FEASIBLE_CANDIDATE")
+		}
+	}
+	return nil
+}
+
+func (p *PaybackData) Validate() error {
+	if p.Schema != SchemaPaybackV2 {
+		return fmt.Errorf("schema mismatch: got %q, expected %q", p.Schema, SchemaPaybackV2)
+	}
+	for i, r := range p.Rows {
+		prefix := fmt.Sprintf("rows[%d]", i)
+		if r.Category == "" {
+			return fmt.Errorf("%s.category cannot be empty", prefix)
+		}
+		if r.SizeBytes < 1 {
+			return fmt.Errorf("%s.size_bytes must be >= 1, got %d", prefix, r.SizeBytes)
+		}
+		if r.From == "" || r.To == "" || r.From == r.To {
+			return fmt.Errorf("%s: invalid transition pair from=%q to=%q", prefix, r.From, r.To)
+		}
+	}
+	return nil
+}
+
+func (t *TraceSummaryData) Validate() error {
+	if t.Schema != SchemaTraceSummaryV2 {
+		return fmt.Errorf("schema mismatch: got %q, expected %q", t.Schema, SchemaTraceSummaryV2)
+	}
+	if t.NObjects < 1 {
+		return fmt.Errorf("n_objects must be >= 1, got %d", t.NObjects)
+	}
+	if t.NDays < 1 {
+		return fmt.Errorf("n_days must be >= 1, got %d", t.NDays)
+	}
+	if err := validateWindows(t.Windows, "windows"); err != nil {
+		return err
+	}
+	var sumClass int64
+	for _, cnt := range t.ClassCounts {
+		sumClass += cnt
+	}
+	if sumClass != t.NObjects {
+		return fmt.Errorf("sum(class_counts)=%d != n_objects=%d", sumClass, t.NObjects)
+	}
+	var sumAccess int64
+	for _, cnt := range t.AccessesByClass {
+		sumAccess += cnt
+	}
+	if sumAccess != t.TotalAccesses {
+		return fmt.Errorf("sum(accesses_by_class)=%d != total_accesses=%d", sumAccess, t.TotalAccesses)
+	}
+	winSum := t.AccessesByWindow.Warmup + t.AccessesByWindow.Train + t.AccessesByWindow.Test
+	if winSum != t.TotalAccesses {
+		return fmt.Errorf("warmup+train+test=%d != total_accesses=%d", winSum, t.TotalAccesses)
+	}
+	return nil
+}
+
+func (m *ManifestData) Validate() error {
+	if m.Schema != SchemaManifestV3 {
+		return fmt.Errorf("schema mismatch: got %q, expected %q", m.Schema, SchemaManifestV3)
+	}
+	if len(m.Tiers) < 2 {
+		return fmt.Errorf("tiers must have >= 2 elements, got %d", len(m.Tiers))
+	}
+	reqInputs := []string{"experiment", "cost", "base_policy", "trace", "trace_meta"}
+	for _, req := range reqInputs {
+		if _, exists := m.Inputs[req]; !exists {
+			return fmt.Errorf("inputs[%q]: missing required input", req)
+		}
+	}
+	return nil
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
@@ -797,9 +798,23 @@ func handleRun(args []string) error {
 		if err != nil {
 			return fmt.Errorf("run [%s]: sweep: %w", cat.Name, err)
 		}
-		sweepLog := fmt.Sprintf("step: sweep\ncategory: %s\nalphas_evaluated: %d\ngrid_points: %d\ntop_k: %d\n",
-			cat.Name, len(sweepData.Alphas), len(sweepData.ThetaGrid.Values), len(sweepData.TopK))
-		if err := os.WriteFile(filepath.Join(catLogsDir, "sweep.log"), []byte(sweepLog), 0644); err != nil {
+		var swLogSb strings.Builder
+		swLogSb.WriteString(fmt.Sprintf("grid: min=%.6g max=%.6g rel_step=%.6g points=%d\n",
+			sweepData.ThetaGrid.Min, sweepData.ThetaGrid.Max, sweepData.ThetaGrid.RelStep, len(sweepData.ThetaGrid.Values)))
+		for _, a := range sweepData.Alphas {
+			cdStr := "-"
+			if a.CD != nil {
+				cdStr = fmt.Sprintf("%d", a.CD.PairVisits)
+			}
+			swLogSb.WriteString(fmt.Sprintf("alpha=%.6g records_train=%d records_test=%d pairs_train=%d pairs_test=%d zero=%d below_min=%d above_max=%d cd_pair_visits=%s\n",
+				a.Alpha, a.Counts.RecordsTrain, a.Counts.RecordsTest, a.Counts.PairsTrain, a.Counts.PairsTest,
+				a.OutOfRange.Zero, a.OutOfRange.BelowMin, a.OutOfRange.AboveMax, cdStr))
+			if a.OutOfRange.BelowMin+a.OutOfRange.AboveMax > 0 {
+				swLogSb.WriteString(fmt.Sprintf("WARN out_of_range alpha=%.6g below_min=%d above_max=%d\n",
+					a.Alpha, a.OutOfRange.BelowMin, a.OutOfRange.AboveMax))
+			}
+		}
+		if err := os.WriteFile(filepath.Join(catLogsDir, "sweep.log"), []byte(swLogSb.String()), 0644); err != nil {
 			return fmt.Errorf("run [%s]: write sweep.log: %w", cat.Name, err)
 		}
 

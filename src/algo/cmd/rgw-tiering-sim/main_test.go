@@ -7,6 +7,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/strycks/rgw-tiering-algo/internal/artifact"
 	"github.com/strycks/rgw-tiering-algo/internal/config"
+	"github.com/strycks/rgw-tiering-algo/internal/trace"
 )
 
 func createMinimalValidSetup(t *testing.T) (expPath, costPath, polPath string) {
@@ -124,13 +127,24 @@ func TestU_PROP_02(t *testing.T) {
 		Category:    artifact.Category{Name: "4KiB", SizeBytes: 4096},
 		Tiers:       []string{"STANDARD", "COLD"},
 		InitialTier: "STANDARD",
+		Windows:     artifact.OPTWindows{TrainStart: 0, Split: 5, End: 10},
 		Candidates: []artifact.CandidateB{
 			{
-				ID:        "cand_infeasible",
-				Alpha:     0.5,
-				Theta:     []float64{0.5},
-				Feasible:  false,
-				Violation: 10.0,
+				ID:                 artifact.FormatCandidateID(0.5, []float64{0.5}, 0),
+				Alpha:              0.5,
+				Theta:              []float64{0.5},
+				MinObjectSizeBytes: 0,
+				IsBaseline:         true,
+				Feasible:           false,
+				Violation:          10.0,
+				Train:              artifact.WindowMetrics{Total: 100, ColdAccessRatio: []float64{0.1}},
+				Test:               artifact.WindowMetrics{Total: 50, ColdAccessRatio: []float64{0.1}},
+				LayerA: artifact.LayerAMetrics{
+					Train: artifact.WindowMetrics{Total: 100, ColdAccessRatio: []float64{0.1}, TierFraction: []float64{0.8, 0.2}},
+					Test:  artifact.WindowMetrics{Total: 50, ColdAccessRatio: []float64{0.1}, TierFraction: []float64{0.8, 0.2}},
+				},
+				JobsByPath: map[string]int64{"recalc": 1},
+				ByClass:    map[string]artifact.ClassWindowMetrics{},
 			},
 		},
 	}
@@ -489,6 +503,119 @@ func TestU_CAT_01(t *testing.T) {
 			if !bytes.Equal(bA, bB) {
 				t.Fatalf("category %s artifact %s is not byte-identical across category orderings", name, artFile)
 			}
+		}
+	}
+}
+
+// TestU_MAN_01 verifies absolute input paths in manifest and fail-closed error on unreadable input per FIX_v2 §7.5, §10.3.
+func TestU_MAN_01(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	costData, err := os.ReadFile(filepath.Join("..", "..", "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "cost.json"), costData, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	polData, err := os.ReadFile(filepath.Join("..", "..", "examples", "base_policy.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "policy.json"), polData, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	csvContent := "object_id,class,y_0,y_1\nobj_0000001,decay,2,1\nobj_0000002,steady,1,0\n"
+	csvBytes := []byte(csvContent)
+	h := sha256.Sum256(csvBytes)
+	shaHex := hex.EncodeToString(h[:])
+	metaJSON := fmt.Sprintf(`{"schema":"rgw-tiering-algo/trace/v2","source":"test","n_days":2,"n_objects":2,"trace_sha256":"%s"}`, shaHex)
+
+	if err := os.WriteFile(filepath.Join(tmpDir, "trace.csv"), csvBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "trace.meta.json"), []byte(metaJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	expContent := `{
+  "schema": "rgw-tiering-algo/experiment/v3",
+  "trace": "trace.csv",
+  "cost": "cost.json",
+  "base_policy": "policy.json",
+  "size_categories": [
+    {"name": "4KiB", "size_bytes": 4096}
+  ],
+  "warmup_days": 0,
+  "train_fraction": 0.5,
+  "objective": {"minimize": "total_cost", "constraints": []},
+  "alpha_grid": [0.5],
+  "refine_rounds": 0,
+  "refine_top": 1,
+  "refine_points": 2,
+  "theta_grid": {"min": 0.01, "max": 10.0, "rel_step": 0.1, "max_points": 200},
+  "k_per_alpha": 1,
+  "top_k": 1,
+  "cd": {"restarts": 1, "max_rounds": 1, "seed": 1},
+  "workers": 1,
+  "max_objects": 10,
+  "max_records": 1000
+}`
+	if err := os.WriteFile(filepath.Join(tmpDir, "experiment.json"), []byte(expContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir1 := filepath.Join(tmpDir, "out1")
+
+	origCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(origCwd)
+
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := handleRun([]string{"--experiment", "experiment.json", "--out-dir", outDir1, "--run-id", "RUN_MAN_01"}); err != nil {
+		t.Fatalf("handleRun 1 failed: %v", err)
+	}
+
+	var man artifact.ManifestData
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "manifest.json"), &man, artifact.SchemaManifestV3); err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+
+	for k, item := range man.Inputs {
+		if !filepath.IsAbs(item.Path) {
+			t.Errorf("manifest input %s path %q is not absolute", k, item.Path)
+		}
+		expectedSHA, err := trace.FileSHA256(item.Path)
+		if err != nil {
+			t.Fatalf("hash %s: %v", item.Path, err)
+		}
+		if item.SHA256 != expectedSHA {
+			t.Errorf("manifest input %s sha %s != expected %s", k, item.SHA256, expectedSHA)
+		}
+	}
+
+	// 2. Unreadable cost file
+	if os.Geteuid() != 0 {
+		costFile := filepath.Join(tmpDir, "cost.json")
+		if err := os.Chmod(costFile, 0000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(costFile, 0644)
+
+		outDir2 := filepath.Join(tmpDir, "out2")
+		err = handleRun([]string{"--experiment", "experiment.json", "--out-dir", outDir2, "--run-id", "RUN_MAN_02"})
+		if err == nil {
+			t.Fatal("expected handleRun to fail on unreadable cost file, got nil")
+		}
+		if _, statErr := os.Stat(filepath.Join(outDir2, "manifest.json")); statErr == nil {
+			t.Fatal("manifest.json must not exist on failed run")
 		}
 	}
 }

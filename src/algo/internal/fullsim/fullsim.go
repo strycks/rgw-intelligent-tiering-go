@@ -532,32 +532,32 @@ func RunCandidate(
 
 	byClassTrain := make(map[string]*ClassMetrics)
 	byClassTest := make(map[string]*ClassMetrics)
-	if len(cfg.Labels) > 0 {
-		for _, obj := range ds.Objects {
-			cls := cfg.Labels[obj.ID]
-			if cls == "" {
-				cls = "unlabeled"
+	objClasses := make(map[string]string, len(ds.Objects))
+	for _, obj := range ds.Objects {
+		cls := obj.Class
+		if cls == "" && len(cfg.Labels) > 0 {
+			cls = cfg.Labels[obj.ID]
+		}
+		if cls == "" {
+			cls = "unlabeled"
+		}
+		objClasses[obj.ID] = cls
+		if _, exists := byClassTrain[cls]; !exists {
+			byClassTrain[cls] = &ClassMetrics{
+				Transitions:     make(map[string]int64),
+				ColdAccessRatio: make([]float64, nTiers-1),
+				ColdY:           make([]int64, nTiers),
 			}
-			if _, exists := byClassTrain[cls]; !exists {
-				byClassTrain[cls] = &ClassMetrics{
-					Transitions:     make(map[string]int64),
-					ColdAccessRatio: make([]float64, nTiers-1),
-					ColdY:           make([]int64, nTiers),
-				}
-				byClassTest[cls] = &ClassMetrics{
-					Transitions:     make(map[string]int64),
-					ColdAccessRatio: make([]float64, nTiers-1),
-					ColdY:           make([]int64, nTiers),
-				}
+			byClassTest[cls] = &ClassMetrics{
+				Transitions:     make(map[string]int64),
+				ColdAccessRatio: make([]float64, nTiers-1),
+				ColdY:           make([]int64, nTiers),
 			}
 		}
 	}
 
 	getClass := func(objID string) string {
-		if len(cfg.Labels) == 0 {
-			return ""
-		}
-		cls := cfg.Labels[objID]
+		cls := objClasses[objID]
 		if cls == "" {
 			return "unlabeled"
 		}
@@ -844,47 +844,44 @@ func RunCandidate(
 		}
 	}
 
-	var byClassMap map[string]artifact.ClassWindowMetrics
-	if len(cfg.Labels) > 0 {
-		byClassMap = make(map[string]artifact.ClassWindowMetrics)
-		for cls, ct := range byClassTrain {
-			cs := byClassTest[cls]
-			if ct.TotalY > 0 {
-				ct.MeanLatencyMs = ct.LatSum / float64(ct.TotalY)
-				for j := 1; j < nTiers; j++ {
-					ct.ColdAccessRatio[j-1] = float64(ct.ColdY[j]) / float64(ct.TotalY)
-				}
+	byClassMap := make(map[string]artifact.ClassWindowMetrics)
+	for cls, ct := range byClassTrain {
+		cs := byClassTest[cls]
+		if ct.TotalY > 0 {
+			ct.MeanLatencyMs = ct.LatSum / float64(ct.TotalY)
+			for j := 1; j < nTiers; j++ {
+				ct.ColdAccessRatio[j-1] = float64(ct.ColdY[j]) / float64(ct.TotalY)
 			}
-			if cs.TotalY > 0 {
-				cs.MeanLatencyMs = cs.LatSum / float64(cs.TotalY)
-				for j := 1; j < nTiers; j++ {
-					cs.ColdAccessRatio[j-1] = float64(cs.ColdY[j]) / float64(cs.TotalY)
-				}
+		}
+		if cs.TotalY > 0 {
+			cs.MeanLatencyMs = cs.LatSum / float64(cs.TotalY)
+			for j := 1; j < nTiers; j++ {
+				cs.ColdAccessRatio[j-1] = float64(cs.ColdY[j]) / float64(cs.TotalY)
 			}
-			byClassMap[cls] = artifact.ClassWindowMetrics{
-				Train: artifact.WindowMetrics{
-					Total:           ct.TotalCost,
-					Storage:         ct.StorageCost,
-					Access:          ct.AccessCost,
-					Move:            ct.MoveCost,
-					Eval:            ct.EvalCost,
-					ColdAccessRatio: ct.ColdAccessRatio,
-					MeanLatencyMs:   ct.MeanLatencyMs,
-					Transitions:     ct.Transitions,
-					EvalJobs:        ct.EvalJobs,
-				},
-				Test: artifact.WindowMetrics{
-					Total:           cs.TotalCost,
-					Storage:         cs.StorageCost,
-					Access:          cs.AccessCost,
-					Move:            cs.MoveCost,
-					Eval:            cs.EvalCost,
-					ColdAccessRatio: cs.ColdAccessRatio,
-					MeanLatencyMs:   cs.MeanLatencyMs,
-					Transitions:     cs.Transitions,
-					EvalJobs:        cs.EvalJobs,
-				},
-			}
+		}
+		byClassMap[cls] = artifact.ClassWindowMetrics{
+			Train: artifact.WindowMetrics{
+				Total:           ct.TotalCost,
+				Storage:         ct.StorageCost,
+				Access:          ct.AccessCost,
+				Move:            ct.MoveCost,
+				Eval:            ct.EvalCost,
+				ColdAccessRatio: ct.ColdAccessRatio,
+				MeanLatencyMs:   ct.MeanLatencyMs,
+				Transitions:     ct.Transitions,
+				EvalJobs:        ct.EvalJobs,
+			},
+			Test: artifact.WindowMetrics{
+				Total:           cs.TotalCost,
+				Storage:         cs.StorageCost,
+				Access:          cs.AccessCost,
+				Move:            cs.MoveCost,
+				Eval:            cs.EvalCost,
+				ColdAccessRatio: cs.ColdAccessRatio,
+				MeanLatencyMs:   cs.MeanLatencyMs,
+				Transitions:     cs.Transitions,
+				EvalJobs:        cs.EvalJobs,
+			},
 		}
 	}
 

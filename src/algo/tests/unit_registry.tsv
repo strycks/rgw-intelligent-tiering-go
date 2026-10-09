@@ -92,3 +92,9 @@ U-RPT-06	internal/report	TestU_RPT_06	Manifest schema completeness without hardc
 U-CLI-01	cmd/rgw-tiering-sim	TestU_CLI_01	CLI fail-closed behavior on unwritable outputs and corrupted inputs	active
 U-CLI-02	cmd/rgw-tiering-sim	TestU_CLI_02	CLI output filesystem isolation restricting modifications to specified targets	active
 U-CAT-01	cmd/rgw-tiering-sim	TestU_CAT_01	Independent pipeline execution across size categories	active
+U-ART-01	internal/artifact	TestU_ART_01	Presence checking and typed validation of simulation artifacts	active
+U-RPT-07	internal/report	TestU_RPT_07	Fail-closed cross-checking of category artifacts in report	active
+U-RPT-08	internal/report	TestU_RPT_08	Out of range percentages and nullable stability metrics in report	active
+U-PROP-03	internal/report	TestU_PROP_03	Stability calculation under tied rankings and small candidate sets	active
+U-SUM-01	internal/report	TestU_SUM_01	Trace summary manual metrics calculation and invariant verification	active
+U-MAN-01	cmd/rgw-tiering-sim	TestU_MAN_01	Manifest absolute input paths and fail-closed handling on unreadable inputs	active
