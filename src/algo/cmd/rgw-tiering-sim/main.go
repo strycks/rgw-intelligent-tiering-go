@@ -1,6 +1,6 @@
 // Package main provides the command-line interface for the RGW tiering simulator.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3, §9.5, docs/PLANS/algo/FIX_v2.md §5.1, §6.2
-// Key Invariant: Subcommands only write --out/--out-dir; fail-closed on error with single-line stderr.
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3, §9.5, docs/PLANS/algo/FIX_v2.md §5.1, §6.1, §6.2, §7.7
+// Key Invariant: Independent size category pipelines; fail-closed on unknown categories and missing inputs.
 // Boundary: Simulator CLI entrypoint and subcommand dispatch.
 
 package main
@@ -70,10 +70,10 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "Usage: rgw-tiering-sim <subcommand> [flags]\n")
 	fmt.Fprintf(os.Stderr, "Subcommands:\n")
 	fmt.Fprintf(os.Stderr, "  gen      --config <synthetic.json> --out-dir <dir>\n")
-	fmt.Fprintf(os.Stderr, "  opt      --experiment <exp.json> [--trace <trace>] --out <opt.json>\n")
-	fmt.Fprintf(os.Stderr, "  sweep    --experiment <exp.json> --opt <opt.json> [--trace <trace>] --out <sweep.json>\n")
-	fmt.Fprintf(os.Stderr, "  simulate --experiment <exp.json> --sweep <sweep.json> --opt <opt.json> [--trace <trace>] --out <full.json>\n")
-	fmt.Fprintf(os.Stderr, "  propose  --experiment <exp.json> --full <full.json> --out-dir <dir>\n")
+	fmt.Fprintf(os.Stderr, "  opt      --experiment <exp.json> --category <name> --out <opt.json> [--trace <trace>]\n")
+	fmt.Fprintf(os.Stderr, "  sweep    --experiment <exp.json> --category <name> --opt <opt.json> --out <sweep.json> [--trace <trace>]\n")
+	fmt.Fprintf(os.Stderr, "  simulate --experiment <exp.json> --category <name> --sweep <sweep.json> --opt <opt.json> --out <full.json> [--trace <trace>]\n")
+	fmt.Fprintf(os.Stderr, "  propose  --experiment <exp.json> --category <name> --full <full.json> --out-dir <dir>\n")
 	fmt.Fprintf(os.Stderr, "  report   --run-dir <dir> --out <report.md>\n")
 	fmt.Fprintf(os.Stderr, "  run      --experiment <exp.json> --out-dir <dir> [--run-id <id>]\n")
 }
@@ -118,6 +118,18 @@ func checkOutDirEmpty(dir string) error {
 	return nil
 }
 
+func findCategory(exp *config.Experiment, name string) (config.SizeCategory, error) {
+	if name == "" {
+		return config.SizeCategory{}, fmt.Errorf("--category is required")
+	}
+	for _, cat := range exp.SizeCategories {
+		if cat.Name == name {
+			return cat, nil
+		}
+	}
+	return config.SizeCategory{}, fmt.Errorf("category %q not found in experiment size_categories", name)
+}
+
 func handleGen(args []string) error {
 	fs := flag.NewFlagSet("gen", flag.ContinueOnError)
 	configPath := fs.String("config", "", "path to synthetic trace config JSON")
@@ -149,18 +161,23 @@ func handleGen(args []string) error {
 func handleOpt(args []string) error {
 	fs := flag.NewFlagSet("opt", flag.ContinueOnError)
 	expPath := fs.String("experiment", "", "path to experiment.json")
+	catName := fs.String("category", "", "size category name")
 	traceOverride := fs.String("trace", "", "optional path to trace file override")
 	outPath := fs.String("out", "", "output path for opt.json")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *expPath == "" || *outPath == "" {
-		return fmt.Errorf("both --experiment and --out must be specified")
+	if *expPath == "" || *catName == "" || *outPath == "" {
+		return fmt.Errorf("all of --experiment, --category, and --out must be specified")
 	}
 
 	exp, err := config.Load(*expPath)
 	if err != nil {
 		return fmt.Errorf("opt: failed to load experiment: %w", err)
+	}
+	cat, err := findCategory(exp, *catName)
+	if err != nil {
+		return fmt.Errorf("opt: %w", err)
 	}
 	if *traceOverride != "" {
 		exp.ResolvedTrace = *traceOverride
@@ -180,7 +197,7 @@ func handleOpt(args []string) error {
 		return fmt.Errorf("opt: cost model does not match policy: %w", err)
 	}
 
-	ds, err := loadAndAggregateDataset(exp)
+	ds, err := loadAndAggregateDataset(exp, cat.SizeBytes)
 	if err != nil {
 		return fmt.Errorf("opt: failed to load dataset: %w", err)
 	}
@@ -190,7 +207,7 @@ func handleOpt(args []string) error {
 		return fmt.Errorf("opt: resolve windows: %w", err)
 	}
 
-	optData, err := executeOpt(ds, cm, basePol, windows, *outPath)
+	optData, err := executeOpt(ds, cm, basePol, windows, cat, *outPath)
 	if err != nil {
 		return fmt.Errorf("opt: %w", err)
 	}
@@ -204,6 +221,7 @@ func executeOpt(
 	cm *cost.Model,
 	basePol policy.Policy,
 	windows config.Windows,
+	cat config.SizeCategory,
 	outPath string,
 ) (*artifact.OPTData, error) {
 	i0 := 0
@@ -214,33 +232,57 @@ func executeOpt(
 		tierOrder[i] = t.StorageClass
 	}
 
-	return viterbi.ComputeSummary(ds, cm, tierOrder, i0, initialStorageClass, windows, outPath)
+	optData, err := viterbi.ComputeSummary(ds, cm, tierOrder, i0, initialStorageClass, windows, "")
+	if err != nil {
+		return nil, err
+	}
+	optData.Schema = artifact.SchemaOptV3
+	optData.Category = artifact.Category{
+		Name:      cat.Name,
+		SizeBytes: cat.SizeBytes,
+	}
+
+	if outPath != "" {
+		if err := artifact.WriteJSON(outPath, optData); err != nil {
+			return nil, fmt.Errorf("write opt summary: %w", err)
+		}
+	}
+	return optData, nil
 }
 
 func handleSweep(args []string) error {
 	fs := flag.NewFlagSet("sweep", flag.ContinueOnError)
 	expPath := fs.String("experiment", "", "path to experiment.json")
+	catName := fs.String("category", "", "size category name")
 	optPath := fs.String("opt", "", "path to opt.json")
 	traceOverride := fs.String("trace", "", "optional path to trace file override")
 	outPath := fs.String("out", "", "output path for sweep.json")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *expPath == "" || *optPath == "" || *outPath == "" {
-		return fmt.Errorf("all of --experiment, --opt, and --out must be specified")
+	if *expPath == "" || *catName == "" || *optPath == "" || *outPath == "" {
+		return fmt.Errorf("all of --experiment, --category, --opt, and --out must be specified")
 	}
 
 	exp, err := config.Load(*expPath)
 	if err != nil {
 		return fmt.Errorf("sweep: failed to load experiment: %w", err)
 	}
+	cat, err := findCategory(exp, *catName)
+	if err != nil {
+		return fmt.Errorf("sweep: %w", err)
+	}
 	if *traceOverride != "" {
 		exp.ResolvedTrace = *traceOverride
 	}
 
 	var optData artifact.OPTData
-	if err := artifact.ReadJSON(*optPath, &optData, artifact.SchemaOptV2); err != nil {
+	if err := artifact.ReadJSON(*optPath, &optData, artifact.SchemaOptV3); err != nil {
 		return fmt.Errorf("sweep: failed to read opt.json: %w", err)
+	}
+	if optData.Category.Name != cat.Name || optData.Category.SizeBytes != cat.SizeBytes {
+		return fmt.Errorf("sweep: opt.json category mismatch: got %s (%d), want %s (%d)",
+			optData.Category.Name, optData.Category.SizeBytes, cat.Name, cat.SizeBytes)
 	}
 
 	cm, err := cost.Load(exp.ResolvedCost)
@@ -257,7 +299,7 @@ func handleSweep(args []string) error {
 		return fmt.Errorf("sweep: cost model does not match policy: %w", err)
 	}
 
-	ds, err := loadAndAggregateDataset(exp)
+	ds, err := loadAndAggregateDataset(exp, cat.SizeBytes)
 	if err != nil {
 		return fmt.Errorf("sweep: failed to load dataset: %w", err)
 	}
@@ -267,7 +309,7 @@ func handleSweep(args []string) error {
 		return fmt.Errorf("sweep: resolve windows: %w", err)
 	}
 
-	sweepData, err := executeSweep(exp, ds, cm, basePol, windows, &optData, *outPath)
+	sweepData, err := executeSweep(exp, ds, cm, basePol, windows, &optData, cat, *outPath)
 	if err != nil {
 		return fmt.Errorf("sweep: %w", err)
 	}
@@ -283,6 +325,7 @@ func executeSweep(
 	basePol policy.Policy,
 	windows config.Windows,
 	optData *artifact.OPTData,
+	cat config.SizeCategory,
 	outPath string,
 ) (*artifact.SweepData, error) {
 	i0 := 0
@@ -296,6 +339,11 @@ func executeSweep(
 	if err != nil {
 		return nil, err
 	}
+	sweepData.Schema = artifact.SchemaSweepV3
+	sweepData.Category = artifact.Category{
+		Name:      cat.Name,
+		SizeBytes: cat.SizeBytes,
+	}
 
 	if err := artifact.WriteJSON(outPath, sweepData); err != nil {
 		return nil, fmt.Errorf("write %s: %w", outPath, err)
@@ -306,6 +354,7 @@ func executeSweep(
 func handleSimulate(args []string) error {
 	fs := flag.NewFlagSet("simulate", flag.ContinueOnError)
 	expPath := fs.String("experiment", "", "path to experiment.json")
+	catName := fs.String("category", "", "size category name")
 	traceOverride := fs.String("trace", "", "optional path to trace file override")
 	sweepPath := fs.String("sweep", "", "path to sweep.json")
 	optPath := fs.String("opt", "", "path to opt.json")
@@ -313,13 +362,17 @@ func handleSimulate(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *expPath == "" || *sweepPath == "" || *optPath == "" || *outPath == "" {
-		return fmt.Errorf("all of --experiment, --sweep, --opt, and --out must be specified")
+	if *expPath == "" || *catName == "" || *sweepPath == "" || *optPath == "" || *outPath == "" {
+		return fmt.Errorf("all of --experiment, --category, --sweep, --opt, and --out must be specified")
 	}
 
 	exp, err := config.Load(*expPath)
 	if err != nil {
 		return fmt.Errorf("simulate: failed to load experiment: %w", err)
+	}
+	cat, err := findCategory(exp, *catName)
+	if err != nil {
+		return fmt.Errorf("simulate: %w", err)
 	}
 	if *traceOverride != "" {
 		exp.ResolvedTrace = *traceOverride
@@ -339,7 +392,7 @@ func handleSimulate(args []string) error {
 		return fmt.Errorf("simulate: cost model mismatch with base policy: %w", err)
 	}
 
-	ds, err := loadAndAggregateDataset(exp)
+	ds, err := loadAndAggregateDataset(exp, cat.SizeBytes)
 	if err != nil {
 		return fmt.Errorf("simulate: failed to load dataset: %w", err)
 	}
@@ -350,13 +403,21 @@ func handleSimulate(args []string) error {
 	}
 
 	var sweepData artifact.SweepData
-	if err := artifact.ReadJSON(*sweepPath, &sweepData, artifact.SchemaSweepV2); err != nil {
+	if err := artifact.ReadJSON(*sweepPath, &sweepData, artifact.SchemaSweepV3); err != nil {
 		return fmt.Errorf("simulate: failed to read sweep.json: %w", err)
+	}
+	if sweepData.Category.Name != cat.Name || sweepData.Category.SizeBytes != cat.SizeBytes {
+		return fmt.Errorf("simulate: sweep.json category mismatch: got %s (%d), want %s (%d)",
+			sweepData.Category.Name, sweepData.Category.SizeBytes, cat.Name, cat.SizeBytes)
 	}
 
 	var optData artifact.OPTData
-	if err := artifact.ReadJSON(*optPath, &optData, artifact.SchemaOptV2); err != nil {
+	if err := artifact.ReadJSON(*optPath, &optData, artifact.SchemaOptV3); err != nil {
 		return fmt.Errorf("simulate: failed to read opt.json: %w", err)
+	}
+	if optData.Category.Name != cat.Name || optData.Category.SizeBytes != cat.SizeBytes {
+		return fmt.Errorf("simulate: opt.json category mismatch: got %s (%d), want %s (%d)",
+			optData.Category.Name, optData.Category.SizeBytes, cat.Name, cat.SizeBytes)
 	}
 
 	labels := make(map[string]string, len(ds.Objects))
@@ -364,7 +425,7 @@ func handleSimulate(args []string) error {
 		labels[obj.ID] = obj.Class
 	}
 
-	fullData, err := executeSimulate(exp, ds, cm, basePol, windows, &sweepData, &optData, labels, *outPath)
+	fullData, err := executeSimulate(exp, ds, cm, basePol, windows, &sweepData, &optData, labels, cat, *outPath)
 	if err != nil {
 		return fmt.Errorf("simulate: %w", err)
 	}
@@ -381,17 +442,13 @@ func executeSimulate(
 	sweepData *artifact.SweepData,
 	optData *artifact.OPTData,
 	labels map[string]string,
+	cat config.SizeCategory,
 	outPath string,
 ) (*artifact.FullData, error) {
 	i0 := 0
 	initialStorageClass := basePol.Tiers[0].StorageClass
 
 	numTiers := len(basePol.Tiers)
-	baseThetas := make([]float64, numTiers-1)
-	for j := 0; j < numTiers-1; j++ {
-		baseThetas[j] = basePol.Tiers[j].MinScore
-	}
-
 	candidateList := fullsim.BuildCandidateList(basePol, sweepData.TopK)
 
 	pre := fullsim.Preprocess(ds)
@@ -443,6 +500,20 @@ func executeSimulate(
 			return nil, fmt.Errorf("layer A evaluate failed for candidate %s: %w", c.ID, err)
 		}
 
+		var laRatioTrain *float64
+		if optData.Train.Total > 0 {
+			r := layerATrain.Total / optData.Train.Total
+			laRatioTrain = &r
+		}
+		layerATrain.RatioToOpt = laRatioTrain
+
+		var laRatioTest *float64
+		if optData.Test.Total > 0 {
+			r := layerATest.Total / optData.Test.Total
+			laRatioTest = &r
+		}
+		layerATest.RatioToOpt = laRatioTest
+
 		deltaTrain := layerATrain.Total - trainWM.Total
 		deltaTest := layerATest.Total - testWM.Total
 
@@ -471,7 +542,11 @@ func executeSimulate(
 	}
 
 	fullData := artifact.FullData{
-		Schema:      artifact.SchemaFullV2,
+		Schema: artifact.SchemaFullV3,
+		Category: artifact.Category{
+			Name:      cat.Name,
+			SizeBytes: cat.SizeBytes,
+		},
 		Tiers:       tierNames,
 		InitialTier: initialStorageClass,
 		Windows: artifact.OPTWindows{
@@ -491,18 +566,23 @@ func executeSimulate(
 func handlePropose(args []string) error {
 	fs := flag.NewFlagSet("propose", flag.ContinueOnError)
 	expPath := fs.String("experiment", "", "path to experiment.json")
+	catName := fs.String("category", "", "size category name")
 	fullPath := fs.String("full", "", "path to full.json")
 	outDir := fs.String("out-dir", "", "output directory for proposal artifacts")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *expPath == "" || *fullPath == "" || *outDir == "" {
-		return fmt.Errorf("all of --experiment, --full, and --out-dir must be specified")
+	if *expPath == "" || *catName == "" || *fullPath == "" || *outDir == "" {
+		return fmt.Errorf("all of --experiment, --category, --full, and --out-dir must be specified")
 	}
 
 	exp, err := config.Load(*expPath)
 	if err != nil {
 		return fmt.Errorf("propose: load experiment: %w", err)
+	}
+	cat, err := findCategory(exp, *catName)
+	if err != nil {
+		return fmt.Errorf("propose: %w", err)
 	}
 
 	basePol, err := loadPolicy(exp.ResolvedBasePol)
@@ -511,8 +591,12 @@ func handlePropose(args []string) error {
 	}
 
 	var fullData artifact.FullData
-	if err := artifact.ReadJSON(*fullPath, &fullData, artifact.SchemaFullV2); err != nil {
+	if err := artifact.ReadJSON(*fullPath, &fullData, artifact.SchemaFullV3); err != nil {
 		return fmt.Errorf("propose: read full.json: %w", err)
+	}
+	if fullData.Category.Name != cat.Name || fullData.Category.SizeBytes != cat.SizeBytes {
+		return fmt.Errorf("propose: full.json category mismatch: got %s (%d), want %s (%d)",
+			fullData.Category.Name, fullData.Category.SizeBytes, cat.Name, cat.SizeBytes)
 	}
 
 	propData, propPol, err := report.Propose(exp, &fullData, basePol)
@@ -633,8 +717,7 @@ func handleRun(args []string) error {
 
 	// Step 2: Write manifest.json
 	traceMetaPath := filepath.Join(filepath.Dir(exp.ResolvedTrace), "trace.meta.json")
-	labelsPath := ""
-	manifestData, err := report.GenerateManifest(runID, *expPath, exp, cm, traceMetaPath, labelsPath)
+	manifestData, err := report.GenerateManifest(runID, *expPath, exp, cm, basePol, traceMetaPath)
 	if err != nil {
 		return fmt.Errorf("run: generate manifest: %w", err)
 	}
@@ -642,23 +725,22 @@ func handleRun(args []string) error {
 		return fmt.Errorf("run: write manifest.json: %w", err)
 	}
 
-	// Step 3: Load dataset, write trace_summary.json and payback.json
-	ds, err := loadAndAggregateDataset(exp)
+	// Step 3: Load count trace, write trace_summary.json and payback.json
+	tr, err := trace.Load(exp.ResolvedTrace, exp.MaxObjects)
 	if err != nil {
-		return fmt.Errorf("run: load dataset: %w", err)
+		return fmt.Errorf("run: load trace: %w", err)
 	}
 
-	windows, err := exp.Windows(ds.TraceMeta)
+	windows, err := exp.Windows(tr.Meta)
 	if err != nil {
 		return fmt.Errorf("run: resolve windows: %w", err)
 	}
 
-	labels := make(map[string]string, len(ds.Objects))
-	for _, obj := range ds.Objects {
-		labels[obj.ID] = obj.Class
+	ds0, err := aggregate.Build(tr, exp.SizeCategories[0].SizeBytes)
+	if err != nil {
+		return fmt.Errorf("run: build dataset for summary: %w", err)
 	}
-
-	tsData, err := report.GenerateTraceSummary(ds, windows)
+	tsData, err := report.GenerateTraceSummary(ds0, windows)
 	if err != nil {
 		return fmt.Errorf("run: generate trace summary: %w", err)
 	}
@@ -670,64 +752,86 @@ func handleRun(args []string) error {
 	for i, t := range basePol.Tiers {
 		tierNames[i] = t.StorageClass
 	}
-	pbData := report.GeneratePaybackData(cm, tierNames)
+	pbData := report.GeneratePaybackData(cm, tierNames, exp.SizeCategories)
 	if err := artifact.WriteJSON(filepath.Join(*outDir, "payback.json"), pbData); err != nil {
 		return fmt.Errorf("run: write payback.json: %w", err)
 	}
 
-	// Step 4: OPT
-	optPath := filepath.Join(*outDir, "opt.json")
-	optData, err := executeOpt(ds, cm, basePol, windows, optPath)
-	if err != nil {
-		return fmt.Errorf("run: opt step: %w", err)
-	}
-	optLog := fmt.Sprintf("step: opt\nobjects: %d\nwindows: train=[%d,%d) test=[%d,%d) full=[%d,%d)\ntrain_total: %.6g\ntest_total: %.6g\nfull_total: %.6g\n",
-		len(ds.Objects), windows.TrainStart, windows.Split, windows.Split, windows.End, windows.Start, windows.End,
-		optData.Train.Total, optData.Test.Total, optData.Full.Total)
-	if err := os.WriteFile(filepath.Join(logsDir, "opt.log"), []byte(optLog), 0644); err != nil {
-		return fmt.Errorf("run: write opt.log: %w", err)
-	}
+	// Step 4..7: For each category
+	for _, cat := range exp.SizeCategories {
+		catDir := filepath.Join(*outDir, "categories", cat.Name)
+		if err := os.MkdirAll(catDir, 0755); err != nil {
+			return fmt.Errorf("run: create category dir %s: %w", cat.Name, err)
+		}
+		catLogsDir := filepath.Join(logsDir, cat.Name)
+		if err := os.MkdirAll(catLogsDir, 0755); err != nil {
+			return fmt.Errorf("run: create category logs dir %s: %w", cat.Name, err)
+		}
 
-	// Step 5: Sweep
-	sweepPath := filepath.Join(*outDir, "sweep.json")
-	sweepData, err := executeSweep(exp, ds, cm, basePol, windows, optData, sweepPath)
-	if err != nil {
-		return fmt.Errorf("run: sweep step: %w", err)
-	}
-	sweepLog := fmt.Sprintf("step: sweep\nalphas_evaluated: %d\ngrid_points: %d\ntop_k: %d\n",
-		len(sweepData.Alphas), len(sweepData.ThetaGrid.Values), len(sweepData.TopK))
-	if err := os.WriteFile(filepath.Join(logsDir, "sweep.log"), []byte(sweepLog), 0644); err != nil {
-		return fmt.Errorf("run: write sweep.log: %w", err)
-	}
+		ds, err := aggregate.Build(tr, cat.SizeBytes)
+		if err != nil {
+			return fmt.Errorf("run [%s]: build dataset: %w", cat.Name, err)
+		}
 
-	// Step 6: Simulate
-	fullPath := filepath.Join(*outDir, "full.json")
-	fullData, err := executeSimulate(exp, ds, cm, basePol, windows, sweepData, optData, labels, fullPath)
-	if err != nil {
-		return fmt.Errorf("run: simulate step: %w", err)
-	}
-	simLog := fmt.Sprintf("step: simulate\ncandidates_simulated: %d\ntiers: %d\n",
-		len(fullData.Candidates), len(fullData.Tiers))
-	if err := os.WriteFile(filepath.Join(logsDir, "simulate.log"), []byte(simLog), 0644); err != nil {
-		return fmt.Errorf("run: write simulate.log: %w", err)
-	}
+		catLabels := make(map[string]string, len(ds.Objects))
+		for _, obj := range ds.Objects {
+			catLabels[obj.ID] = obj.Class
+		}
 
-	// Step 7: Propose
-	propData, propPol, err := report.Propose(exp, fullData, basePol)
-	if err != nil {
-		return fmt.Errorf("run: propose step: %w", err)
-	}
-	if err := report.WriteProposal(*outDir, propData, propPol); err != nil {
-		return fmt.Errorf("run: write proposal: %w", err)
-	}
-	chosenIDStr := "none"
-	if propData.ChosenID != nil {
-		chosenIDStr = *propData.ChosenID
-	}
-	propLog := fmt.Sprintf("step: propose\nstatus: %s\nchosen_id: %s\npareto_count: %d\n",
-		propData.Status, chosenIDStr, len(propData.Pareto))
-	if err := os.WriteFile(filepath.Join(logsDir, "propose.log"), []byte(propLog), 0644); err != nil {
-		return fmt.Errorf("run: write propose.log: %w", err)
+		// OPT
+		optPath := filepath.Join(catDir, "opt.json")
+		optData, err := executeOpt(ds, cm, basePol, windows, cat, optPath)
+		if err != nil {
+			return fmt.Errorf("run [%s]: opt: %w", cat.Name, err)
+		}
+		optLog := fmt.Sprintf("step: opt\ncategory: %s\nsize_bytes: %d\nobjects: %d\nwindows: train=[%d,%d) test=[%d,%d) full=[%d,%d)\ntrain_total: %.6g\ntest_total: %.6g\nfull_total: %.6g\n",
+			cat.Name, cat.SizeBytes, len(ds.Objects), windows.TrainStart, windows.Split, windows.Split, windows.End, windows.Start, windows.End,
+			optData.Train.Total, optData.Test.Total, optData.Full.Total)
+		if err := os.WriteFile(filepath.Join(catLogsDir, "opt.log"), []byte(optLog), 0644); err != nil {
+			return fmt.Errorf("run [%s]: write opt.log: %w", cat.Name, err)
+		}
+
+		// Sweep
+		sweepPath := filepath.Join(catDir, "sweep.json")
+		sweepData, err := executeSweep(exp, ds, cm, basePol, windows, optData, cat, sweepPath)
+		if err != nil {
+			return fmt.Errorf("run [%s]: sweep: %w", cat.Name, err)
+		}
+		sweepLog := fmt.Sprintf("step: sweep\ncategory: %s\nalphas_evaluated: %d\ngrid_points: %d\ntop_k: %d\n",
+			cat.Name, len(sweepData.Alphas), len(sweepData.ThetaGrid.Values), len(sweepData.TopK))
+		if err := os.WriteFile(filepath.Join(catLogsDir, "sweep.log"), []byte(sweepLog), 0644); err != nil {
+			return fmt.Errorf("run [%s]: write sweep.log: %w", cat.Name, err)
+		}
+
+		// Simulate
+		fullPath := filepath.Join(catDir, "full.json")
+		fullData, err := executeSimulate(exp, ds, cm, basePol, windows, sweepData, optData, catLabels, cat, fullPath)
+		if err != nil {
+			return fmt.Errorf("run [%s]: simulate: %w", cat.Name, err)
+		}
+		simLog := fmt.Sprintf("step: simulate\ncategory: %s\ncandidates_simulated: %d\ntiers: %d\n",
+			cat.Name, len(fullData.Candidates), len(fullData.Tiers))
+		if err := os.WriteFile(filepath.Join(catLogsDir, "simulate.log"), []byte(simLog), 0644); err != nil {
+			return fmt.Errorf("run [%s]: write simulate.log: %w", cat.Name, err)
+		}
+
+		// Propose
+		propData, propPol, err := report.Propose(exp, fullData, basePol)
+		if err != nil {
+			return fmt.Errorf("run [%s]: propose: %w", cat.Name, err)
+		}
+		if err := report.WriteProposal(catDir, propData, propPol); err != nil {
+			return fmt.Errorf("run [%s]: write proposal: %w", cat.Name, err)
+		}
+		chosenIDStr := "none"
+		if propData.ChosenID != nil {
+			chosenIDStr = *propData.ChosenID
+		}
+		propLog := fmt.Sprintf("step: propose\ncategory: %s\nstatus: %s\nchosen_id: %s\npareto_count: %d\n",
+			cat.Name, propData.Status, chosenIDStr, len(propData.Pareto))
+		if err := os.WriteFile(filepath.Join(catLogsDir, "propose.log"), []byte(propLog), 0644); err != nil {
+			return fmt.Errorf("run [%s]: write propose.log: %w", cat.Name, err)
+		}
 	}
 
 	// Step 8: Report
@@ -745,8 +849,8 @@ func handleRun(args []string) error {
 		return fmt.Errorf("run: write report.log: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "run: complete, run_id=%s out_dir=%s status=%s chosen_id=%s\n",
-		runID, *outDir, propData.Status, chosenIDStr)
+	fmt.Fprintf(os.Stderr, "run: complete, run_id=%s out_dir=%s categories=%d\n",
+		runID, *outDir, len(exp.SizeCategories))
 	return nil
 }
 
@@ -765,14 +869,10 @@ func loadPolicy(path string) (policy.Policy, error) {
 	return p, nil
 }
 
-func loadAndAggregateDataset(exp *config.Experiment) (*aggregate.Dataset, error) {
+func loadAndAggregateDataset(exp *config.Experiment, sizeBytes int64) (*aggregate.Dataset, error) {
 	tr, err := trace.Load(exp.ResolvedTrace, exp.MaxObjects)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load trace %q: %w", exp.ResolvedTrace, err)
-	}
-	sizeBytes := int64(1048576)
-	if len(exp.SizeCategories) > 0 {
-		sizeBytes = exp.SizeCategories[0].SizeBytes
 	}
 	ds, err := aggregate.Build(tr, sizeBytes)
 	if err != nil {

@@ -89,3 +89,4 @@ U-RPT-05	internal/report	TestU_RPT_05	Report reproducibility without external fi
 U-RPT-06	internal/report	TestU_RPT_06	Manifest schema completeness without hardcoded hashes and embedded snapshot	active
 U-CLI-01	cmd/rgw-tiering-sim	TestU_CLI_01	CLI fail-closed behavior on unwritable outputs and corrupted inputs	active
 U-CLI-02	cmd/rgw-tiering-sim	TestU_CLI_02	CLI output filesystem isolation restricting modifications to specified targets	active
+U-CAT-01	cmd/rgw-tiering-sim	TestU_CAT_01	Independent pipeline execution across size categories	active

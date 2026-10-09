@@ -1,5 +1,5 @@
 // Package report tests report generation, typed artifacts, and policy proposal.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9, §10, §11.2, docs/PLANS/algo/FIX_v2.md §7.3
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9, §10, §11.2, docs/PLANS/algo/FIX_v2.md §7.3, §7.4
 // Key Invariant: A7: Report numbers match JSON outputs; A8: proposed_policy passes policy.Validate.
 // Boundary: Unit tests for proposal selection, typed artifact validation, and report rendering.
 
@@ -107,7 +107,7 @@ func TestU_CFG_02(t *testing.T) {
 	}
 
 	var readProp artifact.ProposalData
-	if err := artifact.ReadJSON(filepath.Join(outDir, "proposal.json"), &readProp, artifact.SchemaProposalV1); err != nil {
+	if err := artifact.ReadJSON(filepath.Join(outDir, "proposal.json"), &readProp, artifact.SchemaProposalV2); err != nil {
 		t.Fatalf("read proposal.json: %v", err)
 	}
 	if readProp.Status != "FEASIBLE" || readProp.ChosenID == nil || *readProp.ChosenID != candB.ID {
@@ -303,15 +303,27 @@ func TestU_PROP_01(t *testing.T) {
 func createRunDirFixture(t *testing.T, costExample bool) string {
 	dir := t.TempDir()
 
+	cat4K := config.SizeCategory{Name: "4KiB", SizeBytes: 4096}
+	resolvedExp := config.Experiment{
+		Schema:         artifact.SchemaOptV3,
+		Cost:           "/path/to/cost.json",
+		BasePolicy:     "/path/to/policy.json",
+		SizeCategories: []config.SizeCategory{cat4K},
+	}
+
 	manifest := artifact.ManifestData{
-		Schema:            artifact.SchemaManifestV2,
-		RunID:             "20261008T120000Z",
-		SimulatorRevision: "unknown",
-		GoVersion:         "go1.24.0",
-		CostSource:        "AWS S3 pricing",
-		CostUnit:          "cu",
-		CostUnitNote:      "cents per month",
-		CostExample:       costExample,
+		Schema:                 artifact.SchemaManifestV3,
+		RunID:                  "20261008T120000Z",
+		SimulatorRevision:      "unknown",
+		GoVersion:              "go1.24.0",
+		Tiers:                  []string{"STANDARD", "COLD"},
+		BaseDeferDays:          3,
+		BaseMaxEvalHorizonDays: 180,
+		CostSource:             "AWS S3 pricing",
+		CostUnit:               "cu",
+		CostUnitNote:           "cents per month",
+		CostExample:            costExample,
+		ExperimentResolved:     resolvedExp,
 		Inputs: map[string]artifact.ManifestInputItem{
 			"trace": {Path: "/path/to/trace.csv.gz", SHA256: "aabbcc112233"},
 		},
@@ -321,15 +333,17 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 		t.Fatal(err)
 	}
 
+	optWin := artifact.OPTWindows{
+		TrainStart: 1002,
+		Split:      1014,
+		End:        1020,
+	}
+
 	traceSummary := artifact.TraceSummaryData{
-		Schema:   artifact.SchemaTraceSummaryV2,
-		NObjects: 100,
-		NDays:    20,
-		Windows: artifact.OPTWindows{
-			TrainStart: 1002,
-			Split:      1014,
-			End:        1020,
-		},
+		Schema:           artifact.SchemaTraceSummaryV2,
+		NObjects:         100,
+		NDays:            20,
+		Windows:          optWin,
 		TotalAccesses:    600,
 		AccessesByWindow: artifact.AccessesByWindow{Warmup: 50, Train: 350, Test: 200},
 		ClassCounts:      map[string]int64{"decay": 60, "steady": 40},
@@ -342,9 +356,10 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 	}
 
 	payback := artifact.PaybackData{
-		Schema: artifact.SchemaPaybackV1,
+		Schema: artifact.SchemaPaybackV2,
 		Rows: []artifact.PaybackRow{
 			{
+				Category:       "4KiB",
 				SizeBytes:      4096,
 				From:           "STANDARD",
 				To:             "COLD",
@@ -359,28 +374,33 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 		t.Fatal(err)
 	}
 
+	cDir := filepath.Join(dir, "categories", "4KiB")
+	if err := os.MkdirAll(cDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	artCat := artifact.Category{Name: "4KiB", SizeBytes: 4096}
+
 	opt := artifact.OPTData{
-		Schema:      artifact.SchemaOptV2,
+		Schema:      artifact.SchemaOptV3,
+		Category:    artCat,
 		Tiers:       []string{"STANDARD", "COLD"},
 		InitialTier: "STANDARD",
-		Windows: artifact.OPTWindows{
-			TrainStart: 1002,
-			Split:      1014,
-			End:        1020,
-		},
-		Train: artifact.OPTMetric{Total: 125.75, Storage: 100.5, Access: 20.25, Move: 5.0},
-		Test:  artifact.OPTMetric{Total: 62.875, Storage: 50.25, Access: 10.125, Move: 2.5},
-		Full:  artifact.OPTMetric{Total: 188.625, Storage: 150.75, Access: 30.375, Move: 7.5},
+		Windows:     optWin,
+		Train:       artifact.OPTMetric{Total: 125.75, Storage: 100.5, Access: 20.25, Move: 5.0},
+		Test:        artifact.OPTMetric{Total: 62.875, Storage: 50.25, Access: 10.125, Move: 2.5},
+		Full:        artifact.OPTMetric{Total: 188.625, Storage: 150.75, Access: 30.375, Move: 7.5},
 	}
-	if err := artifact.WriteJSON(filepath.Join(dir, "opt.json"), &opt); err != nil {
+	if err := artifact.WriteJSON(filepath.Join(cDir, "opt.json"), &opt); err != nil {
 		t.Fatal(err)
 	}
 
 	sweep := artifact.SweepData{
-		Schema:      artifact.SchemaSweepV2,
+		Schema:      artifact.SchemaSweepV3,
+		Category:    artCat,
 		Tiers:       []string{"STANDARD", "COLD"},
 		InitialTier: "STANDARD",
-		Windows:     opt.Windows,
+		Windows:     optWin,
 		ThetaGrid: artifact.ThetaGridArtifact{
 			Min:       0.01,
 			Max:       10.0,
@@ -414,7 +434,7 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 			},
 		},
 	}
-	if err := artifact.WriteJSON(filepath.Join(dir, "sweep.json"), &sweep); err != nil {
+	if err := artifact.WriteJSON(filepath.Join(cDir, "sweep.json"), &sweep); err != nil {
 		t.Fatal(err)
 	}
 
@@ -444,28 +464,32 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 	}
 
 	full := artifact.FullData{
-		Schema:      artifact.SchemaFullV2,
+		Schema:      artifact.SchemaFullV3,
+		Category:    artCat,
 		Tiers:       []string{"STANDARD", "COLD"},
 		InitialTier: "STANDARD",
-		Windows:     opt.Windows,
+		Windows:     optWin,
 		Candidates:  []artifact.CandidateB{chosenCand, baseCand},
 	}
-	if err := artifact.WriteJSON(filepath.Join(dir, "full.json"), &full); err != nil {
+	if err := artifact.WriteJSON(filepath.Join(cDir, "full.json"), &full); err != nil {
 		t.Fatal(err)
 	}
 
 	chosenID := chosenCand.ID
+	spVal := 1.0
 	proposal := artifact.ProposalData{
-		Schema:     artifact.SchemaProposalV1,
-		Status:     "FEASIBLE",
-		ChosenID:   &chosenID,
-		Chosen:     &chosenCand,
-		BaselineID: baseCand.ID,
-		Pareto:     []string{chosenCand.ID},
-		Stability:  &artifact.StabilityStats{K: 2, Spearman: 1.0},
-		ChosenGap:  &artifact.ChosenGap{TrainTotal: chosenCand.Train.Total, TestTotal: chosenCand.Test.Total},
+		Schema:       artifact.SchemaProposalV2,
+		Category:     artCat,
+		Status:       "FEASIBLE",
+		ChosenID:     &chosenID,
+		Chosen:       &chosenCand,
+		BaselineID:   baseCand.ID,
+		TopViolators: []artifact.ViolatorItem{},
+		Pareto:       []string{chosenCand.ID},
+		Stability:    &artifact.StabilityStats{K: 2, Spearman: &spVal},
+		ChosenGap:    &artifact.ChosenGap{TrainTotal: chosenCand.Train.Total, TestTotal: chosenCand.Test.Total},
 	}
-	if err := artifact.WriteJSON(filepath.Join(dir, "proposal.json"), &proposal); err != nil {
+	if err := artifact.WriteJSON(filepath.Join(cDir, "proposal.json"), &proposal); err != nil {
 		t.Fatal(err)
 	}
 
@@ -479,7 +503,7 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 		DeferDays:          3,
 		MaxEvalHorizonDays: 180,
 	}
-	if err := artifact.WriteJSON(filepath.Join(dir, "proposed_policy.json"), &propPol); err != nil {
+	if err := artifact.WriteJSON(filepath.Join(cDir, "proposed_policy.json"), &propPol); err != nil {
 		t.Fatal(err)
 	}
 
@@ -512,11 +536,11 @@ func TestU_RPT_01(t *testing.T) {
 		"manifest.json",
 		"trace_summary.json",
 		"payback.json",
-		"opt.json",
-		"sweep.json",
-		"full.json",
-		"proposal.json",
-		"proposed_policy.json",
+		filepath.Join("categories", "4KiB", "opt.json"),
+		filepath.Join("categories", "4KiB", "sweep.json"),
+		filepath.Join("categories", "4KiB", "full.json"),
+		filepath.Join("categories", "4KiB", "proposal.json"),
+		filepath.Join("categories", "4KiB", "proposed_policy.json"),
 	}
 	for _, rf := range reqFiles {
 		fdir := createRunDirFixture(t, false)
@@ -631,13 +655,18 @@ func TestU_RPT_06(t *testing.T) {
 		ResolvedBasePol: polPath,
 	}
 
-	manifest, err := report.GenerateManifest("RUN_TEST", expPath, exp, cm, metaPath, "")
+	var pol policy.Policy
+	if err := json.Unmarshal([]byte(polJSON), &pol); err != nil {
+		t.Fatal(err)
+	}
+
+	manifest, err := report.GenerateManifest("RUN_TEST", expPath, exp, cm, pol, metaPath)
 	if err != nil {
 		t.Fatalf("GenerateManifest failed: %v", err)
 	}
 
-	if manifest.Schema != artifact.SchemaManifestV2 {
-		t.Errorf("schema: got %s, want %s", manifest.Schema, artifact.SchemaManifestV2)
+	if manifest.Schema != artifact.SchemaManifestV3 {
+		t.Errorf("schema: got %s, want %s", manifest.Schema, artifact.SchemaManifestV3)
 	}
 	if manifest.RunID != "RUN_TEST" {
 		t.Errorf("run_id: got %s, want RUN_TEST", manifest.RunID)

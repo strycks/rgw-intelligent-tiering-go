@@ -1,5 +1,5 @@
 // Package report generates Markdown simulation reports from typed artifacts.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.4
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.4, docs/PLANS/algo/FIX_v2.md §7.5
 // Key Invariant: F18: Build info for revision, no hardcoded SHA; embed agentsnap snapshot.
 // Boundary: Manifest generation for run artifacts.
 
@@ -12,10 +12,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap"
+	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
 	"github.com/strycks/rgw-tiering-algo/internal/artifact"
 	"github.com/strycks/rgw-tiering-algo/internal/config"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
@@ -36,14 +38,14 @@ func FileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// GenerateManifest constructs the manifest/v2 artifact per FIX_v1 §9.4.
+// GenerateManifest constructs the manifest/v3 artifact per FIX_v2 §7.5.
 func GenerateManifest(
 	runID string,
 	expPath string,
 	exp *config.Experiment,
 	cm *cost.Model,
+	basePol policy.Policy,
 	traceMetaPath string,
-	labelsPath string,
 ) (*artifact.ManifestData, error) {
 	simRev := "unknown"
 	var vcsMod *bool
@@ -64,12 +66,16 @@ func GenerateManifest(
 		if path == "" {
 			return nil
 		}
-		hash, err := FileSHA256(path)
+		absPath, err := filepath.Abs(path)
 		if err != nil {
-			return fmt.Errorf("input %s: %w", name, err)
+			return fmt.Errorf("input %s abs %s: %w", name, path, err)
+		}
+		hash, err := FileSHA256(absPath)
+		if err != nil {
+			return fmt.Errorf("input %s hash %s: %w", name, absPath, err)
 		}
 		inputs[name] = artifact.ManifestInputItem{
-			Path:   path,
+			Path:   absPath,
 			SHA256: hash,
 		}
 		return nil
@@ -97,13 +103,6 @@ func GenerateManifest(
 			return nil, err
 		}
 	}
-	if labelsPath != "" {
-		if _, err := os.Stat(labelsPath); err == nil {
-			if err := addInput("labels", labelsPath); err != nil {
-				return nil, err
-			}
-		}
-	}
 
 	resolvedExp := *exp
 	if resolvedExp.Trace != "" {
@@ -115,18 +114,26 @@ func GenerateManifest(
 	resolvedExp.Cost = exp.ResolvedCost
 	resolvedExp.BasePolicy = exp.ResolvedBasePol
 
+	tiers := make([]string, len(basePol.Tiers))
+	for i, t := range basePol.Tiers {
+		tiers[i] = t.StorageClass
+	}
+
 	return &artifact.ManifestData{
-		Schema:             artifact.SchemaManifestV2,
-		RunID:              runID,
-		SimulatorRevision:  simRev,
-		VCSModified:        vcsMod,
-		GoVersion:          runtime.Version(),
-		ExperimentResolved: resolvedExp,
-		Inputs:             inputs,
-		AgentsnapSnapshot:  json.RawMessage(agentsnap.SnapshotJSON),
-		CostSource:         cm.Source,
-		CostUnit:           cm.Unit,
-		CostUnitNote:       cm.UnitNote,
-		CostExample:        cm.Example,
+		Schema:                 artifact.SchemaManifestV3,
+		RunID:                  runID,
+		SimulatorRevision:      simRev,
+		VCSModified:            vcsMod,
+		GoVersion:              runtime.Version(),
+		Tiers:                  tiers,
+		BaseDeferDays:          basePol.DeferDays,
+		BaseMaxEvalHorizonDays: basePol.MaxEvalHorizonDays,
+		ExperimentResolved:     resolvedExp,
+		Inputs:                 inputs,
+		AgentsnapSnapshot:      json.RawMessage(agentsnap.SnapshotJSON),
+		CostSource:             cm.Source,
+		CostUnit:               cm.Unit,
+		CostUnitNote:           cm.UnitNote,
+		CostExample:            cm.Example,
 	}, nil
 }

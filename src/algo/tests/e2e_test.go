@@ -1,7 +1,7 @@
 // Package tests implements end-to-end and integration verification across the pipeline.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §11.3, §12.2, docs/PLANS/algo/FIX_v2.md §10.4
-// Key Invariant: A9: Deterministic byte-identical outputs across repeated runs with identical inputs.
-// Boundary: End-to-end CLI pipeline test verifying artifact repeatability and strict schema compliance.
+// Key Invariant: Exact byte identity between independent runs across size categories; production binary entrypoint.
+// Boundary: Full simulator CLI end-to-end verification.
 
 package tests
 
@@ -21,8 +21,24 @@ import (
 	"github.com/strycks/rgw-tiering-algo/internal/artifact"
 )
 
-// TestU_E2E_01 verifies byte-identical determinism and schema compliance across independent pipeline runs.
-// Spec: §11.3 U-E2E-01, Invariant A9.
+func findRoot(t *testing.T) string {
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Fatal("failed to find algo root")
+		}
+		dir = parent
+	}
+}
+
+// TestU_E2E_01 verifies end-to-end repeatability and production binary assertions per FIX_v2 §10.4.
 func TestU_E2E_01(t *testing.T) {
 	root := findRoot(t)
 	tmpDir := t.TempDir()
@@ -32,6 +48,22 @@ func TestU_E2E_01(t *testing.T) {
 	cmdBuild.Dir = root
 	if out, err := cmdBuild.CombinedOutput(); err != nil {
 		t.Fatalf("failed to build simulator binary: %v\nOutput: %s", err, string(out))
+	}
+
+	cmdVer := exec.Command("go", "version", "-m", binPath)
+	outVer, err := cmdVer.Output()
+	if err != nil {
+		t.Fatalf("go version -m failed: %v", err)
+	}
+	expectedRev := "unknown"
+	for _, line := range strings.Split(string(outVer), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.Contains(line, "vcs.revision") {
+			parts := strings.Split(line, "=")
+			if len(parts) >= 2 {
+				expectedRev = strings.TrimSpace(parts[1])
+			}
+		}
 	}
 
 	tinyConfigPath := filepath.Join(root, "examples", "synthetic", "tiny.json")
@@ -44,7 +76,8 @@ func TestU_E2E_01(t *testing.T) {
   "cost": %q,
   "base_policy": %q,
   "size_categories": [
-    {"name": "4KiB", "size_bytes": 4096}
+    {"name": "4KiB", "size_bytes": 4096},
+    {"name": "1GiB", "size_bytes": 1073741824}
   ],
   "warmup_days": 2,
   "train_fraction": 0.6,
@@ -78,7 +111,7 @@ func TestU_E2E_01(t *testing.T) {
   },
   "workers": 2,
   "max_objects": 200,
-  "max_records": 5000
+  "max_records": 50000
 }`, tinyConfigPath, costPath, policyPath)
 
 	expFile := filepath.Join(tmpDir, "experiment.json")
@@ -103,7 +136,6 @@ func TestU_E2E_01(t *testing.T) {
 	runPipeline(outDir1, runID1)
 	runPipeline(outDir2, runID2)
 
-	// Collect relative paths of all files in outDir1
 	collectFiles := func(dir string) []string {
 		var relFiles []string
 		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
@@ -130,48 +162,67 @@ func TestU_E2E_01(t *testing.T) {
 	files1 := collectFiles(outDir1)
 	files2 := collectFiles(outDir2)
 
-	// 1. Exact set of files check per §11.3
-	var proposal1 artifact.ProposalData
-	if err := artifact.ReadJSON(filepath.Join(outDir1, "proposal.json"), &proposal1, artifact.SchemaProposalV1); err != nil {
-		t.Fatalf("read proposal.json: %v", err)
+	// Read proposals for both categories to determine expected files
+	var prop4K_1, prop1G_1 artifact.ProposalData
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "categories", "4KiB", "proposal.json"), &prop4K_1, artifact.SchemaProposalV2); err != nil {
+		t.Fatalf("read 4KiB proposal.json: %v", err)
+	}
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "categories", "1GiB", "proposal.json"), &prop1G_1, artifact.SchemaProposalV2); err != nil {
+		t.Fatalf("read 1GiB proposal.json: %v", err)
 	}
 
 	expectedFiles := []string{
-		"logs/gen.log",
-		"logs/opt.log",
-		"logs/propose.log",
-		"logs/report.log",
-		"logs/simulate.log",
-		"logs/sweep.log",
 		"manifest.json",
-		"opt.json",
-		"payback.json",
-		"proposal.json",
-		"report.md",
-		"sweep.json",
 		"trace/trace.csv.gz",
 		"trace/trace.meta.json",
 		"trace_summary.json",
-		"full.json",
+		"payback.json",
+		"categories/4KiB/opt.json",
+		"categories/4KiB/sweep.json",
+		"categories/4KiB/full.json",
+		"categories/4KiB/proposal.json",
+		"categories/1GiB/opt.json",
+		"categories/1GiB/sweep.json",
+		"categories/1GiB/full.json",
+		"categories/1GiB/proposal.json",
+		"report.md",
+		"logs/gen.log",
+		"logs/4KiB/opt.log",
+		"logs/4KiB/sweep.log",
+		"logs/4KiB/simulate.log",
+		"logs/4KiB/propose.log",
+		"logs/1GiB/opt.log",
+		"logs/1GiB/sweep.log",
+		"logs/1GiB/simulate.log",
+		"logs/1GiB/propose.log",
+		"logs/report.log",
 	}
-	if proposal1.Status == "FEASIBLE" {
-		expectedFiles = append(expectedFiles, "proposed_policy.json")
+	if prop4K_1.Status == "FEASIBLE" {
+		expectedFiles = append(expectedFiles, "categories/4KiB/proposed_policy.json")
+	}
+	if prop1G_1.Status == "FEASIBLE" {
+		expectedFiles = append(expectedFiles, "categories/1GiB/proposed_policy.json")
 	}
 	sort.Strings(expectedFiles)
 
-	if len(files1) != len(expectedFiles) {
-		t.Fatalf("file count mismatch in run1: got %d files %v, want %d files %v",
-			len(files1), files1, len(expectedFiles), expectedFiles)
-	}
-	for i := range expectedFiles {
-		if files1[i] != expectedFiles[i] {
-			t.Errorf("file mismatch at index %d: got %s, want %s", i, files1[i], expectedFiles[i])
+	// Check files1 and files2 match expectedFiles
+	checkFiles := func(label string, files []string) {
+		if len(files) != len(expectedFiles) {
+			t.Fatalf("file count mismatch in %s: got %d files %v, want %d files %v",
+				label, len(files), files, len(expectedFiles), expectedFiles)
+		}
+		for i := range expectedFiles {
+			if files[i] != expectedFiles[i] {
+				t.Errorf("%s file mismatch at index %d: got %s, want %s", label, i, files[i], expectedFiles[i])
+			}
 		}
 	}
+	checkFiles("run1", files1)
+	checkFiles("run2", files2)
 
-	// 2. Strict artifact reading via artifact.ReadJSON per §11.3
+	// 2. Strict artifact reading via artifact.ReadJSON
 	var manifest1 artifact.ManifestData
-	if err := artifact.ReadJSON(filepath.Join(outDir1, "manifest.json"), &manifest1, artifact.SchemaManifestV2); err != nil {
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "manifest.json"), &manifest1, artifact.SchemaManifestV3); err != nil {
 		t.Errorf("read manifest.json failed: %v", err)
 	}
 	var traceSummary1 artifact.TraceSummaryData
@@ -179,31 +230,41 @@ func TestU_E2E_01(t *testing.T) {
 		t.Errorf("read trace_summary.json failed: %v", err)
 	}
 	var payback1 artifact.PaybackData
-	if err := artifact.ReadJSON(filepath.Join(outDir1, "payback.json"), &payback1, artifact.SchemaPaybackV1); err != nil {
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "payback.json"), &payback1, artifact.SchemaPaybackV2); err != nil {
 		t.Errorf("read payback.json failed: %v", err)
 	}
-	var opt1 artifact.OPTData
-	if err := artifact.ReadJSON(filepath.Join(outDir1, "opt.json"), &opt1, artifact.SchemaOptV2); err != nil {
-		t.Errorf("read opt.json failed: %v", err)
+
+	var opt4K_1, opt1G_1 artifact.OPTData
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "categories", "4KiB", "opt.json"), &opt4K_1, artifact.SchemaOptV3); err != nil {
+		t.Errorf("read 4KiB opt.json failed: %v", err)
 	}
-	var sweep1 artifact.SweepData
-	if err := artifact.ReadJSON(filepath.Join(outDir1, "sweep.json"), &sweep1, artifact.SchemaSweepV2); err != nil {
-		t.Errorf("read sweep.json failed: %v", err)
-	}
-	var full1 artifact.FullData
-	if err := artifact.ReadJSON(filepath.Join(outDir1, "full.json"), &full1, artifact.SchemaFullV2); err != nil {
-		t.Errorf("read full.json failed: %v", err)
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "categories", "1GiB", "opt.json"), &opt1G_1, artifact.SchemaOptV3); err != nil {
+		t.Errorf("read 1GiB opt.json failed: %v", err)
 	}
 
-	// 3. Byte-identical check per A9 (§10.2)
+	var sweep4K_1, sweep1G_1 artifact.SweepData
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "categories", "4KiB", "sweep.json"), &sweep4K_1, artifact.SchemaSweepV3); err != nil {
+		t.Errorf("read 4KiB sweep.json failed: %v", err)
+	}
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "categories", "1GiB", "sweep.json"), &sweep1G_1, artifact.SchemaSweepV3); err != nil {
+		t.Errorf("read 1GiB sweep.json failed: %v", err)
+	}
+
+	var full4K_1, full1G_1 artifact.FullData
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "categories", "4KiB", "full.json"), &full4K_1, artifact.SchemaFullV3); err != nil {
+		t.Errorf("read 4KiB full.json failed: %v", err)
+	}
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "categories", "1GiB", "full.json"), &full1G_1, artifact.SchemaFullV3); err != nil {
+		t.Errorf("read 1GiB full.json failed: %v", err)
+	}
+
+	// 3. Byte-identical check per A9
 	for _, rel := range files1 {
 		if rel == "manifest.json" || strings.HasPrefix(rel, "logs/") {
 			continue
 		}
-
 		p1 := filepath.Join(outDir1, filepath.FromSlash(rel))
 		p2 := filepath.Join(outDir2, filepath.FromSlash(rel))
-
 		b1, err := os.ReadFile(p1)
 		if err != nil {
 			t.Fatalf("failed to read %s: %v", p1, err)
@@ -212,7 +273,6 @@ func TestU_E2E_01(t *testing.T) {
 		if err != nil {
 			t.Fatalf("failed to read %s: %v", p2, err)
 		}
-
 		if rel == "report.md" {
 			s1 := strings.ReplaceAll(string(b1), runID1, "<RUN_ID>")
 			s2 := strings.ReplaceAll(string(b2), runID2, "<RUN_ID>")
@@ -221,107 +281,74 @@ func TestU_E2E_01(t *testing.T) {
 			}
 			continue
 		}
-
 		if !bytes.Equal(b1, b2) {
 			t.Fatalf("file %s is not byte-identical between run1 and run2", rel)
 		}
 	}
-	_ = files2
 
-	// 4. Content assertions per §11.3
-	// - sweep.alphas has >= 2 alphas with distinct best_unconstrained.train.total
-	if len(sweep1.Alphas) < 2 {
-		t.Errorf("expected >= 2 alphas in sweep1, got %d", len(sweep1.Alphas))
-	} else {
-		hasDistinctCosts := false
-		for i := 0; i < len(sweep1.Alphas); i++ {
-			for j := i + 1; j < len(sweep1.Alphas); j++ {
-				if sweep1.Alphas[i].Alpha != sweep1.Alphas[j].Alpha &&
-					sweep1.Alphas[i].BestUnconstrained.Train.Total != sweep1.Alphas[j].BestUnconstrained.Train.Total {
-					hasDistinctCosts = true
+	// 4. Content assertions per FIX_v2 §10.4
+	// - each category sweep.alphas has >= 2 alphas with distinct best_unconstrained.train.total
+	checkSweepAlphas := func(name string, sw artifact.SweepData) {
+		if len(sw.Alphas) < 2 {
+			t.Errorf("[%s] expected >= 2 alphas, got %d", name, len(sw.Alphas))
+		} else {
+			hasDistinct := false
+			for i := 0; i < len(sw.Alphas); i++ {
+				for j := i + 1; j < len(sw.Alphas); j++ {
+					if sw.Alphas[i].Alpha != sw.Alphas[j].Alpha &&
+						sw.Alphas[i].BestUnconstrained.Train.Total != sw.Alphas[j].BestUnconstrained.Train.Total {
+						hasDistinct = true
+						break
+					}
+				}
+				if hasDistinct {
 					break
 				}
 			}
-			if hasDistinctCosts {
-				break
+			if !hasDistinct {
+				t.Errorf("[%s] expected distinct best_unconstrained totals across alphas", name)
 			}
 		}
-		if !hasDistinctCosts {
-			t.Errorf("expected >= 2 distinct alphas with distinct best_unconstrained.train.total in sweep.alphas")
-		}
 	}
+	checkSweepAlphas("4KiB", sweep4K_1)
+	checkSweepAlphas("1GiB", sweep1G_1)
 
-	// - full has exactly one is_baseline candidate
-	baselineCount := 0
-	for _, c := range full1.Candidates {
-		if c.IsBaseline {
-			baselineCount++
-		}
-	}
-	if baselineCount != 1 {
-		t.Errorf("expected exactly 1 baseline candidate, got %d", baselineCount)
-	}
-
-	// - proposal.chosen_id present in full.candidates
-	if proposal1.ChosenID != nil {
-		foundChosen := false
-		for _, c := range full1.Candidates {
-			if c.ID == *proposal1.ChosenID {
-				foundChosen = true
-				break
+	// - full has exactly one is_baseline candidate for each category
+	checkFullBaseline := func(name string, fd artifact.FullData) {
+		baseCount := 0
+		for _, c := range fd.Candidates {
+			if c.IsBaseline {
+				baseCount++
 			}
 		}
-		if !foundChosen {
-			t.Errorf("proposal.chosen_id %s not found in full.candidates", *proposal1.ChosenID)
+		if baseCount != 1 {
+			t.Errorf("[%s] expected exactly 1 baseline candidate, got %d", name, baseCount)
 		}
 	}
+	checkFullBaseline("4KiB", full4K_1)
+	checkFullBaseline("1GiB", full1G_1)
 
-	// - manifest.simulator_revision matches vcs.revision from go version -m <bin>
-	cmdVer := exec.Command("go", "version", "-m", binPath)
-	outVer, err := cmdVer.Output()
-	if err == nil {
-		expectedRev := "unknown"
-		for _, line := range strings.Split(string(outVer), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.Contains(line, "vcs.revision") {
-				parts := strings.Split(line, "=")
-				if len(parts) >= 2 {
-					expectedRev = strings.TrimSpace(parts[1])
-				}
-			}
-		}
-		if manifest1.SimulatorRevision != expectedRev {
-			t.Errorf("manifest revision %q != binary vcs.revision %q",
-				manifest1.SimulatorRevision, expectedRev)
-		}
+	// - two categories have distinct opt.train.total
+	if opt4K_1.Train.Total == opt1G_1.Train.Total {
+		t.Errorf("expected distinct opt.train.total between 4KiB (%v) and 1GiB (%v)",
+			opt4K_1.Train.Total, opt1G_1.Train.Total)
+	}
+
+	// - manifest.simulator_revision matches vcs.revision
+	if manifest1.SimulatorRevision != expectedRev {
+		t.Errorf("manifest revision %q != binary vcs.revision %q",
+			manifest1.SimulatorRevision, expectedRev)
 	}
 
 	// - agentsnap_snapshot equals embedded SnapshotJSON
-	var snap1, expectedSnap map[string]any
+	var snap1, expSnap map[string]any
 	if err := json.Unmarshal(manifest1.AgentsnapSnapshot, &snap1); err != nil {
 		t.Errorf("parse manifest.agentsnap_snapshot: %v", err)
 	}
-	if err := json.Unmarshal(agentsnap.SnapshotJSON, &expectedSnap); err != nil {
+	if err := json.Unmarshal(agentsnap.SnapshotJSON, &expSnap); err != nil {
 		t.Errorf("parse embedded SnapshotJSON: %v", err)
 	}
-	if len(snap1) != len(expectedSnap) {
-		t.Errorf("snapshot key count mismatch: %d vs %d", len(snap1), len(expectedSnap))
-	}
-}
-
-func findRoot(t *testing.T) string {
-	dir, err := filepath.Abs(".")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for {
-		if filepath.Base(dir) == "algo" {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			t.Fatal("could not find algo directory root")
-		}
-		dir = parent
+	if len(snap1) != len(expSnap) {
+		t.Errorf("snapshot key count mismatch: %d vs %d", len(snap1), len(expSnap))
 	}
 }

@@ -1,11 +1,12 @@
 // Package main tests CLI entrypoint subcommands, output isolation, and error propagation.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.5, §11.2, docs/PLANS/algo/FIX_v2.md §5.3
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.5, §11.2, docs/PLANS/algo/FIX_v2.md §5.3, §10.3
 // Key Invariant: Subcommands only write --out or into --out-dir; fail-closed on invalid input.
 // Boundary: Simulator CLI integration tests.
 
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/strycks/rgw-tiering-algo/internal/artifact"
+	"github.com/strycks/rgw-tiering-algo/internal/config"
 )
 
 func createMinimalValidSetup(t *testing.T) (expPath, costPath, polPath string) {
@@ -118,7 +120,8 @@ func TestU_PROP_02(t *testing.T) {
 	}
 
 	infeasibleFull := artifact.FullData{
-		Schema:      artifact.SchemaFullV2,
+		Schema:      artifact.SchemaFullV3,
+		Category:    artifact.Category{Name: "4KiB", SizeBytes: 4096},
 		Tiers:       []string{"STANDARD", "COLD"},
 		InitialTier: "STANDARD",
 		Candidates: []artifact.CandidateB{
@@ -164,7 +167,7 @@ func TestU_PROP_02(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = handlePropose([]string{"--experiment", infExpPath, "--full", fullPath, "--out-dir", infeasibleDir})
+	err = handlePropose([]string{"--experiment", infExpPath, "--category", "4KiB", "--full", fullPath, "--out-dir", infeasibleDir})
 	if err == nil {
 		t.Fatal("expected handlePropose to fail on stale proposed_policy.json, got nil")
 	}
@@ -188,16 +191,16 @@ func TestU_CLI_01(t *testing.T) {
 	unwritableDir := filepath.Join(blockingFile, "subdir")
 
 	// 1. Test unwritable output paths
-	if err := handleOpt([]string{"--experiment", expPath, "--out", unwritableOut}); err == nil {
+	if err := handleOpt([]string{"--experiment", expPath, "--category", "4KiB", "--out", unwritableOut}); err == nil {
 		t.Error("opt should fail when out path is unwritable")
 	}
-	if err := handleSweep([]string{"--experiment", expPath, "--opt", expPath, "--out", unwritableOut}); err == nil {
+	if err := handleSweep([]string{"--experiment", expPath, "--category", "4KiB", "--opt", expPath, "--out", unwritableOut}); err == nil {
 		t.Error("sweep should fail when out path is unwritable")
 	}
-	if err := handleSimulate([]string{"--experiment", expPath, "--sweep", expPath, "--opt", expPath, "--out", unwritableOut}); err == nil {
+	if err := handleSimulate([]string{"--experiment", expPath, "--category", "4KiB", "--sweep", expPath, "--opt", expPath, "--out", unwritableOut}); err == nil {
 		t.Error("simulate should fail when out path is unwritable")
 	}
-	if err := handlePropose([]string{"--experiment", expPath, "--full", expPath, "--out-dir", unwritableDir}); err == nil {
+	if err := handlePropose([]string{"--experiment", expPath, "--category", "4KiB", "--full", expPath, "--out-dir", unwritableDir}); err == nil {
 		t.Error("propose should fail when out-dir is unwritable")
 	}
 	if err := handleReport([]string{"--run-dir", expPath, "--out", unwritableOut}); err == nil {
@@ -217,7 +220,7 @@ func TestU_CLI_01(t *testing.T) {
 	}
 
 	validOut := filepath.Join(tmpDir, "valid_out.json")
-	if err := handleOpt([]string{"--experiment", corruptJSONPath, "--out", validOut}); err == nil {
+	if err := handleOpt([]string{"--experiment", corruptJSONPath, "--category", "4KiB", "--out", validOut}); err == nil {
 		t.Error("opt should fail on corrupt experiment JSON")
 	}
 	if _, err := os.Stat(validOut); err == nil {
@@ -261,4 +264,231 @@ func TestU_CLI_02(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// TestU_CAT_01 verifies independent size category pipelines and determinism per FIX_v2 §10.3.
+func TestU_CAT_01(t *testing.T) {
+	dir := t.TempDir()
+
+	costData, err := os.ReadFile(filepath.Join("..", "..", "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	costPath := filepath.Join(dir, "cost.json")
+	if err := os.WriteFile(costPath, costData, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	polData, err := os.ReadFile(filepath.Join("..", "..", "examples", "base_policy.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	polPath := filepath.Join(dir, "policy.json")
+	if err := os.WriteFile(polPath, polData, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tinyPath, err := filepath.Abs(filepath.Join("..", "..", "examples", "synthetic", "tiny.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expContentOrderA := fmt.Sprintf(`{
+  "schema": "rgw-tiering-algo/experiment/v3",
+  "generator_config": %q,
+  "cost": %q,
+  "base_policy": %q,
+  "size_categories": [
+    {"name": "4KiB", "size_bytes": 4096},
+    {"name": "1MiB", "size_bytes": 1048576},
+    {"name": "1GiB", "size_bytes": 1073741824}
+  ],
+  "warmup_days": 2,
+  "train_fraction": 0.6,
+  "objective": {
+    "minimize": "total_cost",
+    "constraints": []
+  },
+  "alpha_grid": [0.3, 0.6],
+  "refine_rounds": 0,
+  "refine_top": 1,
+  "refine_points": 2,
+  "theta_grid": {
+    "min": 0.01,
+    "max": 10.0,
+    "rel_step": 0.1,
+    "max_points": 200
+  },
+  "k_per_alpha": 1,
+  "top_k": 1,
+  "cd": {
+    "restarts": 1,
+    "max_rounds": 1,
+    "seed": 101
+  },
+  "workers": 1,
+  "max_objects": 50,
+  "max_records": 50000
+}`, tinyPath, costPath, polPath)
+
+	expPathA := filepath.Join(dir, "experimentA.json")
+	if err := os.WriteFile(expPathA, []byte(expContentOrderA), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDirA := filepath.Join(dir, "runA")
+	if err := handleRun([]string{"--experiment", expPathA, "--out-dir", outDirA, "--run-id", "RUN_CAT_TEST"}); err != nil {
+		t.Fatalf("handleRun A failed: %v", err)
+	}
+
+	// 1. Check categories/ directory has exactly 3 folders matching names
+	catNames := []string{"4KiB", "1MiB", "1GiB"}
+	catSizes := map[string]int64{"4KiB": 4096, "1MiB": 1048576, "1GiB": 1073741824}
+
+	entries, err := os.ReadDir(filepath.Join(outDirA, "categories"))
+	if err != nil {
+		t.Fatalf("read categories dir: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 category directories, got %d", len(entries))
+	}
+	for _, e := range entries {
+		if catSizes[e.Name()] <= 0 {
+			t.Errorf("unexpected category directory %s", e.Name())
+		}
+	}
+
+	// 2. Check each artifact has matching Category {name, size_bytes}
+	for _, name := range catNames {
+		expectedSize := catSizes[name]
+		cDir := filepath.Join(outDirA, "categories", name)
+
+		var opt artifact.OPTData
+		if err := artifact.ReadJSON(filepath.Join(cDir, "opt.json"), &opt, artifact.SchemaOptV3); err != nil {
+			t.Fatalf("read opt [%s]: %v", name, err)
+		}
+		if opt.Category.Name != name || opt.Category.SizeBytes != expectedSize {
+			t.Errorf("opt [%s] category mismatch: got %+v", name, opt.Category)
+		}
+
+		var sweep artifact.SweepData
+		if err := artifact.ReadJSON(filepath.Join(cDir, "sweep.json"), &sweep, artifact.SchemaSweepV3); err != nil {
+			t.Fatalf("read sweep [%s]: %v", name, err)
+		}
+		if sweep.Category.Name != name || sweep.Category.SizeBytes != expectedSize {
+			t.Errorf("sweep [%s] category mismatch: got %+v", name, sweep.Category)
+		}
+
+		var full artifact.FullData
+		if err := artifact.ReadJSON(filepath.Join(cDir, "full.json"), &full, artifact.SchemaFullV3); err != nil {
+			t.Fatalf("read full [%s]: %v", name, err)
+		}
+		if full.Category.Name != name || full.Category.SizeBytes != expectedSize {
+			t.Errorf("full [%s] category mismatch: got %+v", name, full.Category)
+		}
+
+		var prop artifact.ProposalData
+		if err := artifact.ReadJSON(filepath.Join(cDir, "proposal.json"), &prop, artifact.SchemaProposalV2); err != nil {
+			t.Fatalf("read proposal [%s]: %v", name, err)
+		}
+		if prop.Category.Name != name || prop.Category.SizeBytes != expectedSize {
+			t.Errorf("proposal [%s] category mismatch: got %+v", name, prop.Category)
+		}
+	}
+
+	// 3. Check ds.Objects[*].Size for each category = that size (checked through the internal function loadAndAggregateDataset)
+	expA, err := config.Load(expPathA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expA.ResolvedTrace = filepath.Join(outDirA, "trace", "trace.csv.gz")
+	for _, name := range catNames {
+		expectedSize := catSizes[name]
+		ds, err := loadAndAggregateDataset(expA, expectedSize)
+		if err != nil {
+			t.Fatalf("loadAndAggregateDataset [%s]: %v", name, err)
+		}
+		for i, obj := range ds.Objects {
+			if obj.Size != expectedSize {
+				t.Fatalf("category %s obj[%d] size %d != %d", name, i, obj.Size, expectedSize)
+			}
+		}
+	}
+
+	// 4. Payback rows = 3 * number of demotion tier pairs
+	var pb artifact.PaybackData
+	if err := artifact.ReadJSON(filepath.Join(outDirA, "payback.json"), &pb, artifact.SchemaPaybackV2); err != nil {
+		t.Fatalf("read payback: %v", err)
+	}
+	// With 3 tiers (STANDARD, COLD, GLACIER), pairs are (STANDARD->COLD, STANDARD->GLACIER, COLD->GLACIER) = 3 pairs
+	expectedPbRows := 3 * 3
+	if len(pb.Rows) != expectedPbRows {
+		t.Fatalf("payback rows count: got %d, want %d", len(pb.Rows), expectedPbRows)
+	}
+
+	// 5. Reorder categories in experiment: byte-identical category artifacts
+	expContentOrderB := fmt.Sprintf(`{
+  "schema": "rgw-tiering-algo/experiment/v3",
+  "generator_config": %q,
+  "cost": %q,
+  "base_policy": %q,
+  "size_categories": [
+    {"name": "1GiB", "size_bytes": 1073741824},
+    {"name": "4KiB", "size_bytes": 4096},
+    {"name": "1MiB", "size_bytes": 1048576}
+  ],
+  "warmup_days": 2,
+  "train_fraction": 0.6,
+  "objective": {
+    "minimize": "total_cost",
+    "constraints": []
+  },
+  "alpha_grid": [0.3, 0.6],
+  "refine_rounds": 0,
+  "refine_top": 1,
+  "refine_points": 2,
+  "theta_grid": {
+    "min": 0.01,
+    "max": 10.0,
+    "rel_step": 0.1,
+    "max_points": 200
+  },
+  "k_per_alpha": 1,
+  "top_k": 1,
+  "cd": {
+    "restarts": 1,
+    "max_rounds": 1,
+    "seed": 101
+  },
+  "workers": 1,
+  "max_objects": 50,
+  "max_records": 50000
+}`, tinyPath, costPath, polPath)
+
+	expPathB := filepath.Join(dir, "experimentB.json")
+	if err := os.WriteFile(expPathB, []byte(expContentOrderB), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDirB := filepath.Join(dir, "runB")
+	if err := handleRun([]string{"--experiment", expPathB, "--out-dir", outDirB, "--run-id", "RUN_CAT_TEST"}); err != nil {
+		t.Fatalf("handleRun B failed: %v", err)
+	}
+
+	// Compare each category's artifacts byte-for-byte between Run A and Run B
+	for _, name := range catNames {
+		for _, artFile := range []string{"opt.json", "sweep.json", "full.json", "proposal.json"} {
+			bA, err := os.ReadFile(filepath.Join(outDirA, "categories", name, artFile))
+			if err != nil {
+				t.Fatalf("read A %s/%s: %v", name, artFile, err)
+			}
+			bB, err := os.ReadFile(filepath.Join(outDirB, "categories", name, artFile))
+			if err != nil {
+				t.Fatalf("read B %s/%s: %v", name, artFile, err)
+			}
+			if !bytes.Equal(bA, bB) {
+				t.Fatalf("category %s artifact %s is not byte-identical across category orderings", name, artFile)
+			}
+		}
+	}
 }

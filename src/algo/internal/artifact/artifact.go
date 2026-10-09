@@ -1,5 +1,5 @@
 // Package artifact manages typed input and output JSON artifacts for the tiering simulator.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.5, §10, docs/PLANS/algo/FIX_v2.md §7.1
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.5, §10, docs/PLANS/algo/FIX_v2.md §7.1, §7.2
 // Key Invariant: Typed schemas; fail-closed on unknown fields and trailing data; atomic file writes.
 // Boundary: Simulation pipeline artifact reading, writing, and schema validation.
 
@@ -30,13 +30,25 @@ func FormatCandidateID(alpha float64, theta []float64, m int64) string {
 
 const (
 	SchemaOptV2          = "rgw-tiering-algo/opt/v2"
+	SchemaOptV3          = "rgw-tiering-algo/opt/v3"
 	SchemaSweepV2        = "rgw-tiering-algo/sweep/v2"
+	SchemaSweepV3        = "rgw-tiering-algo/sweep/v3"
 	SchemaFullV2         = "rgw-tiering-algo/full/v2"
+	SchemaFullV3         = "rgw-tiering-algo/full/v3"
 	SchemaProposalV1     = "rgw-tiering-algo/proposal/v1"
+	SchemaProposalV2     = "rgw-tiering-algo/proposal/v2"
 	SchemaPaybackV1      = "rgw-tiering-algo/payback/v1"
+	SchemaPaybackV2      = "rgw-tiering-algo/payback/v2"
 	SchemaTraceSummaryV2 = "rgw-tiering-algo/trace_summary/v2"
 	SchemaManifestV2     = "rgw-tiering-algo/manifest/v2"
+	SchemaManifestV3     = "rgw-tiering-algo/manifest/v3"
 )
+
+// Category describes a fixed size evaluation tier per FIX_v2 §7.2.
+type Category struct {
+	Name      string `json:"name"`
+	SizeBytes int64  `json:"size_bytes"`
+}
 
 // OPTWindows represents window boundaries in opt.json.
 
@@ -103,6 +115,19 @@ type OutOfRangeStats struct {
 	AboveMax int64 `json:"above_max"`
 }
 
+type SweepCounts struct {
+	RecordsTrain int64 `json:"records_train"`
+	RecordsTest  int64 `json:"records_test"`
+	PairsTrain   int64 `json:"pairs_train"`
+	PairsTest    int64 `json:"pairs_test"`
+}
+
+type CDStats struct {
+	SliceBuilds int64 `json:"slice_builds"`
+	PairVisits  int64 `json:"pair_visits"`
+	TestEvals   int64 `json:"test_evals"`
+}
+
 // AlphaArtifact records Layer A evaluation results for a single alpha.
 type AlphaArtifact struct {
 	Alpha             float64         `json:"alpha"`
@@ -110,6 +135,8 @@ type AlphaArtifact struct {
 	Round             int             `json:"round"`
 	NCandidates       int             `json:"n_candidates"`
 	OutOfRange        OutOfRangeStats `json:"out_of_range"`
+	Counts            SweepCounts     `json:"counts"`
+	CD                *CDStats        `json:"cd" nullable:"true"`
 	Kept              []CandidateA    `json:"kept"`
 	BestUnconstrained CandidateA      `json:"best_unconstrained"`
 	ThetaStarID       string          `json:"theta_star_id"`
@@ -145,13 +172,14 @@ type CandidateB struct {
 	DeltaTotalTrain    float64                       `json:"delta_total_train"`
 	DeltaTotalTest     float64                       `json:"delta_total_test"`
 	JobsByPath         map[string]int64              `json:"jobs_by_path"`
-	FinalTierFraction  []float64                     `json:"final_tier_fraction"`
-	ByClass            map[string]ClassWindowMetrics `json:"by_class,omitempty"`
+	FinalTierFraction  []float64                     `json:"final_tier_fraction" nullable:"true"`
+	ByClass            map[string]ClassWindowMetrics `json:"by_class"`
 }
 
-// FullData represents the full/v2 artifact.
+// FullData represents the full/v3 artifact per FIX_v2 §7.2.
 type FullData struct {
 	Schema      string       `json:"schema"`
+	Category    Category     `json:"category"`
 	Tiers       []string     `json:"tiers"`
 	InitialTier string       `json:"initial_tier"`
 	Windows     OPTWindows   `json:"windows"`
@@ -164,6 +192,7 @@ func (f *FullData) GetSchema() string {
 
 type SweepData struct {
 	Schema      string            `json:"schema"`
+	Category    Category          `json:"category"`
 	Tiers       []string          `json:"tiers"`
 	InitialTier string            `json:"initial_tier"`
 	Windows     OPTWindows        `json:"windows"`
@@ -178,6 +207,7 @@ func (s *SweepData) GetSchema() string {
 
 type OPTData struct {
 	Schema      string     `json:"schema"`
+	Category    Category   `json:"category"`
 	Tiers       []string   `json:"tiers"`
 	InitialTier string     `json:"initial_tier"`
 	Windows     OPTWindows `json:"windows"`
@@ -264,13 +294,14 @@ func ReadJSON(path string, v interface{}, expectedSchema string) error {
 
 // PaybackRow describes cost differences and payback period for a tier transition.
 type PaybackRow struct {
+	Category       string   `json:"category"`
 	SizeBytes      int64    `json:"size_bytes"`
 	From           string   `json:"from"`
 	To             string   `json:"to"`
 	MoveCost       float64  `json:"move_cost"`
 	MoveCostPerGiB float64  `json:"move_cost_per_gib"`
 	SavingPerDay   float64  `json:"saving_per_day"`
-	PaybackDays    *float64 `json:"payback_days"`
+	PaybackDays    *float64 `json:"payback_days" nullable:"true"`
 }
 
 // PaybackData represents the payback/v1 artifact.
@@ -327,8 +358,8 @@ type ViolatorItem struct {
 }
 
 type StabilityStats struct {
-	K        int     `json:"k"`
-	Spearman float64 `json:"spearman"`
+	K        int      `json:"k"`
+	Spearman *float64 `json:"spearman" nullable:"true"`
 }
 
 type ChosenGap struct {
@@ -336,17 +367,19 @@ type ChosenGap struct {
 	TestTotal  float64 `json:"test_total"`
 }
 
-// ProposalData represents the proposal/v1 artifact.
+// ProposalData represents the proposal/v2 artifact per FIX_v2 §7.2.
 type ProposalData struct {
-	Schema       string          `json:"schema"`
-	Status       string          `json:"status"`
-	ChosenID     *string         `json:"chosen_id"`
-	Chosen       *CandidateB     `json:"chosen"`
-	BaselineID   string          `json:"baseline_id"`
-	TopViolators []ViolatorItem  `json:"top_violators,omitempty"`
-	Pareto       []string        `json:"pareto"`
-	Stability    *StabilityStats `json:"stability"`
-	ChosenGap    *ChosenGap      `json:"chosen_gap"`
+	Schema              string          `json:"schema"`
+	Category            Category        `json:"category"`
+	Status              string          `json:"status"`
+	ChosenID            *string         `json:"chosen_id" nullable:"true"`
+	Chosen              *CandidateB     `json:"chosen" nullable:"true"`
+	BaselineID          string          `json:"baseline_id"`
+	TopViolators        []ViolatorItem  `json:"top_violators"`
+	Pareto              []string        `json:"pareto"`
+	Stability           *StabilityStats `json:"stability"`
+	ChosenGap           *ChosenGap      `json:"chosen_gap" nullable:"true"`
+	TrainTiesWithChosen *int            `json:"train_ties_with_chosen" nullable:"true"`
 }
 
 func (p *ProposalData) GetSchema() string {
@@ -358,20 +391,23 @@ type ManifestInputItem struct {
 	SHA256 string `json:"sha256"`
 }
 
-// ManifestData represents the manifest/v2 artifact.
+// ManifestData represents the manifest/v3 artifact per FIX_v2 §7.5.
 type ManifestData struct {
-	Schema             string                       `json:"schema"`
-	RunID              string                       `json:"run_id"`
-	SimulatorRevision  string                       `json:"simulator_revision"`
-	VCSModified        *bool                        `json:"vcs_modified"`
-	GoVersion          string                       `json:"go_version"`
-	ExperimentResolved interface{}                  `json:"experiment_resolved"`
-	Inputs             map[string]ManifestInputItem `json:"inputs"`
-	AgentsnapSnapshot  json.RawMessage              `json:"agentsnap_snapshot"`
-	CostSource         string                       `json:"cost_source"`
-	CostUnit           string                       `json:"cost_unit"`
-	CostUnitNote       string                       `json:"cost_unit_note"`
-	CostExample        bool                         `json:"cost_example"`
+	Schema                 string                       `json:"schema"`
+	RunID                  string                       `json:"run_id"`
+	SimulatorRevision      string                       `json:"simulator_revision"`
+	VCSModified            *bool                        `json:"vcs_modified" nullable:"true"`
+	GoVersion              string                       `json:"go_version"`
+	Tiers                  []string                     `json:"tiers"`
+	BaseDeferDays          int64                        `json:"base_defer_days"`
+	BaseMaxEvalHorizonDays int64                        `json:"base_max_eval_horizon_days"`
+	ExperimentResolved     interface{}                  `json:"experiment_resolved"`
+	Inputs                 map[string]ManifestInputItem `json:"inputs"`
+	AgentsnapSnapshot      json.RawMessage              `json:"agentsnap_snapshot"`
+	CostSource             string                       `json:"cost_source"`
+	CostUnit               string                       `json:"cost_unit"`
+	CostUnitNote           string                       `json:"cost_unit_note"`
+	CostExample            bool                         `json:"cost_example"`
 }
 
 func (m *ManifestData) GetSchema() string {

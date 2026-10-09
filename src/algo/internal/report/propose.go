@@ -1,5 +1,5 @@
 // Package report generates Markdown simulation reports and proposed policies.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3, docs/PLANS/algo/FIX_v2.md §7.2, §7.6
 // Key Invariant: A7: All numbers derived from JSON output; A8: proposed_policy.json passes policy.Validate.
 // Boundary: Report generation and agent policy proposal from typed simulation artifacts.
 
@@ -80,6 +80,7 @@ func Propose(
 
 	if cands[0].Feasible {
 		status = "FEASIBLE"
+		topViolators = []artifact.ViolatorItem{}
 		best := cands[0]
 		idStr := best.ID
 		chosenID = &idStr
@@ -179,39 +180,56 @@ func Propose(
 	}
 
 	var stability *artifact.StabilityStats
-	if k >= 2 {
-		byTrainTotal := make([]artifact.CandidateB, len(full.Candidates))
-		copy(byTrainTotal, full.Candidates)
-		sort.SliceStable(byTrainTotal, func(i, j int) bool {
-			if byTrainTotal[i].Train.Total != byTrainTotal[j].Train.Total {
-				return byTrainTotal[i].Train.Total < byTrainTotal[j].Train.Total
-			}
-			return byTrainTotal[i].ID < byTrainTotal[j].ID
-		})
-		topKList := byTrainTotal[:k]
+	if k >= 1 {
+		var spPtr *float64
+		if k >= 2 {
+			byTrainTotal := make([]artifact.CandidateB, len(full.Candidates))
+			copy(byTrainTotal, full.Candidates)
+			sort.SliceStable(byTrainTotal, func(i, j int) bool {
+				if byTrainTotal[i].Train.Total != byTrainTotal[j].Train.Total {
+					return byTrainTotal[i].Train.Total < byTrainTotal[j].Train.Total
+				}
+				return byTrainTotal[i].ID < byTrainTotal[j].ID
+			})
+			topKList := byTrainTotal[:k]
 
-		trainRanks := computeRanks(topKList, func(c artifact.CandidateB) float64 { return c.Train.Total })
-		testRanks := computeRanks(topKList, func(c artifact.CandidateB) float64 { return c.Test.Total })
+			trainRanks := computeRanks(topKList, func(c artifact.CandidateB) float64 { return c.Train.Total })
+			testRanks := computeRanks(topKList, func(c artifact.CandidateB) float64 { return c.Test.Total })
 
-		spearman, ok := computePearson(trainRanks, testRanks)
-		if ok {
-			stability = &artifact.StabilityStats{
-				K:        k,
-				Spearman: spearman,
+			spearman, ok := computePearson(trainRanks, testRanks)
+			if ok {
+				spPtr = &spearman
 			}
+		}
+		stability = &artifact.StabilityStats{
+			K:        k,
+			Spearman: spPtr,
 		}
 	}
 
+	var trainTiesWithChosen *int
+	if chosenCopy != nil {
+		ties := 0
+		for _, c := range full.Candidates {
+			if c.ID != chosenCopy.ID && c.Train.Total == chosenCopy.Train.Total {
+				ties++
+			}
+		}
+		trainTiesWithChosen = &ties
+	}
+
 	propData := &artifact.ProposalData{
-		Schema:       artifact.SchemaProposalV1,
-		Status:       status,
-		ChosenID:     chosenID,
-		Chosen:       chosenCopy,
-		BaselineID:   baselineID,
-		TopViolators: topViolators,
-		Pareto:       paretoIDs,
-		Stability:    stability,
-		ChosenGap:    chosenGap,
+		Schema:              artifact.SchemaProposalV2,
+		Category:            full.Category,
+		Status:              status,
+		ChosenID:            chosenID,
+		Chosen:              chosenCopy,
+		BaselineID:          baselineID,
+		TopViolators:        topViolators,
+		Pareto:              paretoIDs,
+		Stability:           stability,
+		ChosenGap:           chosenGap,
+		TrainTiesWithChosen: trainTiesWithChosen,
 	}
 
 	return propData, propPol, nil

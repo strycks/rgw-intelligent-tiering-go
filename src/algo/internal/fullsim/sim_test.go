@@ -1,5 +1,5 @@
 // Package fullsim tests Layer B agent simulator semantics against theoretical and hand-calculated expectations.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §4.1, §14.3, docs/PLANS/algo/FIX_v2.md §5.2
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §4.1, §14.3, docs/PLANS/algo/FIX_v2.md §5.2, §6.2
 // Key Invariant: A1: Calls agentsnap/ewma.Update, agentsnap/policy.Policy.Desired, NextEvalDay, Decide; N1..N13 schedule replication.
 // Boundary: Unit tests validating simulation against agent scheduler/worker replication requirements.
 
@@ -1111,65 +1111,48 @@ func TestU_SIM_16(t *testing.T) {
 		t.Fatalf("basePol was modified after report.Propose: got %v, want %v", basePol, origBasePol)
 	}
 
-	// 3. Baseline candidate inclusion: base MinObjectSizeBytes = 4096 not in [0]
-	minSizes := []int64{0}
+	// 3. Baseline candidate inclusion via production path fullsim.BuildCandidateList per FIX_v2 §6.2, §10.2
 	sweepTopK := []artifact.CandidateA{
 		{
-			ID:                 fast.FormatCandidateID(0.5, []float64{0.6}, 0),
-			Alpha:              0.5,
-			Theta:              []float64{0.6},
-			MinObjectSizeBytes: 0,
+			ID:    artifact.FormatCandidateID(0.3, []float64{0.5}, 0), // Same alpha/theta as base
+			Alpha: 0.3,
+			Theta: []float64{0.5},
+		},
+		{
+			ID:    artifact.FormatCandidateID(0.5, []float64{0.6}, 0),
+			Alpha: 0.5,
+			Theta: []float64{0.6},
+		},
+		{
+			ID:    artifact.FormatCandidateID(0.8, []float64{0.2}, 0),
+			Alpha: 0.8,
+			Theta: []float64{0.2},
 		},
 	}
 
-	// Replicate candidate list generation logic per §8.2
-	baseThetas := make([]float64, len(basePol.Tiers)-1)
-	for j := 0; j < len(basePol.Tiers)-1; j++ {
-		baseThetas[j] = basePol.Tiers[j].MinScore
-	}
-
-	type candItem struct {
-		id         string
-		m          int64
-		isBaseline bool
-	}
-	var candidates []candItem
-	seen := make(map[string]bool)
-
-	addCandidate := func(alpha float64, theta []float64, m int64, isBase bool) {
-		id := fast.FormatCandidateID(alpha, theta, m)
-		if seen[id] {
-			return
-		}
-		seen[id] = true
-		candidates = append(candidates, candItem{
-			id:         id,
-			m:          m,
-			isBaseline: isBase,
-		})
-	}
-
-	// (1) Baseline
-	addCandidate(basePol.EWMAAlpha, baseThetas, basePol.MinObjectSizeBytes, true)
-
-	// (2) Top-K x minSizes
-	for _, tk := range sweepTopK {
-		for _, m := range minSizes {
-			addCandidate(tk.Alpha, tk.Theta, m, false)
-		}
-	}
+	candList := fullsim.BuildCandidateList(basePol, sweepTopK)
 
 	// Check exactly 1 baseline with m = 4096 and is_baseline = true
 	var foundBaselineCount int
-	for _, c := range candidates {
-		if c.isBaseline {
+	for i, c := range candList {
+		if c.IsBaseline {
 			foundBaselineCount++
-			if c.m != 4096 {
-				t.Fatalf("expected baseline m = 4096, got %d", c.m)
+			if c.MinObjectSizeBytes != 4096 {
+				t.Fatalf("expected baseline m = 4096, got %d", c.MinObjectSizeBytes)
+			}
+			if i != 0 {
+				t.Fatalf("expected baseline to be at index 0, got %d", i)
+			}
+		} else {
+			if c.MinObjectSizeBytes != 0 {
+				t.Fatalf("expected non-baseline candidate to have m = 0, got %d", c.MinObjectSizeBytes)
 			}
 		}
 	}
 	if foundBaselineCount != 1 {
 		t.Fatalf("expected exactly 1 baseline candidate, got %d", foundBaselineCount)
+	}
+	if len(candList) != 4 { // baseline (m=4096) + 3 candidates (m=0)
+		t.Fatalf("expected 4 candidates, got %d", len(candList))
 	}
 }
