@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -204,15 +206,15 @@ func (r *Runner) Run(ctx context.Context, name string, argv []string, opts ...Ru
 		if err != nil {
 			if os.IsExist(err) {
 				if outPath != "" {
-					if rmErr := os.Remove(outPath); rmErr != nil && !os.IsNotExist(rmErr) {
-						// rollback output file
+					if rmErr := os.Remove(outPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+						return nil, fmt.Errorf("remove leftover output file %s on collision: %w", outPath, rmErr)
 					}
 				}
 				continue
 			}
 			if outPath != "" {
-				if rmErr := os.Remove(outPath); rmErr != nil && !os.IsNotExist(rmErr) {
-					// rollback output file
+				if rmErr := os.Remove(outPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+					return nil, errors.Join(fmt.Errorf("failed to create transcript %s: %w", transcriptPath, err), fmt.Errorf("remove %s: %w", outPath, rmErr))
 				}
 			}
 			return nil, fmt.Errorf("failed to create transcript %s: %w", transcriptPath, err)

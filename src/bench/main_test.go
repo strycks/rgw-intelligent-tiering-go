@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -535,12 +538,15 @@ func TestU04_CredentialsThroughCLI(t *testing.T) {
 }
 
 // U-26: lint: scan every .go file that is not _test.go under src/bench;
-// no line matches _\s*=\s*(os\.(WriteFile|MkdirAll|Remove|RemoveAll|Rename)|[A-Za-z_.]*EndPhase|[A-Za-z_.]*StartPhase|[A-Za-z_.]*UpdateManifest|[A-Za-z_.]*CheckAvailability)\(
-// or ,\s*_\s*:?=\s*(json\.Marshal|json\.MarshalIndent|prom\.LoadQueries|phases\.ReadAll)\(;
+// (a) use go/parser + go/ast to find every IfStmt with an empty Body.List in non-test files → violation file:line;
+// (b) no line matches _\s*=\s*(os\.(WriteFile|MkdirAll|Remove|RemoveAll|Rename)|[A-Za-z_.]*EndPhase|[A-Za-z_.]*StartPhase|[A-Za-z_.]*UpdateManifest|[A-Za-z_.]*CheckAvailability)\(
+// or ,\s*_\s*:?=\s*(json\.Marshal|json\.MarshalIndent|prom\.LoadQueries|phases\.ReadAll|io\.ReadAll|io\.Copy)\(
+// or _\s*,\s*_\s*:?=\s*io\.Copy\(;
 // report the violating file:line
 func TestU26_LintIgnoredErrors(t *testing.T) {
 	rePattern1 := regexp.MustCompile(`_\s*=\s*(os\.(WriteFile|MkdirAll|Remove|RemoveAll|Rename)|[A-Za-z_.]*EndPhase|[A-Za-z_.]*StartPhase|[A-Za-z_.]*UpdateManifest|[A-Za-z_.]*CheckAvailability)\(`)
-	rePattern2 := regexp.MustCompile(`,\s*_\s*:?=\s*(json\.Marshal|json\.MarshalIndent|prom\.LoadQueries|phases\.ReadAll)\(`)
+	rePattern2 := regexp.MustCompile(`,\s*_\s*:?=\s*(json\.Marshal|json\.MarshalIndent|prom\.LoadQueries|phases\.ReadAll|io\.ReadAll|io\.Copy)\(`)
+	rePattern3 := regexp.MustCompile(`_\s*,\s*_\s*:?=\s*io\.Copy\(`)
 
 	root := "."
 	var violations []string
@@ -561,6 +567,23 @@ func TestU26_LintIgnoredErrors(t *testing.T) {
 			return err
 		}
 
+		// (a) AST check: IfStmt with empty Body.List
+		fset := token.NewFileSet()
+		node, err := parser.ParseFile(fset, path, data, parser.ParseComments)
+		if err != nil {
+			return fmt.Errorf("failed to parse %s: %w", path, err)
+		}
+		ast.Inspect(node, func(n ast.Node) bool {
+			if ifStmt, ok := n.(*ast.IfStmt); ok {
+				if ifStmt.Body != nil && len(ifStmt.Body.List) == 0 {
+					pos := fset.Position(ifStmt.Pos())
+					violations = append(violations, fmt.Sprintf("%s:%d: empty if body", path, pos.Line))
+				}
+			}
+			return true
+		})
+
+		// (b) Regex checks
 		lines := strings.Split(string(data), "\n")
 		for i, line := range lines {
 			lineno := i + 1
@@ -568,6 +591,9 @@ func TestU26_LintIgnoredErrors(t *testing.T) {
 				violations = append(violations, fmt.Sprintf("%s:%d: %s", path, lineno, strings.TrimSpace(line)))
 			}
 			if rePattern2.MatchString(line) {
+				violations = append(violations, fmt.Sprintf("%s:%d: %s", path, lineno, strings.TrimSpace(line)))
+			}
+			if rePattern3.MatchString(line) {
 				violations = append(violations, fmt.Sprintf("%s:%d: %s", path, lineno, strings.TrimSpace(line)))
 			}
 		}
