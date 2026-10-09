@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -379,6 +380,231 @@ func TestU24_ProvenancePython(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestU24_BuildImagesShellSkipSender(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("skipping on non-linux OS")
+	}
+	for _, tool := range []string{"bash", "python3", "sha256sum"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not found in PATH", tool)
+		}
+	}
+
+	buildImagesScript, err := filepath.Abs("build-images.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmpDir := t.TempDir()
+
+	// 1. Fake toolchain directory
+	fakeBinDir := filepath.Join(tmpDir, "fakebin")
+	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeGo := filepath.Join(fakeBinDir, "go")
+	fakeGoCode := `#!/bin/sh
+if [ "$1" = "version" ]; then
+    echo "go version go1.24.0 linux/amd64"
+    exit 0
+fi
+out=""
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "-o" ]; then
+        out="$arg"
+        break
+    fi
+    prev="$arg"
+done
+if [ -n "$out" ]; then
+    mkdir -p "$(dirname "$out")"
+    if echo "$out" | grep -q "rgw-tiering-bench"; then
+        printf '#!/bin/sh\nexit 2\n' > "$out"
+        chmod +x "$out"
+    else
+        printf 'dummy-binary\n' > "$out"
+        chmod +x "$out"
+    fi
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeGo, []byte(fakeGoCode), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeStrip := filepath.Join(fakeBinDir, "strip")
+	if err := os.WriteFile(fakeStrip, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeNinja := filepath.Join(fakeBinDir, "ninja")
+	if err := os.WriteFile(fakeNinja, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeDocker := filepath.Join(fakeBinDir, "docker")
+	fakeDockerCode := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo "Docker version 27.0.0, build abc"
+    exit 0
+fi
+if [ "$1" = "build" ]; then
+    echo "built successfully"
+    exit 0
+fi
+if [ "$1" = "run" ]; then
+    echo "libc.so.6 => /lib64/libc.so.6 (0x00007ffff7dc0000)"
+    exit 0
+fi
+if [ "$1" = "save" ]; then
+    printf "dummy tar content"
+    exit 0
+fi
+if [ "$1" = "inspect" ]; then
+    case "$2" in
+        *Id*)
+            echo "sha256:dummy_image_id_1234567890abcdef"
+            ;;
+        *Size*)
+            echo "12345678"
+            ;;
+        *)
+            echo "dummy"
+            ;;
+    esac
+    exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeDocker, []byte(fakeDockerCode), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Fake ceph-build and ceph-source
+	cephBuild := filepath.Join(tmpDir, "ceph-build")
+	if err := os.MkdirAll(filepath.Join(cephBuild, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cephBuild, "lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	transBin := filepath.Join(cephBuild, "bin", "rgw-tier-transitiond")
+	if err := os.WriteFile(transBin, []byte("dummy transitiond binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cephBuild, "lib", "librados.so.2"), []byte("dummy librados"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cephBuild, "lib", "libceph-common.so.2"), []byte("dummy libceph-common"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cephSource := filepath.Join(tmpDir, "ceph-source")
+	if err := os.MkdirAll(filepath.Join(cephSource, "src", "include"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Fake src tree containing required Dockerfiles and dirs
+	srcDir := filepath.Join(tmpDir, "src")
+	if err := os.MkdirAll(filepath.Join(srcDir, "src", "bench", "container", "agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcDir, "src", "bench", "container", "ingress"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcDir, "src", "transition", "container"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcDir, "src", "agent", "cmd", "rgw-tiering-agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcDir, "src", "ingress", "service", "cmd", "rgw-tiering-ingress"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "src", "bench", "container", "agent", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "src", "bench", "container", "ingress", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "src", "transition", "container", "Dockerfile"), []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := append([]string{}, os.Environ()...)
+	env = append(env, "PATH="+fakeBinDir+":"+os.Getenv("PATH"))
+
+	// 4. Run build-images.sh with --skip-sender -> exit 0
+	outDir := filepath.Join(tmpDir, "out")
+	revision := "0123456789012345678901234567890123456789"
+
+	cmd := exec.Command("bash", buildImagesScript,
+		"--src", srcDir,
+		"--revision", revision,
+		"--out", outDir,
+		"--ceph-build", cephBuild,
+		"--ceph-source", cephSource,
+		"--skip-sender",
+	)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("build-images.sh --skip-sender failed: %v\nOutput:\n%s", err, string(out))
+	}
+
+	// Verify provenance.json
+	provBytes, err := os.ReadFile(filepath.Join(outDir, "provenance.json"))
+	if err != nil {
+		t.Fatalf("failed to read provenance.json: %v", err)
+	}
+	var prov map[string]any
+	if err := json.Unmarshal(provBytes, &prov); err != nil {
+		t.Fatalf("failed to parse provenance.json: %v", err)
+	}
+	if prov["sender"] != nil {
+		t.Errorf("expected sender == nil in provenance.json, got: %v", prov["sender"])
+	}
+	if prov["sender_skipped"] != true {
+		t.Errorf("expected sender_skipped == true in provenance.json, got: %v", prov["sender_skipped"])
+	}
+
+	// Verify SHA256SUMS has images/ and bin/, and NO sender/
+	shaBytes, err := os.ReadFile(filepath.Join(outDir, "SHA256SUMS"))
+	if err != nil {
+		t.Fatalf("failed to read SHA256SUMS: %v", err)
+	}
+	shaContent := string(shaBytes)
+	if !strings.Contains(shaContent, "images/") {
+		t.Errorf("expected SHA256SUMS to contain images/, got:\n%s", shaContent)
+	}
+	if !strings.Contains(shaContent, "bin/") {
+		t.Errorf("expected SHA256SUMS to contain bin/, got:\n%s", shaContent)
+	}
+	if strings.Contains(shaContent, "sender/") {
+		t.Errorf("expected SHA256SUMS NOT to contain sender/, got:\n%s", shaContent)
+	}
+
+	// 5. Without skip-sender when sender is not built / sender/ missing -> exit != 0, no provenance.json
+	outDir2 := filepath.Join(tmpDir, "out_no_skip")
+	cmdNoSkip := exec.Command("bash", buildImagesScript,
+		"--src", srcDir,
+		"--revision", revision,
+		"--out", outDir2,
+		"--ceph-build", cephBuild,
+		"--ceph-source", cephSource,
+	)
+	cmdNoSkip.Env = env
+	out2, err2 := cmdNoSkip.CombinedOutput()
+	if err2 == nil {
+		t.Fatalf("expected build-images.sh without --skip-sender and missing sender to fail, but succeeded:\n%s", string(out2))
+	}
+	if _, statErr := os.Stat(filepath.Join(outDir2, "provenance.json")); !os.IsNotExist(statErr) {
+		t.Errorf("provenance.json should NOT exist on failure")
+	}
 }
 
 // U-25: container | build-sender.sh with a fake docker in PATH (writes four fake output files to the /out mount):
