@@ -1,25 +1,15 @@
 {
-  "schema": "rgw-tiering-algo/synthetic/v2",
-  "note": "Example mixed synthetic workload matching \u00a77.2",
+  "schema": "rgw-tiering-algo/synthetic/v3",
+  "note": "example values",
   "seed": 42,
   "n_objects": 2000,
-  "start_day": 20000,
   "n_days": 180,
-  "day_seconds": 86400,
-  "initial_storage_class": "STANDARD",
-  "preexisting_fraction": 0,
-  "preexisting_age_days": {
-    "lognormal": {
-      "mu": 3.0,
-      "sigma": 1.0
-    }
-  },
-  "zipf_s": 1.0,
+  "zipf_s": 1,
   "total_reads_per_day": 5000,
   "class_weights": {
     "decay": 0.6,
-    "steady": 0.1,
     "periodic": 0.15,
+    "steady": 0.1,
     "write_once": 0.15
   },
   "decay": {
@@ -31,12 +21,9 @@
     }
   },
   "periodic": {
-    "periods": [
-      7,
-      30
-    ],
-    "peak_mult": 5.0,
-    "off_mult": 0.0
+    "periods": [7, 30],
+    "peak_mult": 5,
+    "off_mult": 0
   },
   "write_once": {
     "tau_days": {
@@ -48,46 +35,7 @@
   },
   "burst": {
     "p_burst": 0.002,
-    "burst_len_mean": 3.0,
-    "burst_mult": 20.0
-  },
-  "size": {
-    "mix": [
-      {
-        "w": 0.8,
-        "lognormal": {
-          "mu": 13.0,
-          "sigma": 2.0
-        }
-      },
-      {
-        "w": 0.2,
-        "pareto": {
-          "xm": 1048576,
-          "alpha": 1.2
-        }
-      }
-    ],
-    "min": 1,
-    "max": 5368709120
-  },
-  "delete": {
-    "delete_fraction": 0.2,
-    "lifetime_days": {
-      "lognormal": {
-        "mu": 4.5,
-        "sigma": 1.0
-      }
-    }
-  },
-  "noise": {
-    "p_head": 0.3,
-    "p_fail": 0.01,
-    "list_per_day": 10
-  },
-  "create_op_weights": {
-    "PUT": 0.8,
-    "COPY_DEST": 0.1,
-    "COMPLETE_MPU": 0.1
+    "burst_len_mean": 3,
+    "burst_mult": 20
   }
 }

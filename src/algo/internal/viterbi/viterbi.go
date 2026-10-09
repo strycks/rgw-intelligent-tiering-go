@@ -1,5 +1,5 @@
 // Package viterbi computes the theoretical optimal (OPT) cost lower bound via dynamic programming.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §10, docs/PLANS/algo/FIX_v1.md §5.6
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §10, docs/PLANS/algo/FIX_v1.md §5.6, docs/PLANS/algo/FIX_v2.md §5.2
 // Key Invariant: A6: OPT <= cost of any causal policy on the same trace, window, and cost model.
 // Boundary: Offline full-horizon/window lower bound calculation; not an executable online policy.
 
@@ -354,15 +354,6 @@ func ComputeSummary(
 	windows config.Windows,
 	outPath string,
 ) (*artifact.OPTData, error) {
-	if ds.Config.MaxObjectDays > 0 {
-		for _, obj := range ds.Objects {
-			if (obj.EndDay - obj.CreateDay) > ds.Config.MaxObjectDays {
-				return nil, fmt.Errorf("object %s lifespan %d days exceeds max_object_days %d",
-					obj.ID, obj.EndDay-obj.CreateDay, ds.Config.MaxObjectDays)
-			}
-		}
-	}
-
 	trainOpt := SolveDataset(ds, cm, tiers, windows.TrainStart, windows.Split, i0)
 	testOpt := SolveDataset(ds, cm, tiers, windows.Split, windows.End, i0)
 	fullOpt := SolveDataset(ds, cm, tiers, windows.TrainStart, windows.End, i0)

@@ -1,5 +1,5 @@
 // Package tests provides unit test registry and end-to-end regression tests.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §14, §14.4, docs/PLANS/algo/FIX_v1.md §11.1
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §14, §14.4, docs/PLANS/algo/FIX_v1.md §11.1, docs/PLANS/algo/FIX_v2.md §10.1
 // Key Invariant: Exact two-way correspondence between unit_registry.tsv and TestU_* test functions; deferred tests have no code.
 // Boundary: Test harness verification and test catalog maintenance.
 
@@ -77,8 +77,8 @@ func TestU_REG_01(t *testing.T) {
 			continue
 		}
 
-		if status != "active" && status != "deferred" {
-			t.Fatalf("line %d: invalid status %q for ID %q, must be 'active' or 'deferred'", lineNum, status, id)
+		if status != "active" && status != "deferred" && status != "retired" {
+			t.Fatalf("line %d: invalid status %q for ID %q, must be 'active', 'deferred', or 'retired'", lineNum, status, id)
 		}
 
 		expectedFunc := "Test" + strings.ReplaceAll(id, "-", "_")
@@ -155,10 +155,10 @@ func TestU_REG_01(t *testing.T) {
 	// 1. Verify registry entries vs codeFuncs
 	for id, entry := range registry {
 		foundDir, exists := codeFuncs[entry.testFunc]
-		if entry.status == "deferred" {
+		if entry.status == "deferred" || entry.status == "retired" {
 			if exists {
-				t.Errorf("registry ID %s is marked deferred, but function %s was found in %s",
-					id, entry.testFunc, foundDir)
+				t.Errorf("registry ID %s is marked %s, but function %s was found in %s",
+					id, entry.status, entry.testFunc, foundDir)
 			}
 			continue
 		}

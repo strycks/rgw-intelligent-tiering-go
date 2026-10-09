@@ -1,5 +1,5 @@
 // Package report generates Markdown simulation reports from typed artifacts.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.3
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.3, docs/PLANS/algo/FIX_v2.md §7.3
 // Key Invariant: A7: All numbers derived from JSON output; formatting strictly %.6g; reads strictly runDir JSONs.
 // Boundary: Markdown report generation from run directory artifacts.
 
@@ -47,7 +47,7 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 	}
 
 	var traceSummary artifact.TraceSummaryData
-	if err := artifact.ReadJSON(filepath.Join(runDir, "trace_summary.json"), &traceSummary, artifact.SchemaTraceSummaryV1); err != nil {
+	if err := artifact.ReadJSON(filepath.Join(runDir, "trace_summary.json"), &traceSummary, artifact.SchemaTraceSummaryV2); err != nil {
 		return "", fmt.Errorf("read trace_summary.json: %w", err)
 	}
 
@@ -164,46 +164,24 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 	sb.WriteString("## 3. Trace Summary\n\n")
 	sb.WriteString("| Metric | Value |\n|---|---|\n")
 	sb.WriteString(fmt.Sprintf("| Objects | %d |\n", traceSummary.NObjects))
-	sb.WriteString(fmt.Sprintf("| Start Day | %d |\n", traceSummary.StartDay))
 	sb.WriteString(fmt.Sprintf("| Days | %d |\n", traceSummary.NDays))
-	sb.WriteString(fmt.Sprintf("| Counted Events | %d |\n", traceSummary.Counted))
-	sb.WriteString(fmt.Sprintf("| Uncounted Events | %d |\n", traceSummary.Uncounted))
-	sb.WriteString(fmt.Sprintf("| Reused After Delete | %d |\n", traceSummary.ReusedAfterDelete))
-	sb.WriteString(fmt.Sprintf("| Deleted Objects | %d |\n", traceSummary.DeletedObjects))
-	sb.WriteString(fmt.Sprintf("| Created (Warmup) | %d |\n", traceSummary.CreatedByWindow.Warmup))
-	sb.WriteString(fmt.Sprintf("| Created (Train) | %d |\n", traceSummary.CreatedByWindow.Train))
-	sb.WriteString(fmt.Sprintf("| Created (Test) | %d |\n", traceSummary.CreatedByWindow.Test))
-	sb.WriteString(fmt.Sprintf("| Size P50 | %d |\n", traceSummary.SizeBytes.P50))
-	sb.WriteString(fmt.Sprintf("| Size P90 | %d |\n", traceSummary.SizeBytes.P90))
-	sb.WriteString(fmt.Sprintf("| Size P99 | %d |\n", traceSummary.SizeBytes.P99))
-	sb.WriteString(fmt.Sprintf("| Size Max | %d |\n", traceSummary.SizeBytes.Max))
-	sb.WriteString(fmt.Sprintf("| Objects < 128 KiB | %d |\n", traceSummary.SizeBuckets.Lt128KiB))
-	sb.WriteString(fmt.Sprintf("| Objects [128 KiB, 1 MiB) | %d |\n", traceSummary.SizeBuckets.Between128KiBAnd1MiB))
-	sb.WriteString(fmt.Sprintf("| Objects ≥ 1 MiB | %d |\n", traceSummary.SizeBuckets.Gte1MiB))
+	sb.WriteString(fmt.Sprintf("| Total Accesses | %d |\n", traceSummary.TotalAccesses))
+	sb.WriteString(fmt.Sprintf("| Accesses (Warmup) | %d |\n", traceSummary.AccessesByWindow.Warmup))
+	sb.WriteString(fmt.Sprintf("| Accesses (Train) | %d |\n", traceSummary.AccessesByWindow.Train))
+	sb.WriteString(fmt.Sprintf("| Accesses (Test) | %d |\n", traceSummary.AccessesByWindow.Test))
+	sb.WriteString(fmt.Sprintf("| Put-Only Objects | %d |\n", traceSummary.PutOnlyObjects))
+	sb.WriteString(fmt.Sprintf("| Max Daily Count | %d |\n", traceSummary.MaxDailyCount))
 	sb.WriteString("\n")
 
-	if len(traceSummary.EventsByOp) > 0 {
-		sb.WriteString("### Events by Op\n\n| Op | Count |\n|---|---|\n")
-		opKeys := make([]string, 0, len(traceSummary.EventsByOp))
-		for k := range traceSummary.EventsByOp {
-			opKeys = append(opKeys, k)
-		}
-		sort.Strings(opKeys)
-		for _, k := range opKeys {
-			sb.WriteString(fmt.Sprintf("| %s | %d |\n", k, traceSummary.EventsByOp[k]))
-		}
-		sb.WriteString("\n")
-	}
-
 	if len(traceSummary.ClassCounts) > 0 {
-		sb.WriteString("### Object Class Distribution\n\n| Class | Objects |\n|---|---|\n")
+		sb.WriteString("### Class Breakdown\n\n| Class | Objects | Accesses |\n|---|---|---|\n")
 		clsKeys := make([]string, 0, len(traceSummary.ClassCounts))
 		for k := range traceSummary.ClassCounts {
 			clsKeys = append(clsKeys, k)
 		}
 		sort.Strings(clsKeys)
 		for _, k := range clsKeys {
-			sb.WriteString(fmt.Sprintf("| %s | %d |\n", k, traceSummary.ClassCounts[k]))
+			sb.WriteString(fmt.Sprintf("| %s | %d | %d |\n", k, traceSummary.ClassCounts[k], traceSummary.AccessesByClass[k]))
 		}
 		sb.WriteString("\n")
 	}

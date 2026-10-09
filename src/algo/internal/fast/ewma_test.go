@@ -1,38 +1,80 @@
 // Package fast tests EWMA step equivalence, lazy updates, and boundary conditions.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §11.1, §14.2
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §11.1, §14.2, docs/PLANS/algo/FIX_v2.md §10.2
 // Key Invariant: A1: Identical discrete EWMA update values between daily loop and closed-form intervals.
-// Boundary: Unit tests for EWMA score progression and UTC boundary demarcation.
+// Boundary: Unit tests for EWMA score progression and production replay alignment.
 
 package fast_test
 
 import (
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"testing"
 
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/ewma"
-	"github.com/strycks/rgw-tiering-algo/internal/trace"
+	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
+	"github.com/strycks/rgw-tiering-algo/internal/fast"
 )
 
-// TestU_EW_01 tests that daily replay across 200 random traces matches direct ewma.Update calls.
+// TestU_EW_01 verifies that daily replay score via fast.ReplayObjectAlpha equals exact ewma.Update sequence across 200 random datasets per FIX_v2 §10.2.
 func TestU_EW_01(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1234, 5678))
 
 	for i := 0; i < 200; i++ {
-		alpha := 0.01 + rng.Float64()*0.9
-		days := 10 + rng.IntN(20)
+		alpha := 0.01 + rng.Float64()*0.98
+		days := int64(5 + rng.IntN(25))
 
-		var directScore float64
-		var loopScore float64
-
-		for d := 0; d < days; d++ {
-			y := int64(rng.IntN(5))
-			directScore, _ = ewma.Update(directScore, y, 1, alpha)
-			loopScore, _ = ewma.Update(loopScore, y, 1, alpha)
+		// Random access counts per day, with y_0 >= 1 (L2)
+		counts := make([]uint32, days)
+		counts[0] = uint32(1 + rng.IntN(5))
+		for d := int64(1); d < days; d++ {
+			if rng.Float64() < 0.4 {
+				counts[d] = uint32(1 + rng.IntN(10))
+			}
 		}
 
-		if directScore != loopScore {
-			t.Fatalf("trace %d: directScore (%.9f) != loopScore (%.9f)", i, directScore, loopScore)
+		var accesses []aggregate.DayCount
+		for d, c := range counts {
+			if c > 0 {
+				accesses = append(accesses, aggregate.DayCount{Day: int64(d), Count: c})
+			}
+		}
+
+		obj := &aggregate.Object{
+			ID:        fmt.Sprintf("obj_%d", i),
+			Index:     int32(i),
+			Class:     "decay",
+			CreateDay: 0,
+			EndDay:    days,
+			Size:      4096,
+			Accesses:  accesses,
+		}
+
+		// Calculate ground truth scores using ewma.Update directly
+		expectedScores := make([]float64, days)
+		prevScore := 0.0
+		for d := int64(0); d < days; d++ {
+			sc, err := ewma.Update(prevScore, int64(counts[d]), 1, alpha)
+			if err != nil {
+				t.Fatalf("dataset %d day %d ewma.Update failed: %v", i, d, err)
+			}
+			expectedScores[d] = sc
+			prevScore = sc
+		}
+
+		// Production path: fast.ReplayObjectAlpha
+		fullRecs, _, _, _ := fast.ReplayObjectAlpha(obj, alpha, 0, 0, days, days, 0)
+
+		if len(fullRecs) != int(days-1) {
+			t.Fatalf("dataset %d: expected %d records, got %d", i, days-1, len(fullRecs))
+		}
+
+		for idx, rec := range fullRecs {
+			expected := expectedScores[rec.Day-1]
+			if rec.Score != expected {
+				t.Fatalf("dataset %d record %d (day %d): rec.Score (%.17g) != expected (%.17g)",
+					i, idx, rec.Day, rec.Score, expected)
+			}
 		}
 	}
 }
@@ -60,30 +102,5 @@ func TestU_EW_02(t *testing.T) {
 			t.Errorf("gap %d alpha %.4f: relErr %.4e exceeds 1e-12 (daily=%.12f, lazy=%.12f)",
 				gap, alpha, relErr, dailyScore, lazyScore)
 		}
-	}
-}
-
-// TestU_EW_03 verifies timestamps 23:59:59.999 and 00:00:00.000 are distinct days and produce distinct EWMA steps.
-func TestU_EW_03(t *testing.T) {
-	daySec := int64(86400)
-	ts1 := int64(86_399_999) // Day 0 end
-	ts2 := int64(86_400_000) // Day 1 start
-
-	d1 := trace.DayOf(ts1, daySec)
-	d2 := trace.DayOf(ts2, daySec)
-
-	if d1 != 0 {
-		t.Errorf("ts1 day = %d; want 0", d1)
-	}
-	if d2 != 1 {
-		t.Errorf("ts2 day = %d; want 1", d2)
-	}
-
-	alpha := 0.5
-	s0, _ := ewma.Update(0, 1, 1, alpha)  // Day 0 event
-	s1, _ := ewma.Update(s0, 1, 1, alpha) // Day 1 event
-
-	if s0 == s1 {
-		t.Errorf("expected different scores across two days: s0=%.4f, s1=%.4f", s0, s1)
 	}
 }

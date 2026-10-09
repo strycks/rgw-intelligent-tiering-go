@@ -1,13 +1,13 @@
 // Package viterbi tests the Viterbi dynamic programming lower bound and its invariants.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §10, docs/PLANS/algo/FIX_v1.md §5.6, §11.2
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §10, docs/PLANS/algo/FIX_v1.md §5.6, §11.2, docs/PLANS/algo/FIX_v2.md §10.2
 // Key Invariant: A6: OPT <= cost of any causal policy; exact agreement with brute-force state search.
 // Boundary: Unit tests for Viterbi DP steps, traceback paths, and window boundaries.
 
 package viterbi_test
 
 import (
+	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -15,9 +15,7 @@ import (
 	"testing"
 
 	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
-	"github.com/strycks/rgw-tiering-algo/internal/config"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
-	"github.com/strycks/rgw-tiering-algo/internal/trace"
 	"github.com/strycks/rgw-tiering-algo/internal/viterbi"
 )
 
@@ -272,7 +270,7 @@ func TestU_VIT_06(t *testing.T) {
 
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{objOld, objNew},
-		Config:  aggregate.Config{StartDay: 0, NDays: 15, DaySeconds: 86400},
+		Config:  aggregate.Config{StartDay: 0, NDays: 15},
 	}
 
 	trainStart := int64(3)
@@ -317,25 +315,79 @@ func TestU_VIT_06(t *testing.T) {
 }
 
 // TestU_VIT_07 verifies exact equality between summary mode and traceback mode across 100 random objects,
-// and confirms that exceeding max_object_days produces an error.
+// TestU_VIT_07 verifies exact equality (==) between summary mode and traceback mode across 100 objects, T in {2,3,4} per FIX_v2 §10.2.
 func TestU_VIT_07(t *testing.T) {
 	root := findAlgoRoot(t)
-	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
+	cm3, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
 	if err != nil {
 		t.Fatalf("load cost: %v", err)
 	}
 
-	tierSets := [][]string{
-		{"STANDARD", "COLD"},
-		{"STANDARD", "COLD", "GLACIER"},
+	// 4-tier cost model based on cost.aws-us-east-1.json
+	costBytes, err := os.ReadFile(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	var raw4 map[string]any
+	if err := json.Unmarshal(costBytes, &raw4); err != nil {
+		t.Fatal(err)
+	}
+	tiersMap := raw4["tiers"].(map[string]any)
+	glacierCopy := make(map[string]any)
+	for k, v := range tiersMap["GLACIER"].(map[string]any) {
+		glacierCopy[k] = v
+	}
+	glacierCopy["storage_per_gib_day"] = 5
+	glacierCopy["get_per_1000"] = 5000
+	glacierCopy["put_per_1000"] = 5000
+	glacierCopy["latency_ms"] = 50
+	tiersMap["DEEP_ARCHIVE"] = glacierCopy
+	transitionsList := raw4["transitions"].([]any)
+	for _, tName := range []string{"STANDARD", "COLD", "GLACIER"} {
+		transitionsList = append(transitionsList, map[string]any{
+			"from": tName, "to": "DEEP_ARCHIVE", "kind": "lifecycle", "per_1000": 3000,
+		})
+		transitionsList = append(transitionsList, map[string]any{
+			"from": "DEEP_ARCHIVE", "to": tName, "kind": "copy", "per_1000": 2000,
+		})
+	}
+	raw4["transitions"] = transitionsList
+
+	cm4Bytes, _ := json.Marshal(raw4)
+	tmpDir := t.TempDir()
+	cm4Path := filepath.Join(tmpDir, "cost4.json")
+	if err := os.WriteFile(cm4Path, cm4Bytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	cm4, err := cost.Load(cm4Path)
+	if err != nil {
+		t.Fatalf("load cost4: %v", err)
+	}
+
+	tiers2 := []string{"STANDARD", "COLD"}
+	tiers3 := []string{"STANDARD", "COLD", "GLACIER"}
+	tiers4 := []string{"STANDARD", "COLD", "GLACIER", "DEEP_ARCHIVE"}
 
 	rng := rand.New(rand.NewPCG(2026, 42))
 
-	// 100 random objects
+	tCounts := make(map[int]int)
+
+	// 100 random objects, T in {2,3,4} with each T >= 30 objects
 	for i := 0; i < 100; i++ {
-		tiers := tierSets[i%len(tierSets)]
+		var tiers []string
+		var cm *cost.Model
+		if i < 34 {
+			tiers = tiers2
+			cm = cm3
+		} else if i < 67 {
+			tiers = tiers3
+			cm = cm3
+		} else {
+			tiers = tiers4
+			cm = cm4
+		}
 		numTiers := len(tiers)
+		tCounts[numTiers]++
 
 		c := int64(rng.IntN(5))
 		lifespan := int64(1 + rng.IntN(15))
@@ -368,17 +420,17 @@ func TestU_VIT_07(t *testing.T) {
 		resSummary := viterbi.SolveObject(obj, cm, tiers, windowStart, windowEnd, i0, free)
 		resPath, path := viterbi.SolveObjectPath(obj, cm, tiers, windowStart, windowEnd, i0, free)
 
-		if math.Abs(resSummary.TotalCost-resPath.TotalCost) > 1e-9 {
-			t.Fatalf("obj %d: TotalCost summary (%.9f) != path (%.9f)", i, resSummary.TotalCost, resPath.TotalCost)
+		if resSummary.TotalCost != resPath.TotalCost {
+			t.Fatalf("obj %d: TotalCost summary (%.17g) != path (%.17g)", i, resSummary.TotalCost, resPath.TotalCost)
 		}
-		if math.Abs(resSummary.StorageCost-resPath.StorageCost) > 1e-9 {
-			t.Fatalf("obj %d: StorageCost summary (%.9f) != path (%.9f)", i, resSummary.StorageCost, resPath.StorageCost)
+		if resSummary.StorageCost != resPath.StorageCost {
+			t.Fatalf("obj %d: StorageCost summary (%.17g) != path (%.17g)", i, resSummary.StorageCost, resPath.StorageCost)
 		}
-		if math.Abs(resSummary.AccessCost-resPath.AccessCost) > 1e-9 {
-			t.Fatalf("obj %d: AccessCost summary (%.9f) != path (%.9f)", i, resSummary.AccessCost, resPath.AccessCost)
+		if resSummary.AccessCost != resPath.AccessCost {
+			t.Fatalf("obj %d: AccessCost summary (%.17g) != path (%.17g)", i, resSummary.AccessCost, resPath.AccessCost)
 		}
-		if math.Abs(resSummary.MoveCost-resPath.MoveCost) > 1e-9 {
-			t.Fatalf("obj %d: MoveCost summary (%.9f) != path (%.9f)", i, resSummary.MoveCost, resPath.MoveCost)
+		if resSummary.MoveCost != resPath.MoveCost {
+			t.Fatalf("obj %d: MoveCost summary (%.17g) != path (%.17g)", i, resSummary.MoveCost, resPath.MoveCost)
 		}
 		if resSummary.Transitions != resPath.Transitions {
 			t.Fatalf("obj %d: Transitions summary (%d) != path (%d)", i, resSummary.Transitions, resPath.Transitions)
@@ -401,61 +453,9 @@ func TestU_VIT_07(t *testing.T) {
 		}
 	}
 
-	// Test exceeding max_object_days
-	daySec := int64(86400)
-	events := []trace.Event{
-		{TsUnixMs: 0, ObjectID: "long_obj", Op: trace.OpPut, Status: 200, SizeBytes: 1024},
-		{TsUnixMs: 10 * daySec * 1000, ObjectID: "long_obj", Op: trace.OpGet, Status: 200, SizeBytes: 1024},
+	for _, T := range []int{2, 3, 4} {
+		if tCounts[T] < 30 {
+			t.Fatalf("expected >= 30 objects for T=%d, got %d", T, tCounts[T])
+		}
 	}
-	src := &sliceSource{
-		events: events,
-		meta:   trace.Meta{DaySeconds: daySec, StartDay: 0, NDays: 12, InitialStorageClass: "STANDARD"},
-	}
-
-	_, err = aggregate.Build(src, aggregate.Config{
-		DaySeconds:    daySec,
-		StartDay:      0,
-		NDays:         12,
-		MaxObjectDays: 5,
-	})
-	if err == nil {
-		t.Fatal("expected aggregate.Build error when object exceeds max_object_days, got nil")
-	}
-
-	// Also verify viterbi.ComputeSummary fails if passed a dataset with object exceeding max_object_days
-	badObj := &aggregate.Object{
-		ID:        "too_long_obj",
-		CreateDay: 0,
-		EndDay:    20,
-		Size:      1024,
-	}
-	badDS := &aggregate.Dataset{
-		Objects: []*aggregate.Object{badObj},
-		Config: aggregate.Config{
-			StartDay:      0,
-			NDays:         20,
-			MaxObjectDays: 10,
-		},
-	}
-	windows := config.Windows{Start: 0, TrainStart: 0, Split: 10, End: 20}
-	_, err = viterbi.ComputeSummary(badDS, cm, tierSets[0], 0, "STANDARD", windows, "")
-	if err == nil {
-		t.Fatal("expected ComputeSummary error when object exceeds max_object_days, got nil")
-	}
-}
-
-type sliceSource struct {
-	events []trace.Event
-	meta   trace.Meta
-	idx    int
-}
-
-func (s *sliceSource) Meta() trace.Meta { return s.meta }
-func (s *sliceSource) Next() (trace.Event, error) {
-	if s.idx >= len(s.events) {
-		return trace.Event{}, io.EOF
-	}
-	ev := s.events[s.idx]
-	s.idx++
-	return ev, nil
 }

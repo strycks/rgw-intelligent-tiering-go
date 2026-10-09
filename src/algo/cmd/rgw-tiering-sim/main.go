@@ -1,5 +1,5 @@
 // Package main provides the command-line interface for the RGW tiering simulator.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3, §9.5
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3, §9.5, docs/PLANS/algo/FIX_v2.md §5.1, §6.2
 // Key Invariant: Subcommands only write --out/--out-dir; fail-closed on error with single-line stderr.
 // Boundary: Simulator CLI entrypoint and subcommand dispatch.
 
@@ -206,18 +206,15 @@ func executeOpt(
 	windows config.Windows,
 	outPath string,
 ) (*artifact.OPTData, error) {
-	meta := ds.TraceMeta
-	i0 := basePol.TierOf(meta.InitialStorageClass)
-	if i0 < 0 {
-		return nil, fmt.Errorf("initial storage class %q not found in policy", meta.InitialStorageClass)
-	}
+	i0 := 0
+	initialStorageClass := basePol.Tiers[0].StorageClass
 
 	tierOrder := make([]string, len(basePol.Tiers))
 	for i, t := range basePol.Tiers {
 		tierOrder[i] = t.StorageClass
 	}
 
-	return viterbi.ComputeSummary(ds, cm, tierOrder, i0, meta.InitialStorageClass, windows, outPath)
+	return viterbi.ComputeSummary(ds, cm, tierOrder, i0, initialStorageClass, windows, outPath)
 }
 
 func handleSweep(args []string) error {
@@ -288,11 +285,7 @@ func executeSweep(
 	optData *artifact.OPTData,
 	outPath string,
 ) (*artifact.SweepData, error) {
-	meta := ds.TraceMeta
-	i0 := basePol.TierOf(meta.InitialStorageClass)
-	if i0 < 0 {
-		return nil, fmt.Errorf("initial storage class %q not found in policy", meta.InitialStorageClass)
-	}
+	i0 := 0
 
 	thetaGrid, err := fast.BuildThetaGrid(exp.ThetaGrid, basePol)
 	if err != nil {
@@ -366,13 +359,9 @@ func handleSimulate(args []string) error {
 		return fmt.Errorf("simulate: failed to read opt.json: %w", err)
 	}
 
-	var labels map[string]string
-	if ds.TraceMeta.LabelsFile != "" {
-		metaDir := filepath.Dir(exp.ResolvedTrace)
-		labels, err = trace.LoadLabels(metaDir, ds.TraceMeta.LabelsFile)
-		if err != nil {
-			return fmt.Errorf("simulate: failed to load labels: %w", err)
-		}
+	labels := make(map[string]string, len(ds.Objects))
+	for _, obj := range ds.Objects {
+		labels[obj.ID] = obj.Class
 	}
 
 	fullData, err := executeSimulate(exp, ds, cm, basePol, windows, &sweepData, &optData, labels, *outPath)
@@ -394,11 +383,8 @@ func executeSimulate(
 	labels map[string]string,
 	outPath string,
 ) (*artifact.FullData, error) {
-	meta := ds.TraceMeta
-	i0 := basePol.TierOf(meta.InitialStorageClass)
-	if i0 < 0 {
-		return nil, fmt.Errorf("initial storage class %q not found in policy", meta.InitialStorageClass)
-	}
+	i0 := 0
+	initialStorageClass := basePol.Tiers[0].StorageClass
 
 	numTiers := len(basePol.Tiers)
 	baseThetas := make([]float64, numTiers-1)
@@ -406,46 +392,7 @@ func executeSimulate(
 		baseThetas[j] = basePol.Tiers[j].MinScore
 	}
 
-	type fullCand struct {
-		cand       fullsim.Candidate
-		isBaseline bool
-	}
-	var candidateList []fullCand
-	seen := make(map[string]bool)
-
-	addCandidate := func(alpha float64, theta []float64, m int64, isBase bool) {
-		id := fast.FormatCandidateID(alpha, theta, m)
-		if seen[id] {
-			return
-		}
-		seen[id] = true
-		candidateList = append(candidateList, fullCand{
-			cand: fullsim.Candidate{
-				ID:                 id,
-				Alpha:              alpha,
-				Theta:              theta,
-				MinObjectSizeBytes: m,
-				DeferDays:          basePol.DeferDays,
-				MaxEvalHorizonDays: basePol.MaxEvalHorizonDays,
-				IsBaseline:         isBase,
-			},
-			isBaseline: isBase,
-		})
-	}
-
-	// 1. Baseline: exact base policy
-	addCandidate(basePol.EWMAAlpha, baseThetas, basePol.MinObjectSizeBytes, true)
-
-	// 2. Top-K from sweep cross-product with min_object_size_candidates
-	minSizes := exp.MinObjectSizeCandidates
-	if len(minSizes) == 0 {
-		minSizes = []int64{0}
-	}
-	for _, tk := range sweepData.TopK {
-		for _, m := range minSizes {
-			addCandidate(tk.Alpha, tk.Theta, m, false)
-		}
-	}
+	candidateList := fullsim.BuildCandidateList(basePol, sweepData.TopK)
 
 	pre := fullsim.Preprocess(ds)
 	simCfg := fullsim.SimulationConfig{
@@ -468,8 +415,7 @@ func executeSimulate(
 	}
 
 	candidatesB := make([]artifact.CandidateB, 0, len(candidateList))
-	for _, item := range candidateList {
-		c := item.cand
+	for _, c := range candidateList {
 		resB, _, err := fullsim.RunCandidate(ds, pre, simCfg, c)
 		if err != nil {
 			return nil, fmt.Errorf("simulation failed for candidate %s: %w", c.ID, err)
@@ -505,7 +451,7 @@ func executeSimulate(
 			Alpha:              c.Alpha,
 			Theta:              c.Theta,
 			MinObjectSizeBytes: c.MinObjectSizeBytes,
-			IsBaseline:         item.isBaseline,
+			IsBaseline:         c.IsBaseline,
 			Feasible:           feasible,
 			Violation:          violation,
 			FeasibleTest:       feasibleTest,
@@ -527,7 +473,7 @@ func executeSimulate(
 	fullData := artifact.FullData{
 		Schema:      artifact.SchemaFullV2,
 		Tiers:       tierNames,
-		InitialTier: meta.InitialStorageClass,
+		InitialTier: initialStorageClass,
 		Windows: artifact.OPTWindows{
 			TrainStart: windows.TrainStart,
 			Split:      windows.Split,
@@ -687,7 +633,7 @@ func handleRun(args []string) error {
 
 	// Step 2: Write manifest.json
 	traceMetaPath := filepath.Join(filepath.Dir(exp.ResolvedTrace), "trace.meta.json")
-	labelsPath := filepath.Join(filepath.Dir(exp.ResolvedTrace), "labels.csv")
+	labelsPath := ""
 	manifestData, err := report.GenerateManifest(runID, *expPath, exp, cm, traceMetaPath, labelsPath)
 	if err != nil {
 		return fmt.Errorf("run: generate manifest: %w", err)
@@ -707,16 +653,15 @@ func handleRun(args []string) error {
 		return fmt.Errorf("run: resolve windows: %w", err)
 	}
 
-	var labels map[string]string
-	if ds.TraceMeta.LabelsFile != "" {
-		metaDir := filepath.Dir(exp.ResolvedTrace)
-		labels, err = trace.LoadLabels(metaDir, ds.TraceMeta.LabelsFile)
-		if err != nil {
-			return fmt.Errorf("run: load labels: %w", err)
-		}
+	labels := make(map[string]string, len(ds.Objects))
+	for _, obj := range ds.Objects {
+		labels[obj.ID] = obj.Class
 	}
 
-	tsData := report.GenerateTraceSummary(ds, windows, labels)
+	tsData, err := report.GenerateTraceSummary(ds, windows)
+	if err != nil {
+		return fmt.Errorf("run: generate trace summary: %w", err)
+	}
 	if err := artifact.WriteJSON(filepath.Join(*outDir, "trace_summary.json"), tsData); err != nil {
 		return fmt.Errorf("run: write trace_summary.json: %w", err)
 	}
@@ -821,22 +766,15 @@ func loadPolicy(path string) (policy.Policy, error) {
 }
 
 func loadAndAggregateDataset(exp *config.Experiment) (*aggregate.Dataset, error) {
-	metaPath := filepath.Join(filepath.Dir(exp.ResolvedTrace), "trace.meta.json")
-	src, err := trace.OpenCanonical(exp.ResolvedTrace, metaPath)
+	tr, err := trace.Load(exp.ResolvedTrace, exp.MaxObjects)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open trace %q: %w", exp.ResolvedTrace, err)
+		return nil, fmt.Errorf("failed to load trace %q: %w", exp.ResolvedTrace, err)
 	}
-	defer src.Close()
-
-	aggCfg := aggregate.Config{
-		DaySeconds:    exp.DaySeconds,
-		StartDay:      src.Meta().StartDay,
-		NDays:         src.Meta().NDays,
-		MaxObjects:    exp.MaxObjects,
-		MaxObjectDays: exp.MaxObjectDays,
+	sizeBytes := int64(1048576)
+	if len(exp.SizeCategories) > 0 {
+		sizeBytes = exp.SizeCategories[0].SizeBytes
 	}
-
-	ds, err := aggregate.Build(src, aggCfg)
+	ds, err := aggregate.Build(tr, sizeBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to aggregate dataset: %w", err)
 	}

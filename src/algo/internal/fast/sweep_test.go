@@ -1,5 +1,5 @@
 // Package fast tests Layer A threshold sweeping, difference arrays, and constraint evaluations.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §11, docs/PLANS/algo/FIX_v1.md §6, §11.2, §11.5
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §11, docs/PLANS/algo/FIX_v1.md §6, §11.2, §11.5, docs/PLANS/algo/FIX_v2.md §5.2
 // Key Invariant: A5: Fast table cost and constraint metrics agree with oracle reference; exact integer tie-breaking.
 // Boundary: Unit tests for 1D and 2D difference arrays, coordinate descent, and feasibility checks.
 
@@ -7,7 +7,6 @@ package fast_test
 
 import (
 	"fmt"
-	"io"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -43,73 +42,32 @@ func findAlgoRoot(t *testing.T) string {
 	}
 }
 
-type eventSliceSource struct {
-	events []trace.Event
-	meta   trace.Meta
-	idx    int
-}
-
-func (s *eventSliceSource) Meta() trace.Meta { return s.meta }
-func (s *eventSliceSource) Next() (trace.Event, error) {
-	if s.idx >= len(s.events) {
-		return trace.Event{}, io.EOF
-	}
-	ev := s.events[s.idx]
-	s.idx++
-	return ev, nil
-}
-
 func makeRandomDatasetFromEvents(nObjects, nDays int, warmup int64, rng *rand.Rand) *aggregate.Dataset {
-	daySec := int64(86400)
-	var events []trace.Event
-
+	rows := make([]trace.Row, nObjects)
 	for i := 0; i < nObjects; i++ {
-		objID := fmt.Sprintf("obj_%d", i)
-		createDay := int64(rng.IntN(nDays - 2))
-		endDay := createDay + 1 + int64(rng.IntN(nDays-int(createDay)))
-		size := int64(1024 * (10 + rng.IntN(2000)))
-
-		// PUT creation event
-		events = append(events, trace.Event{
-			TsUnixMs:  createDay * daySec * 1000,
-			ObjectID:  objID,
-			Op:        trace.OpPut,
-			Status:    200,
-			SizeBytes: size,
-		})
-
-		// GET access events
-		for d := createDay; d < endDay; d++ {
+		counts := make([]uint32, nDays)
+		counts[0] = uint32(1 + rng.IntN(5)) // y_0 >= 1 per L2
+		for d := 1; d < nDays; d++ {
 			if rng.Float64() < 0.4 {
-				nReads := 1 + rng.IntN(5)
-				for r := 0; r < nReads; r++ {
-					events = append(events, trace.Event{
-						TsUnixMs:  d*daySec*1000 + int64(1000*(r+1)),
-						ObjectID:  objID,
-						Op:        trace.OpGet,
-						Status:    200,
-						SizeBytes: size,
-					})
-				}
+				counts[d] = uint32(1 + rng.IntN(5))
 			}
 		}
+		rows[i] = trace.Row{
+			ID:     fmt.Sprintf("obj_%07d", i),
+			Class:  "decay",
+			Counts: counts,
+		}
 	}
-
-	sort.Slice(events, func(i, j int) bool {
-		return events[i].TsUnixMs < events[j].TsUnixMs
-	})
-
-	src := &eventSliceSource{
-		events: events,
-		meta:   trace.Meta{DaySeconds: daySec, StartDay: 0, NDays: int64(nDays), InitialStorageClass: "STANDARD"},
+	tr := &trace.CountTrace{
+		Meta: trace.Meta{
+			Schema:   "rgw-tiering-algo/trace/v2",
+			Source:   "test",
+			NDays:    int64(nDays),
+			NObjects: int64(nObjects),
+		},
+		Rows: rows,
 	}
-
-	ds, err := aggregate.Build(src, aggregate.Config{
-		DaySeconds: daySec,
-		StartDay:   0,
-		NDays:      int64(nDays),
-		MaxObjects: 10000,
-	})
+	ds, err := aggregate.Build(tr, 1048576)
 	if err != nil {
 		panic(err)
 	}
@@ -492,28 +450,22 @@ func TestU_SW_08(t *testing.T) {
 	minSize := int64(1048576) // 1 MiB
 	smallSize := int64(65536) // 64 KiB < 1 MiB
 
-	daySec := int64(86400)
-	var events []trace.Event
-	events = append(events, trace.Event{
-		TsUnixMs:  0,
-		ObjectID:  "small_obj",
-		Op:        trace.OpPut,
-		Status:    200,
-		SizeBytes: smallSize,
-	})
-	events = append(events, trace.Event{
-		TsUnixMs:  daySec * 1000,
-		ObjectID:  "small_obj",
-		Op:        trace.OpGet,
-		Status:    200,
-		SizeBytes: smallSize,
-	})
-
-	src := &eventSliceSource{
-		events: events,
-		meta:   trace.Meta{DaySeconds: daySec, StartDay: 0, NDays: 10, InitialStorageClass: "STANDARD"},
+	tr := &trace.CountTrace{
+		Meta: trace.Meta{
+			Schema:   "rgw-tiering-algo/trace/v2",
+			Source:   "test",
+			NDays:    10,
+			NObjects: 1,
+		},
+		Rows: []trace.Row{
+			{
+				ID:     "small_obj",
+				Class:  "decay",
+				Counts: []uint32{1, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+			},
+		},
 	}
-	ds, err := aggregate.Build(src, aggregate.Config{DaySeconds: daySec, StartDay: 0, NDays: 10, MaxObjects: 10})
+	ds, err := aggregate.Build(tr, smallSize)
 	if err != nil {
 		t.Fatal(err)
 	}

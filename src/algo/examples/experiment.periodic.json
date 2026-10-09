@@ -1,9 +1,17 @@
 {
-  "schema": "rgw-tiering-algo/experiment/v2",
+  "schema": "rgw-tiering-algo/experiment/v3",
   "generator_config": "synthetic/periodic-heavy.json",
   "cost": "cost.aws-us-east-1.json",
   "base_policy": "base_policy.json",
-  "day_seconds": 86400,
+  "size_categories": [
+    {"name": "4KiB",   "size_bytes": 4096},
+    {"name": "128KiB", "size_bytes": 131072},
+    {"name": "1MiB",   "size_bytes": 1048576},
+    {"name": "10MiB",  "size_bytes": 10485760},
+    {"name": "100MiB", "size_bytes": 104857600},
+    {"name": "1GiB",   "size_bytes": 1073741824},
+    {"name": "10GiB",  "size_bytes": 10737418240}
+  ],
   "warmup_days": 0,
   "train_fraction": 0.6,
   "objective": {
@@ -20,36 +28,19 @@
       }
     ]
   },
-  "alpha_grid": [
-    0.01,
-    0.02,
-    0.05,
-    0.1,
-    0.2,
-    0.3,
-    0.5,
-    0.7
-  ],
+  "alpha_grid": [0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7],
+  "refine_rounds": 1,
   "refine_top": 2,
   "refine_points": 5,
-  "refine_rounds": 1,
   "theta_grid": {
     "min": 0.0001,
-    "max": 100.0,
+    "max": 100,
     "rel_step": 0.05,
     "max_points": 1024,
-    "extra": [
-      1.0,
-      0.25
-    ]
+    "extra": [1.0, 0.25]
   },
   "k_per_alpha": 5,
   "top_k": 10,
-  "min_object_size_candidates": [
-    0,
-    131072,
-    1048576
-  ],
   "cd": {
     "restarts": 3,
     "max_rounds": 5,
@@ -57,6 +48,5 @@
   },
   "workers": 4,
   "max_objects": 50000,
-  "max_records": 1000000,
-  "max_object_days": 100000
+  "max_records": 1000000
 }

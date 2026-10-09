@@ -1,5 +1,5 @@
 // Package fullsim simulates the intelligent tiering agent with full schedule and event semantics.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §4.1, §12
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §4.1, §12, docs/PLANS/algo/FIX_v2.md §6.2
 // Key Invariant: A1: Calls agentsnap/ewma.Update, agentsnap/policy.Policy.Desired, NextEvalDay, Decide; N1..N13 schedule replication.
 // Boundary: Pure simulation over aggregate.Dataset; does not alter RADOS state or issue RPCs.
 
@@ -922,4 +922,46 @@ func Run(
 		Schema:     "rgw-tiering-algo/fullsim/v1",
 		Candidates: results,
 	}, nil
+}
+
+// BuildCandidateList constructs the Layer B candidate evaluation list per FIX_v2 §6.2.
+func BuildCandidateList(base policy.Policy, topK []artifact.CandidateA) []Candidate {
+	numTiers := len(base.Tiers)
+	baseThetas := make([]float64, numTiers-1)
+	for j := 0; j < numTiers-1; j++ {
+		baseThetas[j] = base.Tiers[j].MinScore
+	}
+
+	baseID := artifact.FormatCandidateID(base.EWMAAlpha, baseThetas, base.MinObjectSizeBytes)
+	res := []Candidate{
+		{
+			ID:                 baseID,
+			Alpha:              base.EWMAAlpha,
+			Theta:              baseThetas,
+			MinObjectSizeBytes: base.MinObjectSizeBytes,
+			DeferDays:          base.DeferDays,
+			MaxEvalHorizonDays: base.MaxEvalHorizonDays,
+			IsBaseline:         true,
+		},
+	}
+
+	seen := map[string]bool{baseID: true}
+
+	for _, cand := range topK {
+		id := artifact.FormatCandidateID(cand.Alpha, cand.Theta, 0)
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		res = append(res, Candidate{
+			ID:                 id,
+			Alpha:              cand.Alpha,
+			Theta:              cand.Theta,
+			MinObjectSizeBytes: 0,
+			DeferDays:          base.DeferDays,
+			MaxEvalHorizonDays: base.MaxEvalHorizonDays,
+			IsBaseline:         false,
+		})
+	}
+	return res
 }

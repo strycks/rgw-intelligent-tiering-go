@@ -1,5 +1,5 @@
 // Package config tests fail-closed validation of experiment configurations.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §13.2, §14.4, docs/PLANS/algo/FIX_v1.md §5.2, §11.2
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §13.2, §14.4, docs/PLANS/algo/FIX_v1.md §5.2, §11.2, docs/PLANS/algo/FIX_v2.md §5.3, §10.2
 // Key Invariant: Fail-closed validation; reject unknown fields, invalid parameter domains, mutual exclusivity violations.
 // Boundary: Configuration parser validation tests.
 
@@ -7,6 +7,7 @@ package config_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,15 +18,17 @@ import (
 	"github.com/strycks/rgw-tiering-algo/internal/trace"
 )
 
-// TestU_CFG_01 tests fail-closed validation on invalid experiment configurations.
-// Spec: §14.4 U-CFG-01, FIX_v1 §5.2, §11.2.
+// TestU_CFG_01 tests fail-closed validation on invalid experiment v3 configurations per FIX_v2 §5.3, §10.2.
 func TestU_CFG_01(t *testing.T) {
 	validJSON := `{
-  "schema": "rgw-tiering-algo/experiment/v2",
+  "schema": "rgw-tiering-algo/experiment/v3",
   "generator_config": "synthetic.json",
   "cost": "cost.json",
   "base_policy": "policy.json",
-  "day_seconds": 86400,
+  "size_categories": [
+    {"name": "4KiB", "size_bytes": 4096},
+    {"name": "1GiB", "size_bytes": 1073741824}
+  ],
   "warmup_days": 1,
   "train_fraction": 0.6,
   "objective": {
@@ -47,7 +50,6 @@ func TestU_CFG_01(t *testing.T) {
   },
   "k_per_alpha": 2,
   "top_k": 5,
-  "min_object_size_candidates": [0],
   "cd": {
     "restarts": 1,
     "max_rounds": 2,
@@ -55,137 +57,222 @@ func TestU_CFG_01(t *testing.T) {
   },
   "workers": 2,
   "max_objects": 100,
-  "max_records": 1000,
-  "max_object_days": 100000
+  "max_records": 1000
 }`
 
-	runTest := func(name string, jsonMutator func(string) string) {
+	runTest := func(name string, expectedPathSubstr string, jsonMutator func(map[string]any)) {
 		t.Run(name, func(t *testing.T) {
-			tmpDir := t.TempDir()
-			expFile := filepath.Join(tmpDir, "experiment.json")
-			content := jsonMutator(validJSON)
-			if err := os.WriteFile(expFile, []byte(content), 0644); err != nil {
-				t.Fatal(err)
-			}
-			_, err := config.Load(expFile)
-			if err == nil {
-				t.Fatalf("expected error for case %q, but got nil", name)
-			}
-		})
-	}
-
-	// 1. Unknown field
-	runTest("unknown_field", func(s string) string {
-		return strings.Replace(s, `"schema":`, `"extra_unknown_key": "bad", "schema":`, 1)
-	})
-
-	// 2. Missing cost
-	runTest("missing_cost", func(s string) string {
-		return strings.Replace(s, `"cost": "cost.json",`, ``, 1)
-	})
-
-	// 3. Alpha out of (0, 1) bounds: 0.0, 1.5
-	runTest("alpha_zero", func(s string) string {
-		return strings.Replace(s, `"alpha_grid": [0.1, 0.5]`, `"alpha_grid": [0.0, 0.5]`, 1)
-	})
-	runTest("alpha_greater_than_one", func(s string) string {
-		return strings.Replace(s, `"alpha_grid": [0.1, 0.5]`, `"alpha_grid": [1.5]`, 1)
-	})
-
-	// 4. Theta grid validation: min >= max, rel_step <= 0, max_points < 2
-	runTest("theta_grid_min_gte_max", func(s string) string {
-		return strings.Replace(s, `"min": 0.0001`, `"min": 200.0`, 1)
-	})
-	runTest("theta_grid_rel_step_le_0", func(s string) string {
-		return strings.Replace(s, `"rel_step": 0.05`, `"rel_step": -0.1`, 1)
-	})
-	runTest("theta_grid_max_points_lt_2", func(s string) string {
-		return strings.Replace(s, `"max_points": 1024`, `"max_points": 1`, 1)
-	})
-
-	// 5. Mutual exclusivity
-	runTest("both_fraction_and_split_day", func(s string) string {
-		return strings.Replace(s, `"train_fraction": 0.6,`, `"train_fraction": 0.6, "split_day": 10,`, 1)
-	})
-	runTest("both_trace_and_generator", func(s string) string {
-		return strings.Replace(s, `"generator_config": "synthetic.json",`, `"generator_config": "synthetic.json", "trace": "trace.csv.gz",`, 1)
-	})
-	runTest("neither_fraction_nor_split_day", func(s string) string {
-		return strings.Replace(s, `"train_fraction": 0.6,`, ``, 1)
-	})
-	runTest("neither_trace_nor_generator", func(s string) string {
-		return strings.Replace(s, `"generator_config": "synthetic.json",`, ``, 1)
-	})
-
-	// 6. Invalid schema
-	runTest("invalid_schema", func(s string) string {
-		return strings.Replace(s, `"schema": "rgw-tiering-algo/experiment/v2"`, `"schema": "wrong/v2"`, 1)
-	})
-
-	// 7. Trailing data
-	runTest("trailing_data", func(s string) string {
-		return s + ` {}`
-	})
-
-	// 8. Null field
-	runTest("null_cost", func(s string) string {
-		return strings.Replace(s, `"cost": "cost.json"`, `"cost": null`, 1)
-	})
-
-	// 9. Constraint max <= 0
-	runTest("constraint_max_zero", func(s string) string {
-		return strings.Replace(s, `"max": 0.05`, `"max": 0.0`, 1)
-	})
-
-	// 10. Constraint metric checks: tier_from on mean_latency_ms, missing tier_from on cold_access_ratio
-	runTest("tier_from_on_mean_latency_ms", func(s string) string {
-		return strings.Replace(s, `{"metric": "cold_access_ratio", "tier_from": "COLD", "max": 0.05}`,
-			`{"metric": "mean_latency_ms", "tier_from": "COLD", "max": 50}`, 1)
-	})
-	runTest("missing_tier_from_on_cold_access_ratio", func(s string) string {
-		return strings.Replace(s, `"tier_from": "COLD", `, ``, 1)
-	})
-
-	// 11. Forbidden keys removed in v2: plot, theta_grid.kind, theta_grid.points
-	runTest("forbidden_plot", func(s string) string {
-		return strings.Replace(s, `"workers": 2,`, `"workers": 2, "plot": {"plot_grid_max": 32},`, 1)
-	})
-	runTest("forbidden_theta_kind", func(s string) string {
-		return strings.Replace(s, `"min": 0.0001,`, `"min": 0.0001, "kind": "log",`, 1)
-	})
-	runTest("forbidden_theta_points", func(s string) string {
-		return strings.Replace(s, `"min": 0.0001,`, `"min": 0.0001, "points": 32,`, 1)
-	})
-
-	// 12. Missing required root keys
-	reqKeys := []string{
-		"schema", "cost", "base_policy", "day_seconds", "warmup_days",
-		"objective", "alpha_grid", "refine_rounds", "refine_top", "refine_points",
-		"theta_grid", "k_per_alpha", "top_k", "min_object_size_candidates",
-		"cd", "workers", "max_objects", "max_records", "max_object_days",
-	}
-	for _, k := range reqKeys {
-		runTest("missing_req_"+k, func(s string) string {
 			var raw map[string]any
-			if err := json.Unmarshal([]byte(s), &raw); err != nil {
+			if err := json.Unmarshal([]byte(validJSON), &raw); err != nil {
 				t.Fatal(err)
 			}
-			delete(raw, k)
-			out, err := json.Marshal(raw)
+			jsonMutator(raw)
+			bytes, err := json.Marshal(raw)
 			if err != nil {
 				t.Fatal(err)
 			}
-			return string(out)
+			tmpDir := t.TempDir()
+			expFile := filepath.Join(tmpDir, "experiment.json")
+			if err := os.WriteFile(expFile, bytes, 0644); err != nil {
+				t.Fatal(err)
+			}
+			_, err = config.Load(expFile)
+			if err == nil {
+				t.Fatalf("expected error for case %q, but got nil", name)
+			}
+			if expectedPathSubstr != "" && !strings.Contains(err.Error(), expectedPathSubstr) {
+				t.Errorf("error %q does not contain expected path substring %q", err.Error(), expectedPathSubstr)
+			}
 		})
 	}
 
-	// 13. Test ResolveObjective and Windows helpers
+	// 1. Missing required paths from table §5.3
+	runTest("missing_cd_seed", "cd.seed: missing", func(m map[string]any) {
+		cd := m["cd"].(map[string]any)
+		delete(cd, "seed")
+	})
+	runTest("missing_theta_grid_rel_step", "theta_grid.rel_step: missing", func(m map[string]any) {
+		tg := m["theta_grid"].(map[string]any)
+		delete(tg, "rel_step")
+	})
+	runTest("missing_objective_minimize", "objective.minimize: missing", func(m map[string]any) {
+		obj := m["objective"].(map[string]any)
+		delete(obj, "minimize")
+	})
+	runTest("missing_size_category_size_bytes", "size_categories[0].size_bytes: missing", func(m map[string]any) {
+		sc := m["size_categories"].([]any)
+		sc0 := sc[0].(map[string]any)
+		delete(sc0, "size_bytes")
+	})
+	runTest("missing_size_category_name", "size_categories[0].name: missing", func(m map[string]any) {
+		sc := m["size_categories"].([]any)
+		sc0 := sc[0].(map[string]any)
+		delete(sc0, "name")
+	})
+	runTest("missing_cost", "cost: missing", func(m map[string]any) {
+		delete(m, "cost")
+	})
+	runTest("missing_schema", "schema: missing", func(m map[string]any) {
+		delete(m, "schema")
+	})
+	runTest("missing_base_policy", "base_policy: missing", func(m map[string]any) {
+		delete(m, "base_policy")
+	})
+	runTest("missing_size_categories", "size_categories: missing", func(m map[string]any) {
+		delete(m, "size_categories")
+	})
+
+	// 2. Null at various levels
+	runTest("null_cost", "cost", func(m map[string]any) {
+		m["cost"] = nil
+	})
+	runTest("null_cd_seed", "cd.seed", func(m map[string]any) {
+		cd := m["cd"].(map[string]any)
+		cd["seed"] = nil
+	})
+	runTest("null_category_name", "size_categories[0].name", func(m map[string]any) {
+		sc := m["size_categories"].([]any)
+		sc0 := sc[0].(map[string]any)
+		sc0["name"] = nil
+	})
+
+	// 3. Unknown keys at various levels
+	runTest("unknown_root_key", "extra_bad_key: unknown", func(m map[string]any) {
+		m["extra_bad_key"] = "bad"
+	})
+	runTest("unknown_cd_key", "cd.bad_cd_key: unknown", func(m map[string]any) {
+		cd := m["cd"].(map[string]any)
+		cd["bad_cd_key"] = 123
+	})
+	runTest("unknown_theta_key", "theta_grid.bad_theta_key: unknown", func(m map[string]any) {
+		tg := m["theta_grid"].(map[string]any)
+		tg["bad_theta_key"] = 123
+	})
+
+	// 4. Removed obsolete keys
+	runTest("removed_day_seconds", "day_seconds: unknown", func(m map[string]any) {
+		m["day_seconds"] = 86400
+	})
+	runTest("removed_min_object_size_candidates", "min_object_size_candidates: unknown", func(m map[string]any) {
+		m["min_object_size_candidates"] = []int{0}
+	})
+	runTest("removed_max_object_days", "max_object_days: unknown", func(m map[string]any) {
+		m["max_object_days"] = 100000
+	})
+
+	// 5. Trailing data
+	t.Run("trailing_data", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		expFile := filepath.Join(tmpDir, "exp.json")
+		os.WriteFile(expFile, []byte(validJSON+" {}"), 0644)
+		_, err := config.Load(expFile)
+		if err == nil {
+			t.Fatal("expected error on trailing data, got nil")
+		}
+	})
+
+	// 6. Constraint tier_from rules
+	runTest("missing_tier_from_cold_ratio", "objective.constraints[0].tier_from: missing", func(m map[string]any) {
+		obj := m["objective"].(map[string]any)
+		cList := obj["constraints"].([]any)
+		c0 := cList[0].(map[string]any)
+		delete(c0, "tier_from")
+	})
+	runTest("tier_from_empty_string_mean_latency", "objective.constraints[0].tier_from: forbidden", func(m map[string]any) {
+		obj := m["objective"].(map[string]any)
+		obj["constraints"] = []any{
+			map[string]any{"metric": "mean_latency_ms", "max": 50, "tier_from": ""},
+		}
+	})
+	runTest("tier_from_cold_mean_latency", "objective.constraints[0].tier_from: forbidden", func(m map[string]any) {
+		obj := m["objective"].(map[string]any)
+		obj["constraints"] = []any{
+			map[string]any{"metric": "mean_latency_ms", "max": 50, "tier_from": "COLD"},
+		}
+	})
+
+	// 7. Categories validation: duplicate name, duplicate size, regex name, 0 categories, 17 categories
+	runTest("category_duplicate_name", "duplicated", func(m map[string]any) {
+		m["size_categories"] = []any{
+			map[string]any{"name": "4KiB", "size_bytes": 4096},
+			map[string]any{"name": "4KiB", "size_bytes": 8192},
+		}
+	})
+	runTest("category_duplicate_size", "duplicated", func(m map[string]any) {
+		m["size_categories"] = []any{
+			map[string]any{"name": "4KiB_1", "size_bytes": 4096},
+			map[string]any{"name": "4KiB_2", "size_bytes": 4096},
+		}
+	})
+	runTest("category_bad_name_regex", "does not match regex", func(m map[string]any) {
+		m["size_categories"] = []any{
+			map[string]any{"name": "Bad Name with Spaces!", "size_bytes": 4096},
+		}
+	})
+	runTest("category_count_zero", "size_categories must contain 1..16 elements", func(m map[string]any) {
+		m["size_categories"] = []any{}
+	})
+	runTest("category_count_17", "size_categories must contain 1..16 elements", func(m map[string]any) {
+		cats := make([]any, 17)
+		for i := 0; i < 17; i++ {
+			cats[i] = map[string]any{"name": fmt.Sprintf("cat_%d", i), "size_bytes": int64(1000 + i)}
+		}
+		m["size_categories"] = cats
+	})
+
+	// 8. cd.seed: 0 is explicitly OK
+	t.Run("cd_seed_zero_explicit_ok", func(t *testing.T) {
+		var raw map[string]any
+		json.Unmarshal([]byte(validJSON), &raw)
+		cd := raw["cd"].(map[string]any)
+		cd["seed"] = 0
+		bytes, _ := json.Marshal(raw)
+		tmpDir := t.TempDir()
+		expFile := filepath.Join(tmpDir, "exp.json")
+		os.WriteFile(expFile, bytes, 0644)
+		exp, err := config.Load(expFile)
+		if err != nil {
+			t.Fatalf("expected success with cd.seed=0, got: %v", err)
+		}
+		if exp.CD.Seed != 0 {
+			t.Errorf("expected CD.Seed = 0, got %d", exp.CD.Seed)
+		}
+	})
+
+	// 9. Relative experiment path -> all Resolved* paths are absolute
+	t.Run("relative_path_resolved_abs", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		expFile := filepath.Join(tmpDir, "exp.json")
+		os.WriteFile(expFile, []byte(validJSON), 0644)
+
+		// Create relative path
+		relPath := filepath.Join(".", filepath.Base(tmpDir), "exp.json")
+		// To test, run config.Load with a relative path
+		cwd, _ := os.Getwd()
+		defer os.Chdir(cwd)
+		os.Chdir(filepath.Dir(tmpDir))
+
+		exp, err := config.Load(filepath.Base(tmpDir) + "/exp.json")
+		if err != nil {
+			t.Fatalf("failed loading relative experiment path: %v", err)
+		}
+		if !filepath.IsAbs(exp.ResolvedCost) {
+			t.Errorf("ResolvedCost %q is not absolute", exp.ResolvedCost)
+		}
+		if !filepath.IsAbs(exp.ResolvedBasePol) {
+			t.Errorf("ResolvedBasePol %q is not absolute", exp.ResolvedBasePol)
+		}
+		if !filepath.IsAbs(exp.ResolvedGenConfig) {
+			t.Errorf("ResolvedGenConfig %q is not absolute", exp.ResolvedGenConfig)
+		}
+		_ = relPath
+	})
+
+	// 10. ResolveObjective and Windows helpers
 	t.Run("resolve_objective_and_windows", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		expFile := filepath.Join(tmpDir, "exp.json")
-		if err := os.WriteFile(expFile, []byte(validJSON), 0644); err != nil {
-			t.Fatal(err)
-		}
+		os.WriteFile(expFile, []byte(validJSON), 0644)
 		exp, err := config.Load(expFile)
 		if err != nil {
 			t.Fatalf("load valid exp: %v", err)
@@ -207,25 +294,15 @@ func TestU_CFG_01(t *testing.T) {
 			t.Errorf("expected TierFromIdx=1, got %+v", resObj.Constraints)
 		}
 
-		// Tier 0 is invalid for cold_access_ratio
-		expBad := *exp
-		expBad.Objective.Constraints = []config.ConstraintConfig{
-			{Metric: "cold_access_ratio", TierFrom: "STANDARD", Max: 0.1},
-		}
-		if _, err := config.ResolveObjective(&expBad, pol); err == nil {
-			t.Fatal("expected error resolving cold_access_ratio with STANDARD (tier 0), got nil")
-		}
-
 		// Windows check
 		meta := trace.Meta{
-			StartDay: 10,
-			NDays:    100,
+			NDays: 100,
 		}
 		win, err := exp.Windows(meta)
 		if err != nil {
 			t.Fatalf("windows: %v", err)
 		}
-		if win.Start != 10 || win.TrainStart != 11 || win.End != 110 {
+		if win.Start != 0 || win.TrainStart != 1 || win.End != 100 {
 			t.Errorf("windows mismatch: %+v", win)
 		}
 	})

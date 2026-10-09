@@ -1,5 +1,5 @@
 // Package fast tests window partitioning, score continuity, and split validation rules.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §11.4, §14.3, docs/PLANS/algo/FIX_v1.md §5.2, §11.2
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §11.4, §14.3, docs/PLANS/algo/FIX_v1.md §5.2, §11.2, docs/PLANS/algo/FIX_v2.md §5.3, §10.2
 // Key Invariant: Warmup-train-test cost additivity; score continuity across split boundaries.
 // Boundary: Unit tests for dataset horizon splitting.
 
@@ -39,7 +39,7 @@ func TestU_SPLIT_01(t *testing.T) {
 	obj := makeRandomObject("obj", int(end), rng)
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{obj},
-		Config:  aggregate.Config{StartDay: 0, NDays: end, DaySeconds: 86400},
+		Config:  aggregate.Config{StartDay: 0, NDays: end},
 	}
 
 	w := config.Windows{Start: 0, TrainStart: warmup, Split: split, End: end}
@@ -90,20 +90,25 @@ func TestU_SPLIT_02(t *testing.T) {
 	}
 }
 
-// TestU_SPLIT_03 verifies mutual exclusivity of train_fraction and split_day and valid split bounds.
+// TestU_SPLIT_03 verifies mutual exclusivity of train_fraction and split_day and valid split bounds per FIX_v2 §10.2.
 func TestU_SPLIT_03(t *testing.T) {
 	meta := trace.Meta{
-		DaySeconds: 86400,
-		StartDay:   0,
-		NDays:      10,
+		NDays: 10,
 	}
+
+	tfVal := 0.7
+	sd7 := int64(7)
+	sd10 := int64(10)
+	sd11 := int64(11)
+	sd2 := int64(2)
+	sd1 := int64(1)
+	sd5 := int64(5)
 
 	// 1. Both train_fraction and split_day present -> error
 	expBoth := &config.Experiment{
 		WarmupDays:    0,
-		TrainFraction: 0.7,
-		HasSplitDay:   true,
-		SplitDay:      7,
+		TrainFraction: &tfVal,
+		SplitDay:      &sd7,
 	}
 	if _, err := expBoth.Windows(meta); err == nil {
 		t.Errorf("expected error when both train_fraction and split_day present, got nil")
@@ -111,38 +116,58 @@ func TestU_SPLIT_03(t *testing.T) {
 
 	// 2. Neither train_fraction nor split_day -> error
 	expNeither := &config.Experiment{
-		WarmupDays:    0,
-		TrainFraction: 0.0,
-		HasSplitDay:   false,
+		WarmupDays: 0,
 	}
 	if _, err := expNeither.Windows(meta); err == nil {
 		t.Errorf("expected error when neither train_fraction nor split_day present, got nil")
 	}
 
-	// 3. Split day outside (trainStart, end) -> error
-	expOutside := &config.Experiment{
-		WarmupDays:  2,
-		HasSplitDay: true,
-		SplitDay:    10, // end is 10, split must be strictly < end
+	// 3. Split day >= n_days (split_day == 10 and split_day == 11) -> error
+	expAtEnd := &config.Experiment{
+		WarmupDays: 2,
+		SplitDay:   &sd10,
 	}
-	if _, err := expOutside.Windows(meta); err == nil {
-		t.Errorf("expected error when split == end, got nil")
+	if _, err := expAtEnd.Windows(meta); err == nil {
+		t.Errorf("expected error when split_day == n_days, got nil")
+	}
+
+	expPastEnd := &config.Experiment{
+		WarmupDays: 2,
+		SplitDay:   &sd11,
+	}
+	if _, err := expPastEnd.Windows(meta); err == nil {
+		t.Errorf("expected error when split_day > n_days, got nil")
+	}
+
+	// 4. Split day <= warmup_days (split_day == 2 and split_day == 1 when warmup=2, or split_day <= 5 when warmup=5) -> error
+	expAtWarmup := &config.Experiment{
+		WarmupDays: 2,
+		SplitDay:   &sd2,
+	}
+	if _, err := expAtWarmup.Windows(meta); err == nil {
+		t.Errorf("expected error when split_day == warmup_days, got nil")
 	}
 
 	expBeforeWarmup := &config.Experiment{
-		WarmupDays:  5,
-		HasSplitDay: true,
-		SplitDay:    3, // trainStart is 5, split must be strictly > trainStart
+		WarmupDays: 2,
+		SplitDay:   &sd1,
 	}
 	if _, err := expBeforeWarmup.Windows(meta); err == nil {
-		t.Errorf("expected error when split < trainStart, got nil")
+		t.Errorf("expected error when split_day < warmup_days, got nil")
 	}
 
-	// 4. Valid split_day
+	expAtWarmup5 := &config.Experiment{
+		WarmupDays: 5,
+		SplitDay:   &sd5,
+	}
+	if _, err := expAtWarmup5.Windows(meta); err == nil {
+		t.Errorf("expected error when split_day == warmup_days (5), got nil")
+	}
+
+	// 5. Valid split_day
 	expValid := &config.Experiment{
-		WarmupDays:  2,
-		HasSplitDay: true,
-		SplitDay:    7,
+		WarmupDays: 2,
+		SplitDay:   &sd7,
 	}
 	w, err := expValid.Windows(meta)
 	if err != nil {

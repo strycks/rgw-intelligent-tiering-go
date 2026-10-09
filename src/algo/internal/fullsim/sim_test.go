@@ -1,12 +1,11 @@
 // Package fullsim tests Layer B agent simulator semantics against theoretical and hand-calculated expectations.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §4.1, §14.3
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §4.1, §14.3, docs/PLANS/algo/FIX_v2.md §5.2
 // Key Invariant: A1: Calls agentsnap/ewma.Update, agentsnap/policy.Policy.Desired, NextEvalDay, Decide; N1..N13 schedule replication.
 // Boundary: Unit tests validating simulation against agent scheduler/worker replication requirements.
 
 package fullsim_test
 
 import (
-	"io"
 	"math"
 	"path/filepath"
 	"reflect"
@@ -22,7 +21,6 @@ import (
 	"github.com/strycks/rgw-tiering-algo/internal/fullsim"
 	"github.com/strycks/rgw-tiering-algo/internal/report"
 	"github.com/strycks/rgw-tiering-algo/internal/testoracle"
-	"github.com/strycks/rgw-tiering-algo/internal/trace"
 )
 
 func findAlgoRoot(t *testing.T) string {
@@ -91,9 +89,8 @@ func TestU_SIM_01(t *testing.T) {
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{obj},
 		Config: aggregate.Config{
-			StartDay:   0,
-			NDays:      10,
-			DaySeconds: 86400,
+			StartDay: 0,
+			NDays:    10,
 		},
 	}
 
@@ -221,7 +218,7 @@ func TestU_SIM_02(t *testing.T) {
 	basePol := makeBasePolicy()
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{obj},
-		Config:  aggregate.Config{StartDay: 0, NDays: 10, DaySeconds: 86400},
+		Config:  aggregate.Config{StartDay: 0, NDays: 10},
 	}
 	cand := fullsim.Candidate{
 		Alpha:              alpha,
@@ -273,9 +270,8 @@ func TestU_SIM_03(t *testing.T) {
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{obj},
 		Config: aggregate.Config{
-			StartDay:   0,
-			NDays:      15,
-			DaySeconds: 86400,
+			StartDay: 0,
+			NDays:    15,
 		},
 	}
 
@@ -362,9 +358,8 @@ func TestU_SIM_04(t *testing.T) {
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{obj},
 		Config: aggregate.Config{
-			StartDay:   0,
-			NDays:      10,
-			DaySeconds: 86400,
+			StartDay: 0,
+			NDays:    10,
 		},
 	}
 
@@ -434,9 +429,8 @@ func TestU_SIM_05(t *testing.T) {
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{obj},
 		Config: aggregate.Config{
-			StartDay:   0,
-			NDays:      10,
-			DaySeconds: 86400,
+			StartDay: 0,
+			NDays:    10,
 		},
 	}
 
@@ -502,144 +496,6 @@ func TestU_SIM_06(t *testing.T) {
 	}
 }
 
-// TestU_SIM_07 tests uncounted events (HEAD, LIST, GET 404) do not trigger hints.
-// Spec: §14.3 U-SIM-07, N2.
-// Agent functions:
-// - ingress filter & aggregate.Build: uncounted events excluded from schedule hints
-func TestU_SIM_07(t *testing.T) {
-	cm := loadTestCostModel(t)
-	basePol := makeBasePolicy()
-
-	// Build via canonical trace source to verify uncounted event filtering
-	events := []trace.Event{
-		{TsUnixMs: 0 * 86400 * 1000, ObjectID: "obj-sim-07", Op: trace.OpPut, Status: 200, SizeBytes: 1024},
-		{TsUnixMs: 1 * 86400 * 1000, ObjectID: "obj-sim-07", Op: trace.OpHead, Status: 200, SizeBytes: 1024},
-		{TsUnixMs: 1*86400*1000 + 10, ObjectID: "obj-sim-07", Op: trace.OpList, Status: 200, SizeBytes: 1024},
-		{TsUnixMs: 1*86400*1000 + 20, ObjectID: "obj-sim-07", Op: trace.OpGet, Status: 404, SizeBytes: 1024},
-	}
-
-	src := &sliceSource{events: events, daySec: 86400}
-	ds, err := aggregate.Build(src, aggregate.Config{StartDay: 0, NDays: 10, DaySeconds: 86400})
-	if err != nil {
-		t.Fatalf("aggregate.Build failed: %v", err)
-	}
-
-	cand := fullsim.Candidate{
-		Alpha:              0.5,
-		Theta:              []float64{1.0, 0.25, 0.0},
-		MinObjectSizeBytes: 0,
-		DeferDays:          1,
-		MaxEvalHorizonDays: 365,
-	}
-
-	cfg := fullsim.SimulationConfig{
-		CostModel:           cm,
-		BasePolicy:          basePol,
-		WarmupDays:          0,
-		SplitDay:            10,
-		InitialStorageClass: "STANDARD",
-		RecordDetails:       true,
-	}
-
-	_, hist, err := fullsim.RunCandidate(ds, nil, cfg, cand)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Only PUT at day 0 should trigger evaluation at day 1. Day 1 uncounted events must not trigger day 2 eval.
-	for _, jd := range hist.JobDays[0] {
-		if jd == 2 {
-			t.Fatalf("unexpected evaluation at day 2 from uncounted events")
-		}
-	}
-}
-
-type sliceSource struct {
-	events []trace.Event
-	pos    int
-	daySec int64
-}
-
-func (s *sliceSource) Next() (trace.Event, error) {
-	if s.pos >= len(s.events) {
-		return trace.Event{}, io.EOF
-	}
-	ev := s.events[s.pos]
-	s.pos++
-	return ev, nil
-}
-
-func (s *sliceSource) Meta() trace.Meta {
-	return trace.Meta{DaySeconds: s.daySec}
-}
-
-// TestU_SIM_08 tests DELETE terminates life, preventing further jobs and costs.
-// Spec: §14.3 U-SIM-08, §4.3 item 4.
-// Agent functions:
-// - worker.Process: object ended -> skip evaluation, no further dayCost
-func TestU_SIM_08(t *testing.T) {
-	cm := loadTestCostModel(t)
-	basePol := makeBasePolicy()
-
-	obj := &aggregate.Object{
-		ID:        "obj-sim-08",
-		Index:     0,
-		CreateDay: 0,
-		EndDay:    6, // DELETE at day 6
-		Size:      1024 * 1024 * 1024,
-		Accesses: []aggregate.DayCount{
-			{Day: 0, Count: 1},
-			{Day: 2, Count: 1},
-		},
-	}
-
-	ds := &aggregate.Dataset{
-		Objects: []*aggregate.Object{obj},
-		Config: aggregate.Config{
-			StartDay:   0,
-			NDays:      10,
-			DaySeconds: 86400,
-		},
-	}
-
-	cand := fullsim.Candidate{
-		Alpha:              0.5,
-		Theta:              []float64{1.0, 0.25, 0.0},
-		MinObjectSizeBytes: 0,
-		DeferDays:          1,
-		MaxEvalHorizonDays: 365,
-	}
-
-	cfg := fullsim.SimulationConfig{
-		CostModel:           cm,
-		BasePolicy:          basePol,
-		WarmupDays:          0,
-		SplitDay:            10,
-		InitialStorageClass: "STANDARD",
-		RecordDetails:       true,
-	}
-
-	res, hist, err := fullsim.RunCandidate(ds, nil, cfg, cand)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Verify no jobs evaluated at or after day 6
-	for _, jd := range hist.JobDays[0] {
-		if jd >= 6 {
-			t.Fatalf("unexpected job evaluated at day %d after DELETE at day 6", jd)
-		}
-	}
-
-	// Storage cost should only reflect 6 days (day 0..5), not 10 days
-	stRate := cm.StorageCost(obj.Size, "STANDARD")
-	// Note: tier may have transitioned, but storage days cannot exceed 6
-	maxPossibleStorageCost := float64(6) * stRate
-	if res.Train.StorageCost > maxPossibleStorageCost+1e-6 {
-		t.Fatalf("storage cost exceeds 6-day life: got %v, max %v", res.Train.StorageCost, maxPossibleStorageCost)
-	}
-}
-
 // TestU_SIM_09 tests deduplication when schedule entry and hint are due on the same day.
 // Spec: §14.3 U-SIM-09, §12.2 step 2.
 // Agent functions:
@@ -665,9 +521,8 @@ func TestU_SIM_09(t *testing.T) {
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{obj},
 		Config: aggregate.Config{
-			StartDay:   0,
-			NDays:      10,
-			DaySeconds: 86400,
+			StartDay: 0,
+			NDays:    10,
 		},
 	}
 
@@ -742,9 +597,8 @@ func TestU_SIM_10(t *testing.T) {
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{obj},
 		Config: aggregate.Config{
-			StartDay:   0,
-			NDays:      10,
-			DaySeconds: 86400,
+			StartDay: 0,
+			NDays:    10,
 		},
 	}
 
@@ -880,9 +734,8 @@ func TestU_SIM_12(t *testing.T) {
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{obj},
 		Config: aggregate.Config{
-			StartDay:   0,
-			NDays:      10,
-			DaySeconds: 86400,
+			StartDay: 0,
+			NDays:    10,
 		},
 	}
 
@@ -914,113 +767,6 @@ func TestU_SIM_12(t *testing.T) {
 	expEvalCost := float64(res.Train.EvalJobs * 25)
 	if res.Train.EvalCost != expEvalCost {
 		t.Fatalf("eval cost mismatch: got %v, want %v", res.Train.EvalCost, expEvalCost)
-	}
-}
-
-// TestU_SIM_13 verifies initial storage class COLD simulation and cost agreement.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §11.5 U-SIM-13
-func TestU_SIM_13(t *testing.T) {
-	root := findAlgoRoot(t)
-	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// 3 tiers: STANDARD (0.8), COLD (0.1), GLACIER (0.0)
-	basePol := policy.Policy{
-		EWMAAlpha: 0.5,
-		Tiers: []policy.Tier{
-			{StorageClass: "STANDARD", MinScore: 0.8},
-			{StorageClass: "COLD", MinScore: 0.1},
-			{StorageClass: "GLACIER", MinScore: 0.0},
-		},
-		MinObjectSizeBytes: 0,
-		DeferDays:          1,
-		MaxEvalHorizonDays: 365,
-	}
-
-	var objSize int64 = 1048576 // 1 MiB
-	obj := &aggregate.Object{
-		ID:        "obj_cold_init",
-		Index:     0,
-		CreateDay: 0,
-		EndDay:    5,
-		Size:      objSize,
-		Accesses: []aggregate.DayCount{
-			{Day: 0, Count: 20}, // Triggers hint and promotion to STANDARD at day 1
-		},
-	}
-
-	ds := &aggregate.Dataset{
-		Objects: []*aggregate.Object{obj},
-		Config: aggregate.Config{
-			StartDay:   0,
-			NDays:      5,
-			DaySeconds: 86400,
-		},
-	}
-
-	cfg := fullsim.SimulationConfig{
-		CostModel:           cm,
-		BasePolicy:          basePol,
-		WarmupDays:          0,
-		SplitDay:            5,
-		InitialTier:         1, // COLD
-		InitialStorageClass: "COLD",
-		RecordDetails:       true,
-	}
-
-	cand := fullsim.Candidate{
-		Alpha:              0.5,
-		Theta:              []float64{0.8, 0.1},
-		MinObjectSizeBytes: 0,
-		DeferDays:          1,
-		MaxEvalHorizonDays: 365,
-	}
-
-	res, hist, err := fullsim.RunCandidate(ds, nil, cfg, cand)
-	if err != nil {
-		t.Fatalf("RunCandidate: %v", err)
-	}
-
-	// Starts in COLD
-	if hist.TierByDay[0][0] != "COLD" {
-		t.Fatalf("expected day 0 tier COLD, got %s", hist.TierByDay[0][0])
-	}
-
-	// Promoted to STANDARD on day 1
-	if hist.TierByDay[0][1] != "STANDARD" {
-		t.Fatalf("expected day 1 tier STANDARD, got %s", hist.TierByDay[0][1])
-	}
-
-	if res.Transitions["COLD->STANDARD"] != 1 {
-		t.Fatalf("expected transition COLD->STANDARD: 1, got %v", res.Transitions)
-	}
-
-	// Hand calculation verification:
-	// Day 0: in COLD -> 1 day storage at COLD rate
-	// Day 1: promoted -> move cost COLD->STANDARD, 20 accesses at STANDARD rate
-	// Days 1..4: in STANDARD -> 4 days storage at STANDARD rate
-	stCold := cm.StorageCost(objSize, "COLD")
-	stStd := cm.StorageCost(objSize, "STANDARD")
-	mvCost := cm.MoveCost(objSize, "COLD", "STANDARD")
-	acCost := cm.AccessCost(objSize, "COLD", 20)
-	evalCost := float64(res.Train.EvalJobs) * float64(cm.Evaluation.PerJob)
-
-	expectedStorage := stCold*1.0 + stStd*4.0
-	expectedTotal := expectedStorage + acCost + mvCost + evalCost
-
-	if math.Abs(res.Train.StorageCost-expectedStorage) > 1e-6 {
-		t.Fatalf("storage cost: got %v, want %v", res.Train.StorageCost, expectedStorage)
-	}
-	if math.Abs(res.Train.AccessCost-acCost) > 1e-6 {
-		t.Fatalf("access cost: got %v, want %v", res.Train.AccessCost, acCost)
-	}
-	if math.Abs(res.Train.MoveCost-mvCost) > 1e-6 {
-		t.Fatalf("move cost: got %v, want %v", res.Train.MoveCost, mvCost)
-	}
-	if math.Abs(res.Train.TotalCost-expectedTotal) > 1e-6 {
-		t.Fatalf("total cost: got %v, want %v", res.Train.TotalCost, expectedTotal)
 	}
 }
 
@@ -1075,9 +821,8 @@ func TestU_SIM_14(t *testing.T) {
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{objA, objB},
 		Config: aggregate.Config{
-			StartDay:   0,
-			NDays:      10,
-			DaySeconds: 86400,
+			StartDay: 0,
+			NDays:    10,
 		},
 	}
 
@@ -1230,9 +975,8 @@ func TestU_SIM_15(t *testing.T) {
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{objSmall, objLarge},
 		Config: aggregate.Config{
-			StartDay:   0,
-			NDays:      10,
-			DaySeconds: 86400,
+			StartDay: 0,
+			NDays:    10,
 		},
 	}
 

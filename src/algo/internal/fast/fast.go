@@ -1,5 +1,5 @@
 // Package fast implements Layer A fast threshold filtering via sort, prefix sums, and difference arrays.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §11, docs/PLANS/algo/FIX_v1.md §6
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §11, docs/PLANS/algo/FIX_v1.md §6, docs/PLANS/algo/FIX_v2.md §7.1
 // Key Invariant: A1 (FIX_v1 §6.6): fast table evaluates via tierOfBucket on integer indices; exact evaluation delegates to policy.Desired.
 // Boundary: In-memory candidate search filter; outputs candidate shortlist and chart datasets.
 
@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strconv"
-	"strings"
 
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/ewma"
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
@@ -125,16 +123,9 @@ func TierOfBucket(b int, k []int) int {
 	return len(k)
 }
 
-// FormatCandidateID formats candidate parameters into a canonical string ID per §6.8.
+// FormatCandidateID formats candidate parameters into a canonical string ID per §6.8 and FIX_v2 §7.1.
 func FormatCandidateID(alpha float64, theta []float64, m int64) string {
-	thStrs := make([]string, len(theta))
-	for i, th := range theta {
-		thStrs[i] = strconv.FormatFloat(th, 'g', -1, 64)
-	}
-	return fmt.Sprintf("a=%s;t=%s;m=%d",
-		strconv.FormatFloat(alpha, 'g', -1, 64),
-		strings.Join(thStrs, ","),
-		m)
+	return artifact.FormatCandidateID(alpha, theta, m)
 }
 
 // Better determines whether candidate a is preferred over candidate b per §6.8.

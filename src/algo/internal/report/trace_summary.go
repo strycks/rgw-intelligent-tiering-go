@@ -1,124 +1,108 @@
-// Package report generates Markdown simulation reports from typed artifacts.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.2
-// Key Invariant: Nearest-rank percentiles, window creation counts, and object size buckets.
+// Package report generates simulation summaries and reports from typed artifacts.
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.2, docs/PLANS/algo/FIX_v2.md §7.3
+// Key Invariant: Exact count sum invariants: sum(class_counts)=n_objects, sum(accesses_by_class)=total_accesses=warmup+train+test.
 // Boundary: Dataset summary metrics generation.
 
 package report
 
 import (
-	"math"
-	"sort"
+	"fmt"
 
 	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
 	"github.com/strycks/rgw-tiering-algo/internal/artifact"
 	"github.com/strycks/rgw-tiering-algo/internal/config"
 )
 
-// GenerateTraceSummary computes dataset summary metrics per FIX_v1 §9.2.
+// GenerateTraceSummary computes dataset summary metrics per FIX_v2 §7.3.
 func GenerateTraceSummary(
 	ds *aggregate.Dataset,
 	windows config.Windows,
-	labels map[string]string,
-) *artifact.TraceSummaryData {
+) (*artifact.TraceSummaryData, error) {
 	nObjects := int64(len(ds.Objects))
-	startDay := ds.Config.StartDay
 	nDays := ds.Config.NDays
-	endDay := startDay + nDays
 
-	eventsByOp := make(map[string]int64)
-	for op, cnt := range ds.Metrics.OpCounts {
-		eventsByOp[string(op)] = cnt
-	}
+	classCounts := make(map[string]int64)
+	accessesByClass := make(map[string]int64)
+	var totalAccesses int64
+	var warmupAccesses, trainAccesses, testAccesses int64
+	var putOnlyObjects int64
+	var maxDailyCount uint32
 
-	var deletedObjects int64
-	var warmupCreated, trainCreated, testCreated int64
-	sizes := make([]int64, len(ds.Objects))
+	for _, obj := range ds.Objects {
+		cls := obj.Class
+		if cls == "" {
+			cls = "unlabeled"
+		}
+		classCounts[cls]++
 
-	var lt128, b128to1M, gte1M int64
-	var classCounts map[string]int64
-	if len(labels) > 0 {
-		classCounts = make(map[string]int64)
-	}
-
-	for i, obj := range ds.Objects {
-		sizes[i] = obj.Size
-
-		if obj.EndDay < endDay {
-			deletedObjects++
+		isPutOnly := false
+		if len(obj.Accesses) == 1 && obj.Accesses[0].Day == 0 && obj.Accesses[0].Count == 1 {
+			isPutOnly = true
+		}
+		if isPutOnly {
+			putOnlyObjects++
 		}
 
-		c := obj.CreateDay
-		if c >= startDay && c < windows.TrainStart {
-			warmupCreated++
-		} else if c >= windows.TrainStart && c < windows.Split {
-			trainCreated++
-		} else if c >= windows.Split && c < windows.End {
-			testCreated++
-		}
-
-		if obj.Size < 131072 {
-			lt128++
-		} else if obj.Size < 1048576 {
-			b128to1M++
-		} else {
-			gte1M++
-		}
-
-		if len(labels) > 0 {
-			cls := labels[obj.ID]
-			if cls == "" {
-				cls = "unlabeled"
+		for _, acc := range obj.Accesses {
+			cnt := int64(acc.Count)
+			totalAccesses += cnt
+			accessesByClass[cls] += cnt
+			if acc.Count > maxDailyCount {
+				maxDailyCount = acc.Count
 			}
-			classCounts[cls]++
+
+			d := acc.Day
+			if d >= 0 && d < windows.TrainStart {
+				warmupAccesses += cnt
+			} else if d >= windows.TrainStart && d < windows.Split {
+				trainAccesses += cnt
+			} else if d >= windows.Split && d < windows.End {
+				testAccesses += cnt
+			}
 		}
 	}
 
-	sort.Slice(sizes, func(i, j int) bool { return sizes[i] < sizes[j] })
+	// Verify invariants
+	var sumClasses int64
+	for _, cnt := range classCounts {
+		sumClasses += cnt
+	}
+	if sumClasses != nObjects {
+		return nil, fmt.Errorf("trace summary invariant failed: sum(class_counts)=%d != n_objects=%d", sumClasses, nObjects)
+	}
 
-	var p50, p90, p99, maxSize int64
-	if len(sizes) > 0 {
-		maxSize = sizes[len(sizes)-1]
-		calcRank := func(p float64) int64 {
-			idx := int(math.Ceil(p/100.0*float64(len(sizes)))) - 1
-			if idx < 0 {
-				idx = 0
-			}
-			if idx >= len(sizes) {
-				idx = len(sizes) - 1
-			}
-			return sizes[idx]
-		}
-		p50 = calcRank(50)
-		p90 = calcRank(90)
-		p99 = calcRank(99)
+	var sumAccessesByClass int64
+	for _, cnt := range accessesByClass {
+		sumAccessesByClass += cnt
+	}
+	if sumAccessesByClass != totalAccesses {
+		return nil, fmt.Errorf("trace summary invariant failed: sum(accesses_by_class)=%d != total_accesses=%d", sumAccessesByClass, totalAccesses)
+	}
+
+	sumWindows := warmupAccesses + trainAccesses + testAccesses
+	if sumWindows != totalAccesses {
+		return nil, fmt.Errorf("trace summary invariant failed: warmup(%d)+train(%d)+test(%d)=%d != total_accesses=%d",
+			warmupAccesses, trainAccesses, testAccesses, sumWindows, totalAccesses)
 	}
 
 	return &artifact.TraceSummaryData{
-		Schema:            artifact.SchemaTraceSummaryV1,
-		NObjects:          nObjects,
-		StartDay:          startDay,
-		NDays:             nDays,
-		EventsByOp:        eventsByOp,
-		Counted:           ds.Metrics.TotalEvents,
-		Uncounted:         ds.Metrics.UncountedEvents,
-		ReusedAfterDelete: ds.Metrics.ReusedAfterDelete,
-		DeletedObjects:    deletedObjects,
-		CreatedByWindow: artifact.CreatedByWindow{
-			Warmup: warmupCreated,
-			Train:  trainCreated,
-			Test:   testCreated,
+		Schema:   artifact.SchemaTraceSummaryV2,
+		NObjects: nObjects,
+		NDays:    nDays,
+		Windows: artifact.OPTWindows{
+			TrainStart: windows.TrainStart,
+			Split:      windows.Split,
+			End:        windows.End,
 		},
-		ClassCounts: classCounts,
-		SizeBytes: artifact.SizePercentiles{
-			P50: p50,
-			P90: p90,
-			P99: p99,
-			Max: maxSize,
+		TotalAccesses: totalAccesses,
+		AccessesByWindow: artifact.AccessesByWindow{
+			Warmup: warmupAccesses,
+			Train:  trainAccesses,
+			Test:   testAccesses,
 		},
-		SizeBuckets: artifact.SizeBuckets{
-			Lt128KiB:             lt128,
-			Between128KiBAnd1MiB: b128to1M,
-			Gte1MiB:              gte1M,
-		},
-	}
+		ClassCounts:     classCounts,
+		AccessesByClass: accessesByClass,
+		PutOnlyObjects:  putOnlyObjects,
+		MaxDailyCount:   maxDailyCount,
+	}, nil
 }

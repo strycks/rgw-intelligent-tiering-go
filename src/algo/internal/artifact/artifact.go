@@ -1,5 +1,5 @@
 // Package artifact manages typed input and output JSON artifacts for the tiering simulator.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.5, §10
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.5, §10, docs/PLANS/algo/FIX_v2.md §7.1
 // Key Invariant: Typed schemas; fail-closed on unknown fields and trailing data; atomic file writes.
 // Boundary: Simulation pipeline artifact reading, writing, and schema validation.
 
@@ -12,7 +12,21 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 )
+
+// FormatCandidateID formats candidate parameters into a canonical string ID per §6.8 and FIX_v2 §7.1.
+func FormatCandidateID(alpha float64, theta []float64, m int64) string {
+	thStrs := make([]string, len(theta))
+	for i, th := range theta {
+		thStrs[i] = strconv.FormatFloat(th, 'g', -1, 64)
+	}
+	return fmt.Sprintf("a=%s;t=%s;m=%d",
+		strconv.FormatFloat(alpha, 'g', -1, 64),
+		strings.Join(thStrs, ","),
+		m)
+}
 
 const (
 	SchemaOptV2          = "rgw-tiering-algo/opt/v2"
@@ -20,7 +34,7 @@ const (
 	SchemaFullV2         = "rgw-tiering-algo/full/v2"
 	SchemaProposalV1     = "rgw-tiering-algo/proposal/v1"
 	SchemaPaybackV1      = "rgw-tiering-algo/payback/v1"
-	SchemaTraceSummaryV1 = "rgw-tiering-algo/trace_summary/v1"
+	SchemaTraceSummaryV2 = "rgw-tiering-algo/trace_summary/v2"
 	SchemaManifestV2     = "rgw-tiering-algo/manifest/v2"
 )
 
@@ -282,27 +296,24 @@ type SizeBuckets struct {
 	Gte1MiB              int64 `json:"gte_1mib"`
 }
 
-type CreatedByWindow struct {
+type AccessesByWindow struct {
 	Warmup int64 `json:"warmup"`
 	Train  int64 `json:"train"`
 	Test   int64 `json:"test"`
 }
 
-// TraceSummaryData represents the trace_summary/v1 artifact.
+// TraceSummaryData represents the trace_summary/v2 artifact per FIX_v2 §7.3.
 type TraceSummaryData struct {
-	Schema            string           `json:"schema"`
-	NObjects          int64            `json:"n_objects"`
-	StartDay          int64            `json:"start_day"`
-	NDays             int64            `json:"n_days"`
-	EventsByOp        map[string]int64 `json:"events_by_op"`
-	Counted           int64            `json:"counted"`
-	Uncounted         int64            `json:"uncounted"`
-	ReusedAfterDelete int64            `json:"reused_after_delete"`
-	DeletedObjects    int64            `json:"deleted_objects"`
-	CreatedByWindow   CreatedByWindow  `json:"created_by_window"`
-	ClassCounts       map[string]int64 `json:"class_counts,omitempty"`
-	SizeBytes         SizePercentiles  `json:"size_bytes"`
-	SizeBuckets       SizeBuckets      `json:"size_buckets"`
+	Schema           string           `json:"schema"`
+	NObjects         int64            `json:"n_objects"`
+	NDays            int64            `json:"n_days"`
+	Windows          OPTWindows       `json:"windows"`
+	TotalAccesses    int64            `json:"total_accesses"`
+	AccessesByWindow AccessesByWindow `json:"accesses_by_window"`
+	ClassCounts      map[string]int64 `json:"class_counts"`
+	AccessesByClass  map[string]int64 `json:"accesses_by_class"`
+	PutOnlyObjects   int64            `json:"put_only_objects"`
+	MaxDailyCount    uint32           `json:"max_daily_count"`
 }
 
 func (t *TraceSummaryData) GetSchema() string {

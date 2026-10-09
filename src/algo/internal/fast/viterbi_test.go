@@ -1,5 +1,5 @@
 // Package fast tests the fundamental lower bound invariant of Viterbi OPT against Layer A policies.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §10, §14.3, docs/PLANS/algo/FIX_v1.md §6, §11.2
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §10, §14.3, docs/PLANS/algo/FIX_v1.md §6, §11.2, docs/PLANS/algo/FIX_v2.md §5.2
 // Key Invariant: A6: OPT <= cost of any Layer A policy across all grid candidates on the same trace and window.
 // Boundary: Cross-validation between Viterbi dynamic programming and Layer A fast evaluations.
 
@@ -57,7 +57,7 @@ func TestU_VIT_03(t *testing.T) {
 
 		ds := &aggregate.Dataset{
 			Objects: []*aggregate.Object{obj},
-			Config:  aggregate.Config{StartDay: 0, NDays: int64(numDays), DaySeconds: 86400},
+			Config:  aggregate.Config{StartDay: 0, NDays: int64(numDays)},
 		}
 
 		optSummary := viterbi.SolveDataset(ds, cm, tierOrder, warmup, split, i0)

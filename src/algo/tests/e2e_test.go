@@ -1,5 +1,5 @@
 // Package tests implements end-to-end and integration verification across the pipeline.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §11.3, §12.2
+// Spec reference: docs/PLANS/algo/FIX_v1.md §11.3, §12.2, docs/PLANS/algo/FIX_v2.md §10.4
 // Key Invariant: A9: Deterministic byte-identical outputs across repeated runs with identical inputs.
 // Boundary: End-to-end CLI pipeline test verifying artifact repeatability and strict schema compliance.
 
@@ -39,11 +39,13 @@ func TestU_E2E_01(t *testing.T) {
 	policyPath := filepath.Join(root, "examples", "base_policy.json")
 
 	expContent := fmt.Sprintf(`{
-  "schema": "rgw-tiering-algo/experiment/v2",
+  "schema": "rgw-tiering-algo/experiment/v3",
   "generator_config": %q,
   "cost": %q,
   "base_policy": %q,
-  "day_seconds": 86400,
+  "size_categories": [
+    {"name": "4KiB", "size_bytes": 4096}
+  ],
   "warmup_days": 2,
   "train_fraction": 0.6,
   "objective": {
@@ -69,7 +71,6 @@ func TestU_E2E_01(t *testing.T) {
   },
   "k_per_alpha": 2,
   "top_k": 3,
-  "min_object_size_candidates": [0],
   "cd": {
     "restarts": 1,
     "max_rounds": 2,
@@ -77,8 +78,7 @@ func TestU_E2E_01(t *testing.T) {
   },
   "workers": 2,
   "max_objects": 200,
-  "max_records": 5000,
-  "max_object_days": 1000
+  "max_records": 5000
 }`, tinyConfigPath, costPath, policyPath)
 
 	expFile := filepath.Join(tmpDir, "experiment.json")
@@ -149,7 +149,6 @@ func TestU_E2E_01(t *testing.T) {
 		"proposal.json",
 		"report.md",
 		"sweep.json",
-		"trace/labels.csv",
 		"trace/trace.csv.gz",
 		"trace/trace.meta.json",
 		"trace_summary.json",
@@ -176,7 +175,7 @@ func TestU_E2E_01(t *testing.T) {
 		t.Errorf("read manifest.json failed: %v", err)
 	}
 	var traceSummary1 artifact.TraceSummaryData
-	if err := artifact.ReadJSON(filepath.Join(outDir1, "trace_summary.json"), &traceSummary1, artifact.SchemaTraceSummaryV1); err != nil {
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "trace_summary.json"), &traceSummary1, artifact.SchemaTraceSummaryV2); err != nil {
 		t.Errorf("read trace_summary.json failed: %v", err)
 	}
 	var payback1 artifact.PaybackData

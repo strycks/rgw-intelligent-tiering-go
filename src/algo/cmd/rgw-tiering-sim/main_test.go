@@ -1,5 +1,5 @@
 // Package main tests CLI entrypoint subcommands, output isolation, and error propagation.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.5, §11.2
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.5, §11.2, docs/PLANS/algo/FIX_v2.md §5.3
 // Key Invariant: Subcommands only write --out or into --out-dir; fail-closed on invalid input.
 // Boundary: Simulator CLI integration tests.
 
@@ -42,11 +42,13 @@ func createMinimalValidSetup(t *testing.T) (expPath, costPath, polPath string) {
 	}
 
 	expContent := fmt.Sprintf(`{
-  "schema": "rgw-tiering-algo/experiment/v2",
+  "schema": "rgw-tiering-algo/experiment/v3",
   "generator_config": %q,
   "cost": %q,
   "base_policy": %q,
-  "day_seconds": 86400,
+  "size_categories": [
+    {"name": "4KiB", "size_bytes": 4096}
+  ],
   "warmup_days": 2,
   "train_fraction": 0.6,
   "objective": {
@@ -65,7 +67,6 @@ func createMinimalValidSetup(t *testing.T) (expPath, costPath, polPath string) {
   },
   "k_per_alpha": 1,
   "top_k": 1,
-  "min_object_size_candidates": [0],
   "cd": {
     "restarts": 1,
     "max_rounds": 1,
@@ -73,9 +74,7 @@ func createMinimalValidSetup(t *testing.T) (expPath, costPath, polPath string) {
   },
   "workers": 1,
   "max_objects": 50,
-  "max_records": 1000,
-  "max_records": 1000,
-  "max_object_days": 100
+  "max_records": 50000
 }`, tinyPath, costPath, polPath)
 
 	expPath = filepath.Join(dir, "experiment.json")
@@ -138,11 +137,13 @@ func TestU_PROP_02(t *testing.T) {
 	}
 
 	infExpContent := fmt.Sprintf(`{
-  "schema": "rgw-tiering-algo/experiment/v2",
+  "schema": "rgw-tiering-algo/experiment/v3",
   "trace": "trace.csv.gz",
   "cost": "cost.json",
   "base_policy": %q,
-  "day_seconds": 86400,
+  "size_categories": [
+    {"name": "4KiB", "size_bytes": 4096}
+  ],
   "warmup_days": 0,
   "train_fraction": 0.5,
   "objective": {"minimize": "total_cost", "constraints": []},
@@ -153,12 +154,10 @@ func TestU_PROP_02(t *testing.T) {
   "theta_grid": {"min": 0.01, "max": 10.0, "rel_step": 0.1, "max_points": 200},
   "k_per_alpha": 1,
   "top_k": 1,
-  "min_object_size_candidates": [0],
   "cd": {"restarts": 1, "max_rounds": 1, "seed": 1},
   "workers": 1,
   "max_objects": 10,
-  "max_records": 1000,
-  "max_object_days": 10
+  "max_records": 1000
 }`, polPath)
 	infExpPath := filepath.Join(infeasibleDir, "exp.json")
 	if err := os.WriteFile(infExpPath, []byte(infExpContent), 0644); err != nil {

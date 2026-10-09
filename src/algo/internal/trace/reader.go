@@ -1,53 +1,150 @@
-// Package trace implements canonical trace reading and validation.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §6.2, docs/PLANS/algo/FIX_v1.md §5.3, §11.2
+// Package trace implements count trace reading and fail-closed validation.
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §6.2, docs/PLANS/algo/FIX_v1.md §5.3, docs/PLANS/algo/FIX_v2.md §5.1
 // Key Invariant: Fail-closed reading with line-numbered error reporting and sha256 verification.
-// Boundary: Sequential event source parser over CSV or gzip-compressed CSV.
+// Boundary: Sequential count matrix reader over CSV or gzip-compressed CSV.
 
 package trace
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
-const ExpectedHeader = "ts_unix_ms,object_id,op,status,size_bytes"
-
-// CSVReader reads events sequentially from a canonical CSV stream.
-type CSVReader struct {
-	scanner   *bufio.Scanner
-	closer    io.Closer
-	meta      Meta
-	lineNum   int
-	lastTsMs  int64
-	hasHeader bool
-}
-
-// NewCSVReader creates a new CSVReader over an io.Reader with given metadata.
-func NewCSVReader(r io.Reader, closer io.Closer, meta Meta) *CSVReader {
-	return &CSVReader{
-		scanner:  bufio.NewScanner(r),
-		closer:   closer,
-		meta:     meta,
-		lineNum:  0,
-		lastTsMs: -1,
+func checkNoNulls(v any, path string) error {
+	switch val := v.(type) {
+	case nil:
+		return fmt.Errorf("field %s cannot be null", path)
+	case map[string]any:
+		for k, child := range val {
+			if child == nil {
+				return fmt.Errorf("field %s.%s cannot be null", path, k)
+			}
+			if err := checkNoNulls(child, path+"."+k); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, child := range val {
+			if child == nil {
+				return fmt.Errorf("element %s[%d] cannot be null", path, i)
+			}
+			if err := checkNoNulls(child, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
 	}
+	return nil
 }
 
-// OpenCanonical opens a canonical trace file (.csv or .csv.gz) and its meta file.
-func OpenCanonical(tracePath string, metaPath string) (*CSVReader, error) {
+// LoadMeta loads and strictly parses trace.meta.json per FIX_v2 §5.1.
+func LoadMeta(path string) (Meta, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Meta{}, fmt.Errorf("read meta %s: %w", path, err)
+	}
+
+	var raw map[string]any
+	decRaw := json.NewDecoder(bytes.NewReader(data))
+	decRaw.UseNumber()
+	if err := decRaw.Decode(&raw); err != nil {
+		return Meta{}, fmt.Errorf("parse meta %s: %w", path, err)
+	}
+	if decRaw.More() {
+		return Meta{}, fmt.Errorf("meta %s has trailing data", path)
+	}
+	var extra any
+	if err := decRaw.Decode(&extra); err != io.EOF {
+		return Meta{}, fmt.Errorf("meta %s has trailing data", path)
+	}
+
+	if err := checkNoNulls(raw, "$"); err != nil {
+		return Meta{}, fmt.Errorf("meta %s: %w", path, err)
+	}
+
+	allowedKeys := map[string]bool{
+		"schema": true, "source": true, "n_days": true, "n_objects": true,
+		"trace_sha256": true, "generator_config_sha256": true, "seed": true,
+	}
+	for k := range raw {
+		if !allowedKeys[k] {
+			return Meta{}, fmt.Errorf("meta %s: unknown field %q", path, k)
+		}
+	}
+
+	reqKeys := []string{"schema", "source", "n_days", "n_objects", "trace_sha256"}
+	for _, k := range reqKeys {
+		val, exists := raw[k]
+		if !exists || val == nil {
+			return Meta{}, fmt.Errorf("meta %s: missing required field %q", path, k)
+		}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var m Meta
+	if err := dec.Decode(&m); err != nil {
+		return Meta{}, fmt.Errorf("parse meta %s: %w", path, err)
+	}
+
+	if m.Schema != "rgw-tiering-algo/trace/v2" {
+		return Meta{}, fmt.Errorf("meta %s: invalid schema %q, expected 'rgw-tiering-algo/trace/v2'", path, m.Schema)
+	}
+	if strings.TrimSpace(m.Source) == "" {
+		return Meta{}, fmt.Errorf("meta %s: missing source", path)
+	}
+	if m.NDays < 1 || m.NDays > 100000 {
+		return Meta{}, fmt.Errorf("meta %s: n_days must be in [1, 100000], got %d", path, m.NDays)
+	}
+	if m.NObjects < 1 {
+		return Meta{}, fmt.Errorf("meta %s: n_objects must be >= 1, got %d", path, m.NObjects)
+	}
+
+	if len(m.TraceSHA256) != 64 {
+		return Meta{}, fmt.Errorf("meta %s: trace_sha256 must be 64 characters, got %d", path, len(m.TraceSHA256))
+	}
+	for _, ch := range m.TraceSHA256 {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return Meta{}, fmt.Errorf("meta %s: trace_sha256 contains invalid character %q (must be lowercase hex)", path, ch)
+		}
+	}
+
+	if m.GeneratorConfigSHA256 != nil {
+		if len(*m.GeneratorConfigSHA256) != 64 {
+			return Meta{}, fmt.Errorf("meta %s: generator_config_sha256 must be 64 characters", path)
+		}
+		for _, ch := range *m.GeneratorConfigSHA256 {
+			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+				return Meta{}, fmt.Errorf("meta %s: generator_config_sha256 contains invalid character %q", path, ch)
+			}
+		}
+	}
+
+	return m, nil
+}
+
+// Load loads and strictly parses a count trace file per FIX_v2 §5.1.
+func Load(tracePath string, maxObjects int) (*CountTrace, error) {
+	metaPath := filepath.Join(filepath.Dir(tracePath), "trace.meta.json")
 	meta, err := LoadMeta(metaPath)
 	if err != nil {
-		return nil, fmt.Errorf("load meta %s: %w", metaPath, err)
+		return nil, err
+	}
+
+	if maxObjects > 0 && int(meta.NObjects) > maxObjects {
+		return nil, fmt.Errorf("line 0: n_objects %d exceeds max_objects %d", meta.NObjects, maxObjects)
 	}
 
 	actualSHA, err := FileSHA256(tracePath)
 	if err != nil {
-		return nil, fmt.Errorf("hash trace file %s: %w", tracePath, err)
+		return nil, fmt.Errorf("line 0: hash trace file %s: %w", tracePath, err)
 	}
 	if actualSHA != meta.TraceSHA256 {
 		return nil, fmt.Errorf("line 0: trace_sha256 mismatch: expected %s, got %s", meta.TraceSHA256, actualSHA)
@@ -55,137 +152,132 @@ func OpenCanonical(tracePath string, metaPath string) (*CSVReader, error) {
 
 	f, err := os.Open(tracePath)
 	if err != nil {
-		return nil, fmt.Errorf("open trace %s: %w", tracePath, err)
+		return nil, fmt.Errorf("line 0: open trace %s: %w", tracePath, err)
 	}
+	defer f.Close()
 
-	var reader io.Reader = f
-	var closer io.Closer = f
-
+	var r io.Reader = f
 	if strings.HasSuffix(tracePath, ".gz") {
 		gz, err := gzip.NewReader(f)
 		if err != nil {
-			f.Close()
-			return nil, fmt.Errorf("open gzip trace %s: %w", tracePath, err)
+			return nil, fmt.Errorf("line 0: open gzip trace %s: %w", tracePath, err)
 		}
-		reader = gz
-		closer = &multiCloser{c1: gz, c2: f}
+		defer gz.Close()
+		r = gz
 	}
 
-	return NewCSVReader(reader, closer, meta), nil
-}
+	reader := bufio.NewReader(r)
 
-type multiCloser struct {
-	c1 io.Closer
-	c2 io.Closer
-}
-
-func (m *multiCloser) Close() error {
-	err1 := m.c1.Close()
-	err2 := m.c2.Close()
-	if err1 != nil {
-		return err1
+	// Build expected header: object_id,class,y_0,y_1,...,y_{n-1}
+	var sb strings.Builder
+	sb.WriteString("object_id,class")
+	for d := int64(0); d < meta.NDays; d++ {
+		fmt.Fprintf(&sb, ",y_%d", d)
 	}
-	return err2
-}
+	expectedHeader := sb.String()
 
-// Close closes the underlying reader stream.
-func (r *CSVReader) Close() error {
-	if r.closer != nil {
-		return r.closer.Close()
+	firstLine, err := reader.ReadString('\n')
+	if err == io.EOF && len(firstLine) == 0 {
+		return nil, fmt.Errorf("line 1: missing header")
 	}
-	return nil
-}
+	if err != nil && err != io.EOF {
+		return nil, fmt.Errorf("line 1: read error: %w", err)
+	}
+	header := strings.TrimRight(firstLine, "\r\n")
+	if header != expectedHeader {
+		return nil, fmt.Errorf("line 1: invalid header: expected %q, got %q", expectedHeader, header)
+	}
 
-// Meta returns the trace metadata.
-func (r *CSVReader) Meta() Meta {
-	return r.meta
-}
+	rows := make([]Row, 0, meta.NObjects)
+	lineNum := 1
 
-// Next returns the next canonical Event or io.EOF.
-func (r *CSVReader) Next() (Event, error) {
 	for {
-		if !r.scanner.Scan() {
-			if err := r.scanner.Err(); err != nil {
-				return Event{}, fmt.Errorf("line %d: read error: %w", r.lineNum+1, err)
-			}
-			if !r.hasHeader {
-				return Event{}, fmt.Errorf("line 1: missing header")
-			}
-			return Event{}, io.EOF
+		rawLine, readErr := reader.ReadString('\n')
+		if readErr != nil && readErr != io.EOF {
+			return nil, fmt.Errorf("line %d: read error: %w", lineNum+1, readErr)
+		}
+		if len(rawLine) == 0 && readErr == io.EOF {
+			break
 		}
 
-		r.lineNum++
-		line := strings.TrimRight(r.scanner.Text(), "\r\n")
-
-		if !r.hasHeader {
-			r.hasHeader = true
-			if line != ExpectedHeader {
-				return Event{}, fmt.Errorf("line %d: invalid header: expected %q, got %q", r.lineNum, ExpectedHeader, line)
-			}
-			continue
-		}
-
+		lineNum++
+		line := strings.TrimRight(rawLine, "\r\n")
 		if line == "" {
-			return Event{}, fmt.Errorf("line %d: unexpected empty line", r.lineNum)
+			return nil, fmt.Errorf("line %d: unexpected empty line", lineNum)
+		}
+
+		if int64(len(rows)) >= meta.NObjects {
+			return nil, fmt.Errorf("line %d: object count exceeds meta.n_objects %d", lineNum, meta.NObjects)
+		}
+		if maxObjects > 0 && len(rows) >= maxObjects {
+			return nil, fmt.Errorf("line %d: object count exceeds max_objects %d", lineNum, maxObjects)
 		}
 
 		parts := strings.Split(line, ",")
-		if len(parts) != 5 {
-			return Event{}, fmt.Errorf("line %d: expected 5 columns, got %d", r.lineNum, len(parts))
+		expectedCols := int(meta.NDays) + 2
+		if len(parts) != expectedCols {
+			return nil, fmt.Errorf("line %d: expected %d columns, got %d", lineNum, expectedCols, len(parts))
 		}
 
-		tsMs, err := strconv.ParseInt(parts[0], 10, 64)
-		if err != nil {
-			return Event{}, fmt.Errorf("line %d: invalid ts_unix_ms %q: %w", r.lineNum, parts[0], err)
+		id := parts[0]
+		if !ValidateObjectID(id) {
+			return nil, fmt.Errorf("line %d: invalid object_id %q", lineNum, id)
 		}
-		if tsMs < 0 {
-			return Event{}, fmt.Errorf("line %d: negative ts_unix_ms: %d", r.lineNum, tsMs)
-		}
-		if r.lastTsMs >= 0 && tsMs < r.lastTsMs {
-			return Event{}, fmt.Errorf("line %d: non-decreasing ts_unix_ms violated: %d < %d", r.lineNum, tsMs, r.lastTsMs)
-		}
-		r.lastTsMs = tsMs
-
-		// Day range validation if metadata specifies n_days > 0
-		if r.meta.NDays > 0 {
-			day := DayOf(tsMs, r.meta.DaySeconds)
-			start := r.meta.StartDay
-			end := r.meta.StartDay + r.meta.NDays
-			if day < start || day >= end {
-				return Event{}, fmt.Errorf("line %d: timestamp day %d outside trace window [%d, %d)", r.lineNum, day, start, end)
+		if len(rows) > 0 {
+			prevID := rows[len(rows)-1].ID
+			if id == prevID {
+				return nil, fmt.Errorf("line %d: duplicate object_id %q", lineNum, id)
+			}
+			if id < prevID {
+				return nil, fmt.Errorf("line %d: decreasing object_id %q <= %q", lineNum, id, prevID)
 			}
 		}
 
-		objectID := parts[1]
-		if !ValidateObjectID(objectID) {
-			return Event{}, fmt.Errorf("line %d: invalid object_id %q", r.lineNum, objectID)
+		class := parts[1]
+		if !labelClassPattern.MatchString(class) {
+			return nil, fmt.Errorf("line %d: invalid class %q", lineNum, class)
 		}
 
-		op, err := ParseOp(parts[2])
-		if err != nil {
-			return Event{}, fmt.Errorf("line %d: %w", r.lineNum, err)
+		counts := make([]uint32, meta.NDays)
+		for d := int64(0); d < meta.NDays; d++ {
+			colStr := parts[2+d]
+			if colStr == "" || strings.ContainsAny(colStr, "+-.") {
+				return nil, fmt.Errorf("line %d: invalid count %q: must be unsigned integer", lineNum, colStr)
+			}
+			if len(colStr) > 1 && colStr[0] == '0' {
+				return nil, fmt.Errorf("line %d: invalid count %q: leading zero not allowed", lineNum, colStr)
+			}
+			for _, ch := range colStr {
+				if ch < '0' || ch > '9' {
+					return nil, fmt.Errorf("line %d: invalid count %q: must be unsigned integer", lineNum, colStr)
+				}
+			}
+			val, pErr := strconv.ParseUint(colStr, 10, 64)
+			if pErr != nil || val > 4294967295 {
+				return nil, fmt.Errorf("line %d: invalid count %q: exceeds 4294967295", lineNum, colStr)
+			}
+			if d == 0 && val == 0 {
+				return nil, fmt.Errorf("line %d: y_0 must be >= 1, got 0", lineNum)
+			}
+			counts[d] = uint32(val)
 		}
 
-		status, err := strconv.Atoi(parts[3])
-		if err != nil {
-			return Event{}, fmt.Errorf("line %d: invalid status %q: %w", r.lineNum, parts[3], err)
-		}
+		rows = append(rows, Row{ID: id, Class: class, Counts: counts})
 
-		sizeBytes, err := strconv.ParseInt(parts[4], 10, 64)
-		if err != nil {
-			return Event{}, fmt.Errorf("line %d: invalid size_bytes %q: %w", r.lineNum, parts[4], err)
+		if readErr == io.EOF {
+			break
 		}
-		if sizeBytes < -1 {
-			return Event{}, fmt.Errorf("line %d: invalid size_bytes < -1: %d", r.lineNum, sizeBytes)
-		}
-
-		return Event{
-			LineNum:   r.lineNum,
-			TsUnixMs:  tsMs,
-			ObjectID:  objectID,
-			Op:        op,
-			Status:    status,
-			SizeBytes: sizeBytes,
-		}, nil
 	}
+
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("line 2: no data rows")
+	}
+	if int64(len(rows)) != meta.NObjects {
+		return nil, fmt.Errorf("line %d: object count %d does not match meta %d", lineNum+1, len(rows), meta.NObjects)
+	}
+
+	return &CountTrace{
+		Meta: meta,
+		Rows: rows,
+	}, nil
 }

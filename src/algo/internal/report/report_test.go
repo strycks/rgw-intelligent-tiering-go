@@ -1,5 +1,5 @@
 // Package report tests report generation, typed artifacts, and policy proposal.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9, §10, §11.2
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9, §10, §11.2, docs/PLANS/algo/FIX_v2.md §7.3
 // Key Invariant: A7: Report numbers match JSON outputs; A8: proposed_policy passes policy.Validate.
 // Boundary: Unit tests for proposal selection, typed artifact validation, and report rendering.
 
@@ -322,31 +322,20 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 	}
 
 	traceSummary := artifact.TraceSummaryData{
-		Schema:            artifact.SchemaTraceSummaryV1,
-		NObjects:          100,
-		StartDay:          1000,
-		NDays:             20,
-		EventsByOp:        map[string]int64{"GET": 500, "PUT": 100},
-		Counted:           600,
-		Uncounted:         10,
-		ReusedAfterDelete: 2,
-		DeletedObjects:    5,
-		CreatedByWindow: artifact.CreatedByWindow{
-			Warmup: 10,
-			Train:  60,
-			Test:   30,
+		Schema:   artifact.SchemaTraceSummaryV2,
+		NObjects: 100,
+		NDays:    20,
+		Windows: artifact.OPTWindows{
+			TrainStart: 1002,
+			Split:      1014,
+			End:        1020,
 		},
-		SizeBytes: artifact.SizePercentiles{
-			P50: 1048576,
-			P90: 10485760,
-			P99: 52428800,
-			Max: 104857600,
-		},
-		SizeBuckets: artifact.SizeBuckets{
-			Lt128KiB:             20,
-			Between128KiBAnd1MiB: 50,
-			Gte1MiB:              30,
-		},
+		TotalAccesses:    600,
+		AccessesByWindow: artifact.AccessesByWindow{Warmup: 50, Train: 350, Test: 200},
+		ClassCounts:      map[string]int64{"decay": 60, "steady": 40},
+		AccessesByClass:  map[string]int64{"decay": 400, "steady": 200},
+		PutOnlyObjects:   10,
+		MaxDailyCount:    15,
 	}
 	if err := artifact.WriteJSON(filepath.Join(dir, "trace_summary.json"), &traceSummary); err != nil {
 		t.Fatal(err)

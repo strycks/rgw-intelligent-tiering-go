@@ -1,13 +1,16 @@
 // Package aggregate tests trace aggregation invariants and memory bounds.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §14.1, docs/PLANS/algo/FIX_v1.md §5.4, §11.2
-// Key Invariant: Sparse day profile; proper lifecycle termination and recreation; memory cap enforcement.
-// Boundary: Unit tests for Dataset construction from trace sources.
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §14.1, docs/PLANS/algo/FIX_v1.md §5.4, §11.2, docs/PLANS/algo/FIX_v2.md §5.2, §10.2
+// Key Invariant: L2: Every object created by PUT on day 0, lives in [0, n); fail-closed on limits.
+// Boundary: Unit tests for Dataset construction from count trace.
 
 package aggregate_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
-	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,53 +18,32 @@ import (
 	"github.com/strycks/rgw-tiering-algo/internal/trace"
 )
 
-type sliceSource struct {
-	events []trace.Event
-	meta   trace.Meta
-	idx    int
-}
-
-func (s *sliceSource) Next() (trace.Event, error) {
-	if s.idx >= len(s.events) {
-		return trace.Event{}, io.EOF
-	}
-	e := s.events[s.idx]
-	s.idx++
-	return e, nil
-}
-
-func (s *sliceSource) Meta() trace.Meta {
-	return s.meta
-}
-
-// TestU_AGG_01 tests mixed counted/uncounted events, multiple objects, and empty days.
+// TestU_AGG_01 tests aggregate.Build on trace with zero-count days per FIX_v2 §5.2, §10.2.
 func TestU_AGG_01(t *testing.T) {
-	daySec := int64(86400)
-	events := []trace.Event{
-		// Day 0: obj1 PUT (counted), HEAD (uncounted)
-		{LineNum: 2, TsUnixMs: 1000, ObjectID: "obj1", Op: trace.OpPut, Status: 200, SizeBytes: 1024},
-		{LineNum: 3, TsUnixMs: 2000, ObjectID: "obj1", Op: trace.OpHead, Status: 200, SizeBytes: 1024},
-		// Day 0: obj2 PUT (counted)
-		{LineNum: 4, TsUnixMs: 3000, ObjectID: "obj2", Op: trace.OpPut, Status: 200, SizeBytes: 2048},
-		// Day 1: empty for both obj1 and obj2
-		// Day 2: obj1 GET (counted), obj2 LIST (uncounted)
-		{LineNum: 5, TsUnixMs: 2 * 86400 * 1000, ObjectID: "obj1", Op: trace.OpGet, Status: 200, SizeBytes: 1024},
-		{LineNum: 6, TsUnixMs: 2*86400*1000 + 500, ObjectID: "obj2", Op: trace.OpList, Status: 200, SizeBytes: -1},
-		// Day 3: obj1 GET 404 (uncounted)
-		{LineNum: 7, TsUnixMs: 3 * 86400 * 1000, ObjectID: "obj1", Op: trace.OpGet, Status: 404, SizeBytes: -1},
+	tr := &trace.CountTrace{
+		Meta: trace.Meta{
+			Schema:      "rgw-tiering-algo/trace/v2",
+			Source:      "test",
+			NDays:       5,
+			NObjects:    2,
+			TraceSHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		},
+		Rows: []trace.Row{
+			{
+				ID:     "obj_0000001",
+				Class:  "decay",
+				Counts: []uint32{3, 0, 1, 0, 4},
+			},
+			{
+				ID:     "obj_0000002",
+				Class:  "steady",
+				Counts: []uint32{1, 2, 0, 0, 0},
+			},
+		},
 	}
 
-	src := &sliceSource{
-		events: events,
-		meta:   trace.Meta{DaySeconds: daySec, StartDay: 0, NDays: 5},
-	}
-
-	ds, err := aggregate.Build(src, aggregate.Config{
-		DaySeconds: daySec,
-		StartDay:   0,
-		NDays:      5,
-		MaxObjects: 10,
-	})
+	sizeBytes := int64(4096)
+	ds, err := aggregate.Build(tr, sizeBytes)
 	if err != nil {
 		t.Fatalf("aggregate.Build failed: %v", err)
 	}
@@ -70,158 +52,132 @@ func TestU_AGG_01(t *testing.T) {
 		t.Fatalf("expected 2 objects, got %d", len(ds.Objects))
 	}
 
-	obj1 := ds.ByID["obj1"][0]
+	// Object 1 checks
+	obj1 := ds.Objects[0]
+	if obj1.ID != "obj_0000001" {
+		t.Errorf("obj1 ID = %q, want obj_0000001", obj1.ID)
+	}
+	if obj1.Index != 0 {
+		t.Errorf("obj1 Index = %d, want 0", obj1.Index)
+	}
+	if obj1.Class != "decay" {
+		t.Errorf("obj1 Class = %q, want decay", obj1.Class)
+	}
 	if obj1.CreateDay != 0 {
-		t.Errorf("obj1 createDay = %d; want 0", obj1.CreateDay)
+		t.Errorf("obj1 CreateDay = %d, want 0", obj1.CreateDay)
 	}
 	if obj1.EndDay != 5 {
-		t.Errorf("obj1 endDay = %d; want 5", obj1.EndDay)
+		t.Errorf("obj1 EndDay = %d, want 5", obj1.EndDay)
 	}
-	if obj1.Size != 1024 {
-		t.Errorf("obj1 size = %d; want 1024", obj1.Size)
+	if obj1.Size != sizeBytes {
+		t.Errorf("obj1 Size = %d, want %d", obj1.Size, sizeBytes)
 	}
-	// obj1 should have counted accesses on day 0 and day 2 only
-	if len(obj1.Accesses) != 2 {
-		t.Fatalf("obj1 accesses len = %d; want 2", len(obj1.Accesses))
+	// Accesses only for y_d > 0
+	expectedAccesses1 := []aggregate.DayCount{
+		{Day: 0, Count: 3},
+		{Day: 2, Count: 1},
+		{Day: 4, Count: 4},
 	}
-	if obj1.Accesses[0].Day != 0 || obj1.Accesses[0].Count != 1 {
-		t.Errorf("obj1 access[0] = %+v; want (day 0, count 1)", obj1.Accesses[0])
+	if len(obj1.Accesses) != len(expectedAccesses1) {
+		t.Fatalf("obj1 accesses len = %d, want %d", len(obj1.Accesses), len(expectedAccesses1))
 	}
-	if obj1.Accesses[1].Day != 2 || obj1.Accesses[1].Count != 1 {
-		t.Errorf("obj1 access[1] = %+v; want (day 2, count 1)", obj1.Accesses[1])
-	}
-
-	obj2 := ds.ByID["obj2"][0]
-	if obj2.Size != 2048 {
-		t.Errorf("obj2 size = %d; want 2048", obj2.Size)
-	}
-	if len(obj2.Accesses) != 1 || obj2.Accesses[0].Day != 0 {
-		t.Errorf("obj2 accesses = %+v; want only day 0", obj2.Accesses)
+	for j, acc := range obj1.Accesses {
+		if acc != expectedAccesses1[j] {
+			t.Errorf("obj1 access[%d] = %+v, want %+v", j, acc, expectedAccesses1[j])
+		}
 	}
 
-	if ds.Metrics.TotalEvents != int64(len(events)) {
-		t.Errorf("totalEvents = %d; want %d", ds.Metrics.TotalEvents, len(events))
+	// Object 2 checks
+	obj2 := ds.Objects[1]
+	if obj2.ID != "obj_0000002" {
+		t.Errorf("obj2 ID = %q, want obj_0000002", obj2.ID)
 	}
-	if ds.Metrics.UncountedEvents != 3 { // HEAD, LIST, GET 404
-		t.Errorf("uncountedEvents = %d; want 3", ds.Metrics.UncountedEvents)
+	if obj2.Index != 1 {
+		t.Errorf("obj2 Index = %d, want 1", obj2.Index)
+	}
+	if obj2.Class != "steady" {
+		t.Errorf("obj2 Class = %q, want steady", obj2.Class)
+	}
+	if obj2.CreateDay != 0 {
+		t.Errorf("obj2 CreateDay = %d, want 0", obj2.CreateDay)
+	}
+	if obj2.EndDay != 5 {
+		t.Errorf("obj2 EndDay = %d, want 5", obj2.EndDay)
+	}
+	if obj2.Size != sizeBytes {
+		t.Errorf("obj2 Size = %d, want %d", obj2.Size, sizeBytes)
+	}
+	expectedAccesses2 := []aggregate.DayCount{
+		{Day: 0, Count: 1},
+		{Day: 1, Count: 2},
+	}
+	if len(obj2.Accesses) != len(expectedAccesses2) {
+		t.Fatalf("obj2 accesses len = %d, want %d", len(obj2.Accesses), len(expectedAccesses2))
+	}
+	for j, acc := range obj2.Accesses {
+		if acc != expectedAccesses2[j] {
+			t.Errorf("obj2 access[%d] = %+v, want %+v", j, acc, expectedAccesses2[j])
+		}
+	}
+
+	// sizeBytes = 0 -> error
+	if _, err := aggregate.Build(tr, 0); err == nil {
+		t.Fatalf("expected error for sizeBytes=0, got nil")
 	}
 }
 
-// TestU_AGG_02 tests fixed size at creation, size -1 error on creation, DELETE end_day, and PUT reuse.
-// Spec: §14.1 U-AGG-02, FIX_v1 §5.4, §11.2.
-func TestU_AGG_02(t *testing.T) {
-	daySec := int64(86400)
-	events := []trace.Event{
-		// Day 0: obj1 PUT size 1000
-		{LineNum: 2, TsUnixMs: 0, ObjectID: "obj1", Op: trace.OpPut, Status: 200, SizeBytes: 1000},
-		// Day 1: obj1 PUT size 2000 on living object (count increases, size remains 1000)
-		{LineNum: 3, TsUnixMs: 1 * 86400 * 1000, ObjectID: "obj1", Op: trace.OpPut, Status: 200, SizeBytes: 2000},
-		// Day 2: obj1 GET size -1 on living object (count increases, size remains 1000)
-		{LineNum: 4, TsUnixMs: 2 * 86400 * 1000, ObjectID: "obj1", Op: trace.OpGet, Status: 200, SizeBytes: -1},
-		// Day 3: obj1 DELETE
-		{LineNum: 5, TsUnixMs: 3 * 86400 * 1000, ObjectID: "obj1", Op: trace.OpDelete, Status: 204, SizeBytes: -1},
-		// Day 4: obj1 PUT size 3000 (reused after delete!)
-		{LineNum: 6, TsUnixMs: 4 * 86400 * 1000, ObjectID: "obj1", Op: trace.OpPut, Status: 200, SizeBytes: 3000},
-	}
-
-	src := &sliceSource{
-		events: events,
-		meta:   trace.Meta{DaySeconds: daySec, StartDay: 0, NDays: 10},
-	}
-
-	ds, err := aggregate.Build(src, aggregate.Config{
-		DaySeconds: daySec,
-		StartDay:   0,
-		NDays:      10,
-		MaxObjects: 10,
-	})
-	if err != nil {
-		t.Fatalf("aggregate.Build failed: %v", err)
-	}
-
-	if ds.Metrics.ReusedAfterDelete != 1 {
-		t.Errorf("reused_after_delete = %d; want 1", ds.Metrics.ReusedAfterDelete)
-	}
-
-	objs := ds.ByID["obj1"]
-	if len(objs) != 2 {
-		t.Fatalf("expected 2 instances of obj1, got %d", len(objs))
-	}
-
-	first := objs[0]
-	if first.CreateDay != 0 {
-		t.Errorf("first instance CreateDay = %d; want 0", first.CreateDay)
-	}
-	if first.EndDay != 3 {
-		t.Errorf("first instance EndDay = %d; want 3", first.EndDay)
-	}
-	if first.Size != 1000 {
-		t.Errorf("first instance Size = %d; want 1000", first.Size)
-	}
-	if len(first.Accesses) != 3 {
-		t.Fatalf("first instance accesses len = %d; want 3", len(first.Accesses))
-	}
-
-	second := objs[1]
-	if second.CreateDay != 4 {
-		t.Errorf("second instance CreateDay = %d; want 4", second.CreateDay)
-	}
-	if second.EndDay != 10 {
-		t.Errorf("second instance EndDay = %d; want 10", second.EndDay)
-	}
-	if second.Size != 3000 {
-		t.Errorf("second instance Size = %d; want 3000", second.Size)
-	}
-
-	// Sub-test: creation event with size_bytes = -1 returns line-numbered error
-	t.Run("creation_size_minus_one", func(t *testing.T) {
-		badSrc := &sliceSource{
-			events: []trace.Event{
-				{LineNum: 17, TsUnixMs: 100, ObjectID: "bad_obj", Op: trace.OpPut, Status: 200, SizeBytes: -1},
-			},
-			meta: trace.Meta{DaySeconds: daySec, StartDay: 0, NDays: 1},
-		}
-		_, err := aggregate.Build(badSrc, aggregate.Config{DaySeconds: daySec, StartDay: 0, NDays: 1})
-		if err == nil {
-			t.Fatal("expected error on creation event with size -1, got nil")
-		}
-		if !strings.Contains(err.Error(), "line 17:") || !strings.Contains(err.Error(), "creation event has unknown size") {
-			t.Errorf("expected line 17 error with 'creation event has unknown size', got: %v", err)
-		}
-	})
-}
-
-// TestU_AGG_03 verifies that exceeding max_objects returns an error.
+// TestU_AGG_03 tests enforcement of max_objects limit and row count mismatch per FIX_v2 §10.2.
 func TestU_AGG_03(t *testing.T) {
-	daySec := int64(86400)
-	var events []trace.Event
-	for i := 0; i < 5; i++ {
-		events = append(events, trace.Event{
-			TsUnixMs:  int64(i * 1000),
-			ObjectID:  fmt.Sprintf("obj_%d", i),
-			Op:        trace.OpPut,
-			Status:    200,
-			SizeBytes: 100,
-		})
+	tmpDir := t.TempDir()
+
+	csvContent := "object_id,class,y_0,y_1\n" +
+		"obj_0000001,decay,1,2\n" +
+		"obj_0000002,decay,3,4\n"
+	csvBytes := []byte(csvContent)
+	h := sha256.Sum256(csvBytes)
+	shaHex := hex.EncodeToString(h[:])
+
+	// Case 1: maxObjects smaller than meta.n_objects -> error before reading rows
+	metaJSON1 := fmt.Sprintf(`{
+  "schema": "rgw-tiering-algo/trace/v2",
+  "source": "test",
+  "n_days": 2,
+  "n_objects": 10,
+  "trace_sha256": "%s"
+}`, shaHex)
+
+	dir1 := filepath.Join(tmpDir, "case1")
+	os.MkdirAll(dir1, 0755)
+	os.WriteFile(filepath.Join(dir1, "trace.csv"), csvBytes, 0644)
+	os.WriteFile(filepath.Join(dir1, "trace.meta.json"), []byte(metaJSON1), 0644)
+
+	_, err1 := trace.Load(filepath.Join(dir1, "trace.csv"), 5)
+	if err1 == nil {
+		t.Fatal("expected error when maxObjects < meta.n_objects, got nil")
+	}
+	if !strings.HasPrefix(err1.Error(), "line 0: n_objects 10 exceeds max_objects 5") {
+		t.Fatalf("expected error at line 0, got: %v", err1)
 	}
 
-	src := &sliceSource{
-		events: events,
-		meta:   trace.Meta{DaySeconds: daySec, StartDay: 0, NDays: 1},
-	}
+	// Case 2: meta.n_objects is smaller than actual lines in file -> error during counting
+	metaJSON2 := fmt.Sprintf(`{
+  "schema": "rgw-tiering-algo/trace/v2",
+  "source": "test",
+  "n_days": 2,
+  "n_objects": 1,
+  "trace_sha256": "%s"
+}`, shaHex)
 
-	// Limit to max 3 objects
-	_, err := aggregate.Build(src, aggregate.Config{
-		DaySeconds: daySec,
-		StartDay:   0,
-		NDays:      1,
-		MaxObjects: 3,
-	})
+	dir2 := filepath.Join(tmpDir, "case2")
+	os.MkdirAll(dir2, 0755)
+	os.WriteFile(filepath.Join(dir2, "trace.csv"), csvBytes, 0644)
+	os.WriteFile(filepath.Join(dir2, "trace.meta.json"), []byte(metaJSON2), 0644)
 
-	if err == nil {
-		t.Fatal("expected error when exceeding max_objects, got nil")
+	_, err2 := trace.Load(filepath.Join(dir2, "trace.csv"), 100)
+	if err2 == nil {
+		t.Fatal("expected error when actual lines > meta.n_objects, got nil")
 	}
-	if !strings.Contains(err.Error(), "max_objects") {
-		t.Errorf("error %q does not mention max_objects", err.Error())
+	if !strings.HasPrefix(err2.Error(), "line 3: object count exceeds meta.n_objects 1") {
+		t.Fatalf("expected error at line 3, got: %v", err2)
 	}
 }
