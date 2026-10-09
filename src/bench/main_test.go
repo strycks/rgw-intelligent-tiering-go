@@ -113,7 +113,8 @@ func TestU15_PreflightValidRun(t *testing.T) {
 	}
 
 	dispatcherScript := filepath.Join(testDir, "valid_dispatcher.sh")
-	scriptCode := `#!/bin/sh
+	validStartedAt := baseTime.Add(-60 * time.Second).Format(time.RFC3339)
+	scriptCode := fmt.Sprintf(`#!/bin/sh
 if echo "$@" | grep -q "versions"; then
     echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'
     exit 0
@@ -123,15 +124,15 @@ if echo "$@" | grep -q "date"; then
     exit 0
 fi
 if echo "$@" | grep -q "inspect rgw-tiering-agent"; then
-    echo '[{"Id":"c_agent","Image":"sha256:agent_exact_match_1111","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"c_agent","Image":"sha256:agent_exact_match_1111","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "inspect rgw-tiering-transitiond"; then
-    echo '[{"Id":"c_trans","Image":"sha256:trans_other_id_9999","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"c_trans","Image":"sha256:trans_other_id_9999","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "inspect rgw-tiering-ingress"; then
-    echo '[{"Id":"c_ing","Image":"sha256:prefix","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"c_ing","Image":"sha256:prefix","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "mode get"; then
@@ -151,7 +152,7 @@ if echo "$@" | grep -q "warp-version"; then
     exit 0
 fi
 exit 0
-`
+`, validStartedAt, validStartedAt, validStartedAt)
 	if err := os.WriteFile(dispatcherScript, []byte(scriptCode), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -308,6 +309,89 @@ exit 0
 	if !strings.Contains(bufErr.String(), "WARNING: image ID mismatch for transitiond") {
 		t.Errorf("expected stderr warning for transitiond image ID mismatch, got:\n%s", bufErr.String())
 	}
+
+	// FIX_v3 U-15: case StartedAt = fake_clock - (max_container_age_s + 1) -> exit 1, error "too old"
+	t.Run("container_too_old", func(t *testing.T) {
+		tooOldStartedAt := baseTime.Add(-time.Duration(cfg.MaxContainerAgeS+1) * time.Second).Format(time.RFC3339)
+		tooOldScript := filepath.Join(testDir, "too_old_dispatcher.sh")
+		tooOldCode := fmt.Sprintf(`#!/bin/sh
+if echo "$@" | grep -q "versions"; then
+    echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'
+    exit 0
+fi
+if echo "$@" | grep -q "date"; then
+    echo '1791460800.500'
+    exit 0
+fi
+if echo "$@" | grep -q "inspect rgw-tiering-agent"; then
+    echo '[{"Id":"c_agent","Image":"sha256:agent_exact_match_1111","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    exit 0
+fi
+if echo "$@" | grep -q "inspect rgw-tiering-transitiond"; then
+    echo '[{"Id":"c_trans","Image":"sha256:trans_other_id_9999","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    exit 0
+fi
+if echo "$@" | grep -q "inspect rgw-tiering-ingress"; then
+    echo '[{"Id":"c_ing","Image":"sha256:prefix","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    exit 0
+fi
+if echo "$@" | grep -q "mode get"; then
+    echo '{"day_seconds":60}'
+    exit 0
+fi
+if echo "$@" | grep -q "cat"; then
+    echo '{"valid":"config"}'
+    exit 0
+fi
+if echo "$@" | grep -q "bucket stats"; then
+    echo '{"placement_rule":"intelligent-tiering"}'
+    exit 0
+fi
+if echo "$@" | grep -q "warp-version"; then
+    echo 'warp version v1.6.1 - commit123'
+    exit 0
+fi
+exit 0
+`, tooOldStartedAt, tooOldStartedAt, tooOldStartedAt)
+		if err := os.WriteFile(tooOldScript, []byte(tooOldCode), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgOld := cfg
+		cfgOld.EvidenceRoot = filepath.Join(testDir, "evidence_old")
+		cfgOld.CephCmd = []string{tooOldScript}
+		cfgOld.DockerCmd = []string{tooOldScript}
+		cfgOld.WarpCmd = []string{tooOldScript, "warp-version"}
+		cfgOldData, _ := json.MarshalIndent(cfgOld, "", "  ")
+		cfgOldPath := filepath.Join(testDir, "bench_old.json")
+		if err := os.WriteFile(cfgOldPath, cfgOldData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		oldStdout := os.Stdout
+		oldStderr := os.Stderr
+		_, wOut, _ := os.Pipe()
+		rErr, wErr, _ := os.Pipe()
+		os.Stdout = wOut
+		os.Stderr = wErr
+
+		codeOld := runCLI(ctx, []string{"preflight", "--config", cfgOldPath})
+
+		_ = wOut.Close()
+		_ = wErr.Close()
+		os.Stdout = oldStdout
+		os.Stderr = oldStderr
+
+		var bufErrOld bytes.Buffer
+		_, _ = io.Copy(&bufErrOld, rErr)
+
+		if codeOld != 1 {
+			t.Fatalf("expected preflight to fail with code 1 on too old container, got %d, stderr: %s", codeOld, bufErrOld.String())
+		}
+		if !strings.Contains(bufErrOld.String(), "too old") {
+			t.Fatalf("expected stderr to contain 'too old', got: %s", bufErrOld.String())
+		}
+	})
 }
 
 // U-04: Replace the current "missing credential" branch: for each subcommand preflight, warp put, warp get, wait --phase settle,

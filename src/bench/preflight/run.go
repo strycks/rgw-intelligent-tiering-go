@@ -185,7 +185,7 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 		} `json:"HostConfig"`
 	}
 
-	nowUTC := time.Now().UTC()
+	nowUTC := nowFunc().UTC()
 	type containerInfo struct {
 		host      string
 		comp      string
