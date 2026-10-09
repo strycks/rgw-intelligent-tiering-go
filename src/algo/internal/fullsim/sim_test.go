@@ -890,8 +890,7 @@ func TestU_SIM_14(t *testing.T) {
 	}
 }
 
-// TestU_SIM_15 verifies Layer A candidate delta comparison against independent oracle.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §11.5 U-SIM-15
+// TestU_SIM_15 verifies Layer A candidate delta comparison against independent oracle via production simulate path per FIX_v2 §10.2.
 func TestU_SIM_15(t *testing.T) {
 	root := findAlgoRoot(t)
 	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
@@ -918,6 +917,7 @@ func TestU_SIM_15(t *testing.T) {
 	objSmall := &aggregate.Object{
 		ID:        "obj_small",
 		Index:     0,
+		Class:     "decay",
 		CreateDay: 0,
 		EndDay:    10,
 		Size:      4096, // < m
@@ -929,6 +929,7 @@ func TestU_SIM_15(t *testing.T) {
 	objLarge := &aggregate.Object{
 		ID:        "obj_large",
 		Index:     1,
+		Class:     "steady",
 		CreateDay: 0,
 		EndDay:    10,
 		Size:      65536, // > m
@@ -953,60 +954,91 @@ func TestU_SIM_15(t *testing.T) {
 		End:        10,
 	}
 
-	// 1. Independent oracle
-	oracleTrain, err := testoracle.SimulateWindow(ds, cm, tiers, 0, alpha, theta, m, 0, 5)
-	if err != nil {
-		t.Fatalf("oracleTrain: %v", err)
+	exp := &config.Experiment{
+		Objective:  config.ObjectiveConfig{Minimize: "total_cost"},
+		WarmupDays: 0,
+		Workers:    1,
 	}
-	oracleTest, err := testoracle.SimulateWindow(ds, cm, tiers, 0, alpha, theta, m, 5, 10)
-	if err != nil {
-		t.Fatalf("oracleTest: %v", err)
+	cat := config.SizeCategory{Name: "64KiB", SizeBytes: 65536}
+
+	optData := &artifact.OPTData{
+		Schema:   artifact.SchemaOptV3,
+		Category: artifact.Category{Name: cat.Name, SizeBytes: cat.SizeBytes},
+		Tiers:    tiers,
+		Train:    artifact.OPTMetric{Total: 200.0},
+		Test:     artifact.OPTMetric{Total: 100.0},
 	}
 
-	// 2. Layer A Evaluate
-	layerATrain, layerATest, err := fast.Evaluate(ds, cm, tiers, 0, alpha, theta, m, windows)
-	if err != nil {
-		t.Fatalf("fast.Evaluate: %v", err)
-	}
-
-	if math.Abs(layerATrain.Total-oracleTrain.Total) > 1e-9 {
-		t.Fatalf("layerATrain (%.6f) != oracleTrain (%.6f)", layerATrain.Total, oracleTrain.Total)
-	}
-	if math.Abs(layerATest.Total-oracleTest.Total) > 1e-9 {
-		t.Fatalf("layerATest (%.6f) != oracleTest (%.6f)", layerATest.Total, oracleTest.Total)
-	}
-
-	// 3. Layer B
-	cfg := fullsim.SimulationConfig{
-		CostModel:           cm,
-		BasePolicy:          basePol,
-		WarmupDays:          0,
-		SplitDay:            5,
-		InitialTier:         0,
-		InitialStorageClass: "STANDARD",
-	}
-	cand := fullsim.Candidate{
+	candA := artifact.CandidateA{
+		ID:                 artifact.FormatCandidateID(alpha, theta, 0),
 		Alpha:              alpha,
 		Theta:              theta,
-		MinObjectSizeBytes: m,
-		DeferDays:          1,
-		MaxEvalHorizonDays: 10,
+		MinObjectSizeBytes: 0,
 	}
 
-	resB, _, err := fullsim.RunCandidate(ds, nil, cfg, cand)
+	sweepData := &artifact.SweepData{
+		Schema:   artifact.SchemaSweepV3,
+		Category: artifact.Category{Name: cat.Name, SizeBytes: cat.SizeBytes},
+		Tiers:    tiers,
+		TopK:     []artifact.CandidateA{candA},
+	}
+
+	tmpDir := t.TempDir()
+	fullPath := filepath.Join(tmpDir, "full.json")
+
+	// Production simulate call
+	_, err = fullsim.ExecuteSimulate(exp, ds, cm, basePol, windows, sweepData, optData, nil, cat, fullPath)
 	if err != nil {
-		t.Fatalf("RunCandidate: %v", err)
+		t.Fatalf("ExecuteSimulate failed: %v", err)
 	}
 
-	deltaTrain := layerATrain.Total - resB.Train.TotalCost
-	deltaTest := layerATest.Total - resB.Test.TotalCost
-
-	// Verify delta values are finite numbers and match formula
-	if math.IsNaN(deltaTrain) || math.IsInf(deltaTrain, 0) {
-		t.Fatalf("invalid deltaTrain: %v", deltaTrain)
+	// Read full.json via artifact.ReadJSON
+	var fullData artifact.FullData
+	if err := artifact.ReadJSON(fullPath, &fullData, artifact.SchemaFullV3); err != nil {
+		t.Fatalf("read full.json: %v", err)
 	}
-	if math.IsNaN(deltaTest) || math.IsInf(deltaTest, 0) {
-		t.Fatalf("invalid deltaTest: %v", deltaTest)
+
+	if len(fullData.Candidates) == 0 {
+		t.Fatal("fullData has 0 candidates")
+	}
+
+	// Verify each candidate
+	for i, c := range fullData.Candidates {
+		oracleTrain, err := testoracle.SimulateWindow(ds, cm, tiers, 0, c.Alpha, c.Theta, c.MinObjectSizeBytes, 0, 5)
+		if err != nil {
+			t.Fatalf("cand %d oracleTrain: %v", i, err)
+		}
+		oracleTest, err := testoracle.SimulateWindow(ds, cm, tiers, 0, c.Alpha, c.Theta, c.MinObjectSizeBytes, 5, 10)
+		if err != nil {
+			t.Fatalf("cand %d oracleTest: %v", i, err)
+		}
+
+		if math.Abs(c.LayerA.Train.Total-oracleTrain.Total) > 1e-9 {
+			t.Fatalf("cand %d LayerA.Train.Total (%g) != oracleTrain (%g)", i, c.LayerA.Train.Total, oracleTrain.Total)
+		}
+		if math.Abs(c.LayerA.Test.Total-oracleTest.Total) > 1e-9 {
+			t.Fatalf("cand %d LayerA.Test.Total (%g) != oracleTest (%g)", i, c.LayerA.Test.Total, oracleTest.Total)
+		}
+
+		expectedDeltaTrain := c.LayerA.Train.Total - c.Train.Total
+		if math.Abs(c.DeltaTotalTrain-expectedDeltaTrain) > 1e-9 {
+			t.Fatalf("cand %d DeltaTotalTrain (%g) != expected (%g)", i, c.DeltaTotalTrain, expectedDeltaTrain)
+		}
+
+		expectedDeltaTest := c.LayerA.Test.Total - c.Test.Total
+		if math.Abs(c.DeltaTotalTest-expectedDeltaTest) > 1e-9 {
+			t.Fatalf("cand %d DeltaTotalTest (%g) != expected (%g)", i, c.DeltaTotalTest, expectedDeltaTest)
+		}
+
+		expectedRatioTrain := c.LayerA.Train.Total / optData.Train.Total
+		if c.LayerA.Train.RatioToOpt == nil || math.Abs(*c.LayerA.Train.RatioToOpt-expectedRatioTrain) > 1e-9 {
+			t.Fatalf("cand %d LayerA.Train.RatioToOpt (%v) != expected (%g)", i, c.LayerA.Train.RatioToOpt, expectedRatioTrain)
+		}
+
+		expectedRatioTest := c.LayerA.Test.Total / optData.Test.Total
+		if c.LayerA.Test.RatioToOpt == nil || math.Abs(*c.LayerA.Test.RatioToOpt-expectedRatioTest) > 1e-9 {
+			t.Fatalf("cand %d LayerA.Test.RatioToOpt (%v) != expected (%g)", i, c.LayerA.Test.RatioToOpt, expectedRatioTest)
+		}
 	}
 }
 

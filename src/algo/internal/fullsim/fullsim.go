@@ -13,7 +13,9 @@ import (
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
 	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
 	"github.com/strycks/rgw-tiering-algo/internal/artifact"
+	"github.com/strycks/rgw-tiering-algo/internal/config"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
+	"github.com/strycks/rgw-tiering-algo/internal/fast"
 	tp "github.com/strycks/rgw-tiering-transition/protocol"
 )
 
@@ -961,4 +963,137 @@ func BuildCandidateList(base policy.Policy, topK []artifact.CandidateA) []Candid
 		})
 	}
 	return res
+}
+
+// ExecuteSimulate executes full simulation over candidates, calculates layer_a and delta metrics, and writes full.json per FIX_v2 §6.1, §6.2, §7.2.
+func ExecuteSimulate(
+	exp *config.Experiment,
+	ds *aggregate.Dataset,
+	cm *cost.Model,
+	basePol policy.Policy,
+	windows config.Windows,
+	sweepData *artifact.SweepData,
+	optData *artifact.OPTData,
+	labels map[string]string,
+	cat config.SizeCategory,
+	outPath string,
+) (*artifact.FullData, error) {
+	i0 := 0
+	initialStorageClass := basePol.Tiers[0].StorageClass
+
+	numTiers := len(basePol.Tiers)
+	candidateList := BuildCandidateList(basePol, sweepData.TopK)
+
+	pre := Preprocess(ds)
+	simCfg := SimulationConfig{
+		CostModel:   cm,
+		BasePolicy:  basePol,
+		WarmupDays:  exp.WarmupDays,
+		SplitDay:    windows.Split,
+		InitialTier: i0,
+		Labels:      labels,
+	}
+
+	resolvedObj, err := config.ResolveObjective(exp, basePol)
+	if err != nil {
+		return nil, fmt.Errorf("resolve objective: %w", err)
+	}
+
+	tierNames := make([]string, numTiers)
+	for t := 0; t < numTiers; t++ {
+		tierNames[t] = basePol.Tiers[t].StorageClass
+	}
+
+	candidatesB := make([]artifact.CandidateB, 0, len(candidateList))
+	for _, c := range candidateList {
+		resB, _, err := RunCandidate(ds, pre, simCfg, c)
+		if err != nil {
+			return nil, fmt.Errorf("simulation failed for candidate %s: %w", c.ID, err)
+		}
+
+		var ratioTrain *float64
+		if optData.Train.Total > 0 {
+			r := resB.Train.TotalCost / optData.Train.Total
+			ratioTrain = &r
+		}
+		var ratioTest *float64
+		if optData.Test.Total > 0 {
+			r := resB.Test.TotalCost / optData.Test.Total
+			ratioTest = &r
+		}
+
+		trainWM := resB.Train.ToArtifact(ratioTrain)
+		testWM := resB.Test.ToArtifact(ratioTest)
+
+		feasible, violation := fast.CheckFeasibility(resolvedObj, trainWM)
+		feasibleTest, _ := fast.CheckFeasibility(resolvedObj, testWM)
+
+		layerATrain, layerATest, err := fast.Evaluate(ds, cm, tierNames, i0, c.Alpha, c.Theta, c.MinObjectSizeBytes, windows)
+		if err != nil {
+			return nil, fmt.Errorf("layer A evaluate failed for candidate %s: %w", c.ID, err)
+		}
+
+		var laRatioTrain *float64
+		if optData.Train.Total > 0 {
+			r := layerATrain.Total / optData.Train.Total
+			laRatioTrain = &r
+		}
+		layerATrain.RatioToOpt = laRatioTrain
+
+		var laRatioTest *float64
+		if optData.Test.Total > 0 {
+			r := layerATest.Total / optData.Test.Total
+			laRatioTest = &r
+		}
+		layerATest.RatioToOpt = laRatioTest
+
+		deltaTrain := layerATrain.Total - trainWM.Total
+		deltaTest := layerATest.Total - testWM.Total
+
+		candB := artifact.CandidateB{
+			ID:                 c.ID,
+			Alpha:              c.Alpha,
+			Theta:              c.Theta,
+			MinObjectSizeBytes: c.MinObjectSizeBytes,
+			IsBaseline:         c.IsBaseline,
+			Feasible:           feasible,
+			Violation:          violation,
+			FeasibleTest:       feasibleTest,
+			Train:              trainWM,
+			Test:               testWM,
+			LayerA: artifact.LayerAMetrics{
+				Train: layerATrain,
+				Test:  layerATest,
+			},
+			DeltaTotalTrain:   deltaTrain,
+			DeltaTotalTest:    deltaTest,
+			JobsByPath:        resB.JobsByPath.ToMap(),
+			FinalTierFraction: resB.FinalTierFraction,
+			ByClass:           resB.ByClass,
+		}
+		candidatesB = append(candidatesB, candB)
+	}
+
+	fullData := artifact.FullData{
+		Schema: artifact.SchemaFullV3,
+		Category: artifact.Category{
+			Name:      cat.Name,
+			SizeBytes: cat.SizeBytes,
+		},
+		Tiers:       tierNames,
+		InitialTier: initialStorageClass,
+		Windows: artifact.OPTWindows{
+			TrainStart: windows.TrainStart,
+			Split:      windows.Split,
+			End:        windows.End,
+		},
+		Candidates: candidatesB,
+	}
+
+	if outPath != "" {
+		if err := artifact.WriteJSON(outPath, &fullData); err != nil {
+			return nil, fmt.Errorf("write %s: %w", outPath, err)
+		}
+	}
+	return &fullData, nil
 }

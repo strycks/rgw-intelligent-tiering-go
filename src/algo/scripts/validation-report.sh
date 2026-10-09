@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Validation report generator for Ceph RGW Tiering Algorithm Simulator.
-# Spec reference: docs/PLANS/algo/FIX_v1.md §12.2
-# Key Invariant: F19: Separate normal/race evaluation strictly from JSON logs and registry; no map overrides.
+# Spec reference: docs/PLANS/algo/FIX_v1.md §12.2, docs/PLANS/algo/FIX_v2.md §11.2
+# Key Invariant: F19: Separate normal/race evaluation strictly from JSON logs and registry; fail-closed reporting.
 # Boundary: Automated validation report rendering from evidence artifacts and run outputs.
 
 set -euo pipefail
@@ -170,18 +170,25 @@ total_fail = 0
 total_skip = 0
 total_not_run = 0
 total_deferred = 0
+total_retired = 0
 
 for entry in registry:
     cid = entry["id"]
     pkg = entry["pkg"]
     fn = entry["test_func"]
     is_deferred = (entry["status"] == "deferred")
+    is_retired = (entry["status"] == "retired")
 
     if is_deferred:
         norm_st = "DEFERRED"
         race_st = "DEFERRED"
         res = "DEFERRED"
         total_deferred += 1
+    elif is_retired:
+        norm_st = "RETIRED"
+        race_st = "RETIRED"
+        res = "RETIRED"
+        total_retired += 1
     else:
         norm_st = eval_status(pkg, fn, norm_pkg_fail, norm_events)
         race_st = eval_status(pkg, fn, race_pkg_fail, race_events)
@@ -215,6 +222,7 @@ print(f"- **FAIL**: {total_fail}")
 print(f"- **SKIP**: {total_skip}")
 print(f"- **NOT_RUN**: {total_not_run}")
 print(f"- **DEFERRED**: {total_deferred}")
+print(f"- **RETIRED**: {total_retired}")
 print("")
 print("| ID | package | normal | race | result |")
 print("|---|---|---|---|---|")
@@ -237,6 +245,16 @@ print("")
 print("#### `vet.rc`")
 print("```")
 print(read_file_content("vet.rc"))
+print("```")
+print("")
+print("#### `gofmt.cmd`")
+print("```")
+print(read_file_content("gofmt.cmd"))
+print("```")
+print("")
+print("#### `gofmt.raw`")
+print("```")
+print(read_file_content("gofmt.raw"))
 print("```")
 print("")
 print("#### `gofmt.out`")
@@ -284,24 +302,53 @@ if run_dirs:
     print("")
     for rd in run_dirs:
         run_name = os.path.basename(rd)
-        prop_path = os.path.join(rd, "proposal.json")
-        prop_status = "UNKNOWN"
-        chosen_id = "-"
-        if os.path.isfile(prop_path):
+        print(f"#### Run: `{run_name}`")
+        print(f"- **RUN_ID**: `{run_name}`")
+        print("")
+
+        manifest_path = os.path.join(rd, "manifest.json")
+        cats = []
+        if os.path.isfile(manifest_path):
             try:
-                with open(prop_path, "r", encoding="utf-8") as pf:
-                    pdata = json.load(pf)
-                    prop_status = pdata.get("status", "UNKNOWN")
-                    cid = pdata.get("chosen_id")
-                    if cid:
-                        chosen_id = cid
+                with open(manifest_path, "r", encoding="utf-8") as mf:
+                    mdata = json.load(mf)
+                    exp_res = mdata.get("experiment_resolved", {})
+                    cats = exp_res.get("size_categories", [])
             except Exception:
                 pass
 
-        print(f"#### Run: `{run_name}`")
-        print(f"- **RUN_ID**: `{run_name}`")
-        print(f"- **proposal.status**: `{prop_status}`")
-        print(f"- **chosen_id**: `{chosen_id}`")
+        if not cats:
+            # Fallback to directories under categories/
+            cats_dir = os.path.join(rd, "categories")
+            if os.path.isdir(cats_dir):
+                for cd in sorted(os.listdir(cats_dir)):
+                    if os.path.isdir(os.path.join(cats_dir, cd)):
+                        cats.append({"name": cd, "size_bytes": 0})
+
+        print("| Category | Size | Status | Chosen ID | Train Ties |")
+        print("|---|---|---|---|---|")
+        for cat in cats:
+            cname = cat.get("name", "")
+            csize = cat.get("size_bytes", 0)
+            prop_path = os.path.join(rd, "categories", cname, "proposal.json")
+            prop_status = "UNKNOWN"
+            chosen_id = "-"
+            train_ties = "-"
+            if os.path.isfile(prop_path):
+                try:
+                    with open(prop_path, "r", encoding="utf-8") as pf:
+                        pdata = json.load(pf)
+                        prop_status = pdata.get("status", "UNKNOWN")
+                        cid = pdata.get("chosen_id")
+                        if cid:
+                            chosen_id = cid
+                        ties = pdata.get("train_ties_with_chosen")
+                        if ties is not None:
+                            train_ties = str(ties)
+                except Exception:
+                    pass
+            print(f"| {cname} | {csize} | {prop_status} | `{chosen_id}` | {train_ties} |")
+
         print("")
         report_md = os.path.join(rd, "report.md")
         if os.path.isfile(report_md):
