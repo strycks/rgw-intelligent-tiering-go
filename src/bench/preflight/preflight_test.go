@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -330,7 +332,7 @@ exit 0
 		code := fmt.Sprintf(`#!/bin/sh
 if echo "$@" | grep -q "versions"; then
     mkdir -p "%s/preflight/ceph_versions.json"
-    echo mon:{18.2.5:1}
+    echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'
     exit 0
 fi
 exit 0
@@ -342,6 +344,156 @@ exit 0
 		err := ExecutePreflight(ctx, cfg, r, runID, &mockBucketChecker{empty: true})
 		if err == nil {
 			t.Fatalf("expected error when preflight/ceph_versions.json is a directory")
+		}
+		if !strings.Contains(err.Error(), "ceph_versions.json") {
+			t.Errorf("expected error message to contain 'ceph_versions.json', got: %v", err)
+		}
+	})
+
+	// 15. FIX_v3: Target preflight/bucket_stats.json is a directory → exit 1, error names the path
+	t.Run("bucket_stats_dest_is_dir", func(t *testing.T) {
+		testDir := t.TempDir()
+		runID := "R15_bucket_dir"
+		runDir := filepath.Join(testDir, runID)
+
+		scriptPath := filepath.Join(testDir, "make_bucket_dir.sh")
+		code := fmt.Sprintf(`#!/bin/sh
+if echo "$@" | grep -q "versions"; then
+    echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'
+    exit 0
+fi
+if echo "$@" | grep -q "date"; then
+    echo '1791460800.123'
+    exit 0
+fi
+if echo "$@" | grep -q "inspect"; then
+    echo '[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    exit 0
+fi
+if echo "$@" | grep -q "mode get"; then
+    echo '{"day_seconds":60}'
+    exit 0
+fi
+if echo "$@" | grep -q "cat"; then
+    echo '{"valid":"cfg"}'
+    exit 0
+fi
+if echo "$@" | grep -q "bucket stats"; then
+    mkdir -p "%s/preflight/bucket_stats.json"
+    echo '{"placement_rule":"intelligent-tiering"}'
+    exit 0
+fi
+if echo "$@" | grep -q "warp-version"; then
+    echo 'warp version v1.6.1'
+    exit 0
+fi
+exit 0
+`, runDir)
+		_ = os.WriteFile(scriptPath, []byte(code), 0o755)
+
+		cfg := makeConfig(testDir, scriptPath)
+		r := runner.NewRunner(runDir)
+		err := ExecutePreflight(ctx, cfg, r, runID, &mockBucketChecker{empty: true})
+		if err == nil {
+			t.Fatalf("expected error when preflight/bucket_stats.json is a directory")
+		}
+		if !strings.Contains(err.Error(), "bucket_stats.json") {
+			t.Errorf("expected error message to contain 'bucket_stats.json', got: %v", err)
+		}
+	})
+
+	// 16. FIX_v3: Mock Prometheus through ExecutePreflight: label API returns 500 → preflight returns nil; target prometheus/availability.json is a directory → preflight returns an error naming the path
+	t.Run("mock_prom_label_500_preflight_succeeds", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/status/buildinfo" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			if r.URL.Path == "/api/v1/label/__name__/values" {
+				http.Error(w, "internal prometheus error", http.StatusInternalServerError)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer ts.Close()
+
+		testDir := t.TempDir()
+		s := makeDispatcher(testDir, "{\"day_seconds\":60}", "{\"valid\":\"cfg\"}", "{\"placement_rule\":\"intelligent-tiering\"}", "warp version v1.6.1", false, false)
+		cfg := makeConfig(testDir, s)
+		cfg.PrometheusURL = ts.URL
+		runID := "R16_prom_500"
+		r := runner.NewRunner(filepath.Join(testDir, runID))
+		err := ExecutePreflight(ctx, cfg, r, runID, &mockBucketChecker{empty: true})
+		if err != nil {
+			t.Fatalf("expected ExecutePreflight to succeed (return nil) when label API returns 500, got: %v", err)
+		}
+	})
+
+	t.Run("mock_prom_availability_dest_is_dir", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/status/buildinfo" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			if r.URL.Path == "/api/v1/label/__name__/values" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"success","data":[]}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer ts.Close()
+
+		testDir := t.TempDir()
+		runID := "R16_prom_dir"
+		runDir := filepath.Join(testDir, runID)
+
+		scriptPath := filepath.Join(testDir, "make_prom_dir.sh")
+		code := fmt.Sprintf(`#!/bin/sh
+if echo "$@" | grep -q "versions"; then
+    echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'
+    exit 0
+fi
+if echo "$@" | grep -q "date"; then
+    echo '1791460800.123'
+    exit 0
+fi
+if echo "$@" | grep -q "inspect"; then
+    echo '[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    exit 0
+fi
+if echo "$@" | grep -q "mode get"; then
+    echo '{"day_seconds":60}'
+    exit 0
+fi
+if echo "$@" | grep -q "cat"; then
+    echo '{"valid":"cfg"}'
+    exit 0
+fi
+if echo "$@" | grep -q "bucket stats"; then
+    echo '{"placement_rule":"intelligent-tiering"}'
+    exit 0
+fi
+if echo "$@" | grep -q "warp-version"; then
+    mkdir -p "%s/prometheus/availability.json"
+    echo 'warp version v1.6.1'
+    exit 0
+fi
+exit 0
+`, runDir)
+		_ = os.WriteFile(scriptPath, []byte(code), 0o755)
+
+		cfg := makeConfig(testDir, scriptPath)
+		cfg.PrometheusURL = ts.URL
+		r := runner.NewRunner(runDir)
+		err := ExecutePreflight(ctx, cfg, r, runID, &mockBucketChecker{empty: true})
+		if err == nil {
+			t.Fatalf("expected ExecutePreflight to fail when prometheus/availability.json is a directory")
+		}
+		if !strings.Contains(err.Error(), "availability.json") {
+			t.Errorf("expected error to mention 'availability.json', got: %v", err)
 		}
 	})
 }

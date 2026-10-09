@@ -320,6 +320,45 @@ func TestU28_PrometheusAvailability(t *testing.T) {
 		}
 	})
 
+	// FIX_v3: Label API returns HTTP 200 with broken JSON → every query is ERROR with a reason, returns nil (exit 0)
+	t.Run("label_api_corrupt_json_returns_error_status", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/status/buildinfo" {
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			if r.URL.Path == "/api/v1/label/__name__/values" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`corrupt non-json response`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		tmpDir := t.TempDir()
+		c := NewClient(srv.URL)
+		err := c.CheckAvailability(ctx, tmpDir, queries)
+		if err != nil {
+			t.Fatalf("CheckAvailability should succeed with nil error when prometheus returns corrupt JSON, got: %v", err)
+		}
+
+		aBytes, _ := os.ReadFile(filepath.Join(tmpDir, "availability.json"))
+		var rep AvailabilityReport
+		_ = json.Unmarshal(aBytes, &rep)
+
+		for _, q := range queries {
+			qa := rep.Queries[q.ID]
+			if qa.Status != "ERROR" {
+				t.Errorf("query %s expected ERROR, got %s", q.ID, qa.Status)
+			}
+			if qa.Reason == "" {
+				t.Errorf("query %s expected non-empty reason", q.ID)
+			}
+		}
+	})
+
 	// 5. Target availability.json is a directory -> returns error (exit 1)
 	t.Run("availability_dest_is_dir", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
