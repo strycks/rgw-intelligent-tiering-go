@@ -1,5 +1,5 @@
 // Package fast implements candidate generation, alpha grid refinement, and coordinate descent search.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §9, §11, docs/PLANS/algo/FIX_v1.md §6.7, §7
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §9, §11, docs/PLANS/algo/FIX_v1.md §6.7, §7, docs/PLANS/algo/FIX_v2.md §6.3, §6.4
 // Key Invariant: A5: Candidate cost in fast sweep equals brute force; deterministic tie-breaking.
 // Boundary: Layer A candidate selector producing candidate pool for Layer B verification.
 
@@ -20,23 +20,45 @@ import (
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
 )
 
-// BuildThetaGrid builds the shared theta grid per FIX_v1 §7.1.
+// BuildThetaGrid builds the shared theta grid per FIX_v2 §6.3.
 func BuildThetaGrid(cfg config.ThetaGridConfig, basePol policy.Policy) ([]float64, error) {
-	if cfg.Min <= 0 || cfg.Max <= cfg.Min || math.IsNaN(cfg.Min) || math.IsNaN(cfg.Max) || math.IsInf(cfg.Min, 0) || math.IsInf(cfg.Max, 0) {
+	if math.IsNaN(cfg.Min) || math.IsInf(cfg.Min, 0) || math.IsNaN(cfg.Max) || math.IsInf(cfg.Max, 0) || cfg.Min <= 0 || cfg.Max <= cfg.Min {
 		return nil, fmt.Errorf("invalid theta_grid bounds: 0 < min < max required (min=%g, max=%g)", cfg.Min, cfg.Max)
 	}
-	if cfg.RelStep <= 0 || math.IsNaN(cfg.RelStep) || math.IsInf(cfg.RelStep, 0) {
+	if math.IsNaN(cfg.RelStep) || math.IsInf(cfg.RelStep, 0) || cfg.RelStep <= 0 {
 		return nil, fmt.Errorf("invalid theta_grid rel_step: must be > 0, got %g", cfg.RelStep)
 	}
 	if cfg.MaxPoints < 2 {
 		return nil, fmt.Errorf("invalid theta_grid max_points: must be >= 2, got %d", cfg.MaxPoints)
 	}
 
-	K := int(math.Floor(math.Log(cfg.Max/cfg.Min)/math.Log(1.0+cfg.RelStep) + 1e-9))
-	var raw []float64
+	lr := math.Log1p(cfg.RelStep)
+	if lr <= 0 || (1.0+cfg.RelStep) == 1.0 {
+		return nil, fmt.Errorf("rel_step too small")
+	}
+
+	span := math.Log(cfg.Max) - math.Log(cfg.Min)
+	kf := span / lr
+	if math.IsNaN(kf) || math.IsInf(kf, 0) {
+		return nil, fmt.Errorf("invalid theta grid span/step: span=%g, lr=%g", span, lr)
+	}
+
+	T := len(basePol.Tiers)
+	nExtra := 1 + len(cfg.Extra) + (T - 1)
+	if kf+1 > float64(cfg.MaxPoints) {
+		return nil, fmt.Errorf("theta grid would need >= %d points, max_points %d", int(math.Ceil(kf))+1, cfg.MaxPoints)
+	}
+
+	K := int(math.Floor(kf + 1e-9))
+	raw := make([]float64, 0, K+1+nExtra)
+	var prev float64
 	for k := 0; k <= K; k++ {
-		val := cfg.Min * math.Pow(1.0+cfg.RelStep, float64(k))
-		raw = append(raw, val)
+		v := cfg.Min * math.Pow(1.0+cfg.RelStep, float64(k))
+		if k >= 1 && !(v > prev) {
+			return nil, fmt.Errorf("theta grid does not increase at k=%d", k)
+		}
+		raw = append(raw, v)
+		prev = v
 	}
 	raw = append(raw, cfg.Max)
 
@@ -46,7 +68,7 @@ func BuildThetaGrid(cfg config.ThetaGridConfig, basePol policy.Policy) ([]float6
 		}
 	}
 
-	for j := 0; j < len(basePol.Tiers)-1; j++ {
+	for j := 0; j < T-1; j++ {
 		th := basePol.Tiers[j].MinScore
 		if th > 0 && !math.IsNaN(th) && !math.IsInf(th, 0) {
 			raw = append(raw, th)
@@ -55,7 +77,7 @@ func BuildThetaGrid(cfg config.ThetaGridConfig, basePol policy.Policy) ([]float6
 
 	sort.Float64s(raw)
 
-	var grid []float64
+	grid := make([]float64, 0, len(raw))
 	for _, val := range raw {
 		if len(grid) == 0 || val != grid[len(grid)-1] {
 			grid = append(grid, val)
@@ -66,7 +88,7 @@ func BuildThetaGrid(cfg config.ThetaGridConfig, basePol policy.Policy) ([]float6
 		return nil, fmt.Errorf("theta grid length %d exceeds max_points %d", len(grid), cfg.MaxPoints)
 	}
 
-	if len(basePol.Tiers) == 3 {
+	if T == 3 {
 		gridSq := int64(len(grid)) * int64(len(grid))
 		if gridSq > 4194304 {
 			return nil, fmt.Errorf("theta grid size squared %d exceeds 4,194,304 for T=3", gridSq)
@@ -131,7 +153,7 @@ func CountOutOfRange(
 	return stats, nil
 }
 
-// CoordinateDescent optimizes theta index vector for T >= 4 per §6.7.
+// CoordinateDescent optimizes theta index vector for T >= 4 per §6.4 and §6.7.
 func CoordinateDescent(
 	tables *AlphaTables,
 	grid []float64,
@@ -140,39 +162,17 @@ func CoordinateDescent(
 	alpha float64,
 	obj config.ResolvedObjective,
 	cm *cost.Model,
-) ([]artifact.CandidateA, error) {
+) ([]artifact.CandidateA, artifact.CDStats, error) {
 	G := len(grid)
 	numTiers := len(tables.Tiers)
 	requiredThetas := numTiers - 1
 
 	if G < requiredThetas {
-		return nil, fmt.Errorf("coordinate descent requires grid size G >= T-1 (%d < %d)", G, requiredThetas)
+		return nil, artifact.CDStats{}, fmt.Errorf("coordinate descent requires grid size G >= T-1 (%d < %d)", G, requiredThetas)
 	}
 
 	rng := rand.New(rand.NewPCG(cd.Seed, math.Float64bits(alpha)))
-
-	evalCandidate := func(k []int) artifact.CandidateA {
-		theta := make([]float64, len(k))
-		for i, idx := range k {
-			theta[i] = grid[idx]
-		}
-		trainMetrics := tables.Train.EvaluateWindow(k, cm)
-		testMetrics := tables.Test.EvaluateWindow(k, cm)
-		feasible, violation := CheckFeasibility(obj, trainMetrics)
-		feasibleTest, _ := CheckFeasibility(obj, testMetrics)
-
-		return artifact.CandidateA{
-			ID:                 FormatCandidateID(alpha, theta, tables.M),
-			Alpha:              alpha,
-			Theta:              theta,
-			MinObjectSizeBytes: tables.M,
-			Feasible:           feasible,
-			Violation:          violation,
-			FeasibleTest:       feasibleTest,
-			Train:              trainMetrics,
-			Test:               testMetrics,
-		}
-	}
+	var stats artifact.CDStats
 
 	var results []artifact.CandidateA
 	seen := make(map[string]bool)
@@ -187,6 +187,22 @@ func CoordinateDescent(
 			sort.Slice(currentK, func(i, j int) bool { return currentK[i] > currentK[j] })
 		}
 
+		initTrainM := tables.Train.EvaluateWindow(currentK, cm)
+		initF, initV := CheckFeasibility(obj, initTrainM)
+		initTheta := make([]float64, requiredThetas)
+		for i, idx := range currentK {
+			initTheta[i] = grid[idx]
+		}
+		bestCand := artifact.CandidateA{
+			ID:                 FormatCandidateID(alpha, initTheta, tables.M),
+			Alpha:              alpha,
+			Theta:              initTheta,
+			MinObjectSizeBytes: tables.M,
+			Feasible:           initF,
+			Violation:          initV,
+			Train:              initTrainM,
+		}
+
 		for round := 0; round < cd.MaxRounds; round++ {
 			changed := false
 			for p := 0; p < requiredThetas; p++ {
@@ -199,15 +215,18 @@ func CoordinateDescent(
 					lo = currentK[p+1] + 1
 				}
 
+				if lo > hi {
+					continue
+				}
+
+				stats.SliceBuilds++
+				stats.PairVisits += int64(len(tables.Train.Pairs))
+
+				slice := build1DTrainSlice(&tables.Train, cm, grid, p, currentK, lo, hi)
+
 				bestKp := currentK[p]
-				bestCand := evalCandidate(currentK)
-
-				candK := make([]int, requiredThetas)
-				copy(candK, currentK)
-
 				for x := lo; x <= hi; x++ {
-					candK[p] = x
-					cand := evalCandidate(candK)
+					cand := slice.eval(x, alpha, tables.M, obj)
 					if Better(cand, bestCand) {
 						bestCand = cand
 						bestKp = x
@@ -224,18 +243,306 @@ func CoordinateDescent(
 			}
 		}
 
-		cand := evalCandidate(currentK)
-		if !seen[cand.ID] {
-			seen[cand.ID] = true
-			results = append(results, cand)
+		thetaFinal := make([]float64, requiredThetas)
+		for i, idx := range currentK {
+			thetaFinal[i] = grid[idx]
+		}
+		id := FormatCandidateID(alpha, thetaFinal, tables.M)
+		if !seen[id] {
+			seen[id] = true
+			stats.TestEvals++
+			trainMetrics := tables.Train.EvaluateWindow(currentK, cm)
+			testMetrics := tables.Test.EvaluateWindow(currentK, cm)
+			feasible, violation := CheckFeasibility(obj, trainMetrics)
+			feasibleTest, _ := CheckFeasibility(obj, testMetrics)
+
+			results = append(results, artifact.CandidateA{
+				ID:                 id,
+				Alpha:              alpha,
+				Theta:              thetaFinal,
+				MinObjectSizeBytes: tables.M,
+				Feasible:           feasible,
+				Violation:          violation,
+				FeasibleTest:       feasibleTest,
+				Train:              trainMetrics,
+				Test:               testMetrics,
+			})
 		}
 	}
 
 	if len(results) == 0 {
-		return nil, fmt.Errorf("no candidates found in coordinate descent")
+		return nil, stats, fmt.Errorf("no candidates found in coordinate descent")
 	}
 
-	return results, nil
+	return results, stats, nil
+}
+
+type train1DSlice struct {
+	p         int
+	lo        int
+	hi        int
+	move      []float64
+	baseSt    float64
+	baseAc    float64
+	baseLat   float64
+	hiP       int
+	loP1      int
+	yTotal    float64
+	fixedCold []float64
+	t         *AlphaWindowTable
+	grid      []float64
+	k         []int
+}
+
+func build1DTrainSlice(
+	t *AlphaWindowTable,
+	cm *cost.Model,
+	grid []float64,
+	p int,
+	currentK []int,
+	lo, hi int,
+) *train1DSlice {
+	numTiers := len(t.Tiers)
+	G := t.G
+	N := hi - lo + 1
+
+	diff := make([]float64, N+1)
+	candK := make([]int, numTiers-1)
+	copy(candK, currentK)
+
+	for _, pair := range t.Pairs {
+		if pair.IsInitial {
+			b := pair.BCur
+			if b <= lo {
+				candK[p] = lo
+				tc := TierOfBucket(b, candK)
+				if tc != t.I0 {
+					c := cm.MoveCost(pair.SizeBytes, t.Tiers[t.I0], t.Tiers[tc])
+					diff[0] += c
+					diff[N] -= c
+				}
+			} else if b > hi {
+				candK[p] = lo
+				tc := TierOfBucket(b, candK)
+				if tc != t.I0 {
+					c := cm.MoveCost(pair.SizeBytes, t.Tiers[t.I0], t.Tiers[tc])
+					diff[0] += c
+					diff[N] -= c
+				}
+			} else {
+				candK[p] = lo
+				tc1 := TierOfBucket(b, candK)
+				if tc1 != t.I0 {
+					c1 := cm.MoveCost(pair.SizeBytes, t.Tiers[t.I0], t.Tiers[tc1])
+					diff[0] += c1
+					diff[b-lo] -= c1
+				}
+				candK[p] = b
+				tc2 := TierOfBucket(b, candK)
+				if tc2 != t.I0 {
+					c2 := cm.MoveCost(pair.SizeBytes, t.Tiers[t.I0], t.Tiers[tc2])
+					diff[b-lo] += c2
+					diff[N] -= c2
+				}
+			}
+		} else {
+			c1 := pair.BPrev
+			c2 := pair.BCur
+			if c1 > c2 {
+				c1, c2 = c2, c1
+			}
+
+			pts := []int{lo}
+			if lo < c1 && c1 <= hi {
+				pts = append(pts, c1)
+			}
+			if lo < c2 && c2 <= hi && c2 != c1 {
+				pts = append(pts, c2)
+			}
+			pts = append(pts, hi+1)
+
+			for i := 0; i < len(pts)-1; i++ {
+				subLo := pts[i]
+				subHi := pts[i+1] - 1
+				candK[p] = subLo
+				tp := TierOfBucket(pair.BPrev, candK)
+				tc := TierOfBucket(pair.BCur, candK)
+				if tp != tc {
+					c := cm.MoveCost(pair.SizeBytes, t.Tiers[tp], t.Tiers[tc])
+					diff[subLo-lo] += c
+					diff[subHi+1-lo] -= c
+				}
+			}
+		}
+	}
+
+	move := make([]float64, N)
+	var run float64
+	for i := 0; i < N; i++ {
+		run += diff[i]
+		move[i] = run
+	}
+
+	baseSt := t.Const.Storage
+	baseAc := t.Const.Access
+	baseLat := t.Const.Latency
+
+	for j := 0; j < numTiers; j++ {
+		if j == p || j == p+1 {
+			continue
+		}
+		hj := G + 1
+		if j > 0 {
+			hj = currentK[j-1] + 1
+		}
+		lj := 0
+		if j < numTiers-1 {
+			lj = currentK[j] + 1
+		}
+		if hj > lj {
+			baseSt += t.StoragePrefix[j][hj] - t.StoragePrefix[j][lj]
+			baseAc += t.AccessPrefix[j][hj] - t.AccessPrefix[j][lj]
+			baseLat += t.LatPrefix[j][hj] - t.LatPrefix[j][lj]
+		}
+	}
+
+	hiP := G + 1
+	if p > 0 {
+		hiP = currentK[p-1] + 1
+	}
+	loP1 := 0
+	if p+1 < numTiers-1 {
+		loP1 = currentK[p+1] + 1
+	}
+
+	yTotal := t.YPrefix[G+1] - t.YPrefix[0] + t.Const.Y
+
+	fixedCold := make([]float64, numTiers-1)
+	for j := 1; j < numTiers; j++ {
+		if j-1 != p {
+			hj := currentK[j-1] + 1
+			fixedCold[j-1] = (t.YPrefix[hj] - t.YPrefix[0]) + t.Const.YFrom[j]
+		}
+	}
+
+	kCopy := make([]int, numTiers-1)
+	copy(kCopy, currentK)
+
+	return &train1DSlice{
+		p:         p,
+		lo:        lo,
+		hi:        hi,
+		move:      move,
+		baseSt:    baseSt,
+		baseAc:    baseAc,
+		baseLat:   baseLat,
+		hiP:       hiP,
+		loP1:      loP1,
+		yTotal:    yTotal,
+		fixedCold: fixedCold,
+		t:         t,
+		grid:      grid,
+		k:         kCopy,
+	}
+}
+
+func (s *train1DSlice) eval(x int, alpha float64, m int64, obj config.ResolvedObjective) artifact.CandidateA {
+	numTiers := len(s.t.Tiers)
+	t := s.t
+
+	stP := 0.0
+	acP := 0.0
+	latP := 0.0
+	if s.hiP > x+1 {
+		stP = t.StoragePrefix[s.p][s.hiP] - t.StoragePrefix[s.p][x+1]
+		acP = t.AccessPrefix[s.p][s.hiP] - t.AccessPrefix[s.p][x+1]
+		latP = t.LatPrefix[s.p][s.hiP] - t.LatPrefix[s.p][x+1]
+	}
+
+	stP1 := 0.0
+	acP1 := 0.0
+	latP1 := 0.0
+	if x+1 > s.loP1 {
+		stP1 = t.StoragePrefix[s.p+1][x+1] - t.StoragePrefix[s.p+1][s.loP1]
+		acP1 = t.AccessPrefix[s.p+1][x+1] - t.AccessPrefix[s.p+1][s.loP1]
+		latP1 = t.LatPrefix[s.p+1][x+1] - t.LatPrefix[s.p+1][s.loP1]
+	}
+
+	st := s.baseSt + stP + stP1
+	ac := s.baseAc + acP + acP1
+	lat := s.baseLat + latP + latP1
+	mv := s.move[x-s.lo]
+	total := st + ac + mv
+
+	coldRatio := make([]float64, numTiers-1)
+	for j := 1; j < numTiers; j++ {
+		if j-1 == s.p {
+			yGe := (t.YPrefix[x+1] - t.YPrefix[0]) + t.Const.YFrom[j]
+			if s.yTotal > 0 {
+				coldRatio[j-1] = yGe / s.yTotal
+			}
+		} else {
+			if s.yTotal > 0 {
+				coldRatio[j-1] = s.fixedCold[j-1] / s.yTotal
+			}
+		}
+	}
+
+	meanLat := 0.0
+	if s.yTotal > 0 {
+		meanLat = lat / s.yTotal
+	}
+
+	trainM := artifact.WindowMetrics{
+		Total:           total,
+		Storage:         st,
+		Access:          ac,
+		Move:            mv,
+		ColdAccessRatio: coldRatio,
+		MeanLatencyMs:   meanLat,
+	}
+
+	feasible, violation := CheckFeasibility(obj, trainM)
+
+	theta := make([]float64, numTiers-1)
+	for i, idx := range s.k {
+		if i == s.p {
+			theta[i] = s.grid[x]
+		} else {
+			theta[i] = s.grid[idx]
+		}
+	}
+
+	return artifact.CandidateA{
+		ID:                 FormatCandidateID(alpha, theta, m),
+		Alpha:              alpha,
+		Theta:              theta,
+		MinObjectSizeBytes: m,
+		Feasible:           feasible,
+		Violation:          violation,
+		Train:              trainM,
+	}
+}
+
+// BuildCD1DSlice exports slice construction for testing per §6.4.
+func BuildCD1DSlice(
+	t *AlphaWindowTable,
+	cm *cost.Model,
+	grid []float64,
+	p int,
+	currentK []int,
+	lo, hi int,
+) (dayPlusMove func(int) float64, constraintMetrics func(int) (coldRatio []float64, meanLat float64)) {
+	slice := build1DTrainSlice(t, cm, grid, p, currentK, lo, hi)
+	dayPlusMove = func(x int) float64 {
+		cand := slice.eval(x, 0.5, 0, config.ResolvedObjective{Minimize: "total_cost"})
+		return cand.Train.Total
+	}
+	constraintMetrics = func(x int) ([]float64, float64) {
+		cand := slice.eval(x, 0.5, 0, config.ResolvedObjective{Minimize: "total_cost"})
+		return cand.Train.ColdAccessRatio, cand.Train.MeanLatencyMs
+	}
+	return dayPlusMove, constraintMetrics
 }
 
 type alphaJob struct {
@@ -334,6 +641,7 @@ func Sweep(
 					}
 
 					var cands []artifact.CandidateA
+					var cdStats artifact.CDStats
 					if numTiers == 2 {
 						for k0 := 0; k0 < G; k0++ {
 							k := []int{k0}
@@ -378,12 +686,13 @@ func Sweep(
 							}
 						}
 					} else {
-						cdCands, err := CoordinateDescent(tables, grid, exp.CD, baseK, alpha, resolvedObj, cm)
+						cdCands, stats, err := CoordinateDescent(tables, grid, exp.CD, baseK, alpha, resolvedObj, cm)
 						if err != nil {
 							errs[idx] = fmt.Errorf("CD (alpha=%g): %w", alpha, err)
 							return
 						}
 						cands = cdCands
+						cdStats = stats
 					}
 
 					if len(cands) == 0 {
@@ -512,12 +821,24 @@ func Sweep(
 						return
 					}
 
+					var cdStatsPtr *artifact.CDStats
+					if numTiers >= 4 {
+						cdStatsPtr = &cdStats
+					}
+					counts := artifact.SweepCounts{
+						RecordsTrain: tables.Train.NPrefix[G+1] - tables.Train.NPrefix[0],
+						RecordsTest:  tables.Test.NPrefix[G+1] - tables.Test.NPrefix[0],
+						PairsTrain:   int64(len(tables.Train.Pairs)),
+						PairsTest:    int64(len(tables.Test.Pairs)),
+					}
 					results[idx] = artifact.AlphaArtifact{
 						Alpha:             alpha,
 						Source:            job.source,
 						Round:             job.round,
 						NCandidates:       len(cands),
 						OutOfRange:        outStats,
+						Counts:            counts,
+						CD:                cdStatsPtr,
 						Kept:              kept,
 						BestUnconstrained: bestUnc,
 						ThetaStarID:       kept[0].ID,
