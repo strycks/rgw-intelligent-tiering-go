@@ -6,185 +6,133 @@ A high-performance offline trace simulator and parameter tuning toolkit for the 
 
 The simulator reproduces discrete EWMA scoring and multi-tier scheduling semantics matching `src/agent`, providing:
 1. **Mathematical Lower Bound Calculation (OPT)** via dynamic programming (Viterbi offline optimal over known futures).
-2. **Bucketed Layer A Parameter Search (Sweep)** using precomputed score buckets and difference arrays across decay factor $\alpha$ and threshold grid $\vec{\theta}$.
-3. **High-Fidelity Agent Schedule Simulation (Layer B)** replicating flusher hints, closed-day batching, $k0$ re-evaluation branching, and object lifecycle transitions.
-4. **Deterministic Policy Proposals & Reporting** exporting production-validated agent configuration blocks (`proposed_policy.json`) and Markdown audit reports (`report.md`).
+2. **Bucketed Layer A Parameter Search (Sweep)** using precomputed score buckets, 1D difference array slices for coordinate descent, and exhaustive 1D/2D grid evaluation across decay factor $\alpha$ and threshold vector $\vec{\theta}$.
+3. **High-Fidelity Agent Schedule Simulation (Layer B)** replicating flusher hints, closed-day batching, $k0$ re-evaluation branching, and object lifecycle transitions per declared size category.
+4. **Deterministic Policy Proposals & Reporting** exporting production-validated agent configuration blocks (`proposed_policy.json`) and cross-checked Markdown audit reports (`report.md`).
 
 ---
 
-## 1. CLI Subcommand Usage Guide
+## 1. Trace Matrix Model (Trace v2)
 
-Build the simulator CLI:
-```sh
-go build -o bin/rgw-tiering-sim ./cmd/rgw-tiering-sim
-```
-
-### 1.1. `gen`: Synthetic Access Trace Generation
-Generates synthetic multi-day access traces using seeded Poisson access distributions, Zipf object popularity, and size distributions (lognormal/pareto).
-
-```sh
-rgw-tiering-sim gen \
-  --config examples/synthetic/mixed.json \
-  --out-dir data/trace_mixed
-```
-**Outputs**:
-- `trace.csv.gz`: Gzip-compressed canonical access log.
-- `trace.meta.json`: Summary metadata (day range, sha256 checksum, initial storage class).
-- `labels.csv`: Workload classification labels per object.
-
-### 1.2. `opt`: Offline Optimal Lower Bound (Viterbi)
-Computes the dynamic programming lower bound across evaluation windows.
-
-```sh
-rgw-tiering-sim opt \
-  --experiment examples/experiment.mixed.json \
-  [--trace data/trace_mixed/trace.csv.gz] \
-  --out data/runs/opt.json
-```
-**Output**: `opt.json` containing optimal transition and storage costs for train, test, and full windows.
-
-### 1.3. `sweep`: Layer A Parameter Search
-Performs fast threshold exploration over decay parameter $\alpha$ and a shared logarithmic threshold grid.
-
-```sh
-rgw-tiering-sim sweep \
-  --experiment examples/experiment.mixed.json \
-  --opt data/runs/opt.json \
-  [--trace data/trace_mixed/trace.csv.gz] \
-  --out data/runs/sweep.json
-```
-**Output**: `sweep.json` containing evaluated grid points, per-$\alpha$ statistics, and Top-K candidates ranked by train total cost subject to SLA constraints.
-
-### 1.4. `simulate`: Layer B Schedule Replication
-Replays candidates from sweep through agent scheduling semantics (eval horizons, defer days, closed days, and job dispatch).
-
-```sh
-rgw-tiering-sim simulate \
-  --experiment examples/experiment.mixed.json \
-  --sweep data/runs/sweep.json \
-  --opt data/runs/opt.json \
-  [--trace data/trace_mixed/trace.csv.gz] \
-  --out data/runs/full.json
-```
-**Output**: `full.json` detailing transition counts, schedule job outcomes (`recalc`, `transition`, `k0`, `too_small`), final tier distribution, and Layer A vs Layer B deltas.
-
-### 1.5. `propose`: Policy Proposal Selection
-Selects the best feasible candidate from `full.json` according to multi-tier criteria, computes Pareto front and Spearman stability, and exports `proposed_policy.json`.
-
-```sh
-rgw-tiering-sim propose \
-  --experiment examples/experiment.mixed.json \
-  --full data/runs/full.json \
-  --out-dir data/runs/20261008T120000Z
-```
-**Outputs**:
-- `proposal.json`: Selection status (`FEASIBLE` or `NO_FEASIBLE_CANDIDATE`), chosen candidate copy, baseline, top violators, Pareto front, and Spearman rank stability.
-- `proposed_policy.json`: Deep-copied and validated agent policy block matching `policy.Validate` (generated only when feasible).
-
-### 1.6. `report`: Markdown Simulation Report
-Compiles all run artifacts strictly from the run directory into an audit report. Does not read external files.
-
-```sh
-rgw-tiering-sim report \
-  --run-dir data/runs/20261008T120000Z \
-  --out data/runs/20261008T120000Z/report.md
-```
-**Output**: `report.md` (Markdown summary, payback table, trace summary, OPT, Layer A, Layer B, proposed policy, and limitations). Note: HTML reports and interactive plots have been deferred.
-
-### 1.7. `run`: End-to-End Automated Pipeline
-Executes all stages (`gen` if synthetic, `manifest.json`, `trace_summary.json`, `payback.json`, `opt`, `sweep`, `simulate`, `propose`, `report`) in a single reproducible run with per-step logging.
-
-```sh
-rgw-tiering-sim run \
-  --experiment examples/experiment.mixed.json \
-  --out-dir runs/20261008T120000Z \
-  [--run-id 20261008T120000Z]
-```
-The target `--out-dir` must not exist or be empty. `run-id` must match `^[0-9A-Za-z._-]{1,64}$`.
+The input workload is modeled as a daily access count matrix:
+- **Format**: `trace.csv` or `trace.csv.gz` with header `object_id,class,y_0,y_1,...,y_{n-1}` where $n = \text{meta.n\_days}$.
+- **Invariant (L1 & L2)**: Every object is created by a PUT on day 0, counted in $y_0$ ($y_0 \ge 1$). Objects are alive throughout $[0, n)$ and start in tier 0 ($i_0 = 0$).
+- **Ordering**: Object IDs are strictly increasing lexicographically; duplicate or decreasing IDs are rejected.
+- **Trace Metadata**: `trace.meta.json` specifies schema (`rgw-tiering-algo/trace/v2`), `source`, `n_days`, `n_objects`, and `trace_sha256`.
 
 ---
 
-## 2. Configuration Schemas
+## 2. Synthetic Generator (v3)
 
-### 2.1. Experiment Configuration (`experiment/v2`)
-Required fields in `experiment.json`:
-- `schema`: `"rgw-tiering-algo/experiment/v2"`
-- Exactly one of `trace` or `generator_config`
-- `cost`: Path to cost model JSON
-- `base_policy`: Path to agent base policy JSON
-- `day_seconds`: Length of one UTC day in seconds (e.g., `86400`)
-- `warmup_days`: Days preceding evaluation windows used to establish object history (e.g., `0` or `2`)
-- Exactly one of `train_fraction` (e.g., `0.6`) or `split_day`
-- `objective`: `{"minimize": "total_cost", "constraints": [...]}`
-- `alpha_grid`: Explicit list of coarse EWMA decay alphas (e.g., `[0.1, 0.3, 0.5, 0.7]`)
-- `refine_rounds`, `refine_top`, `refine_points`: Logarithmic alpha refinement parameters
-- `theta_grid`: Threshold grid configuration `{"min": 1e-4, "max": 100.0, "rel_step": 0.05, "max_points": 1024, "extra": [...]}`
-- `k_per_alpha`, `top_k`: Number of shortlist candidates to retain per alpha and globally
-- `min_object_size_candidates`: Candidate minimum object sizes (e.g., `[0, 131072]`)
-- `cd`: Coordinate descent configuration `{"restarts": 1, "max_rounds": 5, "seed": 101}`
-- `workers`: Worker concurrency count
-- `max_objects`, `max_records`, `max_object_days`: Fail-closed limits
-
-### 2.2. Shared Logarithmic Theta Grid
-The threshold grid is constructed once and shared across all $\alpha$ and windows:
-$$K = \left\lfloor \frac{\ln(\max/\min)}{\ln(1 + \text{rel\_step})} + 10^{-9} \right\rfloor$$
-$$g_{\text{log}} = \{ \min \cdot (1 + \text{rel\_step})^k : k = 0 \dots K \} \cup \{\max\}$$
-$$\text{grid} = \text{sort}(\text{dedupe}(g_{\text{log}} \cup \text{extra} \cup \{ \theta_j(\text{base}) \}))$$
+`gen` creates deterministic synthetic daily count matrices per schema `rgw-tiering-algo/synthetic/v3`:
+- Configured via Zipf popularity rank $s$, total daily reads, class mixture (`decay`, `steady`, `periodic`, `write_once`), lognormal distribution parameters for $\tau$, periodic multiples, and geometric burst lengths.
+- Day 0 includes the creation PUT access ($y_0 = \text{reads} + 1$).
+- Generates `trace.csv.gz` with deterministic gzip headers and `trace.meta.json`.
 
 ---
 
-## 3. Layer A Optimization Model
+## 3. Size Categories & Experiment Specification (Experiment v3)
 
-Layer A searches for candidate policies $(\alpha, \vec{\theta}, m)$ by mapping continuous scores into discrete score buckets per day and per object.
-
-### Bucketed Costs & Difference Arrays
-Because cost($\theta$) is neither monotone nor unimodal; the sweep evaluates every grid point exhaustively over the shared log grid before running coordinate descent refinement.
-- **Access & Storage Costs**: Precomputed into prefix tables over score buckets.
-- **Move Costs**: Accumulated via difference arrays tracking transitions between daily score buckets across consecutive days.
-- **Coordinate Descent (CD)**: Evaluates candidate restarts and descends coordinates while enforcing $\theta_0 > \theta_1 > \dots > \theta_{T-2} > 0$.
-
----
-
-## 4. Typed Artifacts and Pipeline Invariants
-
-Every artifact adheres to strict schema validation with fail-closed decoding (`ReadJSON` rejects unknown fields and trailing bytes) and atomic writing (`WriteJSON` via temporary file and rename):
-- `manifest/v2`: Input file hashes, simulator build info revision (no hardcoded commit hashes), runtime versions, and embedded snapshot.
-- `trace_summary/v1`: Nearest-rank object size percentiles (p50, p90, p99, max), size buckets, and window creation counts.
-- `payback/v1`: Amortization break-even analysis for 8 standardized sizes across all demotion tier pairs.
-- `opt/v2`: Viterbi dynamic programming bounds.
-- `sweep/v2`: Layer A grid evaluations and Top-K shortlist.
-- `full/v2`: Layer B replicated schedule metrics, candidate baseline, deltas, and class breakdown.
-- `proposal/v1`: Chosen candidate, Pareto front, Spearman rank stability, and tie-breaking order (§6.8).
-- `proposed_policy.json`: Exported policy block for Ceph agent integration.
+Experiments are configured via `experiment.json` under schema `rgw-tiering-algo/experiment/v3`:
+- **`size_categories`**: Explicit list of 1..16 categories `{"name": "...", "size_bytes": ...}` (e.g., `4KiB`, `128KiB`, `1MiB`, `10MiB`, `100MiB`, `1GiB`, `10GiB`). All objects within a category share that fixed size; each category is evaluated as an independent pipeline over the same count trace.
+- **`trace` | `generator_config`**: Exactly one input source.
+- **`cost`**: Cost model configuration path.
+- **`base_policy`**: Base policy configuration path.
+- **`warmup_days`**: Days preceding evaluation windows ($\ge 0$).
+- **`train_fraction` | `split_day`**: Exactly one split specification enforcing $0 \le \text{trainStart} < \text{split} < \text{end}$.
+- **`objective`**: `{"minimize": "total_cost", "constraints": [...]}`. Constraint `cold_access_ratio` requires `tier_from`; `mean_latency_ms` forbids `tier_from`.
+- **`alpha_grid`**: Explicit list of coarse EWMA alphas in $(0, 1)$.
+- **`refine_rounds`, `refine_top`, `refine_points`**: Logarithmic refinement parameters.
+- **`theta_grid`**: Bounded before allocation: `{"min": 1e-4, "max": 100.0, "rel_step": 0.05, "max_points": 1024, "extra": [...]}`.
+- **`k_per_alpha`, `top_k`**: Candidate retention limits ($\ge 1$).
+- **`cd`**: Coordinate descent settings `{"restarts": 1, "max_rounds": 5, "seed": 101}`.
+- **`workers`, `max_objects`, `max_records`**: Concurrency and resource safety bounds.
 
 ---
 
-## 5. Simulator Simplifications (Verbatim)
+## 4. CLI Subcommands and Run Directory Layout
 
-The simulator operates under the following deliberate modeling simplifications:
+### 4.1. CLI Subcommands
+```sh
+# Generate synthetic trace
+rgw-tiering-sim gen --config <synthetic.json> --out-dir <dir>
+
+# Compute Viterbi lower bound for a category
+rgw-tiering-sim opt --experiment <exp> --category <name> --out <opt.json> [--trace <path>]
+
+# Run Layer A parameter sweep for a category
+rgw-tiering-sim sweep --experiment <exp> --category <name> --opt <opt.json> --out <sweep.json> [--trace <path>]
+
+# Simulate Layer B agent schedule for a category
+rgw-tiering-sim simulate --experiment <exp> --category <name> --sweep <sweep.json> --opt <opt.json> --out <full.json> [--trace <path>]
+
+# Propose optimal policy for a category
+rgw-tiering-sim propose --experiment <exp> --category <name> --full <full.json> --out-dir <dir>
+
+# Cross-check artifacts and generate summary report
+rgw-tiering-sim report --run-dir <dir> --out <report.md>
+
+# End-to-end multi-category pipeline execution
+rgw-tiering-sim run --experiment <exp> --out-dir <dir> [--run-id <id>]
+```
+
+### 4.2. Run Directory Layout
+```text
+manifest.json
+trace/trace.csv.gz  trace/trace.meta.json    (when generated via generator_config)
+trace_summary.json  payback.json
+categories/<name>/opt.json sweep.json full.json proposal.json [proposed_policy.json]
+report.md
+logs/gen.log  logs/<name>/{opt,sweep,simulate,propose}.log  logs/report.log
+```
+
+---
+
+## 5. Layer A Optimization & Coordinate Descent with 1D Slices
+
+For $T \ge 4$, coordinate descent optimizes threshold indices without repeatedly scanning all transition pairs across candidate grid values:
+- **1D Slices**: For coordinate $p$, a difference array slice is constructed by scanning `Train.Pairs` once, splitting into intervals based on $b_{\text{prev}}$ and $b_{\text{cur}}$, and accumulating move costs via prefix sums.
+- **Complexity**: Evaluating $K$ points along coordinate $p$ takes $O(K)$ after a single $O(|\text{Pairs}|)$ slice build.
+- **Metrics**: `CDStats{SliceBuilds, PairVisits, TestEvals}` are tracked and verified against expected bounds.
+
+---
+
+## 6. Typed Artifacts and Fail-Closed Validation
+
+All artifacts enforce fail-closed presence checking (`ReadJSON` checks raw JSON tree presence and rejects null on non-nullable fields and unknown keys) and call semantic `Validate()`:
+- `manifest/v3`: Absolute input paths, input SHA256 hashes, build VCS revision, base policy horizons, and embedded snapshot.
+- `trace_summary/v2`: Total access counts, access distribution across windows (`warmup`, `train`, `test`), class counts, accesses per class, put-only object counts, and max daily count.
+- `payback/v2`: Break-even payback rows across all size categories and downward transition pairs.
+- `opt/v3`: Category metadata, tiers, initial tier, window bounds, and lower bound metrics.
+- `sweep/v3`: Shared theta grid, per-alpha statistics, out-of-range counts, `CDStats`, and Top-K candidates ($m = 0$).
+- `full/v3`: Candidate list (baseline preserving base $m$, candidate entries with $m = 0$), Layer A vs Layer B deltas, `ratio_to_opt`, and `by_class` breakdowns.
+- `proposal/v2`: Selection status (`FEASIBLE` or `NO_FEASIBLE_CANDIDATE`), chosen candidate, baseline ID, Pareto front, stability (`k`, nullable `spearman`), and ties with chosen.
+- `proposed_policy.json`: Validated agent policy block for Ceph deployment.
+
+---
+
+## 7. Simulator Simplifications (Verbatim)
 
 1. Transitions always succeed immediately; no STALE/BUSY/errors, no lease/PENDING.
-2. No cross-day counter ingestion: counters read at the start of `today` include only events up to `today − 1`.
+2. No cross-day counter ingestion: counters read at the start of `today` include only accesses up to `today − 1`.
 3. Every object is unversioned, current and has a real `id_tag`; `no_id_tag`, `null_noncurrent` and delete markers are not simulated.
-4. DELETE ends the object's life on that day (no storage cost from that day, no further evaluation). Tombstones/GC are not simulated. A key PUT again after DELETE is a new object (counted in `reused_after_delete`).
+4. The trace is a matrix of daily access counts. Every object is created by a PUT on day 0 (counted in `y_0`), starts in the first tier of the policy and lives until the end of the trace; DELETE and re-creation are not simulated.
 5. Scheduler/queue delay, multiple workers, clock skew and the reconciler are not simulated.
-6. The initial tier of an object is `initial_storage_class` from the trace metadata.
-7. Every counted event is priced as a GET that reads the whole object (no byte ranges; an overwriting PUT is not priced as a PUT).
-8. Object size is fixed at creation. A counted PUT/COPY/complete-multipart on a live object is only an access: it changes neither the size nor the tier. (On real RGW an overwriting PUT writes the storage class of the request, usually STANDARD; this is not simulated.)
+6. Request filtering (HEAD, LIST, failed requests) happens before the trace is built; every count is a successful data access.
+7. Every counted access is priced as a GET that reads the whole object (no byte ranges).
+8. All objects of a size category have the same size; each category is simulated independently on the same trace.
 
 ---
 
-## 6. Validation and Testing
-
-Validation enforces strict two-way consistency against `tests/unit_registry.tsv`:
+## 8. Validation and Verification
 
 ```sh
-# Run normal tests
+# Run unit tests
 go test ./...
 
 # Run race detector tests
 go test -race ./...
 
-# Generate validation report
-./scripts/validation-report.sh --evidence evidence/ --runs runs/
+# Generate comprehensive validation report
+./scripts/validation-report.sh --evidence <evidence_dir> --runs <runs_dir>
 ```
