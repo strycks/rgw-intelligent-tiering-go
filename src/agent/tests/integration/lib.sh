@@ -127,7 +127,9 @@ stop_pid() {
     return 1
   fi
   exe="${exe% (deleted)}"
-  if [[ "$exe" != "$expected_exe" ]]; then
+  local resolved_expected=""
+  resolved_expected=$(readlink -f "$expected_exe" 2>/dev/null) || resolved_expected=""
+  if [[ "$exe" != "$expected_exe" && ( -z "$resolved_expected" || "$exe" != "$resolved_expected" ) ]]; then
     echo "stop_pid: pid $pid exe '$exe' != expected '$expected_exe'" >&2
     return 1
   fi
@@ -587,25 +589,26 @@ write_result() {
 
   local ev_json="[]"
   if [[ ${#CURRENT_EVIDENCE[@]} -gt 0 ]]; then
-    ev_json=$(python3 -c '
+    ev_json=$(printf '%s\n' "${CURRENT_EVIDENCE[@]}" | python3 -c '
 import sys, json
 evs = []
 seen = set()
-for a in sys.argv[1:]:
-    if a not in seen:
+for line in sys.stdin:
+    a = line.rstrip("\r\n")
+    if a and a not in seen:
         seen.add(a)
         evs.append(a)
 print(json.dumps(evs))
-' "${CURRENT_EVIDENCE[@]}")
+')
   fi
 
   local asserts_json="[]"
   if [[ ${#CURRENT_ASSERTIONS[@]} -gt 0 ]]; then
-    asserts_json=$(python3 -c '
+    asserts_json=$(printf '%s\n' "${CURRENT_ASSERTIONS[@]}" | python3 -c '
 import sys, json
-items = [json.loads(a) for a in sys.argv[1:]]
+items = [json.loads(line) for line in sys.stdin if line.strip()]
 print(json.dumps(items))
-' "${CURRENT_ASSERTIONS[@]}")
+')
   fi
 
   python3 -c '
@@ -678,6 +681,7 @@ gc_drain() {
       break
     fi
   done
+  : "$DRAIN_PASSES" "$DRAIN_REMAINING"
 }
 
 start_transitiond_instance() {
@@ -685,6 +689,9 @@ start_transitiond_instance() {
   local t_bin="${CEPH_BUILD}/bin/rgw-tier-transitiond"
   if [[ ! -x "$t_bin" && -x "${WS}/bin/rgw-tier-transitiond" ]]; then
     t_bin="${WS}/bin/rgw-tier-transitiond"
+  fi
+  if [[ -L "$t_bin" ]]; then
+    t_bin="$(readlink -f "$t_bin")"
   fi
   if [[ ! -x "$t_bin" ]]; then
     echo "transitiond binary not found at $t_bin" >&2

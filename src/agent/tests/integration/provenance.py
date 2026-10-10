@@ -53,6 +53,8 @@ def cmd_scan(paths):
                     file_list.append(os.path.join(root, f))
 
         for filepath in file_list:
+            if not os.path.isfile(filepath) or os.path.islink(filepath):
+                continue
             try:
                 if is_binary_file(filepath):
                     continue
@@ -107,6 +109,8 @@ def cmd_redact(paths):
                     file_list.append(os.path.join(root, f))
 
         for filepath in file_list:
+            if not os.path.isfile(filepath) or os.path.islink(filepath):
+                continue
             try:
                 if is_binary_file(filepath):
                     continue

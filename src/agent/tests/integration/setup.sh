@@ -544,6 +544,7 @@ cfg = json.load(open(sys.argv[1]))
 cfg["lease_ms"] = 20000
 cfg["transition_rpc_timeout_ms"] = 15000
 cfg["discover_rpc_timeout_ms"] = 10000
+cfg["transition_requeue_delay_ms"] = 5000
 json.dump(cfg, open(sys.argv[2], "w"), indent=2)
 ' "${WS}/agent.json" "${WS}/agent-shortlease.json"
 
