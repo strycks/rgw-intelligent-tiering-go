@@ -30,8 +30,13 @@ The system consists of the following core components:
 ```
 
 1. **Scheduler**: Periodically scans `tiering-schedule` pool for time buckets with day index $D \le \text{closed\_day}$. Parses schedule OIDs (`D.T.B.V.S`), deduplicates in-flight jobs, and pushes candidate jobs into a bounded in-memory queue.
-2. **Worker**: The Worker sums cumulative counters over **every ingress ID listed in `ingress_ids_file`, including retired IDs** (removing a retired ID loses its counted accesses and can make totals go backwards). With `k = today − last_eval_day` whole days since the last evaluation and `delta = tot − last_cnt` accesses counted since then, the score is updated once: `S = alpha·delta + (1−alpha)^k · S_prev`. The whole delta is attributed to `today`; the `k−1` days in between are treated as zero-access days.
-3. **Fenced Transitions**: When a transition is needed, the worker atomically transitions the state to `PENDING` with an expiration lease via RADOS CAS (Compare-And-Swap). It then calls `rgw-tier-transitiond` via Unix Domain Socket RPC. Upon completion, it commits the new target tier and calculates `next_eval_day`.
+2. **Worker**: The Worker evaluates objects according to discrete EWMA policy:
+   - **Early Defer**: Reads state first; if the object is already `PENDING` with an active lease, the job exits immediately via `defer_pending` without reading counters.
+   - **Negative Cache**: A process-local cache records active pending lease deadlines, allowing repeated scheduler visits to defer immediately before querying RADOS state.
+   - **Parallel Counter Reads**: Reads cumulative counters in parallel across all ingress IDs in `ingress_ids_file` (including retired IDs). With `k = today − last_eval_day` whole days since the last evaluation and `delta = tot − last_cnt` accesses counted since then, the score is updated once: `S = alpha·delta + (1−alpha)^k · S_prev`.
+   - **Transition Lane**: Fast workers delegate objects requiring storage tier transition to a dedicated bounded lane (`transition_lane_size` workers, `transition_lane_capacity` queue). The initial CAS into `PENDING` (CAS1) executes inside the lane worker; if the lane buffer is full, the fast worker waits for backpressure.
+   - **Lease Shortening**: On terminal transient errors (`OVERLOADED`, `RETRYABLE`, `UNKNOWN`, `BUSY`, `INTERNAL_ERROR`), the worker shortens the `PENDING` lease to `min(current_lease_until, now + transition_requeue_delay_ms)` instead of waiting for full `lease_ms`.
+3. **Fenced Transitions**: When a transition is needed, the lane worker atomically transitions the state to `PENDING` with an expiration lease via RADOS CAS (Compare-And-Swap). It then calls `rgw-tier-transitiond` via Unix Domain Socket RPC. Upon completion, it commits the new target tier and calculates `next_eval_day`.
 4. **Reconciler**: Discovers orphaned counter records that lost their scheduling hints due to retries or clock skew, and inserts repair hints into the schedule store.
 
 ## 2. Operational Requirements
@@ -99,6 +104,9 @@ Example configuration (`config.example.json`):
   "transition_dial_timeout_ms": 5000,
   "discover_rpc_timeout_ms": 10000,
   "transition_rpc_timeout_ms": 1800000,
+  "transition_requeue_delay_ms": 60000,
+  "transition_lane_size": 2,
+  "transition_lane_capacity": 64,
   "lease_ms": 3600000,
   "transition_max_attempts": 3,
   "retry_base_ms": 200,
@@ -126,6 +134,16 @@ Example configuration (`config.example.json`):
   }
 }
 ```
+
+### 4.1. Worker Optimization Parameters
+
+| Field | Default | Valid range | Meaning |
+|---|---:|---|---|
+| `transition_requeue_delay_ms` | 60000 | 1000..86400000 | Shortened lease delay in milliseconds before retrying after terminal transient transition errors |
+| `transition_lane_size` | 2 | 1..128 | Concurrency limit of dedicated transition lane worker goroutines |
+| `transition_lane_capacity` | 64 | 1..1024 | Capacity of the bounded transition lane submission buffer |
+
+Set `transition_lane_size` to at most the transitiond `worker_threads` minus one when this agent is the daemon's only client, so DISCOVER requests always find a free daemon thread. When several agents share one daemon, the sum of their lane sizes must stay below `worker_threads`; the daemon does not separate DISCOVER from TRANSITION yet.
 
 ## 5. Operation Modes and Subcommands
 
@@ -278,6 +296,17 @@ Structured JSON logs are emitted on stdout:
     (for example `discover_RETRYABLE`)
   - `schedule_insert`, `rados_permanent`
   - `gc_counter_delete`, `gc_counter_unknown`, `control_write`, `bucket_mark_conflict`, `bucket_mark_unknown`
+  - `transition_lane_canceled`, `transition_day_changed`
+
+- Job log keys:
+  - `lease_requeued` (bool): true when the PENDING lease was shortened after a terminal transient error.
+  - `lane_wait_ms` (int or null): time spent waiting in milliseconds for a slot in the transition lane.
+
+- Metrics snapshot keys:
+  - `transition_lane_queued`: number of tasks currently waiting in the transition lane buffer.
+  - `transition_lane_active`: number of tasks currently executing in the transition lane.
+  - `transition_requeued`: cumulative count of leases shortened on terminal transient errors.
+  - `pending_cache_hits`: cumulative count of jobs deferred early via the in-process pending negative cache.
 
 ## 8. Known Limitations
 
@@ -307,3 +336,6 @@ Per design specifications (PLAN_v1 §23 and GC PLAN_v1 §20 and ingress PLAN_v4 
 22. **Late CopyObject failures can be counted**: For large copies RGW may send the `200 OK` status before the copy finishes (`rgw_copy_obj_progress`). If the copy fails afterwards, the Lua postrequest still sees status 200 and one event is recorded for the destination key. If the destination does not exist, `DISCOVER` returns `NOT_FOUND` and the counter is garbage collected; otherwise one extra access is counted.
 23. **Process checks use /proc/<pid>/exe**: Process checks in the integration harness use the basename of /proc/<pid>/exe; pgrep -x cannot match names longer than 15 characters.
 24. **Out-of-date design notes**: docs/week-5/ingress-architecture.md and the slide 06_rados_omap.svg still show Bucket Control in the state pool; the code and src/ingress/protocol.md are authoritative.
+25. **Parallel GC Counter Deletion Partial Conflicts**: GC deletes counter keys across ingress IDs in parallel. If one counter key conflicts (ingress wrote concurrently) while other keys match the snapshot, the matching keys are still deleted. A subsequent evaluation cycle for this object will observe `tot < last_cnt` and take the interrupted-GC recovery path.
+26. **Process-Local Pending Negative Cache**: The negative cache for pending leases is maintained in-process memory only; concurrent agent instances do not share the cache.
+27. **Shared Daemon Threads for DISCOVER and TRANSITION**: `rgw-tier-transitiond` worker threads serve both DISCOVER and TRANSITION requests without separation. Set `transition_lane_size` to at most `worker_threads - 1` (or ensure the sum across agents stays below `worker_threads`) to prevent transitions from starving DISCOVER requests.
