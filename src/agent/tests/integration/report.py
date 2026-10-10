@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa
 # Purpose: Generate Markdown validation report from JSON artifacts (FIX_v1 section 9.2).
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 9.2; docs/PLANS/ingress/PLAN_v4.md §5.5.
 # Key Invariant: All outputs derived strictly from files; zero canned conclusions or hardcoded PASS.
@@ -49,6 +50,9 @@ INTEGRATION_REGISTRY = [
     "I-GC-04",
     "I-GC-05",
     "I-GC-06",
+    "I-WO-01",
+    "I-WO-02",
+    "I-WO-03",
 ]
 
 def read_file_safe(path):

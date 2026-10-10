@@ -52,6 +52,9 @@ DEFAULT_REGISTRY=(
   "I-GC-04"
   "I-GC-05"
   "I-GC-06"
+  "I-WO-01"
+  "I-WO-02"
+  "I-WO-03"
 )
 
 # 1. Validate requested CLI arguments against static registry

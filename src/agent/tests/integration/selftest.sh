@@ -35,9 +35,10 @@ if run_reg != rep_reg:
 print(f"Registry match: {len(run_reg)} cases verified.")
 '
 
-echo "=== Step 1c: Syntax check cases/gc.sh ==="
+echo "=== Step 1c: Syntax check cases/gc.sh and cases/wo.sh ==="
 bash -n "${SCRIPT_DIR}/cases/gc.sh"
-echo "cases/gc.sh syntax OK"
+bash -n "${SCRIPT_DIR}/cases/wo.sh"
+echo "cases/gc.sh and cases/wo.sh syntax OK"
 
 echo "=== Step 2: Running runner selftests ==="
 

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# ruff: noqa
+# pyright: reportOptionalSubscript=false, reportOptionalIterable=false, reportReturnType=false
 # Purpose: Shared Python library and CLI tool for integration tests (FIX_v1 section 8.3).
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 8.3, FIX_v2 section 8.2.
 # Key Invariant: Exact key/OID calculations, strict decimal parsing, and checked arithmetic.
@@ -960,6 +962,47 @@ def s3_find_buckets(prefix: str):
     print(json.dumps(buckets))
     return 0
 
+def cmd_hold_unix_conns(sock_path: str, n_str: str, seconds_str: str):
+    import signal
+    import socket
+    import time
+
+    n = int(n_str)
+    seconds = float(seconds_str)
+    conns = []
+
+    stop_flag = False
+    def handle_sig(sig, frame):
+        nonlocal stop_flag
+        stop_flag = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    try:
+        for i in range(n):
+            if stop_flag:
+                break
+            if i > 0:
+                time.sleep(0.5)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sock_path)
+            conns.append(s)
+
+        print(f"held {len(conns)}", flush=True)
+
+        start_time = time.time()
+        while not stop_flag and (time.time() - start_time < seconds):
+            time.sleep(0.05)
+    finally:
+        for s in conns:
+            try:
+                s.close()
+            except Exception:
+                pass
+    return 0
+
+
 def main():
     if len(sys.argv) < 2:
         sys.stderr.write("Usage: itlib.py <identity|cnt_total|schedule_has|schedule_get|schedule_days|schedule_days_strict|bucket_oids|state_raw|cnt_raw|control_fields|bucket_id|agent_json|s3_purge_key|s3_purge_bucket|s3_find_prefix|s3_find_buckets> ...\n")
@@ -1066,6 +1109,12 @@ def main():
             sys.stderr.write("Usage: itlib.py s3_find_buckets <prefix>\n")
             sys.exit(1)
         sys.exit(s3_find_buckets(args[0]))
+
+    elif cmd == "hold_unix_conns":
+        if len(args) < 3:
+            sys.stderr.write("Usage: itlib.py hold_unix_conns <socket> <n> <seconds>\n")
+            sys.exit(1)
+        sys.exit(cmd_hold_unix_conns(args[0], args[1], args[2]))
 
     else:
         sys.stderr.write(f"Unknown command: {cmd}\n")

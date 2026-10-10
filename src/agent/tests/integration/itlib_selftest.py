@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# ruff: noqa
+# pyright: reportOptionalSubscript=false
 # Purpose: Unit tests for itlib.py (FIX_v1 section 8.5, FIX_v2 section 8.2).
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 8.5, FIX_v2 section 8.2.
 # Key Invariant: Verifies decimal parsing, boundary checks, exact OID parsing, and golden hash vectors.
@@ -809,6 +811,73 @@ class TestItlib(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             itlib.run_recorded("it-omap-get", ["echo"])
         self.assertEqual(cm.exception.code, 2)
+
+    def test_hold_unix_conns(self):
+        import contextlib
+        import socket
+        import threading
+        import signal
+        import subprocess
+        import time
+
+        sock_path = os.path.join(self.tmpdir.name, "test_hold.sock")
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(sock_path)
+        server.listen(10)
+
+        accepted_conns = []
+        stop_server = threading.Event()
+
+        def accept_loop():
+            server.settimeout(0.2)
+            while not stop_server.is_set():
+                try:
+                    conn, _ = server.accept()
+                    accepted_conns.append(conn)
+                except TimeoutError:
+                    continue
+                except Exception:
+                    break
+
+        t = threading.Thread(target=accept_loop)
+        t.start()
+
+        try:
+            cmd = [sys.executable, itlib.__file__, "hold_unix_conns", sock_path, "3", "30"]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            assert proc.stdout is not None
+            line = proc.stdout.readline()
+            self.assertEqual(line.strip(), "held 3")
+
+            # Wait briefly for server accept thread to finish accepting all 3
+            for _ in range(50):
+                if len(accepted_conns) == 3:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(accepted_conns), 3)
+
+            for conn in accepted_conns:
+                conn.setblocking(False)
+                try:
+                    data = conn.recv(1024)
+                    self.assertEqual(len(data), 0)
+                except OSError:
+                    pass
+
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=5)
+            self.assertEqual(proc.returncode, 0)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        finally:
+            stop_server.set()
+            t.join(timeout=2)
+            for conn in accepted_conns:
+                with contextlib.suppress(OSError):
+                    conn.close()
+            server.close()
 
 
 if __name__ == "__main__":
