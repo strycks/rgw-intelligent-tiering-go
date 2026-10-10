@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Worker execution engine (evaluation, transitions, CAS, and retry).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4, §5, §6, §7.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4, §5, §6, §7, §8; docs/PLANS/worker-v1/FIX_v1.md §2.1.
 // Key Invariant: All state mutations execute via CAS; transitions are fenced with leased PENDING state; clock read post-I/O.
 // Boundary: Consumes jobs from JobQueue or direct eval; interacts with stores, Transitioner, and Logger.
 
@@ -156,16 +156,14 @@ func (w *Worker) execTask(ctx context.Context, task *transitionTask, rng *rand.R
 	}
 
 	now := w.clk.Now()
-	if laneWaitMs != nil {
-		todayNow, err := protocol.DayIndex(now.Unix(), w.ds)
-		if err != nil || todayNow != task.today {
-			task.jlog.DropReason = "transition_day_changed"
-			task.jlog.Result = "dropped"
-			return w.finish(task.j, task.jlog, task.start, task.deleteKeyErr, laneWaitMs, task.emit)
-		}
+	todayNow, err := protocol.DayIndex(now.Unix(), w.ds)
+	if err != nil || todayNow != task.today {
+		task.jlog.DropReason = "transition_day_changed"
+		task.jlog.Result = "dropped"
+		return w.finish(task.j, task.jlog, task.start, task.deleteKeyErr, laneWaitMs, task.emit)
 	}
 
-	// WI4: read clock immediately before CAS1 in lane or synchronously
+	// Invariant: WI4: read clock immediately before CAS1 in lane or synchronously; lease_until clock read at that moment
 	claim := task.claimBase
 	claim.Pending.LeaseUntilUnixMs = uint64(now.UnixMilli()) + uint64(w.cfg.LeaseMs)
 	claim.Pending.JobID = job.NewJobID()

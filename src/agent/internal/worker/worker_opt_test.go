@@ -2226,3 +2226,240 @@ func TestU_WO_22(t *testing.T) {
 		t.Fatalf("expected job 2 committed, got %s", log2.Result)
 	}
 }
+
+// U-WO-27: Synchronous path (Process, lane nil), transition branch: (a) DISCOVER changes clock to next day then returns DISCOVERED needing transition -> result=dropped, drop_reason=transition_day_changed, path=transition; 1 DISCOVER; 0 TRANSITION; 0 CAS; state byte unchanged; entry kept; 0 Insert/DeleteKey schedule; (b) DISCOVER changes clock to before epoch (DayIndex error) -> same outcome
+func TestU_WO_27(t *testing.T) {
+	// (a) DISCOVER changes clock to next day
+	{
+		nowSec := int64(100*60 + 20) // day 100 with ds = 60
+		env := newTestEnv(nowSec)
+
+		j := defaultJob(100)
+		j.Key = "k_uwo27a"
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		st := state.State{
+			Generation:  1,
+			Score:       2.0,
+			LastEvalDay: 98,
+			NextEvalDay: 100,
+			LastCnt:     4,
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+		schedOID := scheduleOID(100, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+
+		casBefore := env.stateStore.CASCalls()
+		insertCallsBefore := env.schedStore.InsertCalls()
+		deleteCallsBefore := env.schedStore.DeleteKeyCalls()
+
+		env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+		env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+		env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+		env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+			// Change clock to next day: day 101
+			env.clk.Set(time.Unix(101*60+10, 0))
+			resp := env.trans.DefaultDiscoverResp
+			resp.JobID = req.JobID
+			return resp, nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+
+		if log.Result != "dropped" || log.DropReason != "transition_day_changed" || log.Path != "transition" {
+			t.Fatalf("subcase (a): expected result=dropped, drop_reason=transition_day_changed, path=transition; got result=%s, drop_reason=%s, path=%s",
+				log.Result, log.DropReason, log.Path)
+		}
+		if env.trans.DiscoverCalls != 1 {
+			t.Fatalf("subcase (a): expected 1 DISCOVER call, got %d", env.trans.DiscoverCalls)
+		}
+		if env.trans.TransitionCalls != 0 {
+			t.Fatalf("subcase (a): expected 0 TRANSITION calls, got %d", env.trans.TransitionCalls)
+		}
+		if env.stateStore.CASCalls()-casBefore != 0 {
+			t.Fatalf("subcase (a): expected 0 CAS calls, got %d", env.stateStore.CASCalls()-casBefore)
+		}
+		rawAfter, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+		if err != nil {
+			t.Fatalf("subcase (a): stateStore.Read failed: %v", err)
+		}
+		if !bytes.Equal(rawAfter, raw) {
+			t.Fatalf("subcase (a): expected state byte unchanged")
+		}
+		hasKey, err := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+		if err != nil {
+			t.Fatalf("subcase (a): schedStore.HasKey failed: %v", err)
+		}
+		if !hasKey {
+			t.Fatalf("subcase (a): expected schedule entry kept")
+		}
+		if env.schedStore.InsertCalls()-insertCallsBefore != 0 {
+			t.Fatalf("subcase (a): expected 0 Insert schedule calls, got %d", env.schedStore.InsertCalls()-insertCallsBefore)
+		}
+		if env.schedStore.DeleteKeyCalls()-deleteCallsBefore != 0 {
+			t.Fatalf("subcase (a): expected 0 DeleteKey schedule calls, got %d", env.schedStore.DeleteKeyCalls()-deleteCallsBefore)
+		}
+	}
+
+	// (b) DISCOVER changes clock to before epoch (DayIndex error)
+	{
+		nowSec := int64(100*60 + 20)
+		env := newTestEnv(nowSec)
+
+		j := defaultJob(100)
+		j.Key = "k_uwo27b"
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		st := state.State{
+			Generation:  1,
+			Score:       2.0,
+			LastEvalDay: 98,
+			NextEvalDay: 100,
+			LastCnt:     4,
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+		schedOID := scheduleOID(100, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+
+		casBefore := env.stateStore.CASCalls()
+		insertCallsBefore := env.schedStore.InsertCalls()
+		deleteCallsBefore := env.schedStore.DeleteKeyCalls()
+
+		env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+		env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+		env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+		env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+			// Change clock to before epoch: negative timestamp causes DayIndex error
+			env.clk.Set(time.Unix(-100, 0))
+			resp := env.trans.DefaultDiscoverResp
+			resp.JobID = req.JobID
+			return resp, nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+
+		if log.Result != "dropped" || log.DropReason != "transition_day_changed" || log.Path != "transition" {
+			t.Fatalf("subcase (b): expected result=dropped, drop_reason=transition_day_changed, path=transition; got result=%s, drop_reason=%s, path=%s",
+				log.Result, log.DropReason, log.Path)
+		}
+		if env.trans.DiscoverCalls != 1 {
+			t.Fatalf("subcase (b): expected 1 DISCOVER call, got %d", env.trans.DiscoverCalls)
+		}
+		if env.trans.TransitionCalls != 0 {
+			t.Fatalf("subcase (b): expected 0 TRANSITION calls, got %d", env.trans.TransitionCalls)
+		}
+		if env.stateStore.CASCalls()-casBefore != 0 {
+			t.Fatalf("subcase (b): expected 0 CAS calls, got %d", env.stateStore.CASCalls()-casBefore)
+		}
+		rawAfter, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+		if err != nil {
+			t.Fatalf("subcase (b): stateStore.Read failed: %v", err)
+		}
+		if !bytes.Equal(rawAfter, raw) {
+			t.Fatalf("subcase (b): expected state byte unchanged")
+		}
+		hasKey, err := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+		if err != nil {
+			t.Fatalf("subcase (b): schedStore.HasKey failed: %v", err)
+		}
+		if !hasKey {
+			t.Fatalf("subcase (b): expected schedule entry kept")
+		}
+		if env.schedStore.InsertCalls()-insertCallsBefore != 0 {
+			t.Fatalf("subcase (b): expected 0 Insert schedule calls, got %d", env.schedStore.InsertCalls()-insertCallsBefore)
+		}
+		if env.schedStore.DeleteKeyCalls()-deleteCallsBefore != 0 {
+			t.Fatalf("subcase (b): expected 0 DeleteKey schedule calls, got %d", env.schedStore.DeleteKeyCalls()-deleteCallsBefore)
+		}
+	}
+}
+
+// U-WO-28: Synchronous path, resume branch (expired PENDING lease, class still differs from target): DISCOVER changes clock to next day -> result=dropped, drop_reason=transition_day_changed, path=resume; 0 CAS; 0 TRANSITION; old raw PENDING byte unchanged; entry kept
+func TestU_WO_28(t *testing.T) {
+	nowSec := int64(100*60 + 20) // day 100
+	env := newTestEnv(nowSec)
+
+	j := defaultJob(100)
+	j.Key = "k_uwo28"
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	st := state.State{
+		Generation:  1,
+		Score:       0.5,
+		LastEvalDay: 98,
+		NextEvalDay: -1,
+		LastCnt:     4,
+		Pending: &state.Pending{
+			LeaseUntilUnixMs: uint64((nowSec - 10) * 1000), // expired lease
+			Target:           "COLD",
+			JobID:            "0123456789abcdef",
+		},
+	}
+	raw, err := state.Encode(st)
+	if err != nil {
+		t.Fatalf("state.Encode failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
+	schedOID := scheduleOID(100, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	casBefore := env.stateStore.CASCalls()
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD" // differs from target "COLD"
+
+	env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		// Change clock to next day: day 101
+		env.clk.Set(time.Unix(101*60+10, 0))
+		resp := env.trans.DefaultDiscoverResp
+		resp.JobID = req.JobID
+		return resp, nil
+	}
+
+	log := env.worker.Process(context.Background(), j)
+
+	if log.Result != "dropped" || log.DropReason != "transition_day_changed" || log.Path != "resume" {
+		t.Fatalf("expected result=dropped, drop_reason=transition_day_changed, path=resume; got result=%s, drop_reason=%s, path=%s",
+			log.Result, log.DropReason, log.Path)
+	}
+	if env.trans.TransitionCalls != 0 {
+		t.Fatalf("expected 0 TRANSITION calls, got %d", env.trans.TransitionCalls)
+	}
+	if env.stateStore.CASCalls()-casBefore != 0 {
+		t.Fatalf("expected 0 CAS calls, got %d", env.stateStore.CASCalls()-casBefore)
+	}
+	rawAfter, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if err != nil {
+		t.Fatalf("stateStore.Read failed: %v", err)
+	}
+	if !bytes.Equal(rawAfter, raw) {
+		t.Fatalf("expected old raw PENDING byte unchanged")
+	}
+	hasKey, err := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+	if err != nil {
+		t.Fatalf("schedStore.HasKey failed: %v", err)
+	}
+	if !hasKey {
+		t.Fatalf("expected schedule entry kept")
+	}
+}
