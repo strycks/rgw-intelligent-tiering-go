@@ -297,14 +297,13 @@ func computePearson(x, y []float64) (float64, bool) {
 
 // statOptional reports whether path exists; only fs.ErrNotExist means absent (FIX_v2 §7.1, FIX_v3 §7.4).
 func statOptional(path string) (exists bool, err error) {
-	_, err = os.Stat(path)
-	if err == nil {
-		return true, nil
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
 	}
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	return false, err
+	return true, nil
 }
 
 // WriteProposal writes proposal.json and conditionally proposed_policy.json per FIX_v1 §9.1.

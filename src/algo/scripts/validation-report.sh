@@ -350,6 +350,31 @@ if run_dirs:
             print(f"| {cname} | {csize} | {prop_status} | `{chosen_id}` | {train_ties} |")
 
         print("")
+
+        # Sweep Alpha Counts Table per FIX_v3 §10.2
+        print("##### Sweep Alpha Counts")
+        print("")
+        print("| Category | Alpha | Records Train | Records Test | Pairs Train | Pairs Test |")
+        print("|---|---|---|---|---|---|")
+        for cat in cats:
+            cname = cat.get("name", "")
+            sweep_path = os.path.join(rd, "categories", cname, "sweep.json")
+            if os.path.isfile(sweep_path):
+                try:
+                    with open(sweep_path, "r", encoding="utf-8") as sf:
+                        sdata = json.load(sf)
+                        for a in sdata.get("alphas", []):
+                            alpha_val = a.get("alpha", 0.0)
+                            counts = a.get("counts", {})
+                            rt = counts.get("records_train", 0)
+                            rtest = counts.get("records_test", 0)
+                            pt = counts.get("pairs_train", 0)
+                            ptest = counts.get("pairs_test", 0)
+                            print(f"| {cname} | {alpha_val} | {rt} | {rtest} | {pt} | {ptest} |")
+                except Exception:
+                    pass
+        print("")
+
         report_md = os.path.join(rd, "report.md")
         if os.path.isfile(report_md):
             with open(report_md, "r", encoding="utf-8") as rf:
@@ -361,3 +386,15 @@ if run_dirs:
         print("")
 
 PYEOF
+
+echo "### Static Code Invariants"
+echo ""
+echo "#### \`grep -n 'fast.BuildThetaGrid' cmd/rgw-tiering-sim/main.go\`"
+echo '```'
+(cd "${ROOT_DIR}" && grep -n 'fast.BuildThetaGrid' cmd/rgw-tiering-sim/main.go || true)
+echo '```'
+echo ""
+echo "#### \`grep -rn 'err == nil|Err == nil' ...\`"
+echo '```'
+(cd "${ROOT_DIR}" && grep -rn 'err == nil\|Err == nil' cmd internal/report internal/artifact internal/config internal/gen internal/trace --include='*.go' | grep -v '_test.go' || true)
+echo '```'
