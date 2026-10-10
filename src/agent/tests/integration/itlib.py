@@ -4,6 +4,7 @@
 # Key Invariant: Exact key/OID calculations, strict decimal parsing, and checked arithmetic.
 # Boundary: Used by lib.sh, test cases, and self-tests.
 
+import contextlib
 import json
 import os
 import re
@@ -46,7 +47,7 @@ def parse_canonical_uint64(s: str, min_val: int = 0, max_val: int = MAX_UINT64) 
         raise ValueError(f"uint64 out of bounds [{min_val}, {max_val}]: {val}")
     return val
 
-def parse_schedule_oid(oid: str) -> dict:
+def parse_schedule_oid(oid: str) -> dict | None:
     parts = oid.split(".")
     n = len(parts)
     if n < 5:
@@ -124,7 +125,7 @@ def run_recorded(label, argv):
     with open(f"{base_path}.cmd", "w") as f:
         f.write(shlex.join(argv) + "\n")
 
-    res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(argv, capture_output=True, text=True)
 
     with open(f"{base_path}.out", "w") as f:
         f.write(res.stdout)
@@ -209,6 +210,7 @@ def read_control(ns, bucket_instance, tenant=""):
         data, err = it_omap_get(CONTROL_POOL, ns, control_oid, f_hex, flags)
         if err:
             raise ControlError(f"backend error reading control field {f} on {control_oid}: {err}")
+        assert data is not None
         exists = data["object_exists"]
         obj_exists_states.append(exists)
         if exists and data["key_present"]:
@@ -216,7 +218,7 @@ def read_control(ns, bucket_instance, tenant=""):
                 val_bytes = bytes.fromhex(data["value_hex"])
                 raw_vals[f] = val_bytes.decode("utf-8")
             except Exception as e:
-                raise ControlError(f"corrupt value for control field {f} on {control_oid}: {e}")
+                raise ControlError(f"corrupt value for control field {f} on {control_oid}: {e}") from e
 
     all_absent = all(not x for x in obj_exists_states)
     all_present = all(x for x in obj_exists_states)
@@ -237,7 +239,7 @@ def read_control(ns, bucket_instance, tenant=""):
         reshard_status = raw_vals["reshard_status"]
         target_num_shards = parse_canonical_uint64(raw_vals["target_num_shards"], 1, MAX_SHARD_COUNT)
     except Exception as e:
-        raise ControlError(f"validating control object {control_oid}: {e}")
+        raise ControlError(f"validating control object {control_oid}: {e}") from e
 
     deleted_day = -1
     if reshard_status in ("DELETED", "PURGED"):
@@ -248,7 +250,7 @@ def read_control(ns, bucket_instance, tenant=""):
             if deleted_day < 0 or deleted_day > MAX_INT64:
                 raise ControlError(f"deleted_day out of range on {control_oid}: {deleted_day}")
         except Exception as e:
-            raise ControlError(f"parsing deleted_day on {control_oid}: {e}")
+            raise ControlError(f"parsing deleted_day on {control_oid}: {e}") from e
     else:
         if "deleted_day" in raw_vals:
             raise ControlError(f"unexpected deleted_day present for status {reshard_status} on {control_oid}")
@@ -264,14 +266,14 @@ def read_control(ns, bucket_instance, tenant=""):
         "deleted_day": deleted_day,
     })
 
-def get_control_or_exit(ns, bucket_instance, tenant=""):
+def get_control_or_exit(ns, bucket_instance, tenant="") -> dict:
     control_oid = f"{tenant}.{bucket_instance}" if tenant else f".{bucket_instance}"
     try:
         status, ctrl = read_control(ns, bucket_instance, tenant)
     except ControlError as e:
         sys.stderr.write(f"ControlError: {e}\n")
         sys.exit(1)
-    if status == "absent":
+    if status == "absent" or ctrl is None:
         sys.stderr.write(f"control object {control_oid} absent\n")
         sys.exit(1)
     return ctrl
@@ -326,6 +328,7 @@ def cmd_cnt_total(ns, bucket_instance, key_hex, tenant="", allow_absent_control=
         sys.stderr.write(f"Invalid key_hex {key_hex}: {e}\n")
         sys.exit(1)
 
+    assert ctrl is not None
     h = djb32(k_bytes)
     shard = object_shard_id(h, ctrl["num_shards"])
     shard_version = ctrl["shard_version"]
@@ -337,7 +340,7 @@ def cmd_cnt_total(ns, bucket_instance, key_hex, tenant="", allow_absent_control=
         sys.exit(1)
 
     ingress_ids = []
-    with open(ingress_ids_file, "r") as f:
+    with open(ingress_ids_file) as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith("#"):
@@ -362,6 +365,7 @@ def cmd_cnt_total(ns, bucket_instance, key_hex, tenant="", allow_absent_control=
         if err:
             sys.stderr.write(f"Error reading counter {oid}: {err}\n")
             sys.exit(1)
+        assert data is not None
 
         val = 0
         if data["object_exists"] and data["key_present"]:
@@ -410,6 +414,7 @@ def cmd_schedule_get(ns, day_str, bucket_instance, key_hex, tenant=""):
     if err:
         sys.stderr.write(f"Error getting schedule key {oid}: {err}\n")
         sys.exit(1)
+    assert data is not None
 
     out = {
         "oid": oid,
@@ -438,6 +443,7 @@ def cmd_schedule_days(ns, bucket_instance, key_hex, tenant=""):
     if err:
         sys.stderr.write(f"Error listing schedule pool: {err}\n")
         sys.exit(1)
+    assert oids is not None
 
     days = []
     for oid in oids:
@@ -452,6 +458,7 @@ def cmd_schedule_days(ns, bucket_instance, key_hex, tenant=""):
             if err:
                 sys.stderr.write(f"Error getting schedule key {oid}: {err}\n")
                 sys.exit(1)
+            assert data is not None
             if data["object_exists"] and data["key_present"]:
                 days.append(info["day"])
 
@@ -467,6 +474,7 @@ def cmd_bucket_oids(pool, ns, bucket_instance, tenant=""):
     if err:
         sys.stderr.write(f"Error listing pool {pool}: {err}\n")
         sys.exit(1)
+    assert oids is not None
 
     matched = []
     prefix = f"{tenant}.{bucket_instance}."
@@ -486,7 +494,7 @@ def cmd_bucket_oids(pool, ns, bucket_instance, tenant=""):
                         parse_canonical_uint64(tokens[0], 0, MAX_UINT64)
                         parse_canonical_uint64(tokens[1], 0, MAX_UINT64)
                         matched.append(oid)
-                    except Exception:
+                    except ValueError:
                         pass
     elif pool == "tiering-cnt":
         for oid in oids:
@@ -499,7 +507,7 @@ def cmd_bucket_oids(pool, ns, bucket_instance, tenant=""):
                         parse_canonical_uint64(tokens[1], 0, MAX_UINT64)
                         parse_canonical_uint64(tokens[2], 0, MAX_UINT64)
                         matched.append(oid)
-                    except Exception:
+                    except ValueError:
                         pass
     elif pool == "tiering-schedule":
         for oid in oids:
@@ -533,6 +541,7 @@ def cmd_state_raw(ns, bucket_instance, key_hex, tenant=""):
     if err:
         sys.stderr.write(f"Error reading state {oid}: {err}\n")
         sys.exit(1)
+    assert data is not None
 
     res = {
         "object_exists": data["object_exists"],
@@ -567,6 +576,7 @@ def cmd_cnt_raw(ns, bucket_instance, key_hex, ingress_id_str, tenant=""):
     if err:
         sys.stderr.write(f"Error reading counter {oid}: {err}\n")
         sys.exit(1)
+    assert data is not None
 
     res = {
         "object_exists": data["object_exists"],
@@ -596,6 +606,7 @@ def cmd_control_fields(ns, bucket_instance, tenant=""):
         if err:
             sys.stderr.write(f"Error reading control field {field} on {control_oid}: {err}\n")
             sys.exit(1)
+        assert data is not None
         if data["object_exists"]:
             obj_exists = True
             if data["key_present"]:
@@ -662,7 +673,7 @@ def cmd_bucket_id(bucket: str):
     return 0
 
 def cmd_agent_json(template_path, output_path, *overrides):
-    with open(template_path, "r") as f:
+    with open(template_path) as f:
         cfg = json.load(f)
 
     for item in overrides:
@@ -697,6 +708,36 @@ def run_aws_s3api(subcmd, args):
     cmd = ["aws", "--endpoint-url", ep, "--output", "json", "s3api", subcmd] + args
     label = f"aws-{subcmd.replace('_', '-')}"
     return run_recorded(label, cmd)
+
+def cmd_rados_rmomapkey_absent_ok(rados_bin: str, conf: str, pool: str, ns: str, oid: str, key: str) -> int:
+    """Remove an omap key with absent-ok semantics for cleanup.
+
+    GC may have deleted the key or object prior to cleanup; only confirmed absence is treated as success.
+    """
+    rc_rm, out_rm, err_rm = run_recorded("rados-rmomapkey", [rados_bin, "-c", conf, "-p", pool, "-N", ns, "rmomapkey", oid, key])
+    if rc_rm == 0:
+        print("removed")
+        return 0
+
+    rc_stat, out_stat, err_stat = run_recorded("rados-stat", [rados_bin, "-c", conf, "-p", pool, "-N", ns, "stat", oid])
+    if rc_stat != 0 and "(2) No such file or directory" in err_stat:
+        print("absent object")
+        return 0
+
+    if rc_stat == 0:
+        rc_list, out_list, err_list = run_recorded("rados-listomapkeys", [rados_bin, "-c", conf, "-p", pool, "-N", ns, "listomapkeys", oid])
+        if rc_list == 0:
+            lines = [line.strip() for line in out_list.splitlines()]
+            if key not in lines:
+                print("absent key")
+                return 0
+        else:
+            err_stat += err_list
+
+    accumulated_stderr = err_rm + err_stat
+    if accumulated_stderr:
+        sys.stderr.write(accumulated_stderr)
+    return rc_rm if rc_rm != 0 else 1
 
 def s3_purge_key(bucket: str, key: str):
     rc, stdout, stderr = run_aws_s3api("list-buckets", [])
@@ -832,12 +873,10 @@ def s3_purge_bucket(bucket: str):
         sys.exit(1)
     versioned = False
     if stdout.strip():
-        try:
+        with contextlib.suppress(Exception):
             v_data = json.loads(stdout)
             if v_data.get("Status") in ("Enabled", "Suspended"):
                 versioned = True
-        except Exception:
-            pass
 
     if versioned:
         rc, stdout, stderr = run_aws_s3api("list-object-versions", ["--bucket", bucket])
@@ -901,12 +940,10 @@ def s3_find_prefix(bucket: str, prefix: str):
         sys.exit(1)
     versioned = False
     if stdout.strip():
-        try:
+        with contextlib.suppress(Exception):
             v_data = json.loads(stdout)
             if v_data.get("Status") in ("Enabled", "Suspended"):
                 versioned = True
-        except Exception:
-            pass
 
     objects = []
     if versioned:
@@ -960,9 +997,48 @@ def s3_find_buckets(prefix: str):
     print(json.dumps(buckets))
     return 0
 
+def cmd_hold_unix_conns(sock_path: str, n_str: str, seconds_str: str):
+    import signal
+    import socket
+    import time
+
+    n = int(n_str)
+    seconds = float(seconds_str)
+    conns = []
+
+    stop_flag = False
+    def handle_sig(sig, frame):
+        nonlocal stop_flag
+        stop_flag = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    try:
+        for i in range(n):
+            if stop_flag:
+                break
+            if i > 0:
+                time.sleep(0.5)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sock_path)
+            conns.append(s)
+
+        print(f"held {len(conns)}", flush=True)
+
+        start_time = time.time()
+        while not stop_flag and (time.time() - start_time < seconds):
+            time.sleep(0.05)
+    finally:
+        for s in conns:
+            with contextlib.suppress(Exception):
+                s.close()
+    return 0
+
+
 def main():
     if len(sys.argv) < 2:
-        sys.stderr.write("Usage: itlib.py <identity|cnt_total|schedule_has|schedule_get|schedule_days|schedule_days_strict|bucket_oids|state_raw|cnt_raw|control_fields|bucket_id|agent_json|s3_purge_key|s3_purge_bucket|s3_find_prefix|s3_find_buckets> ...\n")
+        sys.stderr.write("Usage: itlib.py <identity|cnt_total|schedule_has|schedule_get|schedule_days|schedule_days_strict|bucket_oids|state_raw|cnt_raw|control_fields|bucket_id|agent_json|s3_purge_key|s3_purge_bucket|s3_find_prefix|s3_find_buckets|hold_unix_conns|rados_rmomapkey_absent_ok> ...\n")
         sys.exit(1)
 
     cmd = sys.argv[1]
@@ -1066,6 +1142,18 @@ def main():
             sys.stderr.write("Usage: itlib.py s3_find_buckets <prefix>\n")
             sys.exit(1)
         sys.exit(s3_find_buckets(args[0]))
+
+    elif cmd == "hold_unix_conns":
+        if len(args) < 3:
+            sys.stderr.write("Usage: itlib.py hold_unix_conns <socket> <n> <seconds>\n")
+            sys.exit(1)
+        sys.exit(cmd_hold_unix_conns(args[0], args[1], args[2]))
+
+    elif cmd == "rados_rmomapkey_absent_ok":
+        if len(args) < 6:
+            sys.stderr.write("Usage: itlib.py rados_rmomapkey_absent_ok <rados_bin> <conf> <pool> <ns> <oid> <key>\n")
+            sys.exit(1)
+        sys.exit(cmd_rados_rmomapkey_absent_ok(args[0], args[1], args[2], args[3], args[4], args[5]))
 
     else:
         sys.stderr.write(f"Unknown command: {cmd}\n")

@@ -656,6 +656,7 @@ gc_drain() {
   # Runs `once` up to max_passes times until no schedule entry of K remains on a day <= last_day.
   # Every pass output is appended to <label>.log; the schedule days after each pass go to <label>.drain.jsonl.
   local label="$1" b_inst="$2" k_hex="$3" last_day="$4" max_passes="${5:-4}"
+  local cfg_file="${6:-${WS}/agent.json}"
   local combined="${CURRENT_CASE_DIR}/${label}.log"
   local trace="${CURRENT_CASE_DIR}/${label}.drain.jsonl"
   : > "$combined"
@@ -665,15 +666,52 @@ gc_drain() {
   DRAIN_REMAINING=-1
   local i days remaining
   for (( i = 1; i <= max_passes; i++ )); do
-    agent_json "${label}_pass_${i}" -- once
+    agent_json "${label}_pass_${i}" -- once --config "$cfg_file"
     cat "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-${label}_pass_${i}.out" >> "$combined"
     schedule_days_inst days "tiering-v1-d60" "$b_inst" "$k_hex"
     remaining=$(jq --argjson L "$last_day" '[.[] | select(. <= $L)] | length' <<< "$days")
-    jq -cn --argjson pass "$i" --argjson days "$days" --argjson remaining "$remaining"       '{pass: $pass, days_after: $days, closed_remaining: $remaining}' >> "$trace"
+    jq -cn --argjson pass "$i" --argjson days "$days" --argjson remaining "$remaining" \
+      '{pass: $pass, days_after: $days, closed_remaining: $remaining}' >> "$trace"
     DRAIN_PASSES=$i
     DRAIN_REMAINING=$remaining
     if [[ "$remaining" -eq 0 ]]; then
       break
     fi
   done
+}
+
+start_transitiond_instance() {
+  local dir="$1" json="$2"
+  local t_bin="${CEPH_BUILD}/bin/rgw-tier-transitiond"
+  if [[ ! -x "$t_bin" && -x "${WS}/bin/rgw-tier-transitiond" ]]; then
+    t_bin="${WS}/bin/rgw-tier-transitiond"
+  fi
+  if [[ ! -x "$t_bin" ]]; then
+    echo "transitiond binary not found at $t_bin" >&2
+    return 1
+  fi
+  local sock
+  sock=$(jq -r '.socket_path' "$json")
+  rm -f "$sock"
+  local pid_file="${dir}/transitiond.pid"
+  local log_file="${dir}/transitiond.log"
+  nohup "$t_bin" --config "$json" > "$log_file" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$pid_file"
+  register_cleanup "stop_transitiond_${pid}" -- stop_pid "$pid" "$t_bin"
+
+  local i
+  for (( i = 0; i < 60; i++ )); do
+    if [[ -S "$sock" ]]; then
+      return 0
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "transitiond process $pid exited prematurely, log:" >&2
+      cat "$log_file" >&2
+      return 1
+    fi
+    sleep 0.5
+  done
+  echo "transitiond socket $sock did not appear within 30s" >&2
+  return 1
 }

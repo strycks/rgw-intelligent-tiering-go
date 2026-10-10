@@ -1,5 +1,5 @@
 // Purpose: Agent configuration parsing, validation, and ingress IDs file parsing.
-// Spec reference: PLAN_v1.md section 5.4, section 7.2, section 14.1; docs/PLANS/agent/FIX_v3.md §5.4.
+// Spec reference: PLAN_v1.md section 5.4, section 7.2, section 14.1; docs/PLANS/agent/FIX_v3.md §5.4; docs/PLANS/worker-v1/PLAN_v1.md §7.1.
 // Key Invariant: Unknown fields, invalid bounds, non-canonical numbers, or missing files are rejected.
 // Boundary: Pure configuration logic; does not establish RADOS or transition RPC connections.
 
@@ -26,38 +26,41 @@ var (
 )
 
 type Config struct {
-	CephCluster               *string       `json:"ceph_cluster,omitempty"`
-	CephConf                  string        `json:"ceph_conf"`
-	CephIdentity              string        `json:"ceph_identity"`
-	KeyringPath               string        `json:"keyring_path"`
-	RadosOsdOpTimeoutSeconds  *int          `json:"rados_osd_op_timeout_seconds,omitempty"`
-	RadosMonOpTimeoutSeconds  *int          `json:"rados_mon_op_timeout_seconds,omitempty"`
-	StatePool                 string        `json:"state_pool"`
-	ControlPool               string        `json:"control_pool"`
-	CounterPool               string        `json:"counter_pool"`
-	SchedulePool              string        `json:"schedule_pool"`
-	BaseNamespace             *string       `json:"base_namespace,omitempty"`
-	IngressIDsFile            string        `json:"ingress_ids_file"`
-	TransitionSocket          string        `json:"transition_socket"`
-	TransitionDialTimeoutMs   *int          `json:"transition_dial_timeout_ms,omitempty"`
-	DiscoverRpcTimeoutMs      *int          `json:"discover_rpc_timeout_ms,omitempty"`
-	TransitionRpcTimeoutMs    *int          `json:"transition_rpc_timeout_ms,omitempty"`
-	LeaseMs                   *int          `json:"lease_ms,omitempty"`
-	TransitionMaxAttempts     *int          `json:"transition_max_attempts,omitempty"`
-	RetryBaseMs               *int          `json:"retry_base_ms,omitempty"`
-	RetryMaxMs                *int          `json:"retry_max_ms,omitempty"`
-	WorkerCount               *int          `json:"worker_count,omitempty"`
-	QueueCapacity             *int          `json:"queue_capacity,omitempty"`
-	SchedulerTickMs           *int          `json:"scheduler_tick_ms,omitempty"`
-	SchedulePageSize          *int          `json:"schedule_page_size,omitempty"`
-	CloseGraceMs              *int          `json:"close_grace_ms,omitempty"`
-	ReconcileOpsPerSec        *int          `json:"reconcile_ops_per_sec,omitempty"`
-	MetricsIntervalMs         *int          `json:"metrics_interval_ms,omitempty"`
-	ShutdownGraceMs           *int          `json:"shutdown_grace_ms,omitempty"`
-	GCAfterDays               *int          `json:"gc_after_days,omitempty"`
-	GCSpreadDays              *int          `json:"gc_spread_days,omitempty"`
-	Policy                    policy.Policy `json:"policy"`
-	hasPolicy                 bool
+	CephCluster              *string       `json:"ceph_cluster,omitempty"`
+	CephConf                 string        `json:"ceph_conf"`
+	CephIdentity             string        `json:"ceph_identity"`
+	KeyringPath              string        `json:"keyring_path"`
+	RadosOsdOpTimeoutSeconds *int          `json:"rados_osd_op_timeout_seconds,omitempty"`
+	RadosMonOpTimeoutSeconds *int          `json:"rados_mon_op_timeout_seconds,omitempty"`
+	StatePool                string        `json:"state_pool"`
+	ControlPool              string        `json:"control_pool"`
+	CounterPool              string        `json:"counter_pool"`
+	SchedulePool             string        `json:"schedule_pool"`
+	BaseNamespace            *string       `json:"base_namespace,omitempty"`
+	IngressIDsFile           string        `json:"ingress_ids_file"`
+	TransitionSocket         string        `json:"transition_socket"`
+	TransitionDialTimeoutMs  *int          `json:"transition_dial_timeout_ms,omitempty"`
+	DiscoverRpcTimeoutMs     *int          `json:"discover_rpc_timeout_ms,omitempty"`
+	TransitionRpcTimeoutMs   *int          `json:"transition_rpc_timeout_ms,omitempty"`
+	LeaseMs                  *int          `json:"lease_ms,omitempty"`
+	TransitionRequeueDelayMs *int          `json:"transition_requeue_delay_ms,omitempty"`
+	TransitionMaxAttempts    *int          `json:"transition_max_attempts,omitempty"`
+	TransitionLaneSize       *int          `json:"transition_lane_size,omitempty"`
+	TransitionLaneCapacity   *int          `json:"transition_lane_capacity,omitempty"`
+	RetryBaseMs              *int          `json:"retry_base_ms,omitempty"`
+	RetryMaxMs               *int          `json:"retry_max_ms,omitempty"`
+	WorkerCount              *int          `json:"worker_count,omitempty"`
+	QueueCapacity            *int          `json:"queue_capacity,omitempty"`
+	SchedulerTickMs          *int          `json:"scheduler_tick_ms,omitempty"`
+	SchedulePageSize         *int          `json:"schedule_page_size,omitempty"`
+	CloseGraceMs             *int          `json:"close_grace_ms,omitempty"`
+	ReconcileOpsPerSec       *int          `json:"reconcile_ops_per_sec,omitempty"`
+	MetricsIntervalMs        *int          `json:"metrics_interval_ms,omitempty"`
+	ShutdownGraceMs          *int          `json:"shutdown_grace_ms,omitempty"`
+	GCAfterDays              *int          `json:"gc_after_days,omitempty"`
+	GCSpreadDays             *int          `json:"gc_spread_days,omitempty"`
+	Policy                   policy.Policy `json:"policy"`
+	hasPolicy                bool
 }
 
 // ResolvedConfig holds the configuration with defaults filled in.
@@ -79,7 +82,10 @@ type ResolvedConfig struct {
 	DiscoverRpcTimeoutMs     int
 	TransitionRpcTimeoutMs   int
 	LeaseMs                  int
+	TransitionRequeueDelayMs int
 	TransitionMaxAttempts    int
+	TransitionLaneSize       int
+	TransitionLaneCapacity   int
 	RetryBaseMs              int
 	RetryMaxMs               int
 	WorkerCount              int
@@ -225,7 +231,10 @@ func Load(r io.Reader) (*ResolvedConfig, error) {
 		DiscoverRpcTimeoutMs:     defaultInt(raw.DiscoverRpcTimeoutMs, 10000),
 		TransitionRpcTimeoutMs:   defaultInt(raw.TransitionRpcTimeoutMs, 1800000),
 		LeaseMs:                  defaultInt(raw.LeaseMs, 3600000),
+		TransitionRequeueDelayMs: defaultInt(raw.TransitionRequeueDelayMs, 60000),
 		TransitionMaxAttempts:    defaultInt(raw.TransitionMaxAttempts, 3),
+		TransitionLaneSize:       defaultInt(raw.TransitionLaneSize, 1),
+		TransitionLaneCapacity:   defaultInt(raw.TransitionLaneCapacity, 64),
 		RetryBaseMs:              defaultInt(raw.RetryBaseMs, 200),
 		RetryMaxMs:               defaultInt(raw.RetryMaxMs, 5000),
 		WorkerCount:              defaultInt(raw.WorkerCount, 2),
@@ -413,8 +422,17 @@ func (c *ResolvedConfig) ValidateStatic() error {
 	if c.LeaseMs > 86400000 {
 		return fmt.Errorf("%w: lease_ms must be <= 86400000", ErrConfigValidation)
 	}
+	if c.TransitionRequeueDelayMs < 1000 || c.TransitionRequeueDelayMs >= c.LeaseMs {
+		return fmt.Errorf("%w: transition_requeue_delay_ms must be 1000..lease_ms-1", ErrConfigValidation)
+	}
 	if c.TransitionMaxAttempts < 1 || c.TransitionMaxAttempts > 20 {
 		return fmt.Errorf("%w: transition_max_attempts must be 1..20", ErrConfigValidation)
+	}
+	if c.TransitionLaneSize < 1 || c.TransitionLaneSize > 256 {
+		return fmt.Errorf("%w: transition_lane_size must be 1..256", ErrConfigValidation)
+	}
+	if c.TransitionLaneCapacity < 1 || c.TransitionLaneCapacity > 65536 {
+		return fmt.Errorf("%w: transition_lane_capacity must be 1..65536", ErrConfigValidation)
 	}
 	if c.RetryBaseMs < 1 || c.RetryBaseMs > 60000 {
 		return fmt.Errorf("%w: retry_base_ms must be 1..60000", ErrConfigValidation)

@@ -35,9 +35,10 @@ if run_reg != rep_reg:
 print(f"Registry match: {len(run_reg)} cases verified.")
 '
 
-echo "=== Step 1c: Syntax check cases/gc.sh ==="
+echo "=== Step 1c: Syntax check cases/gc.sh and cases/wo.sh ==="
 bash -n "${SCRIPT_DIR}/cases/gc.sh"
-echo "cases/gc.sh syntax OK"
+bash -n "${SCRIPT_DIR}/cases/wo.sh"
+echo "cases/gc.sh and cases/wo.sh syntax OK"
 
 echo "=== Step 2: Running runner selftests ==="
 
@@ -823,6 +824,47 @@ else
   echo "FAIL: itlib-single-subprocess: count=$subproc_count, banned=$banned_get" >&2
   exit 1
 fi
+
+# stop-pid-py-exe (§4.6)
+CURRENT_CASE_DIR="${TMP_T}/case_stop_pid"
+mkdir -p "$CURRENT_CASE_DIR"
+py_real=$(readlink -f "$(type -P python3)")
+bg_py_pid=""
+start_bg py_test bg_py_pid --keep -- python3 -c 'import signal, time; signal.signal(signal.SIGTERM, lambda s, f: exit(0)); time.sleep(30)'
+register_cleanup stop_py_test -- stop_pid "$bg_py_pid" "$py_real"
+
+# test stop_pid with basename "python3" on live process -> returns rc != 0
+set +e
+stop_pid "$bg_py_pid" python3 >"${CURRENT_CASE_DIR}/mismatch.out" 2>"${CURRENT_CASE_DIR}/mismatch.err"
+basename_rc=$?
+set -e
+if [[ $basename_rc -eq 0 ]]; then
+  echo "FAIL: stop_pid with basename expected non-zero rc on live process" >&2
+  exit 1
+fi
+
+# test stop_pid with real py_exe -> succeeds (rc 0, process exited)
+stop_pid "$bg_py_pid" "$py_real"
+if [[ -d "/proc/$bg_py_pid" ]]; then
+  echo "FAIL: stop_pid with real py_exe failed to terminate process $bg_py_pid" >&2
+  exit 1
+fi
+unregister_cleanup "stop_py_test"
+echo "OK: stop-pid-py-exe"
+
+# static checks for TEST_HOOKS and stop_pid basename in cases/wo.sh (§4.6)
+test_hooks_matches=$(grep -n 'TEST_HOOKS=' "${SCRIPT_DIR}"/cases/*.sh || true)
+if [[ -n "$test_hooks_matches" ]]; then
+  echo "FAIL: TEST_HOOKS= found in cases: $test_hooks_matches" >&2
+  exit 1
+fi
+
+stop_pid_basename_matches=$(grep -nE 'stop_pid "[^"]*" [a-z]' "${SCRIPT_DIR}/cases/wo.sh" || true)
+if [[ -n "$stop_pid_basename_matches" ]]; then
+  echo "FAIL: stop_pid basename found in wo.sh: $stop_pid_basename_matches" >&2
+  exit 1
+fi
+echo "OK: wo-static-checks"
 
 echo "=== All selftest scenarios passed successfully! ==="
 exit 0

@@ -1,5 +1,5 @@
 // Purpose: Lifecycle coordination for daemon run and once subcommand.
-// Spec reference: docs/PLANS/agent/FIX_v1.md §5.1, §5.2, PLAN_v1.md §13, §14.2.
+// Spec reference: docs/PLANS/agent/FIX_v1.md §5.1, §5.2, PLAN_v1.md §13, §14.2; docs/PLANS/worker-v1/PLAN_v1.md §8.2.
 // Key Invariant: Strict shutdown ordering: stop scheduler, close queue, drain workers under grace, stop metrics.
 // Boundary: Coordinates goroutines; does not open or close stores/connections.
 
@@ -22,6 +22,7 @@ type Deps struct {
 	Cfg       *config.ResolvedConfig
 	Scheduler *scheduler.Scheduler
 	Workers   []*worker.Worker
+	Lane      *worker.TransitionLane
 	Queue     queue.JobQueue
 	Inflight  *inflight.Set
 	Metrics   *observability.Metrics
@@ -46,24 +47,29 @@ func Run(sigCtx context.Context, d Deps) error {
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
 	defer cancelWorker()
 
+	// Start lane if configured
+	if d.Lane != nil {
+		d.Lane.Start(workerCtx)
+	}
+
 	// Start workers
 	var wg sync.WaitGroup
 	for _, w := range d.Workers {
-		wrk := w
 		wg.Add(1)
-		go func() {
+		go func(wrk *worker.Worker) {
 			defer wg.Done()
 			for {
 				j, err := d.Queue.Pop(workerCtx)
 				if err != nil {
 					return
 				}
-				jlog := wrk.Process(workerCtx, j)
-				if d.Log != nil {
-					_ = d.Log.Job(jlog)
-				}
+				wrk.Handle(workerCtx, j, func(l observability.JobLog) {
+					if d.Log != nil {
+						_ = d.Log.Job(l)
+					}
+				})
 			}
-		}()
+		}(w)
 	}
 
 	// Start scheduler goroutine
@@ -111,6 +117,10 @@ func Run(sigCtx context.Context, d Deps) error {
 	workerDone := make(chan struct{})
 	go func() {
 		wg.Wait()
+		if d.Lane != nil {
+			d.Lane.Close()
+			d.Lane.Wait()
+		}
 		close(workerDone)
 	}()
 
@@ -134,38 +144,47 @@ func Once(sigCtx context.Context, d Deps, sel scheduler.Selection) (OnceSummary,
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
 	defer cancelWorker()
 
-	// 1. Start len(Workers) goroutines
+	// 1. Start lane if configured
+	if d.Lane != nil {
+		d.Lane.Start(workerCtx)
+	}
+
+	// 2. Start len(Workers) goroutines
 	var wg sync.WaitGroup
 	for _, w := range d.Workers {
-		wrk := w
 		wg.Add(1)
-		go func() {
+		go func(wrk *worker.Worker) {
 			defer wg.Done()
 			for {
 				j, err := d.Queue.Pop(workerCtx)
 				if err != nil {
 					return
 				}
-				jlog := wrk.Process(workerCtx, j)
-				if d.Log != nil {
-					_ = d.Log.Job(jlog)
-				}
+				wrk.Handle(workerCtx, j, func(l observability.JobLog) {
+					if d.Log != nil {
+						_ = d.Log.Job(l)
+					}
+				})
 			}
-		}()
+		}(w)
 	}
 
-	// 2. Run RunPass once in the calling goroutine (schedCtx child of sigCtx)
+	// 3. Run RunPass once in the calling goroutine (schedCtx child of sigCtx)
 	schedCtx, cancelSched := context.WithCancel(sigCtx)
 	defer cancelSched()
 	passErr := d.Scheduler.RunPass(schedCtx, sel)
 
-	// 3. Queue.Close() after RunPass returns
+	// 4. Queue.Close() after RunPass returns
 	d.Queue.Close()
 
-	// 4. Wait for workers; if sigCtx canceled while waiting, apply grace
+	// 5. Wait for workers; if sigCtx canceled while waiting, apply grace
 	workerDone := make(chan struct{})
 	go func() {
 		wg.Wait()
+		if d.Lane != nil {
+			d.Lane.Close()
+			d.Lane.Wait()
+		}
 		close(workerDone)
 	}()
 

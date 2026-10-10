@@ -43,6 +43,58 @@ var expectedJobLogKeys = []string{
 	"k",
 	"next_eval_day",
 	"duration_ms",
+	"lease_requeued",
+	"lane_wait_ms",
+}
+
+var expectedMetricsSnapshotKeys = []string{
+	"ts",
+	"event",
+	"queue_len",
+	"inflight",
+	"passes",
+	"jobs_pushed",
+	"jobs_done",
+	"path_defer_pending",
+	"path_k0",
+	"path_recalc",
+	"path_transition",
+	"path_resume",
+	"path_tombstone",
+	"path_dropped",
+	"result_committed",
+	"result_conflict",
+	"result_deferred",
+	"result_dropped",
+	"outcome_COMPLETED",
+	"outcome_ALREADY_IN_TARGET",
+	"outcome_STALE",
+	"outcome_NOT_FOUND",
+	"outcome_BUSY",
+	"outcome_OVERLOADED",
+	"outcome_RETRYABLE",
+	"outcome_UNKNOWN",
+	"outcome_INVALID_REQUEST",
+	"outcome_UNSUPPORTED",
+	"outcome_INTERNAL_ERROR",
+	"outcome_SHUTTING_DOWN",
+	"oid_unparsed",
+	"list_error",
+	"schedule_oid_removed",
+	"entry_delete_error",
+	"rados_permanent",
+	"path_no_data",
+	"path_gc_wait",
+	"path_gc",
+	"path_bucket_deleted",
+	"gc_state_deleted",
+	"gc_counter_deleted",
+	"gc_counter_conflict",
+	"bucket_marked_deleted",
+	"pending_cache_hit",
+	"transition_requeued",
+	"transition_lane_queued",
+	"transition_lane_active",
 }
 
 func extractJSONKeysInOrder(t *testing.T, data []byte) []string {
@@ -177,10 +229,10 @@ func TestMetricsSnapshot(t *testing.T) {
 func TestU_OBS_02(t *testing.T) {
 	// Table-driven test for section 5.9(f) level calculation and serialization order
 	cases := []struct {
-		name       string
-		job        JobLog
-		deleteKey  bool
-		wantLevel  string
+		name      string
+		job       JobLog
+		deleteKey bool
+		wantLevel string
 	}{
 		{
 			name: "error on rados_permanent",
@@ -392,53 +444,65 @@ func TestU_OBS_04(t *testing.T) {
 	}
 	snapKeys := extractJSONKeysInOrder(t, snapData)
 
-	expectedMetricsSnapshotKeys := []string{
-		"ts",
-		"event",
-		"queue_len",
-		"inflight",
-		"passes",
-		"jobs_pushed",
-		"jobs_done",
-		"path_defer_pending",
-		"path_k0",
-		"path_recalc",
-		"path_transition",
-		"path_resume",
-		"path_tombstone",
-		"path_dropped",
-		"result_committed",
-		"result_conflict",
-		"result_deferred",
-		"result_dropped",
-		"outcome_COMPLETED",
-		"outcome_ALREADY_IN_TARGET",
-		"outcome_STALE",
-		"outcome_NOT_FOUND",
-		"outcome_BUSY",
-		"outcome_OVERLOADED",
-		"outcome_RETRYABLE",
-		"outcome_UNKNOWN",
-		"outcome_INVALID_REQUEST",
-		"outcome_UNSUPPORTED",
-		"outcome_INTERNAL_ERROR",
-		"outcome_SHUTTING_DOWN",
-		"oid_unparsed",
-		"list_error",
-		"schedule_oid_removed",
-		"entry_delete_error",
-		"rados_permanent",
-		"path_no_data",
-		"path_gc_wait",
-		"path_gc",
-		"path_bucket_deleted",
-		"gc_state_deleted",
-		"gc_counter_deleted",
-		"gc_counter_conflict",
-		"bucket_marked_deleted",
-	}
-
 	if !reflect.DeepEqual(snapKeys, expectedMetricsSnapshotKeys) {
 		t.Fatalf("metrics snapshot keys mismatch:\nexpected: %v\ngot:      %v", expectedMetricsSnapshotKeys, snapKeys)
+	}
+}
+
+// U-WO-26: JSON snapshot has pending_cache_hit, transition_requeued, transition_lane_queued, transition_lane_active;
+// job log has lease_requeued (default false) and lane_wait_ms (default null).
+func TestU_WO_26(t *testing.T) {
+	// 1. JobLog defaults
+	job := JobLog{
+		Ts:    "2026-10-10T00:00:00Z",
+		Event: "job",
+	}
+	var buf bytes.Buffer
+	if err := LogJobTo(&buf, job); err != nil {
+		t.Fatalf("LogJobTo failed: %v", err)
+	}
+	var rawJob map[string]interface{}
+	if err := json.Unmarshal(buf.Bytes(), &rawJob); err != nil {
+		t.Fatalf("unmarshal job failed: %v", err)
+	}
+	if rawJob["lease_requeued"] != false {
+		t.Fatalf("expected lease_requeued=false, got %v", rawJob["lease_requeued"])
+	}
+	if rawJob["lane_wait_ms"] != nil {
+		t.Fatalf("expected lane_wait_ms=null, got %v", rawJob["lane_wait_ms"])
+	}
+
+	// 2. MetricsSnapshot fields
+	m := NewMetrics()
+	m.IncPendingCacheHit()
+	m.IncTransitionRequeued()
+	m.SetTransitionLaneQueued(5)
+	m.IncTransitionLaneActive()
+
+	snap := m.Snapshot(1, 2)
+	data, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	var rawSnap map[string]interface{}
+	if err := json.Unmarshal(data, &rawSnap); err != nil {
+		t.Fatalf("unmarshal snapshot failed: %v", err)
+	}
+	if rawSnap["pending_cache_hit"] != float64(1) {
+		t.Fatalf("expected pending_cache_hit=1, got %v", rawSnap["pending_cache_hit"])
+	}
+	if rawSnap["transition_requeued"] != float64(1) {
+		t.Fatalf("expected transition_requeued=1, got %v", rawSnap["transition_requeued"])
+	}
+	if rawSnap["transition_lane_queued"] != float64(5) {
+		t.Fatalf("expected transition_lane_queued=5, got %v", rawSnap["transition_lane_queued"])
+	}
+	if rawSnap["transition_lane_active"] != float64(1) {
+		t.Fatalf("expected transition_lane_active=1, got %v", rawSnap["transition_lane_active"])
+	}
+
+	keys := extractJSONKeysInOrder(t, data)
+	if !reflect.DeepEqual(keys, expectedMetricsSnapshotKeys) {
+		t.Fatalf("metrics keys mismatch:\nexpected: %v\ngot:      %v", expectedMetricsSnapshotKeys, keys)
 	}
 }
