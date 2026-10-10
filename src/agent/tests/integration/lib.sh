@@ -589,25 +589,26 @@ write_result() {
 
   local ev_json="[]"
   if [[ ${#CURRENT_EVIDENCE[@]} -gt 0 ]]; then
-    ev_json=$(python3 -c '
+    ev_json=$(printf '%s\n' "${CURRENT_EVIDENCE[@]}" | python3 -c '
 import sys, json
 evs = []
 seen = set()
-for a in sys.argv[1:]:
-    if a not in seen:
+for line in sys.stdin:
+    a = line.rstrip("\r\n")
+    if a and a not in seen:
         seen.add(a)
         evs.append(a)
 print(json.dumps(evs))
-' "${CURRENT_EVIDENCE[@]}")
+')
   fi
 
   local asserts_json="[]"
   if [[ ${#CURRENT_ASSERTIONS[@]} -gt 0 ]]; then
-    asserts_json=$(python3 -c '
+    asserts_json=$(printf '%s\n' "${CURRENT_ASSERTIONS[@]}" | python3 -c '
 import sys, json
-items = [json.loads(a) for a in sys.argv[1:]]
+items = [json.loads(line) for line in sys.stdin if line.strip()]
 print(json.dumps(items))
-' "${CURRENT_ASSERTIONS[@]}")
+')
   fi
 
   python3 -c '
@@ -680,6 +681,7 @@ gc_drain() {
       break
     fi
   done
+  : "$DRAIN_PASSES" "$DRAIN_REMAINING"
 }
 
 start_transitiond_instance() {

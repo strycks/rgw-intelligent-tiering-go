@@ -142,28 +142,53 @@ I_WO_02() {
 
   local id_big
   identity id_big "$NS" "it-unver" "$kb_hex"
-  local target_shard
+  local target_shard num_shards
   target_shard=$(jq -r '.shard' <<< "$id_big")
+  num_shards=$(jq -r '.num_shards' <<< "$id_big")
 
   # 2. Pick small object key that sorts AFTER k_big and matches target_shard
-  local k_small="" ks_hex=""
-  for idx in {1..2000}; do
-    local candidate="z_small_${idx}"
-    local c_hex
-    c_hex=$(key_hex "$candidate")
-    local c_id
-    identity c_id "$NS" "it-unver" "$c_hex"
-    local c_shard
-    c_shard=$(jq -r '.shard' <<< "$c_id")
-    if [[ "$c_shard" -eq "$target_shard" ]]; then
-      k_small="$candidate"
-      ks_hex="$c_hex"
-      break
-    fi
-  done
+  local k_small
+  k_small=$(python3 -c '
+import sys
+
+def djb32(data):
+    h = 5381
+    for b in data:
+        h = ((h << 5) + h + b) & 0xFFFFFFFF
+    return h
+
+def object_shard_id(h, n):
+    return (h ^ (h >> 16)) % n
+
+k_big = sys.argv[1]
+target = int(sys.argv[2])
+n_shards = int(sys.argv[3])
+
+idx = 1
+while True:
+    cand = f"z_small_{idx}"
+    if cand > k_big:
+        h = djb32(cand.encode("utf-8"))
+        if object_shard_id(h, n_shards) == target:
+            print(cand)
+            break
+    idx += 1
+' "$k_big" "$target_shard" "$num_shards")
 
   if [[ -z "$k_small" ]]; then
     echo "Could not find matching shard candidate for small object" >&2
+    write_result "$CURRENT_CASE_ID" "ERROR"
+    return 1
+  fi
+
+  local ks_hex
+  ks_hex=$(key_hex "$k_small")
+  local c_id
+  identity c_id "$NS" "it-unver" "$ks_hex"
+  local c_shard
+  c_shard=$(jq -r '.shard' <<< "$c_id")
+  if [[ "$c_shard" -ne "$target_shard" ]]; then
+    echo "Candidate shard $c_shard != target $target_shard" >&2
     write_result "$CURRENT_CASE_ID" "ERROR"
     return 1
   fi
@@ -395,6 +420,7 @@ I_WO_03() {
   # Wait for eval to finish
   local rc_b=0
   wait_bg eval_b "$eval_pid_b" rc_b
+  : "$rc_b"
   local t_after_eval_ms
   t_after_eval_ms=$(date +%s%3N)
   unregister_cleanup "stop_eval_b"
