@@ -14,7 +14,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/strycks/rgw-tiering-algo/internal/agentsnap"
 	"github.com/strycks/rgw-tiering-algo/internal/artifact"
+	"github.com/strycks/rgw-tiering-algo/internal/config"
 )
 
 func writeJSONFile(t *testing.T, path string, v any) {
@@ -236,13 +238,51 @@ func TestU_ART_01(t *testing.T) {
 		},
 	}
 
+	candBNonBaseline := artifact.CandidateB{
+		ID:                 artifact.FormatCandidateID(0.3, []float64{0.5}, 0),
+		Alpha:              0.3,
+		Theta:              []float64{0.5},
+		MinObjectSizeBytes: 0,
+		IsBaseline:         false,
+		Feasible:           true,
+		Violation:          0,
+		FeasibleTest:       true,
+		Train: artifact.WindowMetrics{
+			Total:           110,
+			Storage:         85,
+			Access:          25,
+			ColdAccessRatio: []float64{0.1},
+		},
+		Test: artifact.WindowMetrics{
+			Total:           55,
+			Storage:         45,
+			Access:          10,
+			ColdAccessRatio: []float64{0.1},
+		},
+		LayerA: artifact.LayerAMetrics{
+			Train: candA.Train,
+			Test:  candA.Test,
+		},
+		JobsByPath: map[string]int64{"recalc": 1},
+		ByClass: map[string]artifact.ClassWindowMetrics{
+			"decay": {
+				Train: artifact.WindowMetrics{Total: 60, ColdAccessRatio: []float64{0.1}},
+				Test:  artifact.WindowMetrics{Total: 30, ColdAccessRatio: []float64{0.1}},
+			},
+			"steady": {
+				Train: artifact.WindowMetrics{Total: 50, ColdAccessRatio: []float64{0.1}},
+				Test:  artifact.WindowMetrics{Total: 25, ColdAccessRatio: []float64{0.1}},
+			},
+		},
+	}
+
 	fullValid := &artifact.FullData{
 		Schema:      artifact.SchemaFullV3,
 		Category:    cat,
 		Tiers:       tiers,
 		InitialTier: "STANDARD",
 		Windows:     windows,
-		Candidates:  []artifact.CandidateB{candB},
+		Candidates:  []artifact.CandidateB{candB, candBNonBaseline},
 	}
 
 	chosenID := candB.ID
@@ -289,6 +329,55 @@ func TestU_ART_01(t *testing.T) {
 		MaxDailyCount:    5,
 	}
 
+	var snap artifact.AgentSnapshot
+	if err := json.Unmarshal(agentsnap.SnapshotJSON, &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	validExpJSON := `{
+		"schema": "rgw-tiering-algo/experiment/v3",
+		"trace": "/absolute/trace.csv.gz",
+		"cost": "/absolute/cost.json",
+		"base_policy": "/absolute/base_policy.json",
+		"size_categories": [
+			{"name": "4KiB", "size_bytes": 4096}
+		],
+		"warmup_days": 0,
+		"train_fraction": 0.5,
+		"objective": {
+			"minimize": "total_cost",
+			"constraints": []
+		},
+		"alpha_grid": [0.1, 0.5],
+		"refine_rounds": 0,
+		"refine_top": 2,
+		"refine_points": 5,
+		"theta_grid": {
+			"min": 0.01,
+			"max": 10.0,
+			"rel_step": 0.1,
+			"max_points": 50
+		},
+		"k_per_alpha": 2,
+		"top_k": 5,
+		"cd": {
+			"restarts": 1,
+			"max_rounds": 1,
+			"seed": 42
+		},
+		"workers": 1,
+		"max_objects": 1000,
+		"max_records": 10000
+	}`
+	expParsed, err := config.Parse([]byte(validExpJSON), "/absolute/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expResolvedBytes, err := json.Marshal(expParsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	manifestValid := &artifact.ManifestData{
 		Schema:                 artifact.SchemaManifestV3,
 		RunID:                  "RUN_20261009",
@@ -298,15 +387,15 @@ func TestU_ART_01(t *testing.T) {
 		Tiers:                  tiers,
 		BaseDeferDays:          1,
 		BaseMaxEvalHorizonDays: 100,
-		ExperimentResolved:     map[string]any{"ok": true},
+		ExperimentResolved:     json.RawMessage(expResolvedBytes),
 		Inputs: map[string]artifact.ManifestInputItem{
-			"experiment":  {Path: "/path/exp.json", SHA256: "aabbcc"},
-			"cost":        {Path: "/path/cost.json", SHA256: "aabbcc"},
-			"base_policy": {Path: "/path/policy.json", SHA256: "aabbcc"},
-			"trace":       {Path: "/path/trace.csv.gz", SHA256: "aabbcc"},
-			"trace_meta":  {Path: "/path/trace.meta.json", SHA256: "aabbcc"},
+			"experiment":  {Path: "/path/exp.json", SHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+			"cost":        {Path: "/path/cost.json", SHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+			"base_policy": {Path: "/path/policy.json", SHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+			"trace":       {Path: "/path/trace.csv.gz", SHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+			"trace_meta":  {Path: "/path/trace.meta.json", SHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
 		},
-		AgentsnapSnapshot: json.RawMessage(`{}`),
+		AgentsnapSnapshot: snap,
 		CostSource:        "test",
 		CostUnit:          "cu",
 		CostUnitNote:      "cents",
@@ -576,6 +665,202 @@ func TestU_ART_01(t *testing.T) {
 		err := artifact.ReadJSON(p, &readFull, artifact.SchemaFullV3)
 		if err == nil || !strings.Contains(err.Error(), "windows") {
 			t.Fatalf("expected error mentioning windows, got: %v", err)
+		}
+	})
+
+	// Explicit cases per FIX_v3 §9.2 (U-ART-01)
+	// 1. Delete experiment_resolved.alpha_grid
+	t.Run("experiment_resolved_delete_alpha_grid", func(t *testing.T) {
+		m := *manifestValid
+		var rawExp map[string]any
+		if err := json.Unmarshal(m.ExperimentResolved, &rawExp); err != nil {
+			t.Fatal(err)
+		}
+		delete(rawExp, "alpha_grid")
+		b, err := json.Marshal(rawExp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.ExperimentResolved = json.RawMessage(b)
+		p := filepath.Join(tmpDir, "exp_no_alpha.json")
+		writeJSONFile(t, p, &m)
+		var readM artifact.ManifestData
+		err = artifact.ReadJSON(p, &readM, artifact.SchemaManifestV3)
+		if err == nil || !strings.Contains(err.Error(), "alpha_grid") {
+			t.Fatalf("expected error mentioning alpha_grid, got: %v", err)
+		}
+	})
+
+	// 2. Add experiment_resolved.unknown_key
+	t.Run("experiment_resolved_unknown_key", func(t *testing.T) {
+		m := *manifestValid
+		var rawExp map[string]any
+		if err := json.Unmarshal(m.ExperimentResolved, &rawExp); err != nil {
+			t.Fatal(err)
+		}
+		rawExp["unknown_key"] = "bad"
+		b, err := json.Marshal(rawExp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.ExperimentResolved = json.RawMessage(b)
+		p := filepath.Join(tmpDir, "exp_unknown_key.json")
+		writeJSONFile(t, p, &m)
+		var readM artifact.ManifestData
+		err = artifact.ReadJSON(p, &readM, artifact.SchemaManifestV3)
+		if err == nil || !strings.Contains(err.Error(), "unknown_key") {
+			t.Fatalf("expected error mentioning unknown_key, got: %v", err)
+		}
+	})
+
+	// 3. experiment_resolved.objective = null
+	t.Run("experiment_resolved_null_objective", func(t *testing.T) {
+		m := *manifestValid
+		var rawExp map[string]any
+		if err := json.Unmarshal(m.ExperimentResolved, &rawExp); err != nil {
+			t.Fatal(err)
+		}
+		rawExp["objective"] = nil
+		b, err := json.Marshal(rawExp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.ExperimentResolved = json.RawMessage(b)
+		p := filepath.Join(tmpDir, "exp_null_obj.json")
+		writeJSONFile(t, p, &m)
+		var readM artifact.ManifestData
+		err = artifact.ReadJSON(p, &readM, artifact.SchemaManifestV3)
+		if err == nil || (!strings.Contains(err.Error(), "objective") && !strings.Contains(err.Error(), "null")) {
+			t.Fatalf("expected error mentioning objective or null, got: %v", err)
+		}
+	})
+
+	// 4. experiment_resolved.cost relative path
+	t.Run("experiment_resolved_relative_cost", func(t *testing.T) {
+		m := *manifestValid
+		var rawExp map[string]any
+		if err := json.Unmarshal(m.ExperimentResolved, &rawExp); err != nil {
+			t.Fatal(err)
+		}
+		rawExp["cost"] = "cost.json" // relative path
+		b, err := json.Marshal(rawExp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.ExperimentResolved = json.RawMessage(b)
+		p := filepath.Join(tmpDir, "exp_rel_cost.json")
+		writeJSONFile(t, p, &m)
+		var readM artifact.ManifestData
+		err = artifact.ReadJSON(p, &readM, artifact.SchemaManifestV3)
+		if err == nil || !strings.Contains(err.Error(), "experiment_resolved.cost: path not absolute") {
+			t.Fatalf("expected error mentioning 'experiment_resolved.cost: path not absolute', got: %v", err)
+		}
+	})
+
+	// 5. agentsnap_snapshot = {}
+	t.Run("agentsnap_snapshot_empty", func(t *testing.T) {
+		p := filepath.Join(tmpDir, "snap_empty.json")
+		b, err := json.Marshal(manifestValid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rawM map[string]any
+		if err := json.Unmarshal(b, &rawM); err != nil {
+			t.Fatal(err)
+		}
+		rawM["agentsnap_snapshot"] = map[string]any{}
+		mb, err := json.Marshal(rawM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, mb, 0644); err != nil {
+			t.Fatal(err)
+		}
+		var readM artifact.ManifestData
+		err = artifact.ReadJSON(p, &readM, artifact.SchemaManifestV3)
+		if err == nil || !strings.Contains(err.Error(), "agentsnap_snapshot") {
+			t.Fatalf("expected error mentioning agentsnap_snapshot, got: %v", err)
+		}
+	})
+
+	// 6. agentsnap_snapshot.files[0].sha256 = "x"
+	t.Run("agentsnap_snapshot_bad_sha", func(t *testing.T) {
+		m := *manifestValid
+		snapCopy := m.AgentsnapSnapshot
+		filesCopy := make([]artifact.AgentSnapshotFile, len(snapCopy.Files))
+		copy(filesCopy, snapCopy.Files)
+		if len(filesCopy) > 0 {
+			filesCopy[0].SHA256 = "x"
+			snapCopy.Files = filesCopy
+			m.AgentsnapSnapshot = snapCopy
+		}
+		p := filepath.Join(tmpDir, "snap_bad_sha.json")
+		writeJSONFile(t, p, &m)
+		var readM artifact.ManifestData
+		err := artifact.ReadJSON(p, &readM, artifact.SchemaManifestV3)
+		if err == nil || !strings.Contains(err.Error(), "agentsnap_snapshot.files[0].sha256") {
+			t.Fatalf("expected error mentioning 'agentsnap_snapshot.files[0].sha256', got: %v", err)
+		}
+	})
+
+	cloneFull := func() artifact.FullData {
+		b, err := json.Marshal(fullValid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dst artifact.FullData
+		if err := json.Unmarshal(b, &dst); err != nil {
+			t.Fatal(err)
+		}
+		return dst
+	}
+
+	// 7. Non-baseline, non-chosen candidate: by_class.<cls>.train.cold_access_ratio = []
+	t.Run("by_class_cold_ratio_empty", func(t *testing.T) {
+		badFull := cloneFull()
+		cand1 := badFull.Candidates[1]
+		cw := cand1.ByClass["decay"]
+		cw.Train.ColdAccessRatio = []float64{}
+		cand1.ByClass["decay"] = cw
+		badFull.Candidates[1] = cand1
+		p := filepath.Join(tmpDir, "by_class_cold_empty.json")
+		writeJSONFile(t, p, &badFull)
+		var readFull artifact.FullData
+		err := artifact.ReadJSON(p, &readFull, artifact.SchemaFullV3)
+		if err == nil || !strings.Contains(err.Error(), "by_class[decay].train.cold_access_ratio") {
+			t.Fatalf("expected error mentioning 'by_class[decay].train.cold_access_ratio', got: %v", err)
+		}
+	})
+
+	// 8. Non-baseline, non-chosen candidate: by_class.<cls>.train.tier_fraction = [1]
+	t.Run("by_class_tier_fraction_not_null", func(t *testing.T) {
+		badFull := cloneFull()
+		cand1 := badFull.Candidates[1]
+		cw := cand1.ByClass["decay"]
+		cw.Train.TierFraction = []float64{1.0}
+		cand1.ByClass["decay"] = cw
+		badFull.Candidates[1] = cand1
+		p := filepath.Join(tmpDir, "by_class_tier_fraction.json")
+		writeJSONFile(t, p, &badFull)
+		var readFull artifact.FullData
+		err := artifact.ReadJSON(p, &readFull, artifact.SchemaFullV3)
+		if err == nil || !strings.Contains(err.Error(), "by_class[decay].train.tier_fraction: must be null for layer B") {
+			t.Fatalf("expected error mentioning 'by_class[decay].train.tier_fraction: must be null for layer B', got: %v", err)
+		}
+	})
+
+	// 9. sweep.top_k[0] m = 4096 and formatted id
+	t.Run("sweep_top_k_non_zero_m", func(t *testing.T) {
+		badSweep := *sweepValid
+		badSweep.TopK = []artifact.CandidateA{candA}
+		badSweep.TopK[0].MinObjectSizeBytes = 4096
+		badSweep.TopK[0].ID = artifact.FormatCandidateID(badSweep.TopK[0].Alpha, badSweep.TopK[0].Theta, 4096)
+		p := filepath.Join(tmpDir, "topk_nonzero_m.json")
+		writeJSONFile(t, p, &badSweep)
+		var readSweep artifact.SweepData
+		err := artifact.ReadJSON(p, &readSweep, artifact.SchemaSweepV3)
+		if err == nil || !strings.Contains(err.Error(), "min_object_size_bytes: must be 0 for layer A") {
+			t.Fatalf("expected error mentioning 'min_object_size_bytes: must be 0 for layer A', got: %v", err)
 		}
 	})
 }

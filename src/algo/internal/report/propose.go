@@ -1,12 +1,14 @@
 // Package report generates Markdown simulation reports and proposed policies.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3, docs/PLANS/algo/FIX_v2.md §7.2, §7.6
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3, docs/PLANS/algo/FIX_v2.md §7.2, §7.6, docs/PLANS/algo/FIX_v3.md §7.4
 // Key Invariant: A7: All numbers derived from JSON output; A8: proposed_policy.json passes policy.Validate.
 // Boundary: Report generation and agent policy proposal from typed simulation artifacts.
 
 package report
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -293,11 +295,27 @@ func computePearson(x, y []float64) (float64, bool) {
 	return cov / math.Sqrt(varX*varY), true
 }
 
+// statOptional reports whether path exists; only fs.ErrNotExist means absent (FIX_v2 §7.1, FIX_v3 §7.4).
+func statOptional(path string) (exists bool, err error) {
+	_, err = os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
 // WriteProposal writes proposal.json and conditionally proposed_policy.json per FIX_v1 §9.1.
 func WriteProposal(outDir string, propData *artifact.ProposalData, propPol *policy.Policy) error {
 	polPath := filepath.Join(outDir, "proposed_policy.json")
 	if propData.Status != "FEASIBLE" {
-		if _, err := os.Stat(polPath); err == nil {
+		exists, err := statOptional(polPath)
+		if err != nil {
+			return fmt.Errorf("stat proposed_policy.json: %w", err)
+		}
+		if exists {
 			return fmt.Errorf("stale proposed_policy.json exists in %s", outDir)
 		}
 	}

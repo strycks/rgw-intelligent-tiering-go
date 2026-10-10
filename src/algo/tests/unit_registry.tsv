@@ -98,5 +98,6 @@ U-ART-01	internal/artifact	TestU_ART_01	Presence checking and typed validation o
 U-RPT-07	internal/report	TestU_RPT_07	Fail-closed cross-checking of category artifacts in report	active
 U-RPT-08	internal/report	TestU_RPT_08	Out of range percentages and nullable stability metrics in report	active
 U-PROP-03	internal/report	TestU_PROP_03	Stability calculation under tied rankings and small candidate sets	active
+U-PROP-04	internal/report	TestU_PROP_04	Proposal and report treat non-ENOENT stat errors as failures	active
 U-SUM-01	internal/report	TestU_SUM_01	Trace summary manual metrics calculation and invariant verification	active
 U-MAN-01	cmd/rgw-tiering-sim	TestU_MAN_01	Manifest absolute input paths and fail-closed handling on unreadable inputs	active

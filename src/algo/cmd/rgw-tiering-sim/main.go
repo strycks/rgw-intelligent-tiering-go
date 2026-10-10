@@ -62,7 +62,11 @@ func main() {
 	}
 
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		msg := err.Error()
+		if !strings.HasPrefix(msg, cmd+":") && !strings.HasPrefix(msg, cmd+" [") {
+			msg = cmd + ": " + msg
+		}
+		fmt.Fprintf(os.Stderr, "error: %s\n", strings.ReplaceAll(msg, "\n", " "))
 		os.Exit(1)
 	}
 }

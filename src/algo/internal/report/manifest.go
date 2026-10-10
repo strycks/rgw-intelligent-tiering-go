@@ -1,11 +1,12 @@
 // Package report generates Markdown simulation reports from typed artifacts.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.4, docs/PLANS/algo/FIX_v2.md §7.5
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.4, docs/PLANS/algo/FIX_v2.md §7.5, docs/PLANS/algo/FIX_v3.md §7.1, §7.2
 // Key Invariant: F18: Build info for revision, no hardcoded SHA; embed agentsnap snapshot.
 // Boundary: Manifest generation for run artifacts.
 
 package report
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -119,6 +120,25 @@ func GenerateManifest(
 		tiers[i] = t.StorageClass
 	}
 
+	resolvedBytes, err := json.Marshal(resolvedExp)
+	if err != nil {
+		return nil, fmt.Errorf("marshal experiment_resolved: %w", err)
+	}
+
+	var snap artifact.AgentSnapshot
+	dec := json.NewDecoder(bytes.NewReader(agentsnap.SnapshotJSON))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil {
+		return nil, fmt.Errorf("decode agentsnap snapshot: %w", err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("trailing data in agentsnap snapshot")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("trailing data in agentsnap snapshot")
+	}
+
 	return &artifact.ManifestData{
 		Schema:                 artifact.SchemaManifestV3,
 		RunID:                  runID,
@@ -128,9 +148,9 @@ func GenerateManifest(
 		Tiers:                  tiers,
 		BaseDeferDays:          basePol.DeferDays,
 		BaseMaxEvalHorizonDays: basePol.MaxEvalHorizonDays,
-		ExperimentResolved:     resolvedExp,
+		ExperimentResolved:     json.RawMessage(resolvedBytes),
 		Inputs:                 inputs,
-		AgentsnapSnapshot:      json.RawMessage(agentsnap.SnapshotJSON),
+		AgentsnapSnapshot:      snap,
 		CostSource:             cm.Source,
 		CostUnit:               cm.Unit,
 		CostUnitNote:           cm.UnitNote,

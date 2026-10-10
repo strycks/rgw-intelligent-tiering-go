@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -340,15 +341,23 @@ func TestU_E2E_01(t *testing.T) {
 			manifest1.SimulatorRevision, expectedRev)
 	}
 
-	// - agentsnap_snapshot equals embedded SnapshotJSON
-	var snap1, expSnap map[string]any
-	if err := json.Unmarshal(manifest1.AgentsnapSnapshot, &snap1); err != nil {
-		t.Errorf("parse manifest.agentsnap_snapshot: %v", err)
-	}
+	// - agentsnap_snapshot equals embedded SnapshotJSON per FIX_v3 §9.2
+	var expSnap artifact.AgentSnapshot
 	if err := json.Unmarshal(agentsnap.SnapshotJSON, &expSnap); err != nil {
-		t.Errorf("parse embedded SnapshotJSON: %v", err)
+		t.Fatalf("parse embedded SnapshotJSON: %v", err)
 	}
-	if len(snap1) != len(expSnap) {
-		t.Errorf("snapshot key count mismatch: %d vs %d", len(snap1), len(expSnap))
+	if !reflect.DeepEqual(manifest1.AgentsnapSnapshot, expSnap) {
+		t.Errorf("manifest.agentsnap_snapshot does not deep-equal embedded SnapshotJSON")
+	}
+	// Verify sensitivity
+	mutSnap := expSnap
+	if len(mutSnap.Files) > 0 {
+		mutFiles := make([]artifact.AgentSnapshotFile, len(mutSnap.Files))
+		copy(mutFiles, mutSnap.Files)
+		mutFiles[0].SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+		mutSnap.Files = mutFiles
+		if reflect.DeepEqual(manifest1.AgentsnapSnapshot, mutSnap) {
+			t.Errorf("expected reflect.DeepEqual to return false for mutated snapshot")
+		}
 	}
 }

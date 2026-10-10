@@ -1,5 +1,5 @@
 // Package artifact manages typed input and output JSON artifacts for the tiering simulator.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.5, §10, docs/PLANS/algo/FIX_v2.md §7.1, §7.2, docs/PLANS/algo/FIX_v3.md §4
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.5, §10, docs/PLANS/algo/FIX_v2.md §7.1, §7.2, docs/PLANS/algo/FIX_v3.md §4, §7.1, §7.2, §7.3
 // Key Invariant: Fail-closed presence checking on raw JSON tree; strict type decoding; typed semantic validation.
 // Boundary: Simulation pipeline artifact reading, writing, and schema validation.
 
@@ -15,8 +15,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/strycks/rgw-tiering-algo/internal/config"
 )
 
 // FormatCandidateID formats candidate parameters into a canonical string ID per §6.8 and FIX_v2 §7.1.
@@ -551,7 +554,19 @@ type ManifestInputItem struct {
 	SHA256 string `json:"sha256"`
 }
 
-// ManifestData represents the manifest/v3 artifact per FIX_v2 §7.5.
+type AgentSnapshotFile struct {
+	Src    string `json:"src"`
+	Dst    string `json:"dst"`
+	SHA256 string `json:"sha256"`
+}
+
+type AgentSnapshot struct {
+	Schema      string              `json:"schema"`
+	AgentCommit string              `json:"agent_commit"`
+	Files       []AgentSnapshotFile `json:"files"`
+}
+
+// ManifestData represents the manifest/v3 artifact per FIX_v2 §7.5, FIX_v3 §7.1, §7.2.
 type ManifestData struct {
 	Schema                 string                       `json:"schema"`
 	RunID                  string                       `json:"run_id"`
@@ -561,9 +576,9 @@ type ManifestData struct {
 	Tiers                  []string                     `json:"tiers"`
 	BaseDeferDays          int64                        `json:"base_defer_days"`
 	BaseMaxEvalHorizonDays int64                        `json:"base_max_eval_horizon_days"`
-	ExperimentResolved     interface{}                  `json:"experiment_resolved"`
+	ExperimentResolved     json.RawMessage              `json:"experiment_resolved"`
 	Inputs                 map[string]ManifestInputItem `json:"inputs"`
-	AgentsnapSnapshot      json.RawMessage              `json:"agentsnap_snapshot"`
+	AgentsnapSnapshot      AgentSnapshot                `json:"agentsnap_snapshot"`
 	CostSource             string                       `json:"cost_source"`
 	CostUnit               string                       `json:"cost_unit"`
 	CostUnitNote           string                       `json:"cost_unit_note"`
@@ -614,6 +629,30 @@ func validateWindows(w OPTWindows, prefix string) error {
 	return nil
 }
 
+type MetricsLayer int
+
+const (
+	MetricsLayerA MetricsLayer = iota // tier_fraction has length T
+	MetricsLayerB                     // tier_fraction must be null
+)
+
+// ValidateWindowMetrics checks dimension rules of FIX_v2 §7.1 for one window (FIX_v3 §7.3).
+func ValidateWindowMetrics(w WindowMetrics, T int, layer MetricsLayer, path string) error {
+	if len(w.ColdAccessRatio) != T-1 {
+		return fmt.Errorf("%s.cold_access_ratio: length %d != T-1 (%d)", path, len(w.ColdAccessRatio), T-1)
+	}
+	if layer == MetricsLayerA {
+		if len(w.TierFraction) != T {
+			return fmt.Errorf("%s.tier_fraction: length %d != T (%d)", path, len(w.TierFraction), T)
+		}
+	} else {
+		if w.TierFraction != nil {
+			return fmt.Errorf("%s.tier_fraction: must be null for layer B", path)
+		}
+	}
+	return nil
+}
+
 func validateCandidateA(c CandidateA, T int, prefix string) error {
 	if c.MinObjectSizeBytes != 0 {
 		return fmt.Errorf("%s.min_object_size_bytes: must be 0 for layer A, got %d", prefix, c.MinObjectSizeBytes)
@@ -633,17 +672,11 @@ func validateCandidateA(c CandidateA, T int, prefix string) error {
 			return fmt.Errorf("%s.theta not strictly decreasing at %d", prefix, j)
 		}
 	}
-	if len(c.Train.ColdAccessRatio) != T-1 {
-		return fmt.Errorf("%s.train.cold_access_ratio length %d != T-1 (%d)", prefix, len(c.Train.ColdAccessRatio), T-1)
+	if err := ValidateWindowMetrics(c.Train, T, MetricsLayerA, prefix+".train"); err != nil {
+		return err
 	}
-	if len(c.Test.ColdAccessRatio) != T-1 {
-		return fmt.Errorf("%s.test.cold_access_ratio length %d != T-1 (%d)", prefix, len(c.Test.ColdAccessRatio), T-1)
-	}
-	if len(c.Train.TierFraction) != T {
-		return fmt.Errorf("%s.train.tier_fraction length %d != T (%d)", prefix, len(c.Train.TierFraction), T)
-	}
-	if len(c.Test.TierFraction) != T {
-		return fmt.Errorf("%s.test.tier_fraction length %d != T (%d)", prefix, len(c.Test.TierFraction), T)
+	if err := ValidateWindowMetrics(c.Test, T, MetricsLayerA, prefix+".test"); err != nil {
+		return err
 	}
 	return nil
 }
@@ -664,29 +697,31 @@ func validateCandidateB(c CandidateB, T int, prefix string) error {
 			return fmt.Errorf("%s.theta not strictly decreasing at %d", prefix, j)
 		}
 	}
-	if len(c.Train.ColdAccessRatio) != T-1 {
-		return fmt.Errorf("%s.train.cold_access_ratio length %d != T-1 (%d)", prefix, len(c.Train.ColdAccessRatio), T-1)
+	if err := ValidateWindowMetrics(c.Train, T, MetricsLayerB, prefix+".train"); err != nil {
+		return err
 	}
-	if len(c.Test.ColdAccessRatio) != T-1 {
-		return fmt.Errorf("%s.test.cold_access_ratio length %d != T-1 (%d)", prefix, len(c.Test.ColdAccessRatio), T-1)
+	if err := ValidateWindowMetrics(c.Test, T, MetricsLayerB, prefix+".test"); err != nil {
+		return err
 	}
-	if c.Train.TierFraction != nil {
-		return fmt.Errorf("%s.train.tier_fraction must be null for layer B", prefix)
+	if err := ValidateWindowMetrics(c.LayerA.Train, T, MetricsLayerA, prefix+".layer_a.train"); err != nil {
+		return err
 	}
-	if c.Test.TierFraction != nil {
-		return fmt.Errorf("%s.test.tier_fraction must be null for layer B", prefix)
+	if err := ValidateWindowMetrics(c.LayerA.Test, T, MetricsLayerA, prefix+".layer_a.test"); err != nil {
+		return err
 	}
-	if len(c.LayerA.Train.ColdAccessRatio) != T-1 {
-		return fmt.Errorf("%s.layer_a.train.cold_access_ratio length %d != T-1 (%d)", prefix, len(c.LayerA.Train.ColdAccessRatio), T-1)
+	var classes []string
+	for cls := range c.ByClass {
+		classes = append(classes, cls)
 	}
-	if len(c.LayerA.Test.ColdAccessRatio) != T-1 {
-		return fmt.Errorf("%s.layer_a.test.cold_access_ratio length %d != T-1 (%d)", prefix, len(c.LayerA.Test.ColdAccessRatio), T-1)
-	}
-	if len(c.LayerA.Train.TierFraction) != T {
-		return fmt.Errorf("%s.layer_a.train.tier_fraction length %d != T (%d)", prefix, len(c.LayerA.Train.TierFraction), T)
-	}
-	if len(c.LayerA.Test.TierFraction) != T {
-		return fmt.Errorf("%s.layer_a.test.tier_fraction length %d != T (%d)", prefix, len(c.LayerA.Test.TierFraction), T)
+	sort.Strings(classes)
+	for _, cls := range classes {
+		cw := c.ByClass[cls]
+		if err := ValidateWindowMetrics(cw.Train, T, MetricsLayerB, fmt.Sprintf("%s.by_class[%s].train", prefix, cls)); err != nil {
+			return err
+		}
+		if err := ValidateWindowMetrics(cw.Test, T, MetricsLayerB, fmt.Sprintf("%s.by_class[%s].test", prefix, cls)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -755,7 +790,8 @@ func (f *FullData) Validate() error {
 		return err
 	}
 	for i, c := range f.Candidates {
-		if err := validateCandidateB(c, T, fmt.Sprintf("candidates[%d]", i)); err != nil {
+		prefix := fmt.Sprintf("candidates[%d](%s)", i, c.ID)
+		if err := validateCandidateB(c, T, prefix); err != nil {
 			return err
 		}
 	}
@@ -844,6 +880,40 @@ func (t *TraceSummaryData) Validate() error {
 	return nil
 }
 
+func isLowerHex(s string, length int) bool {
+	if len(s) != length {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ResolvedExperiment parses experiment_resolved with the experiment loader rules (FIX_v3 §7.1).
+func (m *ManifestData) ResolvedExperiment() (*config.Experiment, error) {
+	exp, err := config.Parse([]byte(m.ExperimentResolved), "manifest.json")
+	if err != nil {
+		return nil, fmt.Errorf("experiment_resolved: %w", err)
+	}
+	if exp.Trace != "" && !filepath.IsAbs(exp.Trace) {
+		return nil, fmt.Errorf("experiment_resolved.trace: path not absolute: %s", exp.Trace)
+	}
+	if exp.GeneratorConfig != "" && !filepath.IsAbs(exp.GeneratorConfig) {
+		return nil, fmt.Errorf("experiment_resolved.generator_config: path not absolute: %s", exp.GeneratorConfig)
+	}
+	if exp.Cost != "" && !filepath.IsAbs(exp.Cost) {
+		return nil, fmt.Errorf("experiment_resolved.cost: path not absolute: %s", exp.Cost)
+	}
+	if exp.BasePolicy != "" && !filepath.IsAbs(exp.BasePolicy) {
+		return nil, fmt.Errorf("experiment_resolved.base_policy: path not absolute: %s", exp.BasePolicy)
+	}
+	return exp, nil
+}
+
 func (m *ManifestData) Validate() error {
 	if m.Schema != SchemaManifestV3 {
 		return fmt.Errorf("schema mismatch: got %q, expected %q", m.Schema, SchemaManifestV3)
@@ -855,6 +925,29 @@ func (m *ManifestData) Validate() error {
 	for _, req := range reqInputs {
 		if _, exists := m.Inputs[req]; !exists {
 			return fmt.Errorf("inputs[%q]: missing required input", req)
+		}
+	}
+	if _, err := m.ResolvedExperiment(); err != nil {
+		return err
+	}
+	if m.AgentsnapSnapshot.Schema != "rgw-tiering-algo/agentsnap/v1" {
+		return fmt.Errorf("agentsnap_snapshot.schema: got %q, expected %q", m.AgentsnapSnapshot.Schema, "rgw-tiering-algo/agentsnap/v1")
+	}
+	if !isLowerHex(m.AgentsnapSnapshot.AgentCommit, 40) {
+		return fmt.Errorf("agentsnap_snapshot.agent_commit: invalid")
+	}
+	if len(m.AgentsnapSnapshot.Files) < 1 {
+		return fmt.Errorf("agentsnap_snapshot.files: must have >= 1 element")
+	}
+	for i, f := range m.AgentsnapSnapshot.Files {
+		if f.Src == "" {
+			return fmt.Errorf("agentsnap_snapshot.files[%d].src: cannot be empty", i)
+		}
+		if f.Dst == "" {
+			return fmt.Errorf("agentsnap_snapshot.files[%d].dst: cannot be empty", i)
+		}
+		if !isLowerHex(f.SHA256, 64) {
+			return fmt.Errorf("agentsnap_snapshot.files[%d].sha256: invalid", i)
 		}
 	}
 	return nil

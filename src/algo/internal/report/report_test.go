@@ -6,10 +6,13 @@
 package report_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -354,23 +357,121 @@ func TestU_PROP_01(t *testing.T) {
 	}
 }
 
-// createRunDirFixture builds a full valid run directory with 2 size categories for report tests.
+func fileSHA256(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.Sum256(data)
+	return hex.EncodeToString(h[:]), nil
+}
+
+// createRunDirFixture builds a full valid run directory with 2 size categories for report tests per FIX_v3 §9.3.
 func createRunDirFixture(t *testing.T, costExample bool) string {
 	dir := t.TempDir()
-
-	cat4K := config.SizeCategory{Name: "4KiB", SizeBytes: 4096}
-	cat1G := config.SizeCategory{Name: "1GiB", SizeBytes: 1073741824}
-	resolvedExp := config.Experiment{
-		Schema:         artifact.SchemaOptV3,
-		Cost:           "/path/to/cost.json",
-		BasePolicy:     "/path/to/policy.json",
-		SizeCategories: []config.SizeCategory{cat4K, cat1G},
+	inputsDir := filepath.Join(dir, "inputs")
+	if err := os.MkdirAll(inputsDir, 0755); err != nil {
+		t.Fatal(err)
 	}
 
+	costPath := filepath.Join(inputsDir, "cost.json")
+	costData := `{"schema":"rgw-tiering-algo/cost/v1","source":"AWS S3 pricing","unit":"cu","unit_note":"cents per month","example":` + fmt.Sprintf("%t", costExample) + `,"storage_per_gib_month":{"STANDARD":0.023,"COLD":0.0125},"transitions":{"STANDARD":{"COLD":{"request":0.01,"byte_per_gib":0.005}}},"requests":{"STANDARD":{"get":0.0004,"put":0.005},"COLD":{"get":0.001,"put":0.01}}}`
+	if err := os.WriteFile(costPath, []byte(costData), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	polPath := filepath.Join(inputsDir, "policy.json")
+	polData := `{"schema":"rgw-tiering-algo/policy/v1","ewma_alpha":0.5,"tiers":[{"storage_class":"STANDARD","min_score":1.0},{"storage_class":"COLD","min_score":0.0}],"min_object_size_bytes":0,"defer_days":3,"max_eval_horizon_days":180}`
+	if err := os.WriteFile(polPath, []byte(polData), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tracePath := filepath.Join(inputsDir, "trace.csv.gz")
+	if err := os.WriteFile(tracePath, []byte("dummy_trace_data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	traceMetaPath := filepath.Join(inputsDir, "trace.meta.json")
+	if err := os.WriteFile(traceMetaPath, []byte(`{"n_days":20}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	expPath := filepath.Join(inputsDir, "exp.json")
+	expJSON := fmt.Sprintf(`{
+		"schema": "rgw-tiering-algo/experiment/v3",
+		"trace": "%s",
+		"cost": "%s",
+		"base_policy": "%s",
+		"size_categories": [
+			{"name": "4KiB", "size_bytes": 4096},
+			{"name": "1GiB", "size_bytes": 1073741824}
+		],
+		"warmup_days": 2,
+		"train_fraction": 0.6,
+		"objective": {
+			"minimize": "total_cost",
+			"constraints": []
+		},
+		"alpha_grid": [0.1, 0.5],
+		"refine_rounds": 0,
+		"refine_top": 2,
+		"refine_points": 5,
+		"theta_grid": {
+			"min": 0.01,
+			"max": 10.0,
+			"rel_step": 0.1,
+			"max_points": 50
+		},
+		"k_per_alpha": 2,
+		"top_k": 5,
+		"cd": {
+			"restarts": 1,
+			"max_rounds": 1,
+			"seed": 42
+		},
+		"workers": 1,
+		"max_objects": 1000,
+		"max_records": 10000
+	}`, tracePath, costPath, polPath)
+	if err := os.WriteFile(expPath, []byte(expJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	expParsed, err := config.Parse([]byte(expJSON), expPath)
+	if err != nil {
+		t.Fatalf("Parse fixture exp: %v", err)
+	}
+	expResolvedBytes, err := json.Marshal(expParsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var snap artifact.AgentSnapshot
+	if err := json.Unmarshal(agentsnap.SnapshotJSON, &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	inputsMap := make(map[string]artifact.ManifestInputItem)
+	for name, p := range map[string]string{
+		"experiment":  expPath,
+		"cost":        costPath,
+		"base_policy": polPath,
+		"trace":       tracePath,
+		"trace_meta":  traceMetaPath,
+	} {
+		h, err := fileSHA256(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputsMap[name] = artifact.ManifestInputItem{Path: p, SHA256: h}
+	}
+
+	vcsVal := true
 	manifest := artifact.ManifestData{
 		Schema:                 artifact.SchemaManifestV3,
 		RunID:                  "20261008T120000Z",
 		SimulatorRevision:      "unknown",
+		VCSModified:            &vcsVal,
 		GoVersion:              "go1.24.0",
 		Tiers:                  []string{"STANDARD", "COLD"},
 		BaseDeferDays:          3,
@@ -379,22 +480,16 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 		CostUnit:               "cu",
 		CostUnitNote:           "cents per month",
 		CostExample:            costExample,
-		ExperimentResolved:     resolvedExp,
-		Inputs: map[string]artifact.ManifestInputItem{
-			"experiment":  {Path: "/path/to/exp.json", SHA256: "aabbcc112233"},
-			"cost":        {Path: "/path/to/cost.json", SHA256: "aabbcc112233"},
-			"base_policy": {Path: "/path/to/policy.json", SHA256: "aabbcc112233"},
-			"trace":       {Path: "/path/to/trace.csv.gz", SHA256: "aabbcc112233"},
-			"trace_meta":  {Path: "/path/to/trace.meta.json", SHA256: "aabbcc112233"},
-		},
-		AgentsnapSnapshot: json.RawMessage(agentsnap.SnapshotJSON),
+		ExperimentResolved:     json.RawMessage(expResolvedBytes),
+		Inputs:                 inputsMap,
+		AgentsnapSnapshot:      snap,
 	}
 	writeJSONFile(t, filepath.Join(dir, "manifest.json"), &manifest)
 
 	optWin := artifact.OPTWindows{
-		TrainStart: 1002,
-		Split:      1014,
-		End:        1020,
+		TrainStart: 2,
+		Split:      14,
+		End:        20,
 	}
 
 	traceSummary := artifact.TraceSummaryData{
@@ -613,6 +708,11 @@ func createRunDirFixture(t *testing.T, costExample bool) string {
 	writeJSONFile(t, filepath.Join(cDir1G, "proposal.json"), &proposal1G)
 	writeJSONFile(t, filepath.Join(cDir1G, "proposed_policy.json"), &propPol)
 
+	// Verify unmodified fixture renders report successfully before returning per FIX_v3 §9.3
+	if _, err := report.GenerateMarkdownReport(dir); err != nil {
+		t.Fatalf("unmodified fixture failed report generation: %v", err)
+	}
+
 	return dir
 }
 
@@ -710,9 +810,15 @@ func TestU_RPT_02(t *testing.T) {
 	}
 }
 
-// TestU_RPT_05 verifies that report generation reads strictly runDir and produces byte-identical report per FIX_v2 §10.2.
+// TestU_RPT_05 verifies that report generation reads strictly runDir and produces byte-identical report per FIX_v2 §10.2, FIX_v3 §9.2.
 func TestU_RPT_05(t *testing.T) {
 	fixtureDir := createRunDirFixture(t, false)
+
+	// Delete real input files to prove standalone report reads strictly runDir
+	inputsDir := filepath.Join(fixtureDir, "inputs")
+	if err := os.RemoveAll(inputsDir); err != nil {
+		t.Fatal(err)
+	}
 
 	md1, err := report.GenerateMarkdownReport(fixtureDir)
 	if err != nil {
@@ -740,8 +846,8 @@ func TestU_RPT_05(t *testing.T) {
 	}
 }
 
-// TestU_RPT_06 verifies that manifest has all required fields, no hardcoded Reef SHA, and embeds agentsnap.
-// Spec: §11.2 U-RPT-06, §9.4.
+// TestU_RPT_06 verifies that manifest has all required fields, no hardcoded Reef SHA, and embeds agentsnap per FIX_v3 §9.2.
+// Spec: §11.2 U-RPT-06, §9.4, FIX_v3 §9.2.
 func TestU_RPT_06(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -778,7 +884,7 @@ func TestU_RPT_06(t *testing.T) {
 		t.Fatal(err)
 	}
 	exp := &config.Experiment{
-		Schema:          "rgw-tiering-algo/experiment/v2",
+		Schema:          "rgw-tiering-algo/experiment/v3",
 		Trace:           tracePath,
 		Cost:            costPath,
 		BasePolicy:      polPath,
@@ -819,17 +925,24 @@ func TestU_RPT_06(t *testing.T) {
 		t.Errorf("manifest contains hardcoded Ceph Reef git SHA %s", reefSHA)
 	}
 
-	// agentsnap_snapshot must match SNAPSHOT.json
-	var snapRaw map[string]any
-	if err := json.Unmarshal(manifest.AgentsnapSnapshot, &snapRaw); err != nil {
-		t.Errorf("failed to unmarshal agentsnap_snapshot: %v", err)
-	}
-	var expectedSnap map[string]any
+	// agentsnap_snapshot must deep-equal AgentSnapshot decoded from agentsnap.SnapshotJSON per FIX_v3 §9.2
+	var expectedSnap artifact.AgentSnapshot
 	if err := json.Unmarshal(agentsnap.SnapshotJSON, &expectedSnap); err != nil {
-		t.Errorf("failed to unmarshal expected agentsnap.SnapshotJSON: %v", err)
+		t.Fatalf("failed to unmarshal expected agentsnap.SnapshotJSON: %v", err)
 	}
-	if len(snapRaw) != len(expectedSnap) {
-		t.Errorf("snapshot key count mismatch: %d vs %d", len(snapRaw), len(expectedSnap))
+	if !reflect.DeepEqual(manifest.AgentsnapSnapshot, expectedSnap) {
+		t.Errorf("agentsnap_snapshot does not deep-equal expected SnapshotJSON")
+	}
+	// Verify comparison sensitivity: mutated copy with one sha256 changed returns false
+	mutatedSnap := expectedSnap
+	mutatedFiles := make([]artifact.AgentSnapshotFile, len(expectedSnap.Files))
+	copy(mutatedFiles, expectedSnap.Files)
+	if len(mutatedFiles) > 0 {
+		mutatedFiles[0].SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+		mutatedSnap.Files = mutatedFiles
+		if reflect.DeepEqual(manifest.AgentsnapSnapshot, mutatedSnap) {
+			t.Errorf("expected reflect.DeepEqual to return false for mutated snapshot")
+		}
 	}
 }
 
@@ -1032,6 +1145,51 @@ func TestU_RPT_07(t *testing.T) {
 				}
 				prop.Pareto = []string{"nonexistent_candidate_id"}
 				writeJSONFile(t, propPath, &prop)
+			},
+		},
+		{
+			name: "sweep_top_k_not_in_full",
+			mutate: func(dir string) {
+				sweepPath := filepath.Join(dir, "categories", "4KiB", "sweep.json")
+				var sw artifact.SweepData
+				if err := artifact.ReadJSON(sweepPath, &sw, artifact.SchemaSweepV3); err != nil {
+					t.Fatal(err)
+				}
+				sw.TopK[0].Alpha = 0.999
+				sw.TopK[0].ID = artifact.FormatCandidateID(0.999, sw.TopK[0].Theta, sw.TopK[0].MinObjectSizeBytes)
+				writeJSONFile(t, sweepPath, &sw)
+			},
+		},
+		{
+			name: "top_violator_cold_ratio_wrong_length",
+			mutate: func(dir string) {
+				fullPath := filepath.Join(dir, "categories", "4KiB", "full.json")
+				var full artifact.FullData
+				if err := artifact.ReadJSON(fullPath, &full, artifact.SchemaFullV3); err != nil {
+					t.Fatal(err)
+				}
+				for i := range full.Candidates {
+					full.Candidates[i].Feasible = false
+				}
+				writeJSONFile(t, fullPath, &full)
+
+				propPath := filepath.Join(dir, "categories", "4KiB", "proposal.json")
+				var prop artifact.ProposalData
+				if err := artifact.ReadJSON(propPath, &prop, artifact.SchemaProposalV2); err != nil {
+					t.Fatal(err)
+				}
+				prop.Status = "NO_FEASIBLE_CANDIDATE"
+				prop.ChosenID = nil
+				prop.Chosen = nil
+				prop.ChosenGap = nil
+				prop.TopViolators = []artifact.ViolatorItem{
+					{
+						ID:    full.Candidates[0].ID,
+						Train: artifact.WindowMetrics{ColdAccessRatio: []float64{0.1, 0.2}}, // len 2 != T-1 (1)
+					},
+				}
+				writeJSONFile(t, propPath, &prop)
+				_ = os.Remove(filepath.Join(dir, "categories", "4KiB", "proposed_policy.json"))
 			},
 		},
 	}
@@ -1264,4 +1422,115 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// TestU_PROP_04 verifies proposal and report treat non-ENOENT stat errors as failures per FIX_v3 §9.1.
+// Spec: §9.1 U-PROP-04.
+func TestU_PROP_04(t *testing.T) {
+	tmpDir := t.TempDir()
+	probeLink := filepath.Join(tmpDir, "probe_symlink")
+	if err := os.Symlink(probeLink, probeLink); err != nil {
+		t.Skipf("skipping TestU_PROP_04: filesystem cannot create self-referential symlink: %v", err)
+	}
+	_ = os.Remove(probeLink)
+
+	// (a) full valid, all candidates feasible = false; in out dir create proposed_policy.json self-referential symlink
+	outDir := filepath.Join(tmpDir, "out_a")
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	polLink := filepath.Join(outDir, "proposed_policy.json")
+	if err := os.Symlink(polLink, polLink); err != nil {
+		t.Fatal(err)
+	}
+
+	cand := artifact.CandidateB{
+		ID:                 artifact.FormatCandidateID(0.5, []float64{1.0}, 0),
+		Alpha:              0.5,
+		Theta:              []float64{1.0},
+		MinObjectSizeBytes: 0,
+		IsBaseline:         true,
+		Feasible:           false,
+		Violation:          5.0,
+		Train:              artifact.WindowMetrics{Total: 100.0, ColdAccessRatio: []float64{0.1}},
+		Test:               artifact.WindowMetrics{Total: 50.0, ColdAccessRatio: []float64{0.1}},
+		LayerA: artifact.LayerAMetrics{
+			Train: artifact.WindowMetrics{Total: 100.0, ColdAccessRatio: []float64{0.1}, TierFraction: []float64{0.8, 0.2}},
+			Test:  artifact.WindowMetrics{Total: 50.0, ColdAccessRatio: []float64{0.1}, TierFraction: []float64{0.8, 0.2}},
+		},
+		JobsByPath: map[string]int64{"recalc": 1},
+		ByClass:    map[string]artifact.ClassWindowMetrics{},
+	}
+	full := artifact.FullData{
+		Schema:      artifact.SchemaFullV3,
+		Category:    artifact.Category{Name: "4KiB", SizeBytes: 4096},
+		Tiers:       []string{"STANDARD", "COLD"},
+		InitialTier: "STANDARD",
+		Candidates:  []artifact.CandidateB{cand},
+	}
+	basePol := policy.Policy{
+		EWMAAlpha: 0.5,
+		Tiers: []policy.Tier{
+			{StorageClass: "STANDARD", MinScore: 1.0},
+			{StorageClass: "COLD", MinScore: 0.0},
+		},
+		MinObjectSizeBytes: 0,
+		DeferDays:          1,
+		MaxEvalHorizonDays: 30,
+	}
+	prop, propPol, err := report.Propose(nil, &full, basePol)
+	if err != nil {
+		t.Fatalf("Propose failed: %v", err)
+	}
+	if prop.Status != "NO_FEASIBLE_CANDIDATE" {
+		t.Fatalf("expected NO_FEASIBLE_CANDIDATE, got %s", prop.Status)
+	}
+	err = report.WriteProposal(outDir, prop, propPol)
+	if err == nil || !strings.Contains(err.Error(), "stat proposed_policy.json") {
+		t.Fatalf("expected error containing 'stat proposed_policy.json', got: %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(outDir, "proposal.json")); statErr == nil {
+		t.Fatalf("proposal.json should not exist in outDir on stat failure")
+	}
+
+	// (b) Fixture run dir has category NO_FEASIBLE_CANDIDATE and proposed_policy.json is self-referential symlink; call report
+	fixtureDir := createRunDirFixture(t, false)
+	cDir4K := filepath.Join(fixtureDir, "categories", "4KiB")
+	propPath := filepath.Join(cDir4K, "proposal.json")
+	var propData artifact.ProposalData
+	if err := artifact.ReadJSON(propPath, &propData, artifact.SchemaProposalV2); err != nil {
+		t.Fatal(err)
+	}
+	propData.Status = "NO_FEASIBLE_CANDIDATE"
+	propData.ChosenID = nil
+	propData.Chosen = nil
+	propData.ChosenGap = nil
+	writeJSONFile(t, propPath, &propData)
+
+	fullPath := filepath.Join(cDir4K, "full.json")
+	var fullData artifact.FullData
+	if err := artifact.ReadJSON(fullPath, &fullData, artifact.SchemaFullV3); err != nil {
+		t.Fatal(err)
+	}
+	for i := range fullData.Candidates {
+		fullData.Candidates[i].Feasible = false
+	}
+	writeJSONFile(t, fullPath, &fullData)
+
+	polPath4K := filepath.Join(cDir4K, "proposed_policy.json")
+	if err := os.Remove(polPath4K); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(polPath4K, polPath4K); err != nil {
+		t.Fatal(err)
+	}
+
+	outReport := filepath.Join(fixtureDir, "report.md")
+	_, repErr := report.GenerateMarkdownReport(fixtureDir)
+	if repErr == nil {
+		t.Fatalf("expected report error for self-referential proposed_policy.json symlink, got nil")
+	}
+	if _, statErr := os.Stat(outReport); statErr == nil {
+		t.Fatalf("report.md should not be created on error")
+	}
 }

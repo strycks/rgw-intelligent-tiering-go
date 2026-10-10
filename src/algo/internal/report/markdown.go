@@ -1,5 +1,5 @@
 // Package report generates Markdown simulation reports from typed artifacts.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.3, docs/PLANS/algo/FIX_v2.md §7.4, §7.6, §12, docs/PLANS/algo/FIX_v3.md §4
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.3, docs/PLANS/algo/FIX_v2.md §7.4, §7.6, §12, docs/PLANS/algo/FIX_v3.md §4, §7.1, §7.3, §7.4
 // Key Invariant: Fail-closed cross-checking of all category artifacts against manifest and summary.
 // Boundary: Simulation report renderer and consistency validator.
 
@@ -8,7 +8,6 @@ package report
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -75,13 +74,9 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 	}
 
 	// Extract size_categories from manifest.ExperimentResolved
-	expResolvedBytes, err := json.Marshal(manifest.ExperimentResolved)
+	resExp, err := manifest.ResolvedExperiment()
 	if err != nil {
-		return "", fmt.Errorf("marshal manifest.experiment_resolved: %w", err)
-	}
-	var resExp config.Experiment
-	if err := json.Unmarshal(expResolvedBytes, &resExp); err != nil {
-		return "", fmt.Errorf("unmarshal manifest.experiment_resolved: %w", err)
+		return "", fmt.Errorf("manifest.experiment_resolved: %w", err)
 	}
 	categories := resExp.SizeCategories
 	if len(categories) == 0 {
@@ -121,6 +116,7 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 	var catArtifacts []categoryArtifacts
 
 	// Validate each category per FIX_v2 §7.4
+	T := len(manifest.Tiers)
 	for _, cat := range categories {
 		cDir := filepath.Join(catDir, cat.Name)
 
@@ -209,9 +205,12 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 				return "", fmt.Errorf("category %s: pareto candidate %q not in full.candidates", cat.Name, pid)
 			}
 		}
-		for _, tv := range proposal.TopViolators {
+		for i, tv := range proposal.TopViolators {
 			if _, exists := fullIDs[tv.ID]; !exists {
 				return "", fmt.Errorf("category %s: top_violator %q not in full.candidates", cat.Name, tv.ID)
+			}
+			if err := artifact.ValidateWindowMetrics(tv.Train, T, artifact.MetricsLayerB, fmt.Sprintf("proposal.top_violators[%d].train", i)); err != nil {
+				return "", fmt.Errorf("category %s: %w", cat.Name, err)
 			}
 		}
 
@@ -256,7 +255,6 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 				return "", fmt.Errorf("category %s: proposed_policy.json validation failed: %w", cat.Name, err)
 			}
 
-			T := len(manifest.Tiers)
 			if len(propPol.Tiers) != T {
 				return "", fmt.Errorf("category %s: proposed_policy tier count %d != manifest %d", cat.Name, len(propPol.Tiers), T)
 			}
@@ -298,10 +296,12 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 					return "", fmt.Errorf("category %s: status NO_FEASIBLE_CANDIDATE but found feasible candidate %s", cat.Name, c.ID)
 				}
 			}
-			if _, statErr := os.Stat(polPath); statErr == nil {
-				return "", fmt.Errorf("category %s: proposed_policy.json exists when NO_FEASIBLE_CANDIDATE", cat.Name)
-			} else if !errors.Is(statErr, os.ErrNotExist) {
+			exists, statErr := statOptional(polPath)
+			if statErr != nil {
 				return "", fmt.Errorf("category %s: stat proposed_policy.json: %w", cat.Name, statErr)
+			}
+			if exists {
+				return "", fmt.Errorf("category %s: proposed_policy.json exists when NO_FEASIBLE_CANDIDATE", cat.Name)
 			}
 		} else {
 			return "", fmt.Errorf("category %s: invalid proposal status %q", cat.Name, proposal.Status)
