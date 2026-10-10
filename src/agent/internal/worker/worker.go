@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Worker execution engine (evaluation, transitions, CAS, and retry).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4.
 // Key Invariant: All state mutations execute via CAS; transitions are fenced with leased PENDING state; clock read post-I/O.
 // Boundary: Consumes jobs from JobQueue or direct eval; interacts with stores, Transitioner, and Logger.
 
@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"math/rand"
+	"sync"
 	"time"
 
 	"github.com/strycks/rgw-tiering-agent/internal/clock"
@@ -197,9 +198,10 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 		jlog.ScoreBefore = &st.Score
 	}
 
-	// 3. Counter aggregation via countersum.TakeSnapshot (no clock read)
+	// 3. Counter aggregation via countersum.TakeSnapshotParallel (no clock read)
+	// Invariant: WI1: State read of the job completes before issuing any counter read.
 	// Invariant: I3: the counter snapshot is taken before any Discover of this job; gcCollect cmp-deletes exactly the raw bytes read here.
-	snap, err := countersum.TakeSnapshot(ctx, w.counterStore, w.ingressIDs, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard, j.Key)
+	snap, err := countersum.TakeSnapshotParallel(ctx, w.counterStore, w.ingressIDs, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard, j.Key)
 	if err != nil {
 		if errors.Is(err, store.ErrCounterOverflow) {
 			jlog.DropReason = "overflow"
@@ -414,11 +416,67 @@ func (w *Worker) gcCollect(
 ) observability.JobLog {
 	jlog.Path = "gc"
 
-	for _, item := range snap.Items {
+	type cmpResult struct {
+		idx int
+		err error
+	}
+
+	presentCount := 0
+	lastPresentIdx := -1
+	for i, item := range snap.Items {
+		if item.Present {
+			presentCount++
+			lastPresentIdx = i
+		}
+	}
+
+	cmpResults := make(map[int]error, presentCount)
+
+	if presentCount == 1 {
+		item := snap.Items[lastPresentIdx]
+		cmpResults[lastPresentIdx] = w.counterStore.CmpDelete(ctx, item.OID, j.Key, item.Raw)
+	} else if presentCount > 1 {
+		resCh := make(chan cmpResult, presentCount)
+		var wg sync.WaitGroup
+		wg.Add(presentCount)
+
+		for i, item := range snap.Items {
+			if !item.Present {
+				continue
+			}
+			go func(c context.Context, idx int, it countersum.Item, k string) {
+				defer wg.Done()
+				err := w.counterStore.CmpDelete(c, it.OID, k, it.Raw)
+				resCh <- cmpResult{idx: idx, err: err}
+			}(ctx, i, item, j.Key)
+		}
+
+		wg.Wait()
+		close(resCh)
+
+		for res := range resCh {
+			cmpResults[res.idx] = res.err
+		}
+	}
+
+	type outcomeKind int
+	const (
+		outcomeConflict outcomeKind = iota
+		outcomeDropped
+	)
+
+	type firstOutcome struct {
+		kind       outcomeKind
+		dropReason string
+	}
+
+	var first *firstOutcome
+
+	for i, item := range snap.Items {
 		if !item.Present {
 			continue
 		}
-		err := w.counterStore.CmpDelete(ctx, item.OID, j.Key, item.Raw)
+		err := cmpResults[i]
 		if err == nil {
 			jlog.CountersDeleted++
 			continue
@@ -429,46 +487,61 @@ func (w *Worker) gcCollect(
 		if errors.Is(err, store.ErrCASConflict) {
 			_, present, rerr := w.counterStore.ReadRaw(ctx, item.OID, j.Key)
 			if rerr != nil {
-				jlog.DropReason = w.dropReason("gc_counter_delete", rerr)
-				jlog.Result = "dropped"
-				return *jlog
+				if first == nil {
+					first = &firstOutcome{kind: outcomeDropped, dropReason: w.dropReason("gc_counter_delete", rerr)}
+				}
+				continue
 			}
 			if !present {
-				continue // D7: another GC already deleted this key
+				continue // D7: absent
 			}
-			jlog.Result = "conflict"
-			if w.metrics != nil {
-				w.metrics.IncGCCounterConflict()
+			if first == nil {
+				first = &firstOutcome{kind: outcomeConflict}
 			}
-			return *jlog
+			continue
 		}
 		if errors.Is(err, store.ErrUnknownOutcome) {
 			raw2, present, rerr := w.counterStore.ReadRaw(ctx, item.OID, j.Key)
 			if rerr != nil {
-				jlog.DropReason = w.dropReason("gc_counter_unknown", rerr)
-				jlog.Result = "dropped"
-				return *jlog
+				if first == nil {
+					first = &firstOutcome{kind: outcomeDropped, dropReason: w.dropReason("gc_counter_unknown", rerr)}
+				}
+				continue
 			}
 			if !present {
 				jlog.CountersDeleted++
 				continue
 			}
 			if bytes.Equal(raw2, item.Raw) {
-				jlog.DropReason = "gc_counter_unknown"
-				jlog.Result = "dropped"
-				return *jlog
+				if first == nil {
+					first = &firstOutcome{kind: outcomeDropped, dropReason: "gc_counter_unknown"}
+				}
+				continue
 			}
+			if first == nil {
+				first = &firstOutcome{kind: outcomeConflict}
+			}
+			continue
+		}
+		if first == nil {
+			first = &firstOutcome{kind: outcomeDropped, dropReason: w.dropReason("gc_counter_delete", err)}
+		}
+	}
+
+	if first != nil {
+		if first.kind == outcomeConflict {
 			jlog.Result = "conflict"
 			if w.metrics != nil {
 				w.metrics.IncGCCounterConflict()
 			}
 			return *jlog
 		}
-		jlog.DropReason = w.dropReason("gc_counter_delete", err)
+		jlog.DropReason = first.dropReason
 		jlog.Result = "dropped"
 		return *jlog
 	}
 
+	// Invariant: WI2: State CASDelete only runs after every cmp-delete in the snapshot has returned and been classified as deleted or absent.
 	// Invariant: I5: no path reaches the state CAS-delete before every counter present in the snapshot has been deleted or confirmed absent; every early return above keeps the state and the entry.
 	testhooks.TriggerKey(testhooks.PointGCAfterCounters, j.Key)
 

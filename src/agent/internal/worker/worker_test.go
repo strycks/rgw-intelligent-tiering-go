@@ -4194,7 +4194,7 @@ func TestU_GC_24(t *testing.T) {
 		t.Fatalf("schedStore.Insert failed: %v", err)
 	}
 	env.counterStore.CmpDeleteHook = func(n int, oid, key string, expected []byte) error {
-		if n == 2 {
+		if oid == cntOID2 {
 			env.counterStore.Set(cntOID2, j.Key, 3)
 		}
 		return nil
