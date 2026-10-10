@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Worker execution engine (evaluation, transitions, CAS, and retry).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4, §5.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4, §5, §6.
 // Key Invariant: All state mutations execute via CAS; transitions are fenced with leased PENDING state; clock read post-I/O.
 // Boundary: Consumes jobs from JobQueue or direct eval; interacts with stores, Transitioner, and Logger.
 
@@ -735,6 +735,15 @@ func (w *Worker) markBucketDeleted(
 }
 
 
+// acceptResponse reports whether resp answers req (WI7).
+// Invariant: WI7: An empty JobID in a response is accepted only for OVERLOADED or SHUTTING_DOWN outcomes.
+func acceptResponse(req tp.Request, resp tp.Response) bool {
+	if resp.JobID == req.JobID {
+		return true
+	}
+	return resp.JobID == "" && (resp.Outcome == tp.OutcomeOverloaded || resp.Outcome == tp.OutcomeShuttingDown)
+}
+
 func (w *Worker) discover(
 	ctx context.Context,
 	j job.Job,
@@ -753,7 +762,7 @@ func (w *Worker) discover(
 	resp, err := w.transitioner.Discover(discCtx, req)
 	cancel()
 
-	if err != nil || resp.JobID != req.JobID {
+	if err != nil || !acceptResponse(req, resp) {
 		jlog.DropReason = "discover_rpc"
 		jlog.Result = "dropped"
 		return resp, false
@@ -1028,7 +1037,7 @@ func (w *Worker) transitionWithRetry(
 		cancel()
 
 		var out tp.Outcome
-		if err != nil || resp.JobID != req.JobID {
+		if err != nil || !acceptResponse(req, resp) {
 			out = tp.OutcomeUnknown
 		} else {
 			out = resp.Outcome

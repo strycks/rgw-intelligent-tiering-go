@@ -918,3 +918,261 @@ func TestU_WO_11(t *testing.T) {
 		}
 	})
 }
+
+// U-WO-12: empty job_id:
+// TRANSITION returns OVERLOADED with empty job_id then COMPLETED → 2 TRANSITION, committed;
+// SHUTTING_DOWN with empty job_id then COMPLETED → 2 TRANSITION, committed;
+// COMPLETED with empty job_id → UNKNOWN, 1 TRANSITION, PENDING kept;
+// DISCOVER OVERLOADED with empty job_id → drop_reason=discover_OVERLOADED;
+// DISCOVER DISCOVERED with empty job_id → discover_rpc.
+func TestU_WO_12(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+
+	// 1. TRANSITION returns OVERLOADED with empty job_id, then COMPLETED with matching JobID
+	t.Run("transition_overloaded_then_completed", func(t *testing.T) {
+		env := newTestEnv(nowSec)
+		env.cfg.TransitionMaxAttempts = 3
+
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		st := state.State{
+			Generation:  1,
+			Score:       2.0,
+			LastEvalDay: 97,
+			NextEvalDay: 99,
+			LastCnt:     4,
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+
+		schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+
+		env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+		env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+		env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+		transitionCalls := 0
+		env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+			transitionCalls++
+			resp := env.trans.DefaultTransitionResp
+			if transitionCalls == 1 {
+				resp.JobID = "" // empty job_id
+				resp.Outcome = tp.OutcomeOverloaded
+			} else {
+				resp.JobID = req.JobID
+				resp.Outcome = tp.OutcomeCompleted
+			}
+			return resp, nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+
+		if transitionCalls != 2 {
+			t.Fatalf("expected 2 transition calls, got %d", transitionCalls)
+		}
+		if log.TransitionOutcome != "COMPLETED" || log.Result != "committed" {
+			t.Fatalf("expected COMPLETED/committed, got outcome=%s result=%s", log.TransitionOutcome, log.Result)
+		}
+	})
+
+	// 2. TRANSITION returns SHUTTING_DOWN with empty job_id, then COMPLETED with matching JobID
+	t.Run("transition_shutting_down_then_completed", func(t *testing.T) {
+		env := newTestEnv(nowSec)
+		env.cfg.TransitionMaxAttempts = 3
+
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		st := state.State{
+			Generation:  1,
+			Score:       2.0,
+			LastEvalDay: 97,
+			NextEvalDay: 99,
+			LastCnt:     4,
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+
+		schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+
+		env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+		env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+		env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+		transitionCalls := 0
+		env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+			transitionCalls++
+			resp := env.trans.DefaultTransitionResp
+			if transitionCalls == 1 {
+				resp.JobID = "" // empty job_id
+				resp.Outcome = tp.OutcomeShuttingDown
+			} else {
+				resp.JobID = req.JobID
+				resp.Outcome = tp.OutcomeCompleted
+			}
+			return resp, nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+
+		if transitionCalls != 2 {
+			t.Fatalf("expected 2 transition calls, got %d", transitionCalls)
+		}
+		if log.TransitionOutcome != "COMPLETED" || log.Result != "committed" {
+			t.Fatalf("expected COMPLETED/committed, got outcome=%s result=%s", log.TransitionOutcome, log.Result)
+		}
+	})
+
+	// 3. COMPLETED with empty job_id -> UNKNOWN, 1 TRANSITION, PENDING kept
+	t.Run("transition_completed_empty_job_id", func(t *testing.T) {
+		env := newTestEnv(nowSec)
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		st := state.State{
+			Generation:  1,
+			Score:       2.0,
+			LastEvalDay: 97,
+			NextEvalDay: 99,
+			LastCnt:     4,
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+
+		schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+
+		env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+		env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+		env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+		transitionCalls := 0
+		env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+			transitionCalls++
+			resp := env.trans.DefaultTransitionResp
+			resp.JobID = "" // empty job_id!
+			resp.Outcome = tp.OutcomeCompleted
+			return resp, nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+
+		if transitionCalls != 1 {
+			t.Fatalf("expected 1 transition call, got %d", transitionCalls)
+		}
+		if log.TransitionOutcome != "UNKNOWN" {
+			t.Fatalf("expected transition outcome UNKNOWN, got %s", log.TransitionOutcome)
+		}
+		if log.Result != "deferred" {
+			t.Fatalf("expected result deferred, got %s", log.Result)
+		}
+
+		// PENDING state kept
+		rawAfter, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+		if err != nil {
+			t.Fatalf("stateStore.Read failed: %v", err)
+		}
+		stAfter, err := state.Decode(rawAfter)
+		if err != nil {
+			t.Fatalf("state.Decode failed: %v", err)
+		}
+		if stAfter.Pending == nil {
+			t.Fatal("expected PENDING to be kept")
+		}
+	})
+
+	// 4. DISCOVER returns OVERLOADED with empty job_id -> drop_reason=discover_OVERLOADED
+	t.Run("discover_overloaded_empty_job_id", func(t *testing.T) {
+		env := newTestEnv(nowSec)
+		j := defaultJob(100)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		st := state.State{
+			Generation:  1,
+			Score:       1.0,
+			LastEvalDay: 99,
+			NextEvalDay: 100,
+			LastCnt:     5, // tot=0 < LastCnt -> triggers discover
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+
+		env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+			resp := env.trans.DefaultDiscoverResp
+			resp.JobID = "" // empty job_id
+			resp.Outcome = tp.OutcomeOverloaded
+			return resp, nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+
+		if log.DropReason != "discover_OVERLOADED" {
+			t.Fatalf("expected drop_reason=discover_OVERLOADED, got %s", log.DropReason)
+		}
+		if log.Result != "dropped" {
+			t.Fatalf("expected result dropped, got %s", log.Result)
+		}
+	})
+
+	// 5. DISCOVER returns DISCOVERED with empty job_id -> discover_rpc
+	t.Run("discover_discovered_empty_job_id", func(t *testing.T) {
+		env := newTestEnv(nowSec)
+		j := defaultJob(100)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		st := state.State{
+			Generation:  1,
+			Score:       1.0,
+			LastEvalDay: 99,
+			NextEvalDay: 100,
+			LastCnt:     5,
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+
+		env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+			resp := env.trans.DefaultDiscoverResp
+			resp.JobID = "" // empty job_id
+			resp.Outcome = tp.OutcomeDiscovered
+			return resp, nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+
+		if log.DropReason != "discover_rpc" {
+			t.Fatalf("expected drop_reason=discover_rpc, got %s", log.DropReason)
+		}
+		if log.Result != "dropped" {
+			t.Fatalf("expected result dropped, got %s", log.Result)
+		}
+	})
+}
