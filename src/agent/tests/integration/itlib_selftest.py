@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# ruff: noqa
-# pyright: reportOptionalSubscript=false
 # Purpose: Unit tests for itlib.py (FIX_v1 section 8.5, FIX_v2 section 8.2).
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 8.5, FIX_v2 section 8.2.
 # Key Invariant: Verifies decimal parsing, boundary checks, exact OID parsing, and golden hash vectors.
@@ -56,9 +54,8 @@ class TestItlib(unittest.TestCase):
             "1.5",
         ]
         for s in invalid_cases:
-            with self.subTest(s=s):
-                with self.assertRaises(ValueError):
-                    itlib.parse_canonical_int64(s)
+            with self.subTest(s=s), self.assertRaises(ValueError):
+                itlib.parse_canonical_int64(s)
 
     def test_parse_canonical_int64_overflow(self):
         overflow_cases = [
@@ -68,9 +65,8 @@ class TestItlib(unittest.TestCase):
             "99999999999999999999999999999",
         ]
         for s in overflow_cases:
-            with self.subTest(s=s):
-                with self.assertRaises(OverflowError):
-                    itlib.parse_canonical_int64(s)
+            with self.subTest(s=s), self.assertRaises(OverflowError):
+                itlib.parse_canonical_int64(s)
 
     def test_parse_canonical_uint64(self):
         self.assertEqual(itlib.parse_canonical_uint64("0"), 0)
@@ -94,7 +90,7 @@ class TestItlib(unittest.TestCase):
 
     def test_djb32_and_shard_golden_vectors(self):
         # Golden vector 1: "report"
-        k1 = "report".encode("utf-8")
+        k1 = b"report"
         h1 = itlib.djb32(k1)
         self.assertEqual(h1, 422451489)
         s1 = itlib.object_shard_id(h1, 65536)
@@ -108,7 +104,7 @@ class TestItlib(unittest.TestCase):
         self.assertEqual(s2, 27990)
 
         # Golden vector 3: "tai-lieu\xffV1"
-        k3 = "tài-liệu".encode("utf-8") + b"\xffV1"
+        k3 = "tài-liệu".encode() + b"\xffV1"
         h3 = itlib.djb32(k3)
         self.assertEqual(h3, 3444832101)
         s3 = itlib.object_shard_id(h3, 65536)
@@ -119,6 +115,7 @@ class TestItlib(unittest.TestCase):
         oid1 = "5..a.b.c.0.7"
         res1 = itlib.parse_schedule_oid(oid1)
         self.assertIsNotNone(res1)
+        assert res1 is not None
         self.assertEqual(res1["day"], 5)
         self.assertEqual(res1["tenant"], "")
         self.assertEqual(res1["bucket_instance"], "a.b.c")
@@ -129,6 +126,7 @@ class TestItlib(unittest.TestCase):
         oid2 = "10.tenant1.mybucket.2.15"
         res2 = itlib.parse_schedule_oid(oid2)
         self.assertIsNotNone(res2)
+        assert res2 is not None
         self.assertEqual(res2["day"], 10)
         self.assertEqual(res2["tenant"], "tenant1")
         self.assertEqual(res2["bucket_instance"], "mybucket")
@@ -171,63 +169,62 @@ class TestItlib(unittest.TestCase):
             with open(ids_file, "w") as f:
                 f.write("1\n2\n")
 
-            with patch.dict(os.environ, {"WS": tmpdir}):
-                with patch("itlib.read_control") as mock_ctrl:
-                    mock_ctrl.return_value = ("ok", {
-                        "tenant": "",
-                        "bucket_instance": "b1",
-                        "shard_version": 0,
-                        "num_shards": 64,
-                    })
+            with patch.dict(os.environ, {"WS": tmpdir}), patch("itlib.read_control") as mock_ctrl:
+                mock_ctrl.return_value = ("ok", {
+                    "tenant": "",
+                    "bucket_instance": "b1",
+                    "shard_version": 0,
+                    "num_shards": 64,
+                })
 
-                    # Case 1: Both absent -> total = 0, present_any = False
-                    mock_get.return_value = ({"object_exists": False, "key_present": False}, None)
-                    with patch("sys.stdout") as mock_stdout:
-                        mock_stdout.write = lambda x: None
-                        ret = itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
-                        self.assertEqual(ret, 0)
+                # Case 1: Both absent -> total = 0, present_any = False
+                mock_get.return_value = ({"object_exists": False, "key_present": False}, None)
+                with patch("sys.stdout") as mock_stdout:
+                    mock_stdout.write = lambda x: None
+                    ret = itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
+                    self.assertEqual(ret, 0)
 
-                    # Case 2: Ingress 1 has "10", Ingress 2 has "20"
-                    def get_side_effect(pool, ns, oid, key_hex, flags=None):
-                        if ".1." in oid:
-                            return ({"object_exists": True, "key_present": True, "value_hex": "10".encode().hex()}, None)
-                        if ".2." in oid:
-                            return ({"object_exists": True, "key_present": True, "value_hex": "20".encode().hex()}, None)
-                        return ({"object_exists": False, "key_present": False}, None)
+                # Case 2: Ingress 1 has "10", Ingress 2 has "20"
+                def get_side_effect(pool, ns, oid, key_hex, flags=None):
+                    if ".1." in oid:
+                        return ({"object_exists": True, "key_present": True, "value_hex": b"10".hex()}, None)
+                    if ".2." in oid:
+                        return ({"object_exists": True, "key_present": True, "value_hex": b"20".hex()}, None)
+                    return ({"object_exists": False, "key_present": False}, None)
 
-                    mock_get.side_effect = get_side_effect
-                    with patch("json.dumps") as mock_json_dumps:
-                        mock_json_dumps.side_effect = lambda obj: str(obj)
-                        itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
-                        res = mock_json_dumps.call_args[0][0]
-                        self.assertEqual(res["total"], 30)
-                        self.assertEqual(res["per_ingress"], {"1": 10, "2": 20})
-                        self.assertTrue(res["present_any"])
-                        self.assertEqual(res["control"], "present")
-                        self.assertEqual(len(res["oids"]), 2)
+                mock_get.side_effect = get_side_effect
+                with patch("json.dumps") as mock_json_dumps:
+                    mock_json_dumps.side_effect = lambda obj: str(obj)
+                    itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
+                    res = mock_json_dumps.call_args[0][0]
+                    self.assertEqual(res["total"], 30)
+                    self.assertEqual(res["per_ingress"], {"1": 10, "2": 20})
+                    self.assertTrue(res["present_any"])
+                    self.assertEqual(res["control"], "present")
+                    self.assertEqual(len(res["oids"]), 2)
 
-                    # Case 3: Non-canonical value -> exit 1
-                    mock_get.side_effect = None
-                    mock_get.return_value = ({"object_exists": True, "key_present": True, "value_hex": "010".encode().hex()}, None)
-                    with self.assertRaises(SystemExit) as cm:
-                        itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
-                    self.assertEqual(cm.exception.code, 1)
+                # Case 3: Non-canonical value -> exit 1
+                mock_get.side_effect = None
+                mock_get.return_value = ({"object_exists": True, "key_present": True, "value_hex": b"010".hex()}, None)
+                with self.assertRaises(SystemExit) as cm:
+                    itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
+                self.assertEqual(cm.exception.code, 1)
 
-                    # Case 4: Overflow -> exit 1
-                    mock_get.side_effect = lambda pool, ns, oid, key_hex, flags=None: (
-                        {"object_exists": True, "key_present": True, "value_hex": str(itlib.MAX_INT64).encode().hex()},
-                        None
-                    )
-                    with self.assertRaises(SystemExit) as cm:
-                        itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
-                    self.assertEqual(cm.exception.code, 1)
+                # Case 4: Overflow -> exit 1
+                mock_get.side_effect = lambda pool, ns, oid, key_hex, flags=None: (
+                    {"object_exists": True, "key_present": True, "value_hex": str(itlib.MAX_INT64).encode().hex()},
+                    None
+                )
+                with self.assertRaises(SystemExit) as cm:
+                    itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
+                self.assertEqual(cm.exception.code, 1)
 
-                    # Case 5: it-omap read error -> exit 1
-                    mock_get.side_effect = None
-                    mock_get.return_value = (None, "RADOS EIO")
-                    with self.assertRaises(SystemExit) as cm:
-                        itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
-                    self.assertEqual(cm.exception.code, 1)
+                # Case 5: it-omap read error -> exit 1
+                mock_get.side_effect = None
+                mock_get.return_value = (None, "RADOS EIO")
+                with self.assertRaises(SystemExit) as cm:
+                    itlib.cmd_cnt_total("tiering-v1-d60", "b1", "7265706f7274")
+                self.assertEqual(cm.exception.code, 1)
 
     def test_cmd_state_raw(self):
         with patch("itlib.read_control") as mock_ctrl:
@@ -294,9 +291,9 @@ class TestItlib(unittest.TestCase):
             def get_side_effect(pool, ns, oid, key_hex, flags=None):
                 field = bytes.fromhex(key_hex).decode("utf-8")
                 if field == "reshard_status":
-                    return ({"object_exists": True, "key_present": True, "value_hex": "DELETED".encode().hex()}, None)
+                    return ({"object_exists": True, "key_present": True, "value_hex": b"DELETED".hex()}, None)
                 if field == "deleted_day":
-                    return ({"object_exists": True, "key_present": True, "value_hex": "123".encode().hex()}, None)
+                    return ({"object_exists": True, "key_present": True, "value_hex": b"123".hex()}, None)
                 return ({"object_exists": True, "key_present": False, "value_hex": ""}, None)
 
             mock_get.side_effect = get_side_effect
@@ -339,7 +336,7 @@ class TestItlib(unittest.TestCase):
         mock_get.side_effect = get_side_effect
         status, res = itlib.read_control("ns", "b1")
         self.assertEqual(status, "ok")
-        self.assertIsNotNone(res)
+        assert res is not None
         self.assertEqual(res["deleted_day"], -1)
         self.assertEqual(res["reshard_status"], "ACTIVE")
 
@@ -361,7 +358,7 @@ class TestItlib(unittest.TestCase):
         mock_get.side_effect = get_side_effect
         status, res = itlib.read_control("ns", "b1")
         self.assertEqual(status, "ok")
-        self.assertIsNotNone(res)
+        assert res is not None
         self.assertEqual(res["deleted_day"], 7)
         self.assertEqual(res["reshard_status"], "DELETED")
 
@@ -387,7 +384,7 @@ class TestItlib(unittest.TestCase):
     def test_read_control_deleted_bad_day(self, mock_get):
         for bad_val in ["01", "-1", "x"]:
             with self.subTest(bad_val=bad_val):
-                def get_side_effect(pool, ns, oid, key_hex, flags=None):
+                def get_side_effect(pool, ns, oid, key_hex, flags=None, v=bad_val):
                     f = bytes.fromhex(key_hex).decode("utf-8")
                     vals = {
                         "bucket_name": "mybucket",
@@ -395,7 +392,7 @@ class TestItlib(unittest.TestCase):
                         "num_shards": "64",
                         "reshard_status": "DELETED",
                         "target_num_shards": "64",
-                        "deleted_day": bad_val,
+                        "deleted_day": v,
                     }
                     if f in vals:
                         return {"object_exists": True, "key_present": True, "value_hex": vals[f].encode().hex()}, None
@@ -461,7 +458,7 @@ class TestItlib(unittest.TestCase):
             calls += 1
             if calls == 1:
                 return ({"object_exists": False, "key_present": False}, None)
-            return ({"object_exists": True, "key_present": True, "value_hex": "b".encode().hex()}, None)
+            return ({"object_exists": True, "key_present": True, "value_hex": b"b".hex()}, None)
         mock_get.side_effect = side_effect
         with self.assertRaises(SystemExit) as cm:
             itlib.cmd_cnt_total("ns", "b1", "6b31")
@@ -494,12 +491,12 @@ class TestItlib(unittest.TestCase):
     def test_control_corrupt(self, mock_get):
         for bad_shards in ["0", "1\n"]:
             with self.subTest(bad_shards=bad_shards):
-                def side_effect(pool, ns, oid, key_hex, flags=None):
+                def side_effect(pool, ns, oid, key_hex, flags=None, s=bad_shards):
                     f = bytes.fromhex(key_hex).decode("utf-8")
                     vals = {
                         "bucket_name": "b",
                         "shard_version": "0",
-                        "num_shards": bad_shards,
+                        "num_shards": s,
                         "reshard_status": "ACTIVE",
                         "target_num_shards": "1",
                     }
@@ -777,7 +774,7 @@ class TestItlib(unittest.TestCase):
                     if ".1." in oid:
                         return MagicMock(returncode=0, stdout=json.dumps({"object_exists": False, "key_present": False, "value_hex": ""}), stderr="")
                     if ".2." in oid:
-                        return MagicMock(returncode=0, stdout=json.dumps({"object_exists": True, "key_present": True, "value_hex": "10".encode().hex()}), stderr="")
+                        return MagicMock(returncode=0, stdout=json.dumps({"object_exists": True, "key_present": True, "value_hex": b"10".hex()}), stderr="")
                 return MagicMock(returncode=0, stdout=json.dumps({"object_exists": False, "key_present": False, "value_hex": ""}), stderr="")
 
             with patch("subprocess.run", side_effect=mock_run_call), patch("sys.stdout"):
@@ -814,14 +811,17 @@ class TestItlib(unittest.TestCase):
 
     def test_hold_unix_conns(self):
         import contextlib
-        import socket
-        import threading
         import signal
+        import socket
         import subprocess
+        import threading
         import time
 
         sock_path = os.path.join(self.tmpdir.name, "test_hold.sock")
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except PermissionError:
+            self.skipTest("AF_UNIX sockets not permitted in this environment")
         server.bind(sock_path)
         server.listen(10)
 
@@ -836,7 +836,7 @@ class TestItlib(unittest.TestCase):
                     accepted_conns.append(conn)
                 except TimeoutError:
                     continue
-                except Exception:
+                except OSError:
                     break
 
         t = threading.Thread(target=accept_loop)
@@ -878,6 +878,121 @@ class TestItlib(unittest.TestCase):
                 with contextlib.suppress(OSError):
                     conn.close()
             server.close()
+
+    def test_rados_rmomapkey_absent_ok(self):
+        rados_script = os.path.join(self.tmpdir.name, "fake_rados.py")
+        script_content = '''#!/usr/bin/env python3
+import os
+import sys
+
+mode = os.environ.get("FAKE_RADOS_MODE", "1")
+subcmd = None
+for arg in ("rmomapkey", "stat", "listomapkeys"):
+    if arg in sys.argv:
+        subcmd = arg
+        break
+
+if mode == "1":
+    if subcmd == "rmomapkey":
+        sys.exit(0)
+    sys.exit(1)
+elif mode == "2":
+    if subcmd == "rmomapkey":
+        sys.stderr.write("error: (2) No such file or directory\\n")
+        sys.exit(2)
+    elif subcmd == "stat":
+        sys.stderr.write("error stat-ing object: (2) No such file or directory\\n")
+        sys.exit(2)
+    sys.exit(1)
+elif mode == "3":
+    if subcmd == "rmomapkey":
+        sys.stderr.write("error removing omap key\\n")
+        sys.exit(1)
+    elif subcmd == "stat":
+        print("2026-10-10 12:00:00.000000 123456")
+        sys.exit(0)
+    elif subcmd == "listomapkeys":
+        print("other_key_1\\nother_key_2")
+        sys.exit(0)
+    sys.exit(1)
+elif mode == "4":
+    if subcmd == "rmomapkey":
+        sys.stderr.write("error: (13) Permission denied\\n")
+        sys.exit(13)
+    elif subcmd == "stat":
+        print("2026-10-10 12:00:00.000000 123456")
+        sys.exit(0)
+    elif subcmd == "listomapkeys":
+        print("other_key_1\\ntarget_key\\nother_key_2")
+        sys.exit(0)
+    sys.exit(1)
+elif mode == "5":
+    if subcmd == "rmomapkey":
+        sys.stderr.write("error: (5) Input/output error\\n")
+        sys.exit(5)
+    elif subcmd == "stat":
+        sys.stderr.write("error: (5) Input/output error\\n")
+        sys.exit(5)
+    sys.exit(1)
+sys.exit(1)
+'''
+        with open(rados_script, "w") as f:
+            f.write(script_content)
+        os.chmod(rados_script, 0o700)
+
+        # (1) rmomapkey rc 0 -> exit 0
+        os.environ["FAKE_RADOS_MODE"] = "1"
+        out = io.StringIO()
+        with patch("sys.stdout", out):
+            rc = itlib.cmd_rados_rmomapkey_absent_ok(rados_script, "conf", "pool", "ns", "oid", "target_key")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().strip(), "removed")
+
+        # (2) rmomapkey error, stat ENOENT -> exit 0
+        os.environ["FAKE_RADOS_MODE"] = "2"
+        out = io.StringIO()
+        with patch("sys.stdout", out):
+            rc = itlib.cmd_rados_rmomapkey_absent_ok(rados_script, "conf", "pool", "ns", "oid", "target_key")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().strip(), "absent object")
+
+        # (2-bis) Calling twice consecutively on absent state also exit 0
+        out = io.StringIO()
+        with patch("sys.stdout", out):
+            rc = itlib.cmd_rados_rmomapkey_absent_ok(rados_script, "conf", "pool", "ns", "oid", "target_key")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().strip(), "absent object")
+
+        # (3) rmomapkey error, stat OK, listomapkeys without key -> exit 0
+        os.environ["FAKE_RADOS_MODE"] = "3"
+        out = io.StringIO()
+        with patch("sys.stdout", out):
+            rc = itlib.cmd_rados_rmomapkey_absent_ok(rados_script, "conf", "pool", "ns", "oid", "target_key")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().strip(), "absent key")
+
+        # (3-bis) Calling twice consecutively on absent key state also exit 0
+        out = io.StringIO()
+        with patch("sys.stdout", out):
+            rc = itlib.cmd_rados_rmomapkey_absent_ok(rados_script, "conf", "pool", "ns", "oid", "target_key")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().strip(), "absent key")
+
+        # (4) rmomapkey error EACCES, stat OK, key present -> exit != 0 (13)
+        os.environ["FAKE_RADOS_MODE"] = "4"
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            rc = itlib.cmd_rados_rmomapkey_absent_ok(rados_script, "conf", "pool", "ns", "oid", "target_key")
+        self.assertEqual(rc, 13)
+        self.assertIn("Permission denied", err.getvalue())
+
+        # (5) rmomapkey error, stat error other than ENOENT -> exit != 0 (5)
+        os.environ["FAKE_RADOS_MODE"] = "5"
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            rc = itlib.cmd_rados_rmomapkey_absent_ok(rados_script, "conf", "pool", "ns", "oid", "target_key")
+        self.assertEqual(rc, 5)
+        self.assertIn("Input/output error", err.getvalue())
 
 
 if __name__ == "__main__":

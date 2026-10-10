@@ -33,10 +33,10 @@ I_WO_01() {
   local cnt_oid_3=".${B}.${shard_ver}.3.${shard}"
 
   run_cmd set_cnt_2 -- "$rados_bin" -c "$conf" -p tiering-cnt -N "$NS" setomapval "$cnt_oid_2" "$K" "5"
-  register_cleanup rm_cnt_2 -- python3 -c 'import subprocess, sys; subprocess.run(sys.argv[1:])' "$rados_bin" -c "$conf" -p tiering-cnt -N "$NS" rmomapkey "$cnt_oid_2" "$K"
+  register_cleanup rm_cnt_2 -- python3 "$ITLIB_PY" rados_rmomapkey_absent_ok "$rados_bin" "$conf" tiering-cnt "$NS" "$cnt_oid_2" "$K"
 
   run_cmd set_cnt_3 -- "$rados_bin" -c "$conf" -p tiering-cnt -N "$NS" setomapval "$cnt_oid_3" "$K" "7"
-  register_cleanup rm_cnt_3 -- python3 -c 'import subprocess, sys; subprocess.run(sys.argv[1:])' "$rados_bin" -c "$conf" -p tiering-cnt -N "$NS" rmomapkey "$cnt_oid_3" "$K"
+  register_cleanup rm_cnt_3 -- python3 "$ITLIB_PY" rados_rmomapkey_absent_ok "$rados_bin" "$conf" tiering-cnt "$NS" "$cnt_oid_3" "$K"
 
   # 3. Create secondary agent.json with ingress_ids_file pointing to real ID + 2 + 3
   local real_ids_file
@@ -249,6 +249,14 @@ I_WO_03() {
   init_case "I-WO-03"
   wait_fresh_day
 
+  local py_exe
+  py_exe=$(readlink -f "$(type -P python3)")
+  if [[ -z "$py_exe" ]]; then
+    echo "Could not resolve absolute python3 exe" >&2
+    write_result "$CURRENT_CASE_ID" "ERROR"
+    return 1
+  fi
+
   local B
   bucket_id B it-unver
 
@@ -282,11 +290,12 @@ I_WO_03() {
 
   # Hold 2 unix connections to saturate thread (1) and accept queue (1)
   local hold_pid_a
-  start_bg hold_a hold_pid_a -- python3 "$ITLIB_PY" hold_unix_conns "$t_sock" 2 60
+  start_bg hold_a hold_pid_a --keep -- python3 "$ITLIB_PY" hold_unix_conns "$t_sock" 2 60
+  register_cleanup stop_hold_a -- stop_pid "$hold_pid_a" "$py_exe"
 
   # Wait for "held 2"
   local i held_a=false
-  for (( i = 0; i < 60; i++ )); do
+  for (( i = 0; i < 300; i++ )); do
     if [[ -f "${CURRENT_CASE_DIR}/hold_a.out" ]] && grep -q "held 2" "${CURRENT_CASE_DIR}/hold_a.out"; then
       held_a=true
       break
@@ -296,6 +305,8 @@ I_WO_03() {
 
   if [[ "$held_a" != "true" ]]; then
     echo "Timed out waiting for held 2 in part a" >&2
+    stop_pid "$hold_pid_a" "$py_exe" || { write_result "$CURRENT_CASE_ID" "ERROR"; return 1; }
+    unregister_cleanup "stop_hold_a"
     write_result "$CURRENT_CASE_ID" "ERROR"
     return 1
   fi
@@ -307,7 +318,7 @@ I_WO_03() {
   log_a=$(cat "$eval_out_a")
 
   # Stop holding connections
-  stop_pid "$hold_pid_a" python3
+  stop_pid "$hold_pid_a" "$py_exe" || { write_result "$CURRENT_CASE_ID" "ERROR"; return 1; }
   unregister_cleanup "stop_hold_a"
 
   local drop_reason_a
@@ -324,15 +335,16 @@ I_WO_03() {
   wait_flush
 
   local pause_file="${CURRENT_CASE_DIR}/pause_b"
-  rm -f "$pause_file" "${pause_file}.reached"
+  : > "$pause_file"
+  register_cleanup rm_pause_b -- rm -f "$pause_file" "${pause_file}.reached"
 
   local eval_pid_b
-  start_bg eval_b eval_pid_b -- env TEST_HOOKS="after_cas1:pause:${pause_file}" \
+  start_bg eval_b eval_pid_b -- env RGW_TIERING_AGENT_TEST_HOOK="after_cas1:pause:${pause_file}" \
     "${WS}/bin/rgw-tiering-agent-testhooks" eval --tenant "" --bucket-instance "$B" --key-hex "$KHb" --config "$extra_agent_cfg"
 
-  # Wait for hook to reach after_cas1 pause
+  # Wait for hook to reach after_cas1 pause (up to 30s)
   local reached_b=false
-  for (( i = 0; i < 60; i++ )); do
+  for (( i = 0; i < 300; i++ )); do
     if [[ -f "${pause_file}.reached" ]]; then
       reached_b=true
       break
@@ -342,17 +354,21 @@ I_WO_03() {
 
   if [[ "$reached_b" != "true" ]]; then
     echo "Timed out waiting for after_cas1 hook pause" >&2
-    stop_pid "$eval_pid_b" rgw-tiering-agent-testhooks
+    rm -f "$pause_file" "${pause_file}.reached"
+    unregister_cleanup "rm_pause_b"
+    stop_pid "$eval_pid_b" "${WS}/bin/rgw-tiering-agent-testhooks" || { write_result "$CURRENT_CASE_ID" "ERROR"; return 1; }
+    unregister_cleanup "stop_eval_b"
     write_result "$CURRENT_CASE_ID" "ERROR"
     return 1
   fi
 
   # Now hold 2 connections to overload transitiond
   local hold_pid_b
-  start_bg hold_b hold_pid_b -- python3 "$ITLIB_PY" hold_unix_conns "$t_sock" 2 60
+  start_bg hold_b hold_pid_b --keep -- python3 "$ITLIB_PY" hold_unix_conns "$t_sock" 2 60
+  register_cleanup stop_hold_b -- stop_pid "$hold_pid_b" "$py_exe"
 
   local held_b=false
-  for (( i = 0; i < 60; i++ )); do
+  for (( i = 0; i < 300; i++ )); do
     if [[ -f "${CURRENT_CASE_DIR}/hold_b.out" ]] && grep -q "held 2" "${CURRENT_CASE_DIR}/hold_b.out"; then
       held_b=true
       break
@@ -362,22 +378,29 @@ I_WO_03() {
 
   if [[ "$held_b" != "true" ]]; then
     echo "Timed out waiting for held 2 in part b" >&2
-    rm -f "$pause_file"
-    stop_pid "$eval_pid_b" rgw-tiering-agent-testhooks
+    rm -f "$pause_file" "${pause_file}.reached"
+    unregister_cleanup "rm_pause_b"
+    stop_pid "$hold_pid_b" "$py_exe" || { write_result "$CURRENT_CASE_ID" "ERROR"; return 1; }
+    unregister_cleanup "stop_hold_b"
+    stop_pid "$eval_pid_b" "${WS}/bin/rgw-tiering-agent-testhooks" || { write_result "$CURRENT_CASE_ID" "ERROR"; return 1; }
+    unregister_cleanup "stop_eval_b"
     write_result "$CURRENT_CASE_ID" "ERROR"
     return 1
   fi
 
   # Unpause eval by removing pause_file
   rm -f "$pause_file"
+  unregister_cleanup "rm_pause_b"
 
   # Wait for eval to finish
   local rc_b=0
   wait_bg eval_b "$eval_pid_b" rc_b
+  local t_after_eval_ms
+  t_after_eval_ms=$(date +%s%3N)
   unregister_cleanup "stop_eval_b"
 
   # Stop holding connections
-  stop_pid "$hold_pid_b" python3
+  stop_pid "$hold_pid_b" "$py_exe" || { write_result "$CURRENT_CASE_ID" "ERROR"; return 1; }
   unregister_cleanup "stop_hold_b"
 
   local log_b
@@ -393,7 +416,21 @@ I_WO_03() {
   local ok_requeued=$([[ "$requeued_b" == "true" ]] && echo "true" || echo "false")
   record_assertion "lease_requeued" "true" "$requeued_b" "$ok_requeued"
 
-  # Inspect object Kb: pending must not be null and lease_until_unix_ms <= now + transition_requeue_delay_ms
+  # Inspect object Kb: pending must not be null and 0 < lease_until_unix_ms <= threshold
+  local requeue_delay_ms
+  requeue_delay_ms=$(jq -e -r '.transition_requeue_delay_ms' "$extra_agent_cfg") || {
+    echo "Missing transition_requeue_delay_ms in config" >&2
+    write_result "$CURRENT_CASE_ID" "ERROR"
+    return 1
+  }
+  if [[ "$requeue_delay_ms" == "null" || -z "$requeue_delay_ms" ]]; then
+    echo "transition_requeue_delay_ms is null or empty" >&2
+    write_result "$CURRENT_CASE_ID" "ERROR"
+    return 1
+  fi
+
+  local threshold=$(( t_after_eval_ms + requeue_delay_ms ))
+
   agent_json inspect_b -- inspect --tenant "" --bucket-instance "$B" --key-hex "$KHb" --config "$extra_agent_cfg"
   local insp_b="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-inspect_b.out"
   local pending_b
@@ -401,17 +438,11 @@ I_WO_03() {
   local lease_until_b
   lease_until_b=$(jq -r '.state.pending.lease_until_unix_ms // 0' "$insp_b")
 
-  local now_ms
-  now_ms=$(date +%s%3N)
-  local requeue_delay_ms
-  requeue_delay_ms=$(jq -r '.transition_requeue_delay_ms // 60000' "$extra_agent_cfg")
-  local max_expected_lease=$(( now_ms + requeue_delay_ms + 10000 ))
-
   local ok_pending=false
-  if [[ "$pending_b" != "null" && -n "$pending_b" && "$lease_until_b" -le "$max_expected_lease" && "$lease_until_b" -gt 0 ]]; then
+  if [[ "$pending_b" != "null" && -n "$pending_b" && "$lease_until_b" -le "$threshold" && "$lease_until_b" -gt 0 ]]; then
     ok_pending=true
   fi
-  record_assertion "pending_kept" "true" "$ok_pending" "$ok_pending"
+  record_assertion "pending_kept" "$threshold" "$lease_until_b" "$ok_pending"
 
   write_result "$CURRENT_CASE_ID" "$CURRENT_STATUS"
 }

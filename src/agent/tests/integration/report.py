@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# ruff: noqa
 # Purpose: Generate Markdown validation report from JSON artifacts (FIX_v1 section 9.2).
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 9.2; docs/PLANS/ingress/PLAN_v4.md §5.5.
 # Key Invariant: All outputs derived strictly from files; zero canned conclusions or hardcoded PASS.
@@ -9,7 +8,6 @@ import argparse
 import glob
 import json
 import os
-import sys
 
 EXPECTED_CEPH_COMMIT = "a5b0e13f9c96f3b45f596a95ad098f51ca0ccce1"
 
@@ -59,7 +57,7 @@ def read_file_safe(path):
     if not os.path.exists(path):
         return None
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             return f.read()
     except Exception:
         return None
@@ -89,7 +87,7 @@ def load_unit_events_file(path):
     try:
         events = {}
         non_json_count = 0
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -155,10 +153,10 @@ def main():
     manifest = {}
     if os.path.exists(manifest_path):
         try:
-            with open(manifest_path, "r", encoding="utf-8") as f:
+            with open(manifest_path, encoding="utf-8") as f:
                 manifest = json.load(f)
-        except Exception:
-            pass
+        except (json.JSONDecodeError, OSError):
+            manifest = {}
 
     ceph_commit = manifest.get("ceph_commit")
     if not ceph_commit:
@@ -197,7 +195,7 @@ def main():
 
     unit_entries = []
     if reg_file and os.path.exists(reg_file):
-        with open(reg_file, "r", encoding="utf-8") as f:
+        with open(reg_file, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith("#"):
@@ -318,7 +316,7 @@ def main():
         }
         if os.path.exists(res_file):
             try:
-                with open(res_file, "r", encoding="utf-8") as f:
+                with open(res_file, encoding="utf-8") as f:
                     d = json.load(f)
                     entry["status"] = d.get("status", "ERROR")
                     entry["reason"] = d.get("reason") or d.get("error_reason") or ""
