@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Worker execution engine (evaluation, transitions, CAS, and retry).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4, §5, §6, §7, §8; docs/PLANS/worker-v1/FIX_v1.md §2.1.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4, §5, §6, §7, §8; docs/PLANS/worker-v1/FIX_v1.md §2.1, §2.5.
 // Key Invariant: All state mutations execute via CAS; transitions are fenced with leased PENDING state; clock read post-I/O.
 // Boundary: Consumes jobs from JobQueue or direct eval; interacts with stores, Transitioner, and Logger.
 
@@ -138,7 +138,7 @@ func (w *Worker) finish(j job.Job, jlog observability.JobLog, start time.Time, d
 		w.metrics.IncResult(jlog.Result)
 	}
 
-	// WI5: Inflight removed immediately before emitting the job log; exactly one emit per job.
+	// Invariant: WI5: Inflight removed immediately before emitting the job log; exactly one emit per job.
 	if w.inflight != nil {
 		w.inflight.Remove(j.InflightKey())
 	}
@@ -267,7 +267,7 @@ func (w *Worker) handle(ctx context.Context, j job.Job, allowLane bool, emit fun
 		return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 	}
 
-	// Negative cache check (WI3: 0 RADOS ops)
+	// Invariant: WI3: Early defer_pending (state or cache) writes nothing; cache never holds lease_until greater than the value this process read or wrote.
 	if w.pendingCache != nil {
 		nowCache := w.clk.Now()
 		// Invariant: WI3: Early defer_pending (state or cache) writes nothing; cache never holds lease_until greater than the value this process read or wrote.
@@ -1211,7 +1211,11 @@ func (w *Worker) commit(
 	case tp.OutcomeNotFound:
 		return w.tombstone(ctx, j, oidState, prevRaw, true, prev, tot, today, jlog, deleteKeyErr)
 	case tp.OutcomeOverloaded, tp.OutcomeShuttingDown, tp.OutcomeRetryable:
-		// Invariant: WI6: When the final attempt returns OVERLOADED, SHUTTING_DOWN, or RETRYABLE, no TRANSITION RPC is running for this claim, so the lease can safely be shortened to transition_requeue_delay_ms.
+		// Invariant: WI6: When the final attempt returns a definite reply (OVERLOADED, SHUTTING_DOWN, or RETRYABLE),
+		// the daemon has finished that request and no other attempt of the claim is running, so the lease can safely
+		// be shortened to transition_requeue_delay_ms. A lease is never extended. UNKNOWN ends the retry loop immediately
+		// without shortening because the request may still be running; BUSY is a transition for another claim, so PENDING
+		// and its lease remain unchanged.
 		nowMs := uint64(w.clk.Now().UnixMilli())
 		newLease := nowMs + uint64(w.cfg.TransitionRequeueDelayMs)
 		if prev.Pending == nil || newLease >= prev.Pending.LeaseUntilUnixMs {

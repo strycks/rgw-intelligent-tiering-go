@@ -1,5 +1,5 @@
 // Purpose: Lifecycle coordination for daemon run and once subcommand.
-// Spec reference: docs/PLANS/agent/FIX_v1.md §5.1, §5.2, PLAN_v1.md §13, §14.2.
+// Spec reference: docs/PLANS/agent/FIX_v1.md §5.1, §5.2, PLAN_v1.md §13, §14.2; docs/PLANS/worker-v1/PLAN_v1.md §8.2.
 // Key Invariant: Strict shutdown ordering: stop scheduler, close queue, drain workers under grace, stop metrics.
 // Boundary: Coordinates goroutines; does not open or close stores/connections.
 
