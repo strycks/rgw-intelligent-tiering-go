@@ -48,10 +48,15 @@ type Worker struct {
 	log          *observability.Logger
 	rng          *rand.Rand
 	pendingCache *PendingCache
+	lane         *TransitionLane
 }
 
 func (w *Worker) SetPendingCache(c *PendingCache) {
 	w.pendingCache = c
+}
+
+func (w *Worker) SetTransitionLane(l *TransitionLane) {
+	w.lane = l
 }
 
 func NewWorker(
@@ -102,12 +107,110 @@ func (w *Worker) dropReason(step string, err error) string {
 	return step
 }
 
-func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.JobLog) {
-	start := time.Now()
-	if w.inflight != nil {
-		defer w.inflight.Remove(j.InflightKey())
+// Handle processes j; emit is called exactly once with the final JobLog, either before Handle returns
+// or later from the transition lane.
+func (w *Worker) Handle(ctx context.Context, j job.Job, emit func(observability.JobLog)) {
+	w.handle(ctx, j, true, emit)
+}
+
+// Process runs j synchronously (no lane) and returns its JobLog. Used by eval and unit tests.
+func (w *Worker) Process(ctx context.Context, j job.Job) observability.JobLog {
+	return w.handle(ctx, j, false, nil)
+}
+
+func (w *Worker) finish(j job.Job, jlog observability.JobLog, start time.Time, deleteKeyErr bool, laneWaitMs *int64, emit func(observability.JobLog)) observability.JobLog {
+	jlog.LaneWaitMs = laneWaitMs
+	jlog.DurationMs = time.Since(start).Milliseconds()
+	jlog.Ts = time.Now().UTC().Format(time.RFC3339Nano)
+	if jlog.Today == 0 && jlog.DropReason != "" {
+		tNow := w.clk.Now()
+		if td, err := protocol.DayIndex(tNow.Unix(), w.ds); err == nil {
+			jlog.Today = td
+		}
+	}
+	jlog.Level = observability.JobLogLevel(jlog.DropReason, jlog.TransitionOutcome, jlog.BlockedReason, jlog.Result, deleteKeyErr)
+	if jlog.Result == "conflict" && w.pendingCache != nil {
+		w.pendingCache.Delete(j.InflightKey())
+	}
+	if w.metrics != nil {
+		w.metrics.IncJobsDone()
+		w.metrics.IncPath(jlog.Path)
+		w.metrics.IncResult(jlog.Result)
 	}
 
+	// WI5: Inflight removed immediately before emitting the job log; exactly one emit per job.
+	if w.inflight != nil {
+		w.inflight.Remove(j.InflightKey())
+	}
+	if emit != nil {
+		emit(jlog)
+	}
+	return jlog
+}
+
+func (w *Worker) execTask(ctx context.Context, task *transitionTask, rng *rand.Rand, laneWaitMs *int64) observability.JobLog {
+	if ctx.Err() != nil {
+		task.jlog.DropReason = "transition_lane_canceled"
+		task.jlog.Result = "dropped"
+		return w.finish(task.j, task.jlog, task.start, task.deleteKeyErr, laneWaitMs, task.emit)
+	}
+
+	now := w.clk.Now()
+	if laneWaitMs != nil {
+		todayNow, err := protocol.DayIndex(now.Unix(), w.ds)
+		if err != nil || todayNow != task.today {
+			task.jlog.DropReason = "transition_day_changed"
+			task.jlog.Result = "dropped"
+			return w.finish(task.j, task.jlog, task.start, task.deleteKeyErr, laneWaitMs, task.emit)
+		}
+	}
+
+	// WI4: read clock immediately before CAS1 in lane or synchronously
+	claim := task.claimBase
+	claim.Pending.LeaseUntilUnixMs = uint64(now.UnixMilli()) + uint64(w.cfg.LeaseMs)
+	claim.Pending.JobID = job.NewJobID()
+
+	claimRaw, err := state.Encode(claim)
+	if err != nil {
+		task.jlog.DropReason = "state_corrupt"
+		task.jlog.Result = "dropped"
+		return w.finish(task.j, task.jlog, task.start, task.deleteKeyErr, laneWaitMs, task.emit)
+	}
+
+	deleteKeyErr := task.deleteKeyErr
+	err = w.stateStore.CAS(ctx, task.oidState, task.j.Key, task.prevRaw, claimRaw)
+	if err != nil {
+		if errors.Is(err, store.ErrCASConflict) || errors.Is(err, store.ErrObjectNotFound) {
+			w.onConflict(ctx, task.j, task.oidState, &task.jlog, &deleteKeyErr)
+			return w.finish(task.j, task.jlog, task.start, deleteKeyErr, laneWaitMs, task.emit)
+		}
+		if errors.Is(err, store.ErrUnknownOutcome) {
+			applied, outcomeErr := w.resolveUnknownCAS(ctx, task.oidState, task.j.Key, task.prevRaw, claimRaw)
+			if outcomeErr != nil {
+				task.jlog.DropReason = outcomeErr.Error()
+				task.jlog.Result = "dropped"
+				return w.finish(task.j, task.jlog, task.start, deleteKeyErr, laneWaitMs, task.emit)
+			}
+			if !applied {
+				w.onConflict(ctx, task.j, task.oidState, &task.jlog, &deleteKeyErr)
+				return w.finish(task.j, task.jlog, task.start, deleteKeyErr, laneWaitMs, task.emit)
+			}
+		} else {
+			task.jlog.DropReason = w.dropReason("state_write", err)
+			task.jlog.Result = "dropped"
+			return w.finish(task.j, task.jlog, task.start, deleteKeyErr, laneWaitMs, task.emit)
+		}
+	}
+
+	testhooks.Trigger(testhooks.PointAfterCas1)
+
+	out := w.transitionWithRetry(ctx, task.j, task.ctl, claim.Pending, task.mtimeNs, rng)
+	resLog := w.commit(ctx, task.j, task.oidState, out, claimRaw, claim, task.score, task.want, task.tot, task.today, task.hintToday, &task.jlog, &deleteKeyErr)
+	return w.finish(task.j, resLog, task.start, deleteKeyErr, laneWaitMs, task.emit)
+}
+
+func (w *Worker) handle(ctx context.Context, j job.Job, allowLane bool, emit func(observability.JobLog)) (jlog observability.JobLog) {
+	start := time.Now()
 	keyHex := observability.KeyToHex(j.Key)
 
 	jlog = observability.JobLog{
@@ -131,25 +234,6 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 	}
 
 	deleteKeyErr := false
-	defer func() {
-		jlog.DurationMs = time.Since(start).Milliseconds()
-		jlog.Ts = time.Now().UTC().Format(time.RFC3339Nano)
-		if jlog.Today == 0 && jlog.DropReason != "" {
-			tNow := w.clk.Now()
-			if td, err := protocol.DayIndex(tNow.Unix(), w.ds); err == nil {
-				jlog.Today = td
-			}
-		}
-		jlog.Level = observability.JobLogLevel(jlog.DropReason, jlog.TransitionOutcome, jlog.BlockedReason, jlog.Result, deleteKeyErr)
-		if jlog.Result == "conflict" && w.pendingCache != nil {
-			w.pendingCache.Delete(j.InflightKey())
-		}
-		if w.metrics != nil {
-			w.metrics.IncJobsDone()
-			w.metrics.IncPath(jlog.Path)
-			w.metrics.IncResult(jlog.Result)
-		}
-	}()
 
 	// 1. Bucket Control & shard validation (no clock read)
 	ctl, err := w.ctlCache.Get(ctx, j.Tenant, j.BucketInstance)
@@ -159,30 +243,30 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 		} else {
 			jlog.DropReason = w.dropReason("control_error", err)
 		}
-		return jlog
+		return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 	}
 
 	// Invariant: I8: the worker never reads or writes state/counters of a DELETED or PURGED bucket.
 	if ctl.ReshardStatus == protocol.ControlStatusDeleted || ctl.ReshardStatus == protocol.ControlStatusPurged {
-		return w.bucketDeletedEntry(ctx, j, &jlog, &deleteKeyErr)
+		return w.finish(j, w.bucketDeletedEntry(ctx, j, &jlog, &deleteKeyErr), start, deleteKeyErr, nil, emit)
 	}
 
 	if ctl.ReshardStatus != protocol.ControlStatusActive {
 		jlog.DropReason = "control_resharding"
-		return jlog
+		return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 	}
 	if j.ShardVersion != ctl.ShardVersion {
 		jlog.DropReason = "stale_shard_version"
-		return jlog
+		return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 	}
 	if j.Shard >= ctl.NumShards {
 		jlog.DropReason = "bad_shard"
-		return jlog
+		return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 	}
 	expectedShard := uint64(protocol.ObjectShardID(protocol.DJB32([]byte(j.Key)), ctl.NumShards))
 	if expectedShard != j.Shard {
 		jlog.DropReason = "shard_mismatch"
-		return jlog
+		return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 	}
 
 	// Negative cache check (WI3: 0 RADOS ops)
@@ -199,7 +283,7 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 			if w.metrics != nil {
 				w.metrics.IncPendingCacheHit()
 			}
-			return jlog
+			return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 		}
 	}
 
@@ -208,7 +292,7 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 	raw, err := w.stateStore.Read(ctx, oidState, j.Key)
 	if err != nil {
 		jlog.DropReason = w.dropReason("state_read", err)
-		return jlog
+		return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 	}
 
 	var st state.State
@@ -217,7 +301,7 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 		st, err = state.Decode(raw)
 		if err != nil {
 			jlog.DropReason = "state_corrupt"
-			return jlog
+			return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 		}
 		stPresent = true
 		jlog.GenBefore = &st.Generation
@@ -236,7 +320,7 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 				// Invariant: WI3: Early defer_pending (state or cache) writes nothing; cache never holds lease_until greater than the value this process read or wrote.
 				w.pendingCache.Put(j.InflightKey(), st.Pending.LeaseUntilUnixMs, uint64(now0.UnixMilli()))
 			}
-			return jlog
+			return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 		}
 	}
 
@@ -250,7 +334,7 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 		} else {
 			jlog.DropReason = w.dropReason("counter", err)
 		}
-		return jlog
+		return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 	}
 	tot := snap.Total
 
@@ -261,13 +345,13 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 	today, err := protocol.DayIndex(nowSec, w.ds)
 	if err != nil || (stPresent && today < st.LastEvalDay) {
 		jlog.DropReason = "clock_regression"
-		return jlog
+		return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 	}
 	jlog.Today = today
 
 	// 5. if !stPresent && tot == 0 -> noData() (section 10.2)
 	if !stPresent && tot == 0 {
-		return w.noData(ctx, j, &jlog, &deleteKeyErr)
+		return w.finish(j, w.noData(ctx, j, &jlog, &deleteKeyErr), start, deleteKeyErr, nil, emit)
 	}
 
 	// 6. Branch selection for pending
@@ -278,24 +362,24 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 			// Invariant: WI3: Early defer_pending (state or cache) writes nothing; cache never holds lease_until greater than the value this process read or wrote.
 			w.pendingCache.Put(j.InflightKey(), st.Pending.LeaseUntilUnixMs, nowMs)
 		}
-		return jlog
+		return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
 	}
 
 	if stPresent && st.Pending != nil && nowMs >= st.Pending.LeaseUntilUnixMs {
-		return w.resume(ctx, j, ctl, oidState, raw, st, tot, today, &jlog, &deleteKeyErr)
+		return w.resume(ctx, j, ctl, oidState, raw, st, tot, today, &jlog, &deleteKeyErr, start, emit, allowLane)
 	}
 
 	// 7. if stPresent && st.Deleted -> deleted() (section 10.3)
 	if stPresent && st.Deleted {
-		return w.deleted(ctx, j, ctl, oidState, raw, st, snap, today, &jlog, &deleteKeyErr)
+		return w.deleted(ctx, j, ctl, oidState, raw, st, snap, today, &jlog, &deleteKeyErr, start, emit, allowLane)
 	}
 
 	// 8. k0 / evaluate
 	if stPresent && !st.Deleted && today == st.LastEvalDay {
-		return w.k0(ctx, j, oidState, raw, st, tot, today, &jlog, &deleteKeyErr)
+		return w.finish(j, w.k0(ctx, j, oidState, raw, st, tot, today, &jlog, &deleteKeyErr), start, deleteKeyErr, nil, emit)
 	}
 
-	return w.evaluate(ctx, j, ctl, oidState, raw, stPresent, st, tot, today, &jlog, &deleteKeyErr)
+	return w.evaluate(ctx, j, ctl, oidState, raw, stPresent, st, tot, today, &jlog, &deleteKeyErr, start, emit, allowLane)
 }
 
 func (w *Worker) deleteEntryIfClosed(ctx context.Context, j job.Job, jlog *observability.JobLog, deleteKeyErr *bool) {
@@ -650,40 +734,43 @@ func (w *Worker) deleted(
 	today int64,
 	jlog *observability.JobLog,
 	deleteKeyErr *bool,
+	start time.Time,
+	emit func(observability.JobLog),
+	allowLane bool,
 ) observability.JobLog {
 	tot := snap.Total
 	if tot > st.LastCnt {
-		return w.evaluate(ctx, j, ctl, oidState, raw, true, st, tot, today, jlog, deleteKeyErr)
+		return w.evaluate(ctx, j, ctl, oidState, raw, true, st, tot, today, jlog, deleteKeyErr, start, emit, allowLane)
 	}
 	// Invariant: I7: a manual eval (Day < 0) never deletes counters or state.
 	if j.Day < 0 || today < st.NextEvalDay {
-		return w.gcWait(ctx, j, st.NextEvalDay, jlog, deleteKeyErr)
+		return w.finish(j, w.gcWait(ctx, j, st.NextEvalDay, jlog, deleteKeyErr), start, *deleteKeyErr, nil, emit)
 	}
 	if tot == st.LastCnt {
-		return w.gcCollect(ctx, j, oidState, raw, snap, jlog, deleteKeyErr)
+		return w.finish(j, w.gcCollect(ctx, j, oidState, raw, snap, jlog, deleteKeyErr), start, *deleteKeyErr, nil, emit)
 	}
 	// tot < st.LastCnt (prior GC crashed, counter reset, or ingress ID removed from config)
 	resp, ok := w.discover(ctx, j, ctl, jlog)
 	if !ok {
-		return *jlog
+		return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 	}
 	if resp.IsBucketNotFound() {
-		return w.markBucketDeleted(ctx, j, today, jlog, deleteKeyErr)
+		return w.finish(j, w.markBucketDeleted(ctx, j, today, jlog, deleteKeyErr), start, *deleteKeyErr, nil, emit)
 	}
 	if resp.Outcome == tp.OutcomeNotFound {
-		return w.gcCollect(ctx, j, oidState, raw, snap, jlog, deleteKeyErr)
+		return w.finish(j, w.gcCollect(ctx, j, oidState, raw, snap, jlog, deleteKeyErr), start, *deleteKeyErr, nil, emit)
 	}
 	if resp.Outcome == tp.OutcomeDiscovered {
 		if (resp.SnapshotFlags & tp.SnapshotPresent) == 0 {
 			jlog.DropReason = "discover_no_snapshot"
 			jlog.Result = "dropped"
-			return *jlog
+			return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 		}
-		return w.evaluateDiscovered(ctx, j, ctl, oidState, raw, true, st, tot, today, resp, jlog, deleteKeyErr)
+		return w.evaluateDiscovered(ctx, j, ctl, oidState, raw, true, st, tot, today, resp, jlog, deleteKeyErr, start, emit, allowLane)
 	}
 	jlog.DropReason = "discover_" + resp.Outcome.String()
 	jlog.Result = "dropped"
-	return *jlog
+	return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 }
 
 // Invariant: I8: the worker never reads or writes state/counters of a DELETED or PURGED bucket.
@@ -784,33 +871,34 @@ func (w *Worker) evaluate(
 	today int64,
 	jlog *observability.JobLog,
 	deleteKeyErr *bool,
+	start time.Time,
+	emit func(observability.JobLog),
+	allowLane bool,
 ) observability.JobLog {
 	resp, ok := w.discover(ctx, j, ctl, jlog)
 	if !ok {
-		return *jlog
+		return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 	}
 
 	if resp.IsBucketNotFound() {
-		return w.markBucketDeleted(ctx, j, today, jlog, deleteKeyErr)
+		return w.finish(j, w.markBucketDeleted(ctx, j, today, jlog, deleteKeyErr), start, *deleteKeyErr, nil, emit)
 	}
 
 	if resp.Outcome == tp.OutcomeNotFound {
-		return w.tombstone(ctx, j, oidState, raw, stPresent, st, tot, today, jlog, deleteKeyErr)
+		return w.finish(j, w.tombstone(ctx, j, oidState, raw, stPresent, st, tot, today, jlog, deleteKeyErr), start, *deleteKeyErr, nil, emit)
 	}
-
 	if resp.Outcome != tp.OutcomeDiscovered {
 		jlog.DropReason = "discover_" + resp.Outcome.String()
 		jlog.Result = "dropped"
-		return *jlog
+		return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 	}
-
 	if (resp.SnapshotFlags & tp.SnapshotPresent) == 0 {
 		jlog.DropReason = "discover_no_snapshot"
 		jlog.Result = "dropped"
-		return *jlog
+		return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 	}
 
-	return w.evaluateDiscovered(ctx, j, ctl, oidState, raw, stPresent, st, tot, today, resp, jlog, deleteKeyErr)
+	return w.evaluateDiscovered(ctx, j, ctl, oidState, raw, stPresent, st, tot, today, resp, jlog, deleteKeyErr, start, emit, allowLane)
 }
 
 func (w *Worker) evaluateDiscovered(
@@ -826,6 +914,9 @@ func (w *Worker) evaluateDiscovered(
 	resp tp.Response,
 	jlog *observability.JobLog,
 	deleteKeyErr *bool,
+	start time.Time,
+	emit func(observability.JobLog),
+	allowLane bool,
 ) observability.JobLog {
 	revived := stPresent && st.Deleted
 	jlog.Revived = revived
@@ -860,7 +951,7 @@ func (w *Worker) evaluateDiscovered(
 	if err != nil {
 		jlog.DropReason = "score_invalid"
 		jlog.Result = "dropped"
-		return *jlog
+		return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 	}
 	jlog.ScoreAfter = &S
 
@@ -872,7 +963,7 @@ func (w *Worker) evaluateDiscovered(
 			jlog.DropReason = "overflow"
 		}
 		jlog.Result = "dropped"
-		return *jlog
+		return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 	}
 
 	path := "recalc"
@@ -904,30 +995,30 @@ func (w *Worker) evaluateDiscovered(
 		if err != nil {
 			jlog.DropReason = "state_corrupt"
 			jlog.Result = "dropped"
-			return *jlog
+			return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 		}
 
 		err = w.stateStore.CAS(ctx, oidState, j.Key, raw, newRaw)
 		if err != nil {
 			if errors.Is(err, store.ErrCASConflict) || errors.Is(err, store.ErrObjectNotFound) {
 				w.onConflict(ctx, j, oidState, jlog, deleteKeyErr)
-				return *jlog
+				return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 			}
 			if errors.Is(err, store.ErrUnknownOutcome) {
 				applied, outcomeErr := w.resolveUnknownCAS(ctx, oidState, j.Key, raw, newRaw)
 				if outcomeErr != nil {
 					jlog.DropReason = outcomeErr.Error()
 					jlog.Result = "dropped"
-					return *jlog
+					return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 				}
 				if !applied {
 					w.onConflict(ctx, j, oidState, jlog, deleteKeyErr)
-					return *jlog
+					return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 				}
 			} else {
 				jlog.DropReason = w.dropReason("state_write", err)
 				jlog.Result = "dropped"
-				return *jlog
+				return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 			}
 		}
 
@@ -943,23 +1034,20 @@ func (w *Worker) evaluateDiscovered(
 			if err := w.schedStore.Insert(ctx, schedOID, j.Key); err != nil {
 				jlog.DropReason = w.dropReason("schedule_insert", err)
 				jlog.Result = "dropped"
-				return *jlog
+				return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 			}
 		}
 
 		w.deleteEntryIfClosed(ctx, j, jlog, deleteKeyErr)
 		jlog.Result = "committed"
-		return *jlog
+		return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 	}
 
 	// path == "transition"
 	targetClass := w.cfg.Policy.Tiers[want].StorageClass
 	jlog.Target = targetClass
-	jid := job.NewJobID()
 
-	// Read clock right before encoding PENDING per FIX_v1 section 5.6 step 3
-	nowLeaseMs := uint64(w.clk.Now().UnixMilli())
-	new1 := state.State{
+	claimBase := state.State{
 		Generation:  gen0 + 1,
 		Score:       S,
 		LastEvalDay: today,
@@ -967,46 +1055,39 @@ func (w *Worker) evaluateDiscovered(
 		LastCnt:     tot,
 		Deleted:     false,
 		Pending: &state.Pending{
-			LeaseUntilUnixMs: nowLeaseMs + uint64(w.cfg.LeaseMs),
-			Target:           targetClass,
-			JobID:            jid,
+			Target: targetClass,
 		},
 	}
-	new1Raw, err := state.Encode(new1)
-	if err != nil {
-		jlog.DropReason = "state_corrupt"
-		jlog.Result = "dropped"
+	task := &transitionTask{
+		w:            w,
+		j:            j,
+		ctl:          ctl,
+		oidState:     oidState,
+		prevRaw:      raw,
+		claimBase:    claimBase,
+		mtimeNs:      resp.MtimeNs,
+		score:        S,
+		want:         want,
+		tot:          tot,
+		today:        today,
+		hintToday:    false,
+		jlog:         *jlog,
+		deleteKeyErr: *deleteKeyErr,
+		start:        start,
+		submitted:    time.Now(),
+		emit:         emit,
+	}
+
+	if allowLane && w.lane != nil {
+		err := w.lane.Submit(ctx, task)
+		if err != nil {
+			task.jlog.DropReason = "transition_lane_canceled"
+			task.jlog.Result = "dropped"
+			return w.finish(task.j, task.jlog, task.start, task.deleteKeyErr, nil, emit)
+		}
 		return *jlog
 	}
-
-	err = w.stateStore.CAS(ctx, oidState, j.Key, raw, new1Raw)
-	if err != nil {
-		if errors.Is(err, store.ErrCASConflict) || errors.Is(err, store.ErrObjectNotFound) {
-			w.onConflict(ctx, j, oidState, jlog, deleteKeyErr)
-			return *jlog
-		}
-		if errors.Is(err, store.ErrUnknownOutcome) {
-			applied, outcomeErr := w.resolveUnknownCAS(ctx, oidState, j.Key, raw, new1Raw)
-			if outcomeErr != nil {
-				jlog.DropReason = outcomeErr.Error()
-				jlog.Result = "dropped"
-				return *jlog
-			}
-			if !applied {
-				w.onConflict(ctx, j, oidState, jlog, deleteKeyErr)
-				return *jlog
-			}
-		} else {
-			jlog.DropReason = w.dropReason("state_write", err)
-			jlog.Result = "dropped"
-			return *jlog
-		}
-	}
-
-	testhooks.Trigger(testhooks.PointAfterCas1)
-
-	out := w.transitionWithRetry(ctx, j, ctl, new1.Pending, resp.MtimeNs)
-	return w.commit(ctx, j, oidState, out, new1Raw, new1, S, want, tot, today, false, jlog, deleteKeyErr)
+	return w.execTask(ctx, task, w.rng, nil)
 }
 
 func (w *Worker) transitionWithRetry(
@@ -1015,6 +1096,7 @@ func (w *Worker) transitionWithRetry(
 	ctl *protocol.BucketControl,
 	p *state.Pending,
 	mtimeNs uint64,
+	rng *rand.Rand,
 ) tp.Outcome {
 	// Invariant: a retry starts only if backoff plus one full RPC timeout still ends before lease_until (PLAN_v1 §11.8).
 	deadlineMs := uint64(0)
@@ -1050,7 +1132,7 @@ func (w *Worker) transitionWithRetry(
 		if (out == tp.OutcomeBusy || out == tp.OutcomeOverloaded || out == tp.OutcomeRetryable || out == tp.OutcomeShuttingDown) &&
 			attempt < w.cfg.TransitionMaxAttempts {
 			nowMs := uint64(w.clk.Now().UnixMilli())
-			backoffMs := w.backoff(attempt)
+			backoffMs := w.backoff(attempt, rng)
 			if nowMs+uint64(backoffMs) < deadlineMs {
 				timer := time.NewTimer(time.Duration(backoffMs) * time.Millisecond)
 				select {
@@ -1067,7 +1149,7 @@ func (w *Worker) transitionWithRetry(
 	return tp.OutcomeUnknown
 }
 
-func (w *Worker) backoff(attempt int) int64 {
+func (w *Worker) backoff(attempt int, rng *rand.Rand) int64 {
 	base := int64(w.cfg.RetryBaseMs)
 	shift := attempt - 1
 	if shift > 30 {
@@ -1079,7 +1161,7 @@ func (w *Worker) backoff(attempt int) int64 {
 		val = int64(w.cfg.RetryMaxMs)
 	}
 	// Jitter: (0.5 + rand[0, 0.5))
-	jitter := 0.5 + w.rng.Float64()*0.5
+	jitter := 0.5 + rng.Float64()*0.5
 	res := int64(float64(val) * jitter)
 	if res < 1 {
 		res = 1
@@ -1287,6 +1369,9 @@ func (w *Worker) resume(
 	today int64,
 	jlog *observability.JobLog,
 	deleteKeyErr *bool,
+	start time.Time,
+	emit func(observability.JobLog),
+	allowLane bool,
 ) observability.JobLog {
 	jlog.Path = "resume"
 	p := st.Pending
@@ -1294,25 +1379,25 @@ func (w *Worker) resume(
 
 	resp, ok := w.discover(ctx, j, ctl, jlog)
 	if !ok {
-		return *jlog
+		return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 	}
 
 	if resp.IsBucketNotFound() {
-		return w.markBucketDeleted(ctx, j, today, jlog, deleteKeyErr)
+		return w.finish(j, w.markBucketDeleted(ctx, j, today, jlog, deleteKeyErr), start, *deleteKeyErr, nil, emit)
 	}
 
 	if resp.Outcome == tp.OutcomeNotFound {
-		return w.tombstone(ctx, j, oidState, raw, true, st, tot, today, jlog, deleteKeyErr)
+		return w.finish(j, w.tombstone(ctx, j, oidState, raw, true, st, tot, today, jlog, deleteKeyErr), start, *deleteKeyErr, nil, emit)
 	}
 	if resp.Outcome != tp.OutcomeDiscovered {
 		jlog.DropReason = "discover_" + resp.Outcome.String()
 		jlog.Result = "dropped"
-		return *jlog
+		return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 	}
 	if (resp.SnapshotFlags & tp.SnapshotPresent) == 0 {
 		jlog.DropReason = "discover_no_snapshot"
 		jlog.Result = "dropped"
-		return *jlog
+		return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
 	}
 
 	cur := w.cfg.Policy.TierOf(resp.StorageClass)
@@ -1322,58 +1407,50 @@ func (w *Worker) resume(
 	if want == -1 {
 		// Target class no longer exists in policy
 		out := tp.OutcomeInvalidRequest
-		return w.commit(ctx, j, oidState, out, raw, st, st.Score, want, tot, today, hintToday, jlog, deleteKeyErr)
+		return w.finish(j, w.commit(ctx, j, oidState, out, raw, st, st.Score, want, tot, today, hintToday, jlog, deleteKeyErr), start, *deleteKeyErr, nil, emit)
 	}
 
 	if cur == want {
 		out := tp.OutcomeAlreadyInTarget
-		return w.commit(ctx, j, oidState, out, raw, st, st.Score, want, tot, today, hintToday, jlog, deleteKeyErr)
+		return w.finish(j, w.commit(ctx, j, oidState, out, raw, st, st.Score, want, tot, today, hintToday, jlog, deleteKeyErr), start, *deleteKeyErr, nil, emit)
 	}
 
 	// Class still differs: re-lease and retry transition
-	nowLeaseMs := uint64(w.clk.Now().UnixMilli())
-	st1 := st
-	st1.Generation = st.Generation + 1
-	st1.Pending = &state.Pending{
-		LeaseUntilUnixMs: nowLeaseMs + uint64(w.cfg.LeaseMs),
-		Target:           p.Target,
-		JobID:            job.NewJobID(),
+	claimBase := st
+	claimBase.Generation = st.Generation + 1
+	claimBase.Pending = &state.Pending{
+		Target: p.Target,
 	}
-	st1Raw, err := state.Encode(st1)
-	if err != nil {
-		jlog.DropReason = "state_corrupt"
-		jlog.Result = "dropped"
+	task := &transitionTask{
+		w:            w,
+		j:            j,
+		ctl:          ctl,
+		oidState:     oidState,
+		prevRaw:      raw,
+		claimBase:    claimBase,
+		mtimeNs:      resp.MtimeNs,
+		score:        st.Score,
+		want:         want,
+		tot:          tot,
+		today:        today,
+		hintToday:    hintToday,
+		jlog:         *jlog,
+		deleteKeyErr: *deleteKeyErr,
+		start:        start,
+		submitted:    time.Now(),
+		emit:         emit,
+	}
+
+	if allowLane && w.lane != nil {
+		err := w.lane.Submit(ctx, task)
+		if err != nil {
+			task.jlog.DropReason = "transition_lane_canceled"
+			task.jlog.Result = "dropped"
+			return w.finish(task.j, task.jlog, task.start, task.deleteKeyErr, nil, emit)
+		}
 		return *jlog
 	}
-
-	err = w.stateStore.CAS(ctx, oidState, j.Key, raw, st1Raw)
-	if err != nil {
-		if errors.Is(err, store.ErrCASConflict) || errors.Is(err, store.ErrObjectNotFound) {
-			w.onConflict(ctx, j, oidState, jlog, deleteKeyErr)
-			return *jlog
-		}
-		if errors.Is(err, store.ErrUnknownOutcome) {
-			applied, outcomeErr := w.resolveUnknownCAS(ctx, oidState, j.Key, raw, st1Raw)
-			if outcomeErr != nil {
-				jlog.DropReason = outcomeErr.Error()
-				jlog.Result = "dropped"
-				return *jlog
-			}
-			if !applied {
-				w.onConflict(ctx, j, oidState, jlog, deleteKeyErr)
-				return *jlog
-			}
-		} else {
-			jlog.DropReason = w.dropReason("state_write", err)
-			jlog.Result = "dropped"
-			return *jlog
-		}
-	}
-
-	testhooks.Trigger(testhooks.PointAfterCas1)
-
-	out := w.transitionWithRetry(ctx, j, ctl, st1.Pending, resp.MtimeNs)
-	return w.commit(ctx, j, oidState, out, st1Raw, st1, st.Score, want, tot, today, hintToday, jlog, deleteKeyErr)
+	return w.execTask(ctx, task, w.rng, nil)
 }
 
 func (w *Worker) tombstone(

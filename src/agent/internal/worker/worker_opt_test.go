@@ -15,9 +15,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/strycks/rgw-tiering-agent/internal/clock"
+	"github.com/strycks/rgw-tiering-agent/internal/config"
+	"github.com/strycks/rgw-tiering-agent/internal/controlcache"
+	"github.com/strycks/rgw-tiering-agent/internal/inflight"
 	"github.com/strycks/rgw-tiering-agent/internal/job"
+	"github.com/strycks/rgw-tiering-agent/internal/observability"
+	"github.com/strycks/rgw-tiering-agent/internal/policy"
 	"github.com/strycks/rgw-tiering-agent/internal/state"
 	"github.com/strycks/rgw-tiering-agent/internal/store"
+	"github.com/strycks/rgw-tiering-agent/internal/transition"
 	"github.com/strycks/rgw-tiering-ingress/protocol"
 	tp "github.com/strycks/rgw-tiering-transition/protocol"
 )
@@ -1585,4 +1592,637 @@ func TestU_WO_16(t *testing.T) {
 			t.Fatalf("expected dropped/cas_unknown_not_applied, got result=%s drop_reason=%s", log.Result, log.DropReason)
 		}
 	})
+}
+
+// U-WO-18: Lane size 1: job A transition blocked in TransitionFunc; job B recalc (different K) via Handle completes and emits log while A is blocked; unblock A -> A committed; exactly 1 log per job
+func TestU_WO_18(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+	env := newTestEnv(nowSec)
+
+	lane := NewTransitionLane(1, 10, env.metrics)
+	lane.Start(context.Background())
+	defer func() {
+		lane.Close()
+		lane.Wait()
+	}()
+	env.worker.SetTransitionLane(lane)
+
+	// Setup Job A (transition)
+	jA := defaultJob(99)
+	jA.Key = "k_trans"
+	oidStateA := protocol.StateOID(jA.Tenant, jA.BucketInstance, jA.ShardVersion, jA.Shard)
+	stA := state.State{
+		Generation:  1,
+		Score:       2.0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     4,
+	}
+	rawA, err := state.Encode(stA)
+	if err != nil {
+		t.Fatalf("state.Encode A failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidStateA, jA.Key, nil, rawA); err != nil {
+		t.Fatalf("stateStore.CAS A failed: %v", err)
+	}
+	schedOIDA := scheduleOID(99, jA.Tenant, jA.BucketInstance, jA.ShardVersion, jA.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOIDA, jA.Key); err != nil {
+		t.Fatalf("schedStore.Insert A failed: %v", err)
+	}
+
+	// Setup Job B (recalc)
+	jB := defaultJob(99)
+	jB.Key = "k_recalc"
+	oidStateB := protocol.StateOID(jB.Tenant, jB.BucketInstance, jB.ShardVersion, jB.Shard)
+	stB := state.State{
+		Generation:  1,
+		Score:       2.0,
+		LastEvalDay: 98,
+		NextEvalDay: 99,
+		LastCnt:     2,
+	}
+	rawB, err := state.Encode(stB)
+	if err != nil {
+		t.Fatalf("state.Encode B failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidStateB, jB.Key, nil, rawB); err != nil {
+		t.Fatalf("stateStore.CAS B failed: %v", err)
+	}
+	schedOIDB := scheduleOID(99, jB.Tenant, jB.BucketInstance, jB.ShardVersion, jB.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOIDB, jB.Key); err != nil {
+		t.Fatalf("schedStore.Insert B failed: %v", err)
+	}
+	// Give B access delta to stay hot (score >= 1.0)
+	cntOIDB := protocol.CounterOID(jB.Tenant, jB.BucketInstance, jB.ShardVersion, 1, jB.Shard)
+	env.counterStore.Set(cntOIDB, jB.Key, 4)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+	blockA := make(chan struct{})
+	unblockA := make(chan struct{})
+	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		if string(req.Key) == jA.Key {
+			close(blockA)
+			<-unblockA
+		}
+		resp := env.trans.DefaultTransitionResp
+		resp.JobID = req.JobID
+		resp.Outcome = tp.OutcomeCompleted
+		return resp, nil
+	}
+
+	var logsMu sync.Mutex
+	logsA := []observability.JobLog{}
+	logsB := []observability.JobLog{}
+
+	emitA := func(l observability.JobLog) {
+		logsMu.Lock()
+		logsA = append(logsA, l)
+		logsMu.Unlock()
+	}
+	emitB := func(l observability.JobLog) {
+		logsMu.Lock()
+		logsB = append(logsB, l)
+		logsMu.Unlock()
+	}
+
+	// 1. Submit A. Since it transitions, Handle submits to lane and returns immediately.
+	env.worker.Handle(context.Background(), jA, emitA)
+
+	// Wait until A enters TransitionFunc and blocks
+	select {
+	case <-blockA:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for job A to block in TransitionFunc")
+	}
+
+	// Assert A has not emitted log yet
+	logsMu.Lock()
+	if len(logsA) != 0 {
+		t.Fatalf("expected 0 logs for A while blocked, got %d", len(logsA))
+	}
+	logsMu.Unlock()
+
+	// 2. Call Handle for B. Since B is recalc, Handle completes synchronously and calls emitB
+	env.worker.Handle(context.Background(), jB, emitB)
+
+	// Assert B completed and emitted log while A is still blocked!
+	logsMu.Lock()
+	if len(logsB) != 1 {
+		t.Fatalf("expected 1 log for B, got %d", len(logsB))
+	}
+	if logsB[0].Path != "recalc" || logsB[0].Result != "committed" {
+		t.Fatalf("expected B path=recalc result=committed, got path=%s result=%s", logsB[0].Path, logsB[0].Result)
+	}
+	if len(logsA) != 0 {
+		t.Fatalf("expected still 0 logs for A, got %d", len(logsA))
+	}
+	logsMu.Unlock()
+
+	// 3. Unblock A
+	close(unblockA)
+
+	// Wait for A to complete and emit log
+	for i := 0; i < 100; i++ {
+		logsMu.Lock()
+		countA := len(logsA)
+		logsMu.Unlock()
+		if countA == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	logsMu.Lock()
+	defer logsMu.Unlock()
+	if len(logsA) != 1 {
+		t.Fatalf("expected exactly 1 log for A, got %d", len(logsA))
+	}
+	if logsA[0].Path != "transition" || logsA[0].Result != "committed" {
+		t.Fatalf("expected A path=transition result=committed, got path=%s result=%s", logsA[0].Path, logsA[0].Result)
+	}
+	if len(logsB) != 1 {
+		t.Fatalf("expected exactly 1 log for B, got %d", len(logsB))
+	}
+}
+
+// U-WO-19: Inflight: while A is waiting/running in lane, TryAdd(key A) returns false; after A's log is emitted, TryAdd returns true; inflight removed before emit
+func TestU_WO_19(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+	env := newTestEnv(nowSec)
+
+	lane := NewTransitionLane(1, 10, env.metrics)
+	lane.Start(context.Background())
+	defer func() {
+		lane.Close()
+		lane.Wait()
+	}()
+	env.worker.SetTransitionLane(lane)
+
+	jA := defaultJob(99)
+	oidStateA := protocol.StateOID(jA.Tenant, jA.BucketInstance, jA.ShardVersion, jA.Shard)
+	stA := state.State{
+		Generation:  1,
+		Score:       2.0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     4,
+	}
+	rawA, _ := state.Encode(stA)
+	_ = env.stateStore.CAS(context.Background(), oidStateA, jA.Key, nil, rawA)
+	schedOIDA := scheduleOID(99, jA.Tenant, jA.BucketInstance, jA.ShardVersion, jA.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOIDA, jA.Key)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+	blockA := make(chan struct{})
+	unblockA := make(chan struct{})
+	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		close(blockA)
+		<-unblockA
+		resp := env.trans.DefaultTransitionResp
+		resp.JobID = req.JobID
+		resp.Outcome = tp.OutcomeCompleted
+		return resp, nil
+	}
+
+	// Add key A to inflight before Handle (fast worker simulation)
+	if !env.inf.TryAdd(jA.InflightKey()) {
+		t.Fatal("expected TryAdd to succeed initially")
+	}
+
+	emitCalled := make(chan struct{})
+	var emitLog observability.JobLog
+	emitA := func(l observability.JobLog) {
+		emitLog = l
+		// WI5: verify inflight key was ALREADY removed before emit is called!
+		if !env.inf.TryAdd(jA.InflightKey()) {
+			t.Errorf("expected inflight to be removed before emit")
+		} else {
+			env.inf.Remove(jA.InflightKey())
+		}
+		close(emitCalled)
+	}
+
+	env.worker.Handle(context.Background(), jA, emitA)
+
+	select {
+	case <-blockA:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for blockA")
+	}
+
+	// While A is blocked in lane, TryAdd must return false
+	if env.inf.TryAdd(jA.InflightKey()) {
+		t.Fatal("expected TryAdd to fail while A is running in lane")
+	}
+
+	close(unblockA)
+
+	select {
+	case <-emitCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for emitCalled")
+	}
+
+	if emitLog.Result != "committed" {
+		t.Fatalf("expected committed, got %s", emitLog.Result)
+	}
+
+	// After emit, TryAdd must succeed
+	if !env.inf.TryAdd(jA.InflightKey()) {
+		t.Fatal("expected TryAdd to succeed after emit")
+	}
+}
+
+// U-WO-20: Lease calculated at CAS1 in lane: lane busy with A; C waits; clock advances 10 minutes before C runs;
+// C's CAS1 not called while waiting; C's lease_until = clock at CAS1 + lease_ms; C's lane_wait_ms >= 0 and not null
+func TestU_WO_20(t *testing.T) {
+	ds := int64(86400)
+	nowSec := int64(100*86400 + 1000)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		CloseGraceMs:             10000,
+		LeaseMs:                  3600000,
+		DiscoverRpcTimeoutMs:     10000,
+		TransitionRpcTimeoutMs:   1800000,
+		TransitionRequeueDelayMs: 60000,
+		TransitionMaxAttempts:    3,
+		RetryBaseMs:              1,
+		RetryMaxMs:               5,
+		GCAfterDays:              1,
+		GCSpreadDays:             1,
+		Policy: policy.Policy{
+			EWMAAlpha: 0.5,
+			Tiers: []policy.Tier{
+				{StorageClass: "STANDARD", AlsoMatches: []string{}, MinScore: 1.0},
+				{StorageClass: "COLD", AlsoMatches: []string{}, MinScore: 0.25},
+				{StorageClass: "GLACIER", AlsoMatches: []string{}, MinScore: 0.0},
+			},
+			MinObjectSizeBytes: 0,
+			DeferDays:          1,
+			MaxEvalHorizonDays: 3650,
+		},
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+	ctlStore.Set("", "b1", &protocol.BucketControl{
+		BucketName:    "mybucket",
+		NumShards:     1,
+		ShardVersion:  0,
+		ReshardStatus: "ACTIVE",
+	})
+	ctlCache := controlcache.New(ctlStore)
+	trans := transition.NewFakeTransitioner()
+	metrics := observability.NewMetrics()
+	inf := inflight.NewSet()
+
+	w := NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
+
+	lane := NewTransitionLane(1, 10, metrics)
+	lane.Start(context.Background())
+	defer func() {
+		lane.Close()
+		lane.Wait()
+	}()
+	w.SetTransitionLane(lane)
+
+	// Job A
+	jA := job.Job{Day: 99, Tenant: "", BucketInstance: "b1", ShardVersion: 0, Shard: 0, Key: "k_A"}
+	oidStateA := protocol.StateOID(jA.Tenant, jA.BucketInstance, jA.ShardVersion, jA.Shard)
+	stA := state.State{Generation: 1, Score: 2.0, LastEvalDay: 97, NextEvalDay: 99, LastCnt: 4}
+	rawA, _ := state.Encode(stA)
+	_ = stateStore.CAS(context.Background(), oidStateA, jA.Key, nil, rawA)
+	schedOIDA := scheduleOID(99, jA.Tenant, jA.BucketInstance, jA.ShardVersion, jA.Shard)
+	_ = schedStore.Insert(context.Background(), schedOIDA, jA.Key)
+
+	// Job C
+	jC := job.Job{Day: 99, Tenant: "", BucketInstance: "b1", ShardVersion: 0, Shard: 0, Key: "k_C"}
+	oidStateC := protocol.StateOID(jC.Tenant, jC.BucketInstance, jC.ShardVersion, jC.Shard)
+	stC := state.State{Generation: 1, Score: 2.0, LastEvalDay: 97, NextEvalDay: 99, LastCnt: 4}
+	rawC, _ := state.Encode(stC)
+	_ = stateStore.CAS(context.Background(), oidStateC, jC.Key, nil, rawC)
+	schedOIDC := scheduleOID(99, jC.Tenant, jC.BucketInstance, jC.ShardVersion, jC.Shard)
+	_ = schedStore.Insert(context.Background(), schedOIDC, jC.Key)
+
+	trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+	trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+	trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+	blockA := make(chan struct{})
+	unblockA := make(chan struct{})
+
+	var cas1CountC atomic.Int32
+	var capturedLeaseUntilC uint64
+
+	stateStore.CASHook = func(n int, oid, key string, cur, next []byte) error {
+		if key == jC.Key {
+			st, err := state.Decode(next)
+			if err == nil && st.Pending != nil {
+				cas1CountC.Add(1)
+				capturedLeaseUntilC = st.Pending.LeaseUntilUnixMs
+			}
+		}
+		return nil
+	}
+
+	trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		if string(req.Key) == jA.Key {
+			close(blockA)
+			<-unblockA
+		}
+		resp := trans.DefaultTransitionResp
+		resp.JobID = req.JobID
+		resp.Outcome = tp.OutcomeCompleted
+		return resp, nil
+	}
+
+	w.Handle(context.Background(), jA, func(l observability.JobLog) {})
+
+	select {
+	case <-blockA:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for blockA")
+	}
+
+	// Submit C while A occupies lane
+	doneC := make(chan struct{})
+	var logC observability.JobLog
+	w.Handle(context.Background(), jC, func(l observability.JobLog) {
+		logC = l
+		close(doneC)
+	})
+
+	// While C is waiting in lane, verify CAS1 for C was NOT called
+	if cas1CountC.Load() != 0 {
+		t.Fatalf("expected 0 CAS1 calls for C while waiting, got %d", cas1CountC.Load())
+	}
+
+	// Advance clock by 10 minutes (600 seconds)
+	clk.Set(time.Unix(nowSec+600, 0))
+	expectedLeaseUntil := uint64((nowSec+600)*1000) + uint64(cfg.LeaseMs)
+
+	// Unblock A so C runs
+	close(unblockA)
+
+	select {
+	case <-doneC:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for C to complete")
+	}
+
+	if logC.Result != "committed" {
+		t.Fatalf("expected C committed, got %s", logC.Result)
+	}
+	if logC.LaneWaitMs == nil {
+		t.Fatal("expected C lane_wait_ms != nil")
+	}
+	if *logC.LaneWaitMs < 0 {
+		t.Fatalf("expected C lane_wait_ms >= 0, got %d", *logC.LaneWaitMs)
+	}
+
+	if cas1CountC.Load() == 0 {
+		t.Fatal("expected CAS1 to have been called for C")
+	}
+	if capturedLeaseUntilC != expectedLeaseUntil {
+		t.Fatalf("expected lease_until=%d, got %d", expectedLeaseUntil, capturedLeaseUntilC)
+	}
+}
+
+// U-WO-21: Task waiting in lane across day boundary: drop transition_day_changed; no CAS1; no TRANSITION; state unchanged; entry kept; inflight removed
+func TestU_WO_21(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+	env := newTestEnv(nowSec)
+
+	lane := NewTransitionLane(1, 10, env.metrics)
+	lane.Start(context.Background())
+	defer func() {
+		lane.Close()
+		lane.Wait()
+	}()
+	env.worker.SetTransitionLane(lane)
+
+	// Job A
+	jA := defaultJob(99)
+	jA.Key = "k_A"
+	oidStateA := protocol.StateOID(jA.Tenant, jA.BucketInstance, jA.ShardVersion, jA.Shard)
+	stA := state.State{Generation: 1, Score: 2.0, LastEvalDay: 97, NextEvalDay: 99, LastCnt: 4}
+	rawA, _ := state.Encode(stA)
+	_ = env.stateStore.CAS(context.Background(), oidStateA, jA.Key, nil, rawA)
+	schedOIDA := scheduleOID(99, jA.Tenant, jA.BucketInstance, jA.ShardVersion, jA.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOIDA, jA.Key)
+
+	// Job C
+	jC := defaultJob(99)
+	jC.Key = "k_C"
+	oidStateC := protocol.StateOID(jC.Tenant, jC.BucketInstance, jC.ShardVersion, jC.Shard)
+	stC := state.State{Generation: 1, Score: 2.0, LastEvalDay: 97, NextEvalDay: 99, LastCnt: 4}
+	rawC, _ := state.Encode(stC)
+	_ = env.stateStore.CAS(context.Background(), oidStateC, jC.Key, nil, rawC)
+	schedOIDC := scheduleOID(99, jC.Tenant, jC.BucketInstance, jC.ShardVersion, jC.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOIDC, jC.Key)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+	blockA := make(chan struct{})
+	unblockA := make(chan struct{})
+
+	var cas1CountC atomic.Int32
+	var transitionCallsC atomic.Int32
+
+	env.stateStore.CASHook = func(n int, oid, key string, cur, next []byte) error {
+		if key == jC.Key {
+			cas1CountC.Add(1)
+		}
+		return nil
+	}
+
+	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		if string(req.Key) == jA.Key {
+			close(blockA)
+			<-unblockA
+		}
+		if string(req.Key) == jC.Key {
+			transitionCallsC.Add(1)
+		}
+		resp := env.trans.DefaultTransitionResp
+		resp.JobID = req.JobID
+		resp.Outcome = tp.OutcomeCompleted
+		return resp, nil
+	}
+
+	env.worker.Handle(context.Background(), jA, func(l observability.JobLog) {})
+
+	select {
+	case <-blockA:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for blockA")
+	}
+
+	// Add C to inflight and submit
+	env.inf.TryAdd(jC.InflightKey())
+	doneC := make(chan struct{})
+	var logC observability.JobLog
+	env.worker.Handle(context.Background(), jC, func(l observability.JobLog) {
+		logC = l
+		close(doneC)
+	})
+
+	// Advance clock to day 101 (new day)
+	env.clk.Set(time.Unix(101*60+10, 0))
+
+	close(unblockA)
+
+	select {
+	case <-doneC:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for C")
+	}
+
+	if logC.Result != "dropped" || logC.DropReason != "transition_day_changed" {
+		t.Fatalf("expected dropped/transition_day_changed, got result=%s drop_reason=%s", logC.Result, logC.DropReason)
+	}
+
+	if cas1CountC.Load() != 0 {
+		t.Fatalf("expected 0 CAS1 for C, got %d", cas1CountC.Load())
+	}
+	if transitionCallsC.Load() != 0 {
+		t.Fatalf("expected 0 TRANSITION calls for C, got %d", transitionCallsC.Load())
+	}
+
+	// State of C unchanged
+	rawCurrentC, err := env.stateStore.Read(context.Background(), oidStateC, jC.Key)
+	if err != nil {
+		t.Fatalf("stateStore.Read C failed: %v", err)
+	}
+	if !bytes.Equal(rawCurrentC, rawC) {
+		t.Fatal("expected state of C to be unchanged")
+	}
+
+	// Schedule entry kept
+	hasC, err := env.schedStore.HasKey(context.Background(), schedOIDC, jC.Key)
+	if err != nil {
+		t.Fatalf("schedStore.HasKey C failed: %v", err)
+	}
+	if !hasC {
+		t.Fatal("expected schedule entry for C to be kept")
+	}
+
+	// Inflight removed
+	if !env.inf.TryAdd(jC.InflightKey()) {
+		t.Fatal("expected inflight to be removed for C")
+	}
+}
+
+// U-WO-22: Lane size 2, two tasks of the same Worker run concurrently with BUSY then COMPLETED: both committed; measured 2 concurrent TRANSITION; race-free
+func TestU_WO_22(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+	env := newTestEnv(nowSec)
+
+	lane := NewTransitionLane(2, 10, env.metrics)
+	lane.Start(context.Background())
+	defer func() {
+		lane.Close()
+		lane.Wait()
+	}()
+	env.worker.SetTransitionLane(lane)
+
+	// Job 1
+	j1 := defaultJob(99)
+	j1.Key = "k_1"
+	oidState1 := protocol.StateOID(j1.Tenant, j1.BucketInstance, j1.ShardVersion, j1.Shard)
+	st1 := state.State{Generation: 1, Score: 2.0, LastEvalDay: 97, NextEvalDay: 99, LastCnt: 4}
+	raw1, _ := state.Encode(st1)
+	_ = env.stateStore.CAS(context.Background(), oidState1, j1.Key, nil, raw1)
+	schedOID1 := scheduleOID(99, j1.Tenant, j1.BucketInstance, j1.ShardVersion, j1.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID1, j1.Key)
+
+	// Job 2
+	j2 := defaultJob(99)
+	j2.Key = "k_2"
+	oidState2 := protocol.StateOID(j2.Tenant, j2.BucketInstance, j2.ShardVersion, j2.Shard)
+	st2 := state.State{Generation: 1, Score: 2.0, LastEvalDay: 97, NextEvalDay: 99, LastCnt: 4}
+	raw2, _ := state.Encode(st2)
+	_ = env.stateStore.CAS(context.Background(), oidState2, j2.Key, nil, raw2)
+	schedOID2 := scheduleOID(99, j2.Tenant, j2.BucketInstance, j2.ShardVersion, j2.Shard)
+	_ = env.schedStore.Insert(context.Background(), schedOID2, j2.Key)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+	var curConcurrent atomic.Int64
+	var maxConcurrent atomic.Int64
+	barrier := make(chan struct{})
+	var inBarrier atomic.Int64
+
+	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		c := curConcurrent.Add(1)
+		defer curConcurrent.Add(-1)
+		for {
+			m := maxConcurrent.Load()
+			if c > m {
+				if maxConcurrent.CompareAndSwap(m, c) {
+					break
+				}
+			} else {
+				break
+			}
+		}
+
+		resp := env.trans.DefaultTransitionResp
+		resp.JobID = req.JobID
+
+		// Attempt 1: synchronize in barrier, observe concurrency 2, return BUSY
+		if n := inBarrier.Add(1); n <= 2 {
+			if n == 2 {
+				close(barrier)
+			}
+			select {
+			case <-barrier:
+			case <-time.After(2 * time.Second):
+			}
+			resp.Outcome = tp.OutcomeBusy
+			return resp, nil
+		}
+
+		// Attempt 2: retry succeeded
+		resp.Outcome = tp.OutcomeCompleted
+		return resp, nil
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var log1, log2 observability.JobLog
+
+	env.worker.Handle(context.Background(), j1, func(l observability.JobLog) {
+		log1 = l
+		wg.Done()
+	})
+	env.worker.Handle(context.Background(), j2, func(l observability.JobLog) {
+		log2 = l
+		wg.Done()
+	})
+
+	wg.Wait()
+
+	if maxConcurrent.Load() < 2 {
+		t.Fatalf("expected max concurrent transitions >= 2, got %d", maxConcurrent.Load())
+	}
+	if log1.Result != "committed" {
+		t.Fatalf("expected job 1 committed, got %s", log1.Result)
+	}
+	if log2.Result != "committed" {
+		t.Fatalf("expected job 2 committed, got %s", log2.Result)
+	}
 }

@@ -233,18 +233,23 @@ func runDaemon(args []string) {
 	defer stopSignal()
 
 	workers := make([]*worker.Worker, cfg.WorkerCount)
+	pendingCache := worker.NewPendingCache()
+	lane := worker.NewTransitionLane(cfg.TransitionLaneSize, cfg.TransitionLaneCapacity, metrics)
 	for i := 0; i < cfg.WorkerCount; i++ {
 		workers[i] = worker.NewWorker(
 			i, cfg, ds, ingressIDs, clk,
 			wStoresList[i].State, wStoresList[i].Counter, wStoresList[i].Schedule,
 			ctlCache, trans, metrics, inf, logger,
 		)
+		workers[i].SetPendingCache(pendingCache)
+		workers[i].SetTransitionLane(lane)
 	}
 
 	deps := lifecycle.Deps{
 		Cfg:       cfg,
 		Scheduler: sched,
 		Workers:   workers,
+		Lane:      lane,
 		Queue:     q,
 		Inflight:  inf,
 		Metrics:   metrics,
@@ -304,12 +309,16 @@ func runOnce(args []string) {
 	trans := transition.NewClient(cfg.TransitionSocket, time.Duration(cfg.TransitionDialTimeoutMs)*time.Millisecond)
 
 	workers := make([]*worker.Worker, cfg.WorkerCount)
+	pendingCache := worker.NewPendingCache()
+	lane := worker.NewTransitionLane(cfg.TransitionLaneSize, cfg.TransitionLaneCapacity, metrics)
 	for i := 0; i < cfg.WorkerCount; i++ {
 		workers[i] = worker.NewWorker(
 			i, cfg, ds, ingressIDs, clk,
 			wStoresList[i].State, wStoresList[i].Counter, wStoresList[i].Schedule,
 			ctlCache, trans, metrics, inf, logger,
 		)
+		workers[i].SetPendingCache(pendingCache)
+		workers[i].SetTransitionLane(lane)
 	}
 
 	nowSec := clk.Now().Unix()
@@ -345,6 +354,7 @@ func runOnce(args []string) {
 		Cfg:       cfg,
 		Scheduler: sched,
 		Workers:   workers,
+		Lane:      lane,
 		Queue:     q,
 		Inflight:  inf,
 		Metrics:   metrics,

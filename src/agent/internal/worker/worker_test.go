@@ -22,6 +22,7 @@ import (
 	"github.com/strycks/rgw-tiering-agent/internal/clock"
 	"github.com/strycks/rgw-tiering-agent/internal/config"
 	"github.com/strycks/rgw-tiering-agent/internal/controlcache"
+	"github.com/strycks/rgw-tiering-agent/internal/inflight"
 	"github.com/strycks/rgw-tiering-agent/internal/job"
 	"github.com/strycks/rgw-tiering-agent/internal/observability"
 	"github.com/strycks/rgw-tiering-agent/internal/policy"
@@ -44,6 +45,7 @@ type testEnv struct {
 	ctlCache     *controlcache.Cache
 	trans        *transition.FakeTransitioner
 	metrics      *observability.Metrics
+	inf          *inflight.Set
 	worker       *Worker
 }
 
@@ -88,8 +90,9 @@ func newTestEnv(nowSec int64) *testEnv {
 	ctlCache := controlcache.New(ctlStore)
 	trans := transition.NewFakeTransitioner()
 	metrics := observability.NewMetrics()
+	inf := inflight.NewSet()
 
-	w := NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, nil, nil)
+	w := NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
 
 	return &testEnv{
 		cfg:          cfg,
@@ -102,6 +105,7 @@ func newTestEnv(nowSec int64) *testEnv {
 		ctlCache:     ctlCache,
 		trans:        trans,
 		metrics:      metrics,
+		inf:          inf,
 		worker:       w,
 	}
 }

@@ -6,6 +6,8 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -458,5 +460,111 @@ func TestU_WO_17(t *testing.T) {
 	_, err = Load(strings.NewReader(jsonNull))
 	if err == nil || !strings.Contains(err.Error(), "null value not allowed") {
 		t.Fatalf("expected null error, got: %v", err)
+	}
+}
+
+// U-WO-25: transition_lane_size and transition_lane_capacity:
+// defaults 1 and 64; 0 is an error; 257 is an error; capacity 65537 is an error; null is an error;
+// config.vstart.json and config.example.json load.
+func TestU_WO_25(t *testing.T) {
+	cephConf := writeTempFile(t, "[global]\n")
+	keyring := writeTempFile(t, "[client.admin]\nkey = AQB\n")
+	ingressFile := writeTempFile(t, "1\n")
+
+	base := validMinimalJSON(cephConf, keyring, ingressFile)
+
+	// 1. Defaults
+	cfg, err := Load(strings.NewReader(base))
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.TransitionLaneSize != 1 {
+		t.Fatalf("expected default TransitionLaneSize=1, got %d", cfg.TransitionLaneSize)
+	}
+	if cfg.TransitionLaneCapacity != 64 {
+		t.Fatalf("expected default TransitionLaneCapacity=64, got %d", cfg.TransitionLaneCapacity)
+	}
+
+	// 2. size 0 error
+	jsonSize0 := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"transition_lane_size": 0}`
+	_, err = Load(strings.NewReader(jsonSize0))
+	if err == nil || !strings.Contains(err.Error(), "transition_lane_size must be 1..256") {
+		t.Fatalf("expected 1..256 error for size 0, got: %v", err)
+	}
+
+	// 3. size 257 error
+	jsonSize257 := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"transition_lane_size": 257}`
+	_, err = Load(strings.NewReader(jsonSize257))
+	if err == nil || !strings.Contains(err.Error(), "transition_lane_size must be 1..256") {
+		t.Fatalf("expected 1..256 error for size 257, got: %v", err)
+	}
+
+	// 4. capacity 0 error
+	jsonCap0 := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"transition_lane_capacity": 0}`
+	_, err = Load(strings.NewReader(jsonCap0))
+	if err == nil || !strings.Contains(err.Error(), "transition_lane_capacity must be 1..65536") {
+		t.Fatalf("expected 1..65536 error for cap 0, got: %v", err)
+	}
+
+	// 5. capacity 65537 error
+	jsonCap65537 := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"transition_lane_capacity": 65537}`
+	_, err = Load(strings.NewReader(jsonCap65537))
+	if err == nil || !strings.Contains(err.Error(), "transition_lane_capacity must be 1..65536") {
+		t.Fatalf("expected 1..65536 error for cap 65537, got: %v", err)
+	}
+
+	// 6. null rejected
+	jsonNullSize := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"transition_lane_size": null}`
+	_, err = Load(strings.NewReader(jsonNullSize))
+	if err == nil || !strings.Contains(err.Error(), "null value not allowed") {
+		t.Fatalf("expected null error for lane size, got: %v", err)
+	}
+	jsonNullCap := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"transition_lane_capacity": null}`
+	_, err = Load(strings.NewReader(jsonNullCap))
+	if err == nil || !strings.Contains(err.Error(), "null value not allowed") {
+		t.Fatalf("expected null error for lane cap, got: %v", err)
+	}
+
+	// 7. config.example.json loads with mock files
+	exampleData, err := os.ReadFile("../../config.example.json")
+	if err != nil {
+		t.Fatalf("failed to read config.example.json: %v", err)
+	}
+	var exMap map[string]interface{}
+	if err := json.Unmarshal(exampleData, &exMap); err != nil {
+		t.Fatalf("unmarshal config.example.json failed: %v", err)
+	}
+	exMap["ceph_conf"] = cephConf
+	exMap["keyring_path"] = keyring
+	exMap["ingress_ids_file"] = ingressFile
+	exJSON, _ := json.Marshal(exMap)
+	cfgEx, err := Load(bytes.NewReader(exJSON))
+	if err != nil {
+		t.Fatalf("Load config.example.json failed: %v", err)
+	}
+	if cfgEx.TransitionLaneSize != 1 || cfgEx.TransitionLaneCapacity != 64 || cfgEx.TransitionRequeueDelayMs != 60000 {
+		t.Fatalf("unexpected values in config.example.json: size=%d cap=%d delay=%d", cfgEx.TransitionLaneSize, cfgEx.TransitionLaneCapacity, cfgEx.TransitionRequeueDelayMs)
+	}
+
+	// 8. config.vstart.json loads with mock files
+	vstartData, err := os.ReadFile("../../config.vstart.json")
+	if err != nil {
+		t.Fatalf("failed to read config.vstart.json: %v", err)
+	}
+	var vsMap map[string]interface{}
+	if err := json.Unmarshal(vstartData, &vsMap); err != nil {
+		t.Fatalf("unmarshal config.vstart.json failed: %v", err)
+	}
+	vsMap["ceph_conf"] = cephConf
+	vsMap["keyring_path"] = keyring
+	vsMap["ingress_ids_file"] = ingressFile
+	vsMap["transition_socket"] = "/tmp/transition.sock"
+	vsJSON, _ := json.Marshal(vsMap)
+	cfgVs, err := Load(bytes.NewReader(vsJSON))
+	if err != nil {
+		t.Fatalf("Load config.vstart.json failed: %v", err)
+	}
+	if cfgVs.TransitionLaneSize != 2 || cfgVs.TransitionLaneCapacity != 64 || cfgVs.TransitionRequeueDelayMs != 60000 {
+		t.Fatalf("unexpected values in config.vstart.json: size=%d cap=%d delay=%d", cfgVs.TransitionLaneSize, cfgVs.TransitionLaneCapacity, cfgVs.TransitionRequeueDelayMs)
 	}
 }

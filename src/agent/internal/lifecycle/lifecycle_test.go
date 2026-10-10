@@ -613,3 +613,298 @@ func TestU_LC_04(t *testing.T) {
 		}
 	})
 }
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *safeBuffer) Count(sep []byte) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return bytes.Count(s.buf.Bytes(), sep)
+}
+
+func (s *safeBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+// U-WO-23: Once with lane size 1, capacity 1: 3 transition jobs and 2 recalc jobs -> summary Jobs=5, Committed=5; max concurrent TRANSITION = 1; 5 logs
+func TestU_WO_23(t *testing.T) {
+	nowSec := int64(300)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+	ds := int64(60)
+
+	cfg := &config.ResolvedConfig{
+		ShutdownGraceMs:        100,
+		CloseGraceMs:           0,
+		DiscoverRpcTimeoutMs:   10000,
+		TransitionRpcTimeoutMs: 10000,
+		TransitionMaxAttempts:  3,
+		RetryBaseMs:            1,
+		RetryMaxMs:             5,
+		TransitionLaneSize:     1,
+		TransitionLaneCapacity: 1,
+		Policy: policy.Policy{
+			EWMAAlpha: 0.5,
+			Tiers: []policy.Tier{
+				{StorageClass: "STANDARD", MinScore: 1.0},
+				{StorageClass: "COLD", MinScore: 0.25},
+				{StorageClass: "GLACIER", MinScore: 0.0},
+			},
+			MaxEvalHorizonDays: 365,
+		},
+	}
+
+	schedStore := store.NewFakeScheduleStore()
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	ctlStore := store.NewFakeControlStore()
+	ctlStore.Set("", "b1", &protocol.BucketControl{BucketName: "b1", ShardVersion: 0, NumShards: 1, ReshardStatus: "ACTIVE"})
+	ctlCache := controlcache.New(ctlStore)
+	trans := transition.NewFakeTransitioner()
+	metrics := observability.NewMetrics()
+	q := queue.NewChannelQueue(10)
+	inf := inflight.NewSet()
+
+	safeBuf := &safeBuffer{}
+	logger := observability.NewLogger(safeBuf)
+
+	var curTransitions atomic.Int64
+	var maxTransitions atomic.Int64
+	trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		c := curTransitions.Add(1)
+		defer curTransitions.Add(-1)
+		for {
+			m := maxTransitions.Load()
+			if c > m {
+				if maxTransitions.CompareAndSwap(m, c) {
+					break
+				}
+			} else {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+		resp := trans.DefaultTransitionResp
+		resp.JobID = req.JobID
+		resp.Outcome = tp.OutcomeCompleted
+		return resp, nil
+	}
+
+	schedOID, _ := protocol.ScheduleOID(3, "", "b1", 0, 0)
+	oidState := protocol.StateOID("", "b1", 0, 0)
+
+	// 3 transition jobs: t1, t2, t3
+	for _, key := range []string{"t1", "t2", "t3"} {
+		st := state.State{Generation: 1, Score: 2.0, LastEvalDay: 1, NextEvalDay: 3, LastCnt: 4}
+		raw, _ := state.Encode(st)
+		_ = stateStore.CAS(context.Background(), oidState, key, nil, raw)
+		_ = schedStore.Insert(context.Background(), schedOID, key)
+	}
+
+	// 2 recalc jobs: r1, r2
+	for _, key := range []string{"r1", "r2"} {
+		st := state.State{Generation: 1, Score: 2.0, LastEvalDay: 2, NextEvalDay: 3, LastCnt: 2}
+		raw, _ := state.Encode(st)
+		_ = stateStore.CAS(context.Background(), oidState, key, nil, raw)
+		_ = schedStore.Insert(context.Background(), schedOID, key)
+		cntOID := protocol.CounterOID("", "b1", 0, 1, 0)
+		counterStore.Set(cntOID, key, 4)
+	}
+
+	lane := worker.NewTransitionLane(1, 1, metrics)
+	w0 := worker.NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, logger)
+	w1 := worker.NewWorker(1, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, logger)
+	w0.SetTransitionLane(lane)
+	w1.SetTransitionLane(lane)
+
+	sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics, logger)
+
+	d := Deps{
+		Cfg:       cfg,
+		Scheduler: sched,
+		Workers:   []*worker.Worker{w0, w1},
+		Lane:      lane,
+		Queue:     q,
+		Inflight:  inf,
+		Metrics:   metrics,
+		Log:       logger,
+	}
+
+	sigCtx := context.Background()
+	sel := scheduler.Selection{ClosedDay: 3}
+
+	summary, err := Once(sigCtx, d, sel)
+	if err != nil {
+		t.Fatalf("Once failed: %v", err)
+	}
+
+	if summary.Jobs != 5 {
+		t.Fatalf("expected 5 jobs, got %d", summary.Jobs)
+	}
+	if summary.Committed != 5 {
+		t.Fatalf("expected 5 committed, got %d", summary.Committed)
+	}
+	if maxTransitions.Load() != 1 {
+		t.Fatalf("expected maxTransitions == 1, got %d", maxTransitions.Load())
+	}
+
+	numLogs := safeBuf.Count([]byte("\n"))
+	if numLogs != 5 {
+		t.Fatalf("expected 5 logs, got %d", numLogs)
+	}
+}
+
+// U-WO-24: Run: TRANSITION running is blocked and 1 task waiting; stop signal; grace expires ->
+// TRANSITION receives ctx cancel -> deferred, PENDING kept; waiting task drops transition_lane_canceled without CAS1;
+// all goroutines exit; exactly 1 log per job
+func TestU_WO_24(t *testing.T) {
+	nowSec := int64(300)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+	ds := int64(60)
+
+	cfg := &config.ResolvedConfig{
+		ShutdownGraceMs:        50,
+		CloseGraceMs:           0,
+		SchedulerTickMs:        100000,
+		DiscoverRpcTimeoutMs:   10000,
+		TransitionRpcTimeoutMs: 10000,
+		TransitionMaxAttempts:  1,
+		RetryBaseMs:            1,
+		RetryMaxMs:             5,
+		TransitionLaneSize:     1,
+		TransitionLaneCapacity: 1,
+		Policy: policy.Policy{
+			EWMAAlpha: 0.5,
+			Tiers: []policy.Tier{
+				{StorageClass: "STANDARD", MinScore: 1.0},
+				{StorageClass: "COLD", MinScore: 0.25},
+				{StorageClass: "GLACIER", MinScore: 0.0},
+			},
+			MaxEvalHorizonDays: 365,
+		},
+	}
+
+	schedStore := store.NewFakeScheduleStore()
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	ctlStore := store.NewFakeControlStore()
+	ctlStore.Set("", "b1", &protocol.BucketControl{BucketName: "b1", ShardVersion: 0, NumShards: 1, ReshardStatus: "ACTIVE"})
+	ctlCache := controlcache.New(ctlStore)
+	trans := transition.NewFakeTransitioner()
+	metrics := observability.NewMetrics()
+	q := queue.NewChannelQueue(10)
+	inf := inflight.NewSet()
+
+	safeBuf := &safeBuffer{}
+	logger := observability.NewLogger(safeBuf)
+
+	oidState := protocol.StateOID("", "b1", 0, 0)
+	st1 := state.State{Generation: 1, Score: 2.0, LastEvalDay: 1, NextEvalDay: 3, LastCnt: 4}
+	raw1, _ := state.Encode(st1)
+	_ = stateStore.CAS(context.Background(), oidState, "k_trans1", nil, raw1)
+
+	st2 := state.State{Generation: 1, Score: 2.0, LastEvalDay: 1, NextEvalDay: 3, LastCnt: 4}
+	raw2, _ := state.Encode(st2)
+	_ = stateStore.CAS(context.Background(), oidState, "k_trans2", nil, raw2)
+
+	var cas1CountJ2 atomic.Int32
+	stateStore.CASHook = func(n int, oid, key string, cur, next []byte) error {
+		if key == "k_trans2" {
+			st, err := state.Decode(next)
+			if err == nil && st.Pending != nil {
+				cas1CountJ2.Add(1)
+			}
+		}
+		return nil
+	}
+
+	j1Running := make(chan struct{})
+	trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		if string(req.Key) == "k_trans1" {
+			close(j1Running)
+			<-ctx.Done()
+			return tp.Response{}, ctx.Err()
+		}
+		resp := trans.DefaultTransitionResp
+		resp.JobID = req.JobID
+		resp.Outcome = tp.OutcomeCompleted
+		return resp, nil
+	}
+
+	_ = q.Push(context.Background(), job.Job{Day: 3, Tenant: "", BucketInstance: "b1", ShardVersion: 0, Shard: 0, Key: "k_trans1"})
+	_ = q.Push(context.Background(), job.Job{Day: 3, Tenant: "", BucketInstance: "b1", ShardVersion: 0, Shard: 0, Key: "k_trans2"})
+
+	lane := worker.NewTransitionLane(1, 1, metrics)
+	w0 := worker.NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, logger)
+	w0.SetTransitionLane(lane)
+
+	sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics, logger)
+
+	d := Deps{
+		Cfg:       cfg,
+		Scheduler: sched,
+		Workers:   []*worker.Worker{w0},
+		Lane:      lane,
+		Queue:     q,
+		Inflight:  inf,
+		Metrics:   metrics,
+		Log:       logger,
+	}
+
+	sigCtx, cancelSig := context.WithCancel(context.Background())
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- Run(sigCtx, d)
+	}()
+
+	select {
+	case <-j1Running:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for j1 to enter TransitionFunc")
+	}
+
+	// Stop signal while j1 is in transition and j2 is in lane
+	cancelSig()
+
+	select {
+	case err := <-runErrCh:
+		if err != nil {
+			t.Fatalf("Run returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run timed out on shutdown")
+	}
+
+	if cas1CountJ2.Load() != 0 {
+		t.Fatalf("expected 0 CAS1 calls for j2, got %d", cas1CountJ2.Load())
+	}
+
+	// Verify j1's PENDING is kept
+	rawJ1, err := stateStore.Read(context.Background(), oidState, "k_trans1")
+	if err != nil {
+		t.Fatalf("stateStore.Read j1 failed: %v", err)
+	}
+	stJ1, err := state.Decode(rawJ1)
+	if err != nil {
+		t.Fatalf("state.Decode j1 failed: %v", err)
+	}
+	if stJ1.Pending == nil {
+		t.Fatal("expected j1 PENDING to be kept")
+	}
+
+	// Verify exactly 2 logs
+	numLogs := safeBuf.Count([]byte("\n"))
+	if numLogs != 2 {
+		t.Fatalf("expected 2 logs, got %d. Logs:\n%s", numLogs, safeBuf.String())
+	}
+}

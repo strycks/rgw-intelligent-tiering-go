@@ -45,6 +45,8 @@ type Config struct {
 	LeaseMs                   *int          `json:"lease_ms,omitempty"`
 	TransitionRequeueDelayMs  *int          `json:"transition_requeue_delay_ms,omitempty"`
 	TransitionMaxAttempts     *int          `json:"transition_max_attempts,omitempty"`
+	TransitionLaneSize        *int          `json:"transition_lane_size,omitempty"`
+	TransitionLaneCapacity    *int          `json:"transition_lane_capacity,omitempty"`
 	RetryBaseMs               *int          `json:"retry_base_ms,omitempty"`
 	RetryMaxMs                *int          `json:"retry_max_ms,omitempty"`
 	WorkerCount               *int          `json:"worker_count,omitempty"`
@@ -82,6 +84,8 @@ type ResolvedConfig struct {
 	LeaseMs                  int
 	TransitionRequeueDelayMs int
 	TransitionMaxAttempts    int
+	TransitionLaneSize       int
+	TransitionLaneCapacity   int
 	RetryBaseMs              int
 	RetryMaxMs               int
 	WorkerCount              int
@@ -229,6 +233,8 @@ func Load(r io.Reader) (*ResolvedConfig, error) {
 		LeaseMs:                  defaultInt(raw.LeaseMs, 3600000),
 		TransitionRequeueDelayMs: defaultInt(raw.TransitionRequeueDelayMs, 60000),
 		TransitionMaxAttempts:    defaultInt(raw.TransitionMaxAttempts, 3),
+		TransitionLaneSize:       defaultInt(raw.TransitionLaneSize, 1),
+		TransitionLaneCapacity:   defaultInt(raw.TransitionLaneCapacity, 64),
 		RetryBaseMs:              defaultInt(raw.RetryBaseMs, 200),
 		RetryMaxMs:               defaultInt(raw.RetryMaxMs, 5000),
 		WorkerCount:              defaultInt(raw.WorkerCount, 2),
@@ -421,6 +427,12 @@ func (c *ResolvedConfig) ValidateStatic() error {
 	}
 	if c.TransitionMaxAttempts < 1 || c.TransitionMaxAttempts > 20 {
 		return fmt.Errorf("%w: transition_max_attempts must be 1..20", ErrConfigValidation)
+	}
+	if c.TransitionLaneSize < 1 || c.TransitionLaneSize > 256 {
+		return fmt.Errorf("%w: transition_lane_size must be 1..256", ErrConfigValidation)
+	}
+	if c.TransitionLaneCapacity < 1 || c.TransitionLaneCapacity > 65536 {
+		return fmt.Errorf("%w: transition_lane_capacity must be 1..65536", ErrConfigValidation)
 	}
 	if c.RetryBaseMs < 1 || c.RetryBaseMs > 60000 {
 		return fmt.Errorf("%w: retry_base_ms must be 1..60000", ErrConfigValidation)

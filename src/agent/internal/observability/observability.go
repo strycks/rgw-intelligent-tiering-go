@@ -48,6 +48,7 @@ type JobLog struct {
 	NextEvalDay       *int64   `json:"next_eval_day"`
 	DurationMs        int64    `json:"duration_ms"`
 	LeaseRequeued     bool     `json:"lease_requeued"`
+	LaneWaitMs        *int64   `json:"lane_wait_ms"`
 }
 
 type DiagLog struct {
@@ -107,6 +108,8 @@ type MetricsSnapshot struct {
 	BucketMarkedDeleted     uint64 `json:"bucket_marked_deleted"`
 	PendingCacheHit         uint64 `json:"pending_cache_hit"`
 	TransitionRequeued      uint64 `json:"transition_requeued"`
+	TransitionLaneQueued    int    `json:"transition_lane_queued"`
+	TransitionLaneActive    int    `json:"transition_lane_active"`
 }
 
 type Metrics struct {
@@ -151,11 +154,9 @@ type Metrics struct {
 	bucketMarkedDeleted     uint64
 	pendingCacheHit         uint64
 	transitionRequeued      uint64
+	transitionLaneQueued    int64
+	transitionLaneActive    int64
 }
-
-var (
-	_stdoutMu sync.Mutex
-)
 
 func NewMetrics() *Metrics {
 	return &Metrics{}
@@ -203,6 +204,9 @@ func (m *Metrics) IncGCCounterConflict()       { atomic.AddUint64(&m.gcCounterCo
 func (m *Metrics) IncBucketMarkedDeleted()     { atomic.AddUint64(&m.bucketMarkedDeleted, 1) }
 func (m *Metrics) IncPendingCacheHit()         { atomic.AddUint64(&m.pendingCacheHit, 1) }
 func (m *Metrics) IncTransitionRequeued()      { atomic.AddUint64(&m.transitionRequeued, 1) }
+func (m *Metrics) SetTransitionLaneQueued(n int) { atomic.StoreInt64(&m.transitionLaneQueued, int64(n)) }
+func (m *Metrics) IncTransitionLaneActive()     { atomic.AddInt64(&m.transitionLaneActive, 1) }
+func (m *Metrics) DecTransitionLaneActive()     { atomic.AddInt64(&m.transitionLaneActive, -1) }
 
 func (m *Metrics) IncResult(res string) {
 	switch res {
@@ -293,6 +297,8 @@ func (m *Metrics) Snapshot(queueLen, inflight int) MetricsSnapshot {
 		BucketMarkedDeleted:     atomic.LoadUint64(&m.bucketMarkedDeleted),
 		PendingCacheHit:         atomic.LoadUint64(&m.pendingCacheHit),
 		TransitionRequeued:      atomic.LoadUint64(&m.transitionRequeued),
+		TransitionLaneQueued:    int(atomic.LoadInt64(&m.transitionLaneQueued)),
+		TransitionLaneActive:    int(atomic.LoadInt64(&m.transitionLaneActive)),
 	}
 }
 
