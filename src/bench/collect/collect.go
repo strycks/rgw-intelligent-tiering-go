@@ -287,32 +287,35 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 
 	var statuses []QueryStatus
 
+	recordQueryResponse := func(qID string, body []byte, expectedStatus string, expectedReason string) {
+		respFile := filepath.Join(promDir, qID+".json")
+		if writeErr := os.WriteFile(respFile, body, 0o644); writeErr != nil {
+			addError("prometheus", "", "", fmt.Sprintf("failed to write %s.json: %v", qID, writeErr))
+			statuses = append(statuses, QueryStatus{
+				ID:     qID,
+				Status: "ERROR",
+				Reason: fmt.Sprintf("failed to write response: %v", writeErr),
+			})
+		} else {
+			statuses = append(statuses, QueryStatus{
+				ID:     qID,
+				Status: expectedStatus,
+				Reason: expectedReason,
+			})
+		}
+	}
+
 	if phaseBoundsErr != "" {
 		// Phase bounds unavailable: do NOT send any Prometheus request
 		addError("phases", "", "", phaseBoundsErr)
 		for _, q := range queries {
-			respFile := filepath.Join(promDir, q.ID+".json")
 			if cfg.PrometheusURL == "" {
-				statuses = append(statuses, QueryStatus{
-					ID:     q.ID,
-					Status: "SKIPPED",
-					Reason: "prometheus disabled",
-				})
 				skippedBody := []byte(`{"status": "SKIPPED", "reason": "prometheus disabled"}`)
-				if err := os.WriteFile(respFile, skippedBody, 0o644); err != nil {
-					addError("prometheus", "", "", fmt.Sprintf("failed to write %s.json: %v", q.ID, err))
-				}
+				recordQueryResponse(q.ID, skippedBody, "SKIPPED", "prometheus disabled")
 			} else {
 				reason := "phase bounds unavailable: " + phaseBoundsErr
-				statuses = append(statuses, QueryStatus{
-					ID:     q.ID,
-					Status: "ERROR",
-					Reason: reason,
-				})
 				errBody := []byte(fmt.Sprintf(`{"status":"ERROR","error":%q}`, reason))
-				if err := os.WriteFile(respFile, errBody, 0o644); err != nil {
-					addError("prometheus", "", "", fmt.Sprintf("failed to write %s.json: %v", q.ID, err))
-				}
+				recordQueryResponse(q.ID, errBody, "ERROR", reason)
 			}
 		}
 	} else {
@@ -322,91 +325,45 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 
 		if cfg.PrometheusURL == "" {
 			for _, q := range queries {
-				respFile := filepath.Join(promDir, q.ID+".json")
 				skippedBody := []byte(`{"status": "SKIPPED", "reason": "prometheus disabled"}`)
-				if err := os.WriteFile(respFile, skippedBody, 0o644); err != nil {
-					addError("prometheus", "", "", fmt.Sprintf("failed to write %s.json: %v", q.ID, err))
-					statuses = append(statuses, QueryStatus{
-						ID:     q.ID,
-						Status: "ERROR",
-						Reason: fmt.Sprintf("failed to write response: %v", err),
-					})
-				} else {
-					statuses = append(statuses, QueryStatus{
-						ID:     q.ID,
-						Status: "SKIPPED",
-						Reason: "prometheus disabled",
-					})
-				}
+				recordQueryResponse(q.ID, skippedBody, "SKIPPED", "prometheus disabled")
 			}
 		} else {
 			promClient := prom.NewClient(cfg.PrometheusURL)
 			for _, q := range queries {
-				respFile := filepath.Join(promDir, q.ID+".json")
 				body, err := promClient.QueryRange(ctx, q.Expr, promStart, promEnd, cfg.PrometheusStepS)
 				if err != nil {
 					addError("prometheus", "", "", fmt.Sprintf("query %s error: %v", q.ID, err))
-					statuses = append(statuses, QueryStatus{
-						ID:     q.ID,
-						Status: "ERROR",
-						Reason: err.Error(),
-					})
-					var writeErr error
+					var errBody []byte
 					if len(body) > 0 {
-						writeErr = os.WriteFile(respFile, body, 0o644)
+						errBody = body
 					} else {
-						writeErr = os.WriteFile(respFile, []byte(fmt.Sprintf(`{"status":"ERROR","error":%q}`, err.Error())), 0o644)
+						errBody = []byte(fmt.Sprintf(`{"status":"ERROR","error":%q}`, err.Error()))
 					}
-					if writeErr != nil {
-						addError("prometheus", "", "", fmt.Sprintf("failed to write %s.json: %v", q.ID, writeErr))
-					}
+					recordQueryResponse(q.ID, errBody, "ERROR", err.Error())
 				} else {
-					writeErr := os.WriteFile(respFile, body, 0o644)
-					if writeErr != nil {
-						addError("prometheus", "", "", fmt.Sprintf("failed to write response for %s: %v", q.ID, writeErr))
-						statuses = append(statuses, QueryStatus{
-							ID:     q.ID,
-							Status: "ERROR",
-							Reason: fmt.Sprintf("failed to write response: %v", writeErr),
-						})
+					var promResp struct {
+						Status string `json:"status"`
+						Data   struct {
+							ResultType string `json:"resultType"`
+							Result     []any  `json:"result"`
+						} `json:"data"`
+						Error string `json:"error"`
+					}
+					if err := json.Unmarshal(body, &promResp); err != nil {
+						addError("prometheus", "", "", fmt.Sprintf("query %s JSON unmarshal error: %v", q.ID, err))
+						recordQueryResponse(q.ID, body, "ERROR", fmt.Sprintf("parse error: %v", err))
+					} else if promResp.Status != "success" {
+						reason := promResp.Error
+						if reason == "" {
+							reason = "status " + promResp.Status
+						}
+						addError("prometheus", "", "", fmt.Sprintf("query %s error: %s", q.ID, reason))
+						recordQueryResponse(q.ID, body, "ERROR", reason)
+					} else if len(promResp.Data.Result) == 0 {
+						recordQueryResponse(q.ID, body, "EMPTY", "")
 					} else {
-						var promResp struct {
-							Status string `json:"status"`
-							Data   struct {
-								ResultType string `json:"resultType"`
-								Result     []any  `json:"result"`
-							} `json:"data"`
-							Error string `json:"error"`
-						}
-						if err := json.Unmarshal(body, &promResp); err != nil {
-							addError("prometheus", "", "", fmt.Sprintf("query %s JSON unmarshal error: %v", q.ID, err))
-							statuses = append(statuses, QueryStatus{
-								ID:     q.ID,
-								Status: "ERROR",
-								Reason: fmt.Sprintf("parse error: %v", err),
-							})
-						} else if promResp.Status != "success" {
-							reason := promResp.Error
-							if reason == "" {
-								reason = "status " + promResp.Status
-							}
-							addError("prometheus", "", "", fmt.Sprintf("query %s error: %s", q.ID, reason))
-							statuses = append(statuses, QueryStatus{
-								ID:     q.ID,
-								Status: "ERROR",
-								Reason: reason,
-							})
-						} else if len(promResp.Data.Result) == 0 {
-							statuses = append(statuses, QueryStatus{
-								ID:     q.ID,
-								Status: "EMPTY",
-							})
-						} else {
-							statuses = append(statuses, QueryStatus{
-								ID:     q.ID,
-								Status: "OK",
-							})
-						}
+						recordQueryResponse(q.ID, body, "OK", "")
 					}
 				}
 			}

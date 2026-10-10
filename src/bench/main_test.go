@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -113,7 +116,8 @@ func TestU15_PreflightValidRun(t *testing.T) {
 	}
 
 	dispatcherScript := filepath.Join(testDir, "valid_dispatcher.sh")
-	scriptCode := `#!/bin/sh
+	validStartedAt := baseTime.Add(-60 * time.Second).Format(time.RFC3339)
+	scriptCode := fmt.Sprintf(`#!/bin/sh
 if echo "$@" | grep -q "versions"; then
     echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'
     exit 0
@@ -123,15 +127,15 @@ if echo "$@" | grep -q "date"; then
     exit 0
 fi
 if echo "$@" | grep -q "inspect rgw-tiering-agent"; then
-    echo '[{"Id":"c_agent","Image":"sha256:agent_exact_match_1111","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"c_agent","Image":"sha256:agent_exact_match_1111","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "inspect rgw-tiering-transitiond"; then
-    echo '[{"Id":"c_trans","Image":"sha256:trans_other_id_9999","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"c_trans","Image":"sha256:trans_other_id_9999","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "inspect rgw-tiering-ingress"; then
-    echo '[{"Id":"c_ing","Image":"sha256:prefix","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"c_ing","Image":"sha256:prefix","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "mode get"; then
@@ -151,7 +155,7 @@ if echo "$@" | grep -q "warp-version"; then
     exit 0
 fi
 exit 0
-`
+`, validStartedAt, validStartedAt, validStartedAt)
 	if err := os.WriteFile(dispatcherScript, []byte(scriptCode), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -308,6 +312,89 @@ exit 0
 	if !strings.Contains(bufErr.String(), "WARNING: image ID mismatch for transitiond") {
 		t.Errorf("expected stderr warning for transitiond image ID mismatch, got:\n%s", bufErr.String())
 	}
+
+	// FIX_v3 U-15: case StartedAt = fake_clock - (max_container_age_s + 1) -> exit 1, error "too old"
+	t.Run("container_too_old", func(t *testing.T) {
+		tooOldStartedAt := baseTime.Add(-time.Duration(cfg.MaxContainerAgeS+1) * time.Second).Format(time.RFC3339)
+		tooOldScript := filepath.Join(testDir, "too_old_dispatcher.sh")
+		tooOldCode := fmt.Sprintf(`#!/bin/sh
+if echo "$@" | grep -q "versions"; then
+    echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'
+    exit 0
+fi
+if echo "$@" | grep -q "date"; then
+    echo '1791460800.500'
+    exit 0
+fi
+if echo "$@" | grep -q "inspect rgw-tiering-agent"; then
+    echo '[{"Id":"c_agent","Image":"sha256:agent_exact_match_1111","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    exit 0
+fi
+if echo "$@" | grep -q "inspect rgw-tiering-transitiond"; then
+    echo '[{"Id":"c_trans","Image":"sha256:trans_other_id_9999","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    exit 0
+fi
+if echo "$@" | grep -q "inspect rgw-tiering-ingress"; then
+    echo '[{"Id":"c_ing","Image":"sha256:prefix","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    exit 0
+fi
+if echo "$@" | grep -q "mode get"; then
+    echo '{"day_seconds":60}'
+    exit 0
+fi
+if echo "$@" | grep -q "cat"; then
+    echo '{"valid":"config"}'
+    exit 0
+fi
+if echo "$@" | grep -q "bucket stats"; then
+    echo '{"placement_rule":"intelligent-tiering"}'
+    exit 0
+fi
+if echo "$@" | grep -q "warp-version"; then
+    echo 'warp version v1.6.1 - commit123'
+    exit 0
+fi
+exit 0
+`, tooOldStartedAt, tooOldStartedAt, tooOldStartedAt)
+		if err := os.WriteFile(tooOldScript, []byte(tooOldCode), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgOld := cfg
+		cfgOld.EvidenceRoot = filepath.Join(testDir, "evidence_old")
+		cfgOld.CephCmd = []string{tooOldScript}
+		cfgOld.DockerCmd = []string{tooOldScript}
+		cfgOld.WarpCmd = []string{tooOldScript, "warp-version"}
+		cfgOldData, _ := json.MarshalIndent(cfgOld, "", "  ")
+		cfgOldPath := filepath.Join(testDir, "bench_old.json")
+		if err := os.WriteFile(cfgOldPath, cfgOldData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		oldStdout := os.Stdout
+		oldStderr := os.Stderr
+		_, wOut, _ := os.Pipe()
+		rErr, wErr, _ := os.Pipe()
+		os.Stdout = wOut
+		os.Stderr = wErr
+
+		codeOld := runCLI(ctx, []string{"preflight", "--config", cfgOldPath})
+
+		_ = wOut.Close()
+		_ = wErr.Close()
+		os.Stdout = oldStdout
+		os.Stderr = oldStderr
+
+		var bufErrOld bytes.Buffer
+		_, _ = io.Copy(&bufErrOld, rErr)
+
+		if codeOld != 1 {
+			t.Fatalf("expected preflight to fail with code 1 on too old container, got %d, stderr: %s", codeOld, bufErrOld.String())
+		}
+		if !strings.Contains(bufErrOld.String(), "too old") {
+			t.Fatalf("expected stderr to contain 'too old', got: %s", bufErrOld.String())
+		}
+	})
 }
 
 // U-04: Replace the current "missing credential" branch: for each subcommand preflight, warp put, warp get, wait --phase settle,
@@ -451,12 +538,15 @@ func TestU04_CredentialsThroughCLI(t *testing.T) {
 }
 
 // U-26: lint: scan every .go file that is not _test.go under src/bench;
-// no line matches _\s*=\s*(os\.(WriteFile|MkdirAll|Remove|RemoveAll|Rename)|[A-Za-z_.]*EndPhase|[A-Za-z_.]*StartPhase|[A-Za-z_.]*UpdateManifest|[A-Za-z_.]*CheckAvailability)\(
-// or ,\s*_\s*:?=\s*(json\.Marshal|json\.MarshalIndent|prom\.LoadQueries|phases\.ReadAll)\(;
+// (a) use go/parser + go/ast to find every IfStmt with an empty Body.List in non-test files → violation file:line;
+// (b) no line matches _\s*=\s*(os\.(WriteFile|MkdirAll|Remove|RemoveAll|Rename)|[A-Za-z_.]*EndPhase|[A-Za-z_.]*StartPhase|[A-Za-z_.]*UpdateManifest|[A-Za-z_.]*CheckAvailability)\(
+// or ,\s*_\s*:?=\s*(json\.Marshal|json\.MarshalIndent|prom\.LoadQueries|phases\.ReadAll|io\.ReadAll|io\.Copy)\(
+// or _\s*,\s*_\s*:?=\s*io\.Copy\(;
 // report the violating file:line
 func TestU26_LintIgnoredErrors(t *testing.T) {
 	rePattern1 := regexp.MustCompile(`_\s*=\s*(os\.(WriteFile|MkdirAll|Remove|RemoveAll|Rename)|[A-Za-z_.]*EndPhase|[A-Za-z_.]*StartPhase|[A-Za-z_.]*UpdateManifest|[A-Za-z_.]*CheckAvailability)\(`)
-	rePattern2 := regexp.MustCompile(`,\s*_\s*:?=\s*(json\.Marshal|json\.MarshalIndent|prom\.LoadQueries|phases\.ReadAll)\(`)
+	rePattern2 := regexp.MustCompile(`,\s*_\s*:?=\s*(json\.Marshal|json\.MarshalIndent|prom\.LoadQueries|phases\.ReadAll|io\.ReadAll|io\.Copy)\(`)
+	rePattern3 := regexp.MustCompile(`_\s*,\s*_\s*:?=\s*io\.Copy\(`)
 
 	root := "."
 	var violations []string
@@ -477,6 +567,23 @@ func TestU26_LintIgnoredErrors(t *testing.T) {
 			return err
 		}
 
+		// (a) AST check: IfStmt with empty Body.List
+		fset := token.NewFileSet()
+		node, err := parser.ParseFile(fset, path, data, parser.ParseComments)
+		if err != nil {
+			return fmt.Errorf("failed to parse %s: %w", path, err)
+		}
+		ast.Inspect(node, func(n ast.Node) bool {
+			if ifStmt, ok := n.(*ast.IfStmt); ok {
+				if ifStmt.Body != nil && len(ifStmt.Body.List) == 0 {
+					pos := fset.Position(ifStmt.Pos())
+					violations = append(violations, fmt.Sprintf("%s:%d: empty if body", path, pos.Line))
+				}
+			}
+			return true
+		})
+
+		// (b) Regex checks
 		lines := strings.Split(string(data), "\n")
 		for i, line := range lines {
 			lineno := i + 1
@@ -484,6 +591,9 @@ func TestU26_LintIgnoredErrors(t *testing.T) {
 				violations = append(violations, fmt.Sprintf("%s:%d: %s", path, lineno, strings.TrimSpace(line)))
 			}
 			if rePattern2.MatchString(line) {
+				violations = append(violations, fmt.Sprintf("%s:%d: %s", path, lineno, strings.TrimSpace(line)))
+			}
+			if rePattern3.MatchString(line) {
 				violations = append(violations, fmt.Sprintf("%s:%d: %s", path, lineno, strings.TrimSpace(line)))
 			}
 		}

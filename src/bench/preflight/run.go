@@ -3,7 +3,9 @@ package preflight
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -185,7 +187,7 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 		} `json:"HostConfig"`
 	}
 
-	nowUTC := time.Now().UTC()
+	nowUTC := nowFunc().UTC()
 	type containerInfo struct {
 		host      string
 		comp      string
@@ -403,9 +405,13 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 	if err := os.WriteFile(tmpManifest, mBytes, 0o644); err != nil {
 		return fmt.Errorf("failed to write temp manifest: %w", err)
 	}
-	if err := os.Rename(tmpManifest, filepath.Join(runDir, "manifest.json")); err != nil {
-		if remErr := os.Remove(tmpManifest); remErr != nil {}
-		return fmt.Errorf("failed to save manifest.json: %w", err)
+	manifestPath := filepath.Join(runDir, "manifest.json")
+	if err := os.Rename(tmpManifest, manifestPath); err != nil {
+		var rerr error = fmt.Errorf("failed to save manifest.json: %w", err)
+		if remErr := os.Remove(tmpManifest); remErr != nil && !errors.Is(remErr, fs.ErrNotExist) {
+			rerr = errors.Join(rerr, fmt.Errorf("remove %s: %w", tmpManifest, remErr))
+		}
+		return rerr
 	}
 
 	return nil

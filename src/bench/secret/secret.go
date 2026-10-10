@@ -202,9 +202,6 @@ func (s *Scanner) ScanDir(dirPath string, exemptPaths []string) ([]SecretHit, []
 			return err
 		}
 		if d.IsDir() {
-			if d.Name() == ".git" {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		rel, err := filepath.Rel(dirPath, path)

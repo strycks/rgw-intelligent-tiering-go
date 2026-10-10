@@ -239,4 +239,33 @@ func TestU19_SecretScanner(t *testing.T) {
 			t.Errorf("violation output leaked secret string: %s", v)
 		}
 	}
+
+	// 10. FIX_v3: File containing a fake CephX key at .git/config and x/.git/objects/y → each file is a hit
+	gitScanDir := filepath.Join(tmpDir, "git_scan_test")
+	gitDir1 := filepath.Join(gitScanDir, ".git")
+	gitDir2 := filepath.Join(gitScanDir, "x", ".git", "objects")
+	if err := os.MkdirAll(gitDir1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(gitDir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file1 := filepath.Join(gitDir1, "config")
+	file2 := filepath.Join(gitDir2, "y")
+	if err := os.WriteFile(file1, []byte(fakeCephX), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file2, []byte(fakeCephX), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitHits, gitUnscannables, err := s.ScanDir(gitScanDir, nil)
+	if err != nil {
+		t.Fatalf("ScanDir failed on git test dir: %v", err)
+	}
+	if len(gitUnscannables) != 0 {
+		t.Errorf("expected 0 unscannables, got: %+v", gitUnscannables)
+	}
+	if len(gitHits) != 2 {
+		t.Fatalf("expected exactly 2 hits for .git files, got %d (%+v)", len(gitHits), gitHits)
+	}
 }

@@ -322,9 +322,21 @@ fi
 
 # 9. Compute and write SHA256SUMS before publishing provenance
 echo "Generating SHA256SUMS..."
+CHECKSUM_DIRS=("images" "bin")
+if [[ "$SKIP_SENDER" != "true" ]]; then
+  CHECKSUM_DIRS+=("sender")
+fi
+
+for d in "${CHECKSUM_DIRS[@]}"; do
+  if [[ ! -d "${OUT_DIR}/${d}" ]]; then
+    echo "ERROR: required output directory missing for checksum: ${OUT_DIR}/${d}" >&2
+    exit 1
+  fi
+done
+
 (
   cd "$OUT_DIR"
-  find images sender bin -type f ! -name "*.ldd.txt" -exec sha256sum {} + | sort > SHA256SUMS
+  find "${CHECKSUM_DIRS[@]}" -type f ! -name "*.ldd.txt" -exec sha256sum {} + | sort > SHA256SUMS
 )
 
 # 10. Generate provenance.json atomically

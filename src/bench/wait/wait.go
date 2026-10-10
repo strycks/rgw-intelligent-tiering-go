@@ -250,8 +250,7 @@ func RunWait(ctx context.Context, cfg *config.Config, runDir string, r *runner.R
 	listInterval := time.Duration(cfg.ListIntervalS) * time.Second
 
 	startTime := getNow()
-	deadline := startTime.Add(timeout)
-	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	if err := rec.StartPhase(phase); err != nil {
@@ -291,7 +290,7 @@ func RunWait(ctx context.Context, cfg *config.Config, runDir string, r *runner.R
 
 		// 3. The wait deadline has passed (waitCtx.Err() == DeadlineExceeded or clock ≥ deadline) → TIMEOUT, exit 3
 		curNow := getNow()
-		if waitCtx.Err() == context.DeadlineExceeded || !curNow.Before(deadline) {
+		if waitCtx.Err() == context.DeadlineExceeded || curNow.Sub(startTime) >= timeout {
 			return true, finishPhase(rec, phase, "TIMEOUT", &WaitConditionError{
 				Status: "TIMEOUT",
 				Msg:    fmt.Sprintf("wait %s TIMEOUT: exceeded %v", phase, timeout),
@@ -329,7 +328,10 @@ func RunWait(ctx context.Context, cfg *config.Config, runDir string, r *runner.R
 			return finishPhase(rec, phase, "INTERRUPTED", ctx.Err())
 
 		case <-waitCtx.Done():
-			if waitCtx.Err() == context.DeadlineExceeded || !getNow().Before(deadline) {
+			if ctx.Err() != nil {
+				return finishPhase(rec, phase, "INTERRUPTED", ctx.Err())
+			}
+			if waitCtx.Err() == context.DeadlineExceeded || getNow().Sub(startTime) >= timeout {
 				return finishPhase(rec, phase, "TIMEOUT", &WaitConditionError{
 					Status: "TIMEOUT",
 					Msg:    fmt.Sprintf("wait %s TIMEOUT: exceeded %v", phase, timeout),

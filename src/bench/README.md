@@ -212,8 +212,8 @@ All commands accept `--config bench.json`. Commands operating on a run accept `-
   - `--phase resettle`: Blocks until access-induced promotions settle back into `target_storage_class`.
 - `warp get`: Generates S3 GET access workload using `warp get --list-existing --full`.
 - `collect`: Gathers stdout/stderr container logs, Docker inspect state, post-run container check, and queries Prometheus metric time ranges.
-- `pack`: Scans the run evidence directory for sensitive tokens (CephX keys, AWS secrets, private keys). Warp benchdata files (`warp/put/warp-put.csv.zst` and `warp/get/warp-get.csv.zst`) are exempted from secret scanning because Warp does not record credentials into benchdata; all other files in the run directory are scanned. Upon passing, compresses evidence into `<RUN_ID>.tar.gz` and calculates SHA256 checksums.
-- `export`: Reads evidence locally and generates deterministic, sorted CSV series into `graphs/` for plotting.
+- `pack`: Scans the run evidence directory for sensitive tokens (CephX keys, AWS secrets, private keys). Warp benchdata files (`warp/put/warp-put.csv.zst` and `warp/get/warp-get.csv.zst`) are exempted from secret scanning because Warp does not record credentials into benchdata; all other files in the run directory are scanned. Upon passing, compresses evidence into `<RUN_ID>.tar.gz` and calculates SHA256 checksums. Re-running pack for the same run replaces its tar archive and checksum entry; a failed run preserves the previous tar archive and SHA256SUMS.
+- `export`: Reads evidence locally and generates deterministic, sorted CSV series into `graphs/` for plotting. Output is replaced atomically as a whole set; if only cleaning up the old backup fails after the new output has been published, the command still exits 0 and prints a warning with the path that needs manual removal.
 - `mark`: Appends manual operational events (e.g. restarts or configuration changes) into `phases.jsonl`.
 
 ---

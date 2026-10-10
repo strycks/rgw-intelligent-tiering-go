@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -200,101 +201,113 @@ func TestU09_WaitSettledConditions(t *testing.T) {
 		t.Errorf("expected end status TIMEOUT in phases.jsonl, got %q", statusT)
 	}
 
-	// 6. FIX_v2: Sampler returns a sample at full target with nil error after the deadline (fake clock) → TIMEOUT, exit 3, the listing line is still written
+	// 6. FIX_v2 / FIX_v3: Sampler returns a sample at full target with nil error after the deadline (fake clock) → TIMEOUT, exit 3, the listing line is still written
 	t.Run("sampler_target_after_deadline_times_out", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		r := runner.NewRunner(tmpDir)
-		rec := phases.NewRecorder(tmpDir)
+		for _, baseTime := range []time.Time{
+			time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC),
+		} {
+			t.Run(fmt.Sprintf("year_%d", baseTime.Year()), func(t *testing.T) {
+				tmpDir := t.TempDir()
+				r := runner.NewRunner(tmpDir)
+				rec := phases.NewRecorder(tmpDir)
 
-		manifestData := map[string]any{"n_observed": int64(100)}
-		mBytes, _ := json.Marshal(manifestData)
-		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mBytes, 0o644)
+				manifestData := map[string]any{"n_observed": int64(100)}
+				mBytes, _ := json.Marshal(manifestData)
+				_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mBytes, 0o644)
 
-		cfg := &config.Config{
-			Bucket:             "test-bucket",
-			TargetStorageClass: "GLACIER",
-			ObjectCount:        100,
-			SettleTimeoutS:     10, // timeout = 10s
-			StallWindowS:       5,
-			ListIntervalS:      1,
-		}
+				cfg := &config.Config{
+					Bucket:             "test-bucket",
+					TargetStorageClass: "GLACIER",
+					ObjectCount:        100,
+					SettleTimeoutS:     10, // timeout = 10s
+					StallWindowS:       5,
+					ListIntervalS:      1,
+				}
 
-		baseTime := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
-		var curTime time.Time
-		curTime = baseTime
-		SetNowFunc(func() time.Time { return curTime })
-		defer SetNowFunc(nil)
+				var curTime time.Time
+				curTime = baseTime
+				SetNowFunc(func() time.Time { return curTime })
+				defer SetNowFunc(nil)
 
-		sampler := &mockSampler{
-			sampleFunc: func(ctx context.Context) (*ListingSample, error) {
-				// During sample execution, fake clock advances past deadline (e.g. 15s)
-				curTime = curTime.Add(15 * time.Second)
-				return &ListingSample{Total: 100, Classes: map[string]int64{"GLACIER": 100}}, nil
-			},
-		}
+				sampler := &mockSampler{
+					sampleFunc: func(ctx context.Context) (*ListingSample, error) {
+						// During sample execution, fake clock advances past deadline (e.g. 15s)
+						curTime = curTime.Add(15 * time.Second)
+						return &ListingSample{Total: 100, Classes: map[string]int64{"GLACIER": 100}}, nil
+					},
+				}
 
-		err := RunWait(context.Background(), cfg, tmpDir, r, rec, sampler, "settle")
-		if err == nil {
-			t.Fatalf("expected TIMEOUT error, got nil")
-		}
-		var condErr *WaitConditionError
-		if !errors.As(err, &condErr) || condErr.Status != "TIMEOUT" || condErr.ExitCode() != 3 {
-			t.Fatalf("expected WaitConditionError TIMEOUT with exit code 3, got: %v", err)
-		}
+				err := RunWait(context.Background(), cfg, tmpDir, r, rec, sampler, "settle")
+				if err == nil {
+					t.Fatalf("expected TIMEOUT error, got nil")
+				}
+				var condErr *WaitConditionError
+				if !errors.As(err, &condErr) || condErr.Status != "TIMEOUT" || condErr.ExitCode() != 3 {
+					t.Fatalf("expected WaitConditionError TIMEOUT with exit code 3, got: %v", err)
+				}
 
-		// Listing line MUST still be written
-		listingPath := filepath.Join(tmpDir, "wait", "settle", "listing.jsonl")
-		lines, readErr := os.ReadFile(listingPath)
-		if readErr != nil || len(strings.TrimSpace(string(lines))) == 0 {
-			t.Fatalf("expected listing sample to be written to listing.jsonl despite timeout: %v", readErr)
+				// Listing line MUST still be written
+				listingPath := filepath.Join(tmpDir, "wait", "settle", "listing.jsonl")
+				lines, readErr := os.ReadFile(listingPath)
+				if readErr != nil || len(strings.TrimSpace(string(lines))) == 0 {
+					t.Fatalf("expected listing sample to be written to listing.jsonl despite timeout: %v", readErr)
+				}
+			})
 		}
 	})
 
-	// 7. FIX_v2: Slow sampler: fake clock advances stall_window_s during listing, distribution unchanged → STALLED right at that evaluation
+	// 7. FIX_v2 / FIX_v3: Slow sampler: fake clock advances stall_window_s during listing, distribution unchanged → STALLED right at that evaluation
 	t.Run("slow_sampler_stalls_immediately_using_time_after_listing", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		r := runner.NewRunner(tmpDir)
-		rec := phases.NewRecorder(tmpDir)
+		for _, baseTime := range []time.Time{
+			time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC),
+			time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC),
+		} {
+			t.Run(fmt.Sprintf("year_%d", baseTime.Year()), func(t *testing.T) {
+				tmpDir := t.TempDir()
+				r := runner.NewRunner(tmpDir)
+				rec := phases.NewRecorder(tmpDir)
 
-		manifestData := map[string]any{"n_observed": int64(100)}
-		mBytes, _ := json.Marshal(manifestData)
-		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mBytes, 0o644)
+				manifestData := map[string]any{"n_observed": int64(100)}
+				mBytes, _ := json.Marshal(manifestData)
+				_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mBytes, 0o644)
 
-		cfg := &config.Config{
-			Bucket:             "test-bucket",
-			TargetStorageClass: "GLACIER",
-			ObjectCount:        100,
-			SettleTimeoutS:     60,
-			StallWindowS:       10, // stallWindow 10s
-			ListIntervalS:      1,
-		}
-
-		baseTime := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
-		var curTime time.Time
-		curTime = baseTime
-		SetNowFunc(func() time.Time { return curTime })
-		defer SetNowFunc(nil)
-
-		callCount := 0
-		sampler := &mockSampler{
-			sampleFunc: func(ctx context.Context) (*ListingSample, error) {
-				callCount++
-				if callCount > 1 {
-					// Second sample took 10s
-					curTime = curTime.Add(10 * time.Second)
+				cfg := &config.Config{
+					Bucket:             "test-bucket",
+					TargetStorageClass: "GLACIER",
+					ObjectCount:        100,
+					SettleTimeoutS:     60,
+					StallWindowS:       10, // stallWindow 10s
+					ListIntervalS:      1,
 				}
-				// Same distribution: STANDARD 100 (target GLACIER is 0)
-				return &ListingSample{Total: 100, Classes: map[string]int64{"STANDARD": 100}}, nil
-			},
-		}
 
-		err := RunWait(context.Background(), cfg, tmpDir, r, rec, sampler, "settle")
-		if err == nil {
-			t.Fatalf("expected STALLED error, got nil")
-		}
-		var condErr *WaitConditionError
-		if !errors.As(err, &condErr) || condErr.Status != "STALLED" || condErr.ExitCode() != 3 {
-			t.Fatalf("expected WaitConditionError STALLED with exit code 3, got: %v", err)
+				var curTime time.Time
+				curTime = baseTime
+				SetNowFunc(func() time.Time { return curTime })
+				defer SetNowFunc(nil)
+
+				callCount := 0
+				sampler := &mockSampler{
+					sampleFunc: func(ctx context.Context) (*ListingSample, error) {
+						callCount++
+						if callCount > 1 {
+							// Second sample took 10s
+							curTime = curTime.Add(10 * time.Second)
+						}
+						// Same distribution: STANDARD 100 (target GLACIER is 0)
+						return &ListingSample{Total: 100, Classes: map[string]int64{"STANDARD": 100}}, nil
+					},
+				}
+
+				err := RunWait(context.Background(), cfg, tmpDir, r, rec, sampler, "settle")
+				if err == nil {
+					t.Fatalf("expected STALLED error, got nil")
+				}
+				var condErr *WaitConditionError
+				if !errors.As(err, &condErr) || condErr.Status != "STALLED" || condErr.ExitCode() != 3 {
+					t.Fatalf("expected WaitConditionError STALLED with exit code 3, got: %v", err)
+				}
+			})
 		}
 	})
 

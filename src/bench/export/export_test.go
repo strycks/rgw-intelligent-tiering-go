@@ -3,9 +3,11 @@ package export
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/csv"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +15,7 @@ import (
 )
 
 func setupEvidenceFixture(t *testing.T, baseDir string) {
+	t.Helper()
 	// 1. config/bench.json
 	_ = os.MkdirAll(filepath.Join(baseDir, "config"), 0o755)
 	_ = os.WriteFile(filepath.Join(baseDir, "config", "bench.json"), []byte(
@@ -71,6 +74,10 @@ func setupEvidenceFixture(t *testing.T, baseDir string) {
 func TestU17_ExportOutputAndHeaders(t *testing.T) {
 	tmpDir := t.TempDir()
 	setupEvidenceFixture(t, tmpDir)
+
+	// FIX_v3 U-17: add prometheus/buildinfo.json and a non-JSON file prometheus/zzz.json
+	_ = os.WriteFile(filepath.Join(tmpDir, "prometheus", "buildinfo.json"), []byte(`{"version":"2.45.0"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(tmpDir, "prometheus", "zzz.json"), []byte(`not-json-content`), 0o644)
 
 	outDir := filepath.Join(tmpDir, "graphs")
 	if err := ExportRun(tmpDir, outDir); err != nil {
@@ -234,6 +241,17 @@ func TestU17_ExportOutputAndHeaders(t *testing.T) {
 	}
 	if unpRows[1][0] != "logs/rgw-1/rgw-tiering-agent.stdout.log" || unpRows[1][1] != "2" {
 		t.Errorf("unparsable row mismatch: got %v, want [logs/rgw-1/rgw-tiering-agent.stdout.log, 2]", unpRows[1])
+	}
+
+	// 6. FIX_v3: verify no prom/buildinfo.csv and no prom/zzz.csv
+	if _, err := os.Stat(filepath.Join(outDir, "prom", "buildinfo.csv")); !os.IsNotExist(err) {
+		t.Errorf("prom/buildinfo.csv should NOT exist, but does")
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "prom", "zzz.csv")); !os.IsNotExist(err) {
+		t.Errorf("prom/zzz.csv should NOT exist, but does")
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "prom", "pool_objects.csv")); err != nil {
+		t.Errorf("prom/pool_objects.csv expected to exist: %v", err)
 	}
 }
 
@@ -560,6 +578,259 @@ func TestU18_ExportValidationAndErrors(t *testing.T) {
 			if strings.Contains(e.Name(), ".tmp-") {
 				t.Fatalf("temporary directory %s was not cleaned up", e.Name())
 			}
+		}
+	})
+
+	// 14. FIX_v3: buildinfo.json is the HTML body of an HTTP 500 → exit 0
+	t.Run("buildinfo_html_500_succeeds", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+		_ = os.WriteFile(filepath.Join(tmpDir, "prometheus", "buildinfo.json"), []byte(`<html><body>500 Internal Server Error</body></html>`), 0o644)
+		outDir := filepath.Join(tmpDir, "graphs")
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatalf("ExportRun should succeed with HTML buildinfo, got: %v", err)
+		}
+	})
+
+	// 15. FIX_v3: prometheus/ mode 0111 with a readable status.json and the registry query has a file → exit 0 and prom/<id>.csv of that query is generated (read by name, without listing the directory; non-root, root → t.Skip with a reason)
+	t.Run("prometheus_dir_mode_0111", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("skipping mode 0111 test: running as root")
+		}
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+		promDir := filepath.Join(tmpDir, "prometheus")
+		if err := os.Chmod(promDir, 0o111); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(promDir, 0o755)
+
+		outDir := filepath.Join(tmpDir, "graphs")
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatalf("ExportRun failed with mode 0111 prometheus dir: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(outDir, "prom", "pool_objects.csv")); err != nil {
+			t.Errorf("expected prom/pool_objects.csv to be generated: %v", err)
+		}
+	})
+
+	// 16. FIX_v3 Swap tests:
+	hashDirHelper := func(dir string) map[string]string {
+		hashes := make(map[string]string)
+		_ = filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() {
+				return nil
+			}
+			rel, _ := filepath.Rel(dir, path)
+			b, _ := os.ReadFile(path)
+			h := sha256.Sum256(b)
+			hashes[rel] = hex.EncodeToString(h[:])
+			return nil
+		})
+		return hashes
+	}
+
+	checkNoTmpDirsHelper := func(t *testing.T, dir string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".tmp-") {
+				t.Errorf("found leftover tmp directory: %s", e.Name())
+			}
+		}
+	}
+
+	t.Run("swap_error_rename_out_to_backup", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+		outDir := filepath.Join(tmpDir, "graphs")
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatal(err)
+		}
+		hashesBefore := hashDirHelper(outDir)
+
+		oldRename := rename
+		rename = func(oldPath, newPath string) error {
+			if oldPath == outDir && strings.Contains(newPath, ".old-") {
+				return errors.New("injected rename backup error")
+			}
+			return oldRename(oldPath, newPath)
+		}
+		t.Cleanup(func() { rename = oldRename })
+
+		err := ExportRun(tmpDir, outDir)
+		if err == nil {
+			t.Fatalf("expected ExportRun to fail on backup rename error")
+		}
+
+		hashesAfter := hashDirHelper(outDir)
+		for f, h := range hashesBefore {
+			if hashesAfter[f] != h {
+				t.Errorf("file %s changed after failed backup rename", f)
+			}
+		}
+		checkNoTmpDirsHelper(t, tmpDir)
+	})
+
+	t.Run("swap_error_rename_tmp_to_out", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+		outDir := filepath.Join(tmpDir, "graphs")
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatal(err)
+		}
+		hashesBefore := hashDirHelper(outDir)
+
+		oldRename := rename
+		rename = func(oldPath, newPath string) error {
+			if strings.Contains(oldPath, ".tmp-") && newPath == outDir {
+				return errors.New("injected publish rename error")
+			}
+			return oldRename(oldPath, newPath)
+		}
+		t.Cleanup(func() { rename = oldRename })
+
+		err := ExportRun(tmpDir, outDir)
+		if err == nil {
+			t.Fatalf("expected ExportRun to fail on publish rename error")
+		}
+
+		hashesAfter := hashDirHelper(outDir)
+		for f, h := range hashesBefore {
+			if hashesAfter[f] != h {
+				t.Errorf("file %s changed after failed publish rename", f)
+			}
+		}
+		checkNoTmpDirsHelper(t, tmpDir)
+	})
+
+	t.Run("swap_error_publish_and_restore_fails", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+		outDir := filepath.Join(tmpDir, "graphs")
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatal(err)
+		}
+
+		oldRename := rename
+		rename = func(oldPath, newPath string) error {
+			if strings.Contains(oldPath, ".tmp-") && newPath == outDir {
+				return errors.New("injected publish rename error")
+			}
+			if strings.Contains(oldPath, ".old-") && newPath == outDir {
+				return errors.New("injected restore backup error")
+			}
+			return oldRename(oldPath, newPath)
+		}
+		t.Cleanup(func() { rename = oldRename })
+
+		err := ExportRun(tmpDir, outDir)
+		if err == nil {
+			t.Fatalf("expected ExportRun to fail when publish and restore both fail")
+		}
+		errStr := err.Error()
+		if !strings.Contains(errStr, ".old-") || !strings.Contains(errStr, ".tmp-") {
+			t.Errorf("expected error to mention both .old- and .tmp- paths, got: %s", errStr)
+		}
+
+		entries, _ := os.ReadDir(tmpDir)
+		foundOld := false
+		foundTmp := false
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".old-") {
+				foundOld = true
+			}
+			if strings.Contains(e.Name(), ".tmp-") {
+				foundTmp = true
+			}
+		}
+		if !foundOld {
+			t.Errorf("backup directory .old- was destroyed when restore failed!")
+		}
+		if !foundTmp {
+			t.Errorf("tmp directory .tmp- was destroyed when restore failed!")
+		}
+	})
+
+	t.Run("swap_error_clean_tmp_fails", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+		outDir := filepath.Join(tmpDir, "graphs")
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatal(err)
+		}
+		hashesBefore := hashDirHelper(outDir)
+
+		// Cause a CSV export failure
+		_ = os.WriteFile(filepath.Join(tmpDir, "wait", "settle", "listing.jsonl"), []byte("corrupt-json\n"), 0o644)
+
+		calls := 0
+		oldRemoveAll := removeAll
+		removeAll = func(path string) error {
+			if strings.Contains(path, ".tmp-") {
+				calls++
+				if calls > 1 {
+					return errors.New("injected remove tmp error")
+				}
+			}
+			return oldRemoveAll(path)
+		}
+		t.Cleanup(func() { removeAll = oldRemoveAll })
+
+		err := ExportRun(tmpDir, outDir)
+		if err == nil {
+			t.Fatalf("expected ExportRun to fail")
+		}
+		if !strings.Contains(err.Error(), "failed to remove tmp directory") {
+			t.Errorf("expected error to mention failed to remove tmp directory, got: %v", err)
+		}
+		hashesAfter := hashDirHelper(outDir)
+		for f, h := range hashesBefore {
+			if hashesAfter[f] != h {
+				t.Errorf("old outDir modified on cleanTmp failure: %s", f)
+			}
+		}
+	})
+
+	t.Run("swap_cleanup_old_backup_fails_warns_and_exits_0", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+		outDir := filepath.Join(tmpDir, "graphs")
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatal(err)
+		}
+
+		oldRemoveAll := removeAll
+		removeAll = func(path string) error {
+			if strings.Contains(path, ".old-") {
+				return errors.New("injected remove old error")
+			}
+			return oldRemoveAll(path)
+		}
+		t.Cleanup(func() { removeAll = oldRemoveAll })
+
+		// Capture stderr
+		origStderr := os.Stderr
+		r, w, _ := os.Pipe()
+		os.Stderr = w
+
+		err := ExportRun(tmpDir, outDir)
+
+		_ = w.Close()
+		os.Stderr = origStderr
+		var stderrBuf bytes.Buffer
+		_, _ = io.Copy(&stderrBuf, r)
+		_ = r.Close()
+
+		if err != nil {
+			t.Fatalf("expected exit 0 (nil error) when removing old backup fails after commit, got: %v", err)
+		}
+
+		stderrStr := strings.TrimSpace(stderrBuf.String())
+		if !strings.HasPrefix(stderrStr, "warning: failed to remove") || !strings.Contains(stderrStr, ".old-") {
+			t.Errorf("expected stderr to contain 'warning: failed to remove ... .old-', got:\n%s", stderrStr)
 		}
 	})
 }
