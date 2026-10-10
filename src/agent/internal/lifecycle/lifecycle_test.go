@@ -1,5 +1,5 @@
 // Purpose: Unit tests for lifecycle coordination (U-LC-01..U-LC-04).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.1, section 5.2, section 6.4; docs/PLANS/agent/FIX_v3.md §7.1.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.1, section 5.2, section 6.4; docs/PLANS/agent/FIX_v3.md §7.1; docs/PLANS/worker-v1/FIX_v2.md §2.2.
 // Key Invariant: Verifies graceful shutdown, queue draining under grace, and Once single-pass execution.
 // Boundary: In-memory tests using fake stores, transitioner, and clock.
 
@@ -955,6 +955,7 @@ func TestU_WO_24(t *testing.T) {
 	// Parse logs: exactly 2 job logs, one per key_hex
 	scanner := bufio.NewScanner(bytes.NewReader(safeBuf.Bytes()))
 	jobLogs := make(map[string]map[string]any)
+	totalJobLogs := 0
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if len(line) == 0 {
@@ -962,12 +963,22 @@ func TestU_WO_24(t *testing.T) {
 		}
 		var m map[string]any
 		if err := json.Unmarshal(line, &m); err != nil {
-			continue
+			t.Fatalf("failed to parse log line %q: %v", string(line), err)
 		}
 		if m["event"] == "job" {
+			totalJobLogs++
 			kHex, _ := m["key_hex"].(string)
+			if _, exists := jobLogs[kHex]; exists {
+				t.Fatalf("duplicate job log for key_hex %s", kHex)
+			}
 			jobLogs[kHex] = m
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scanner error: %v", err)
+	}
+	if totalJobLogs != 2 {
+		t.Fatalf("expected total job logs == 2, got %d", totalJobLogs)
 	}
 
 	hex1 := hex.EncodeToString([]byte("k_trans1"))

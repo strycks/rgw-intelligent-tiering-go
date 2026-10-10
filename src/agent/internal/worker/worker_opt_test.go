@@ -1,5 +1,5 @@
 // Purpose: Unit tests for Worker optimizations (parallel reads/deletes, early defer, cache, lane).
-// Spec reference: docs/PLANS/worker-v1/PLAN_v1.md §4, §5, §6, §7, §8, §9.1 (U-WO-03..22).
+// Spec reference: docs/PLANS/worker-v1/PLAN_v1.md §4, §5, §6, §7, §8, §9.1 (U-WO-03..22); docs/PLANS/worker-v1/FIX_v2.md §2.1.
 // Key Invariant: Barrier-proven concurrency for counter reads and GC deletes; CAS1 and lease ordering.
 // Boundary: Unit test suite for worker package using fake stores and transitioner.
 
@@ -1887,17 +1887,42 @@ func TestU_WO_16(t *testing.T) {
 	})
 }
 
+// stopBlockedLane releases the transition barrier, waits for submitters that may still be blocked in Submit, and only
+// then closes and waits for the lane. It never closes the lane while a submitter is pending, so a failed assertion
+// ends the test with FAIL instead of a send-on-closed-channel panic or a hang.
+func stopBlockedLane(t *testing.T, lane *TransitionLane, release func(), submitters ...<-chan struct{}) {
+	release()
+	for _, ch := range submitters {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Errorf("stopBlockedLane: timed out waiting for submitter")
+			return
+		}
+	}
+	lane.Close()
+	done := make(chan struct{})
+	go func() {
+		lane.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Errorf("stopBlockedLane: timed out waiting for lane.Wait")
+	}
+}
+
 // U-WO-18: Lane size 1: job A transition blocked in TransitionFunc; job B recalc (different K) via Handle completes and emits log while A is blocked; unblock A -> A committed; exactly 1 log per job
 func TestU_WO_18(t *testing.T) {
 	nowSec := int64(100*60 + 20)
 	env := newTestEnv(nowSec)
 
+	unblockA := make(chan struct{})
+	releaseA := sync.OnceFunc(func() { close(unblockA) })
 	lane := NewTransitionLane(1, 10, env.metrics)
 	lane.Start(context.Background())
-	defer func() {
-		lane.Close()
-		lane.Wait()
-	}()
+	defer stopBlockedLane(t, lane, releaseA)
 	env.worker.SetTransitionLane(lane)
 
 	// Setup Job A (transition)
@@ -1955,7 +1980,6 @@ func TestU_WO_18(t *testing.T) {
 
 	claimA := captureClaim(t, env)
 	blockA := make(chan struct{})
-	unblockA := make(chan struct{})
 	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
 		if string(req.Key) == jA.Key {
 			close(blockA)
@@ -2016,7 +2040,7 @@ func TestU_WO_18(t *testing.T) {
 	logsMu.Unlock()
 
 	// 3. Unblock A
-	close(unblockA)
+	releaseA()
 
 	// Wait for A to complete and emit log
 	for i := 0; i < 100; i++ {
@@ -2054,12 +2078,11 @@ func TestU_WO_19(t *testing.T) {
 	nowSec := int64(100*60 + 20)
 	env := newTestEnv(nowSec)
 
+	unblockA := make(chan struct{})
+	releaseA := sync.OnceFunc(func() { close(unblockA) })
 	lane := NewTransitionLane(1, 10, env.metrics)
 	lane.Start(context.Background())
-	defer func() {
-		lane.Close()
-		lane.Wait()
-	}()
+	defer stopBlockedLane(t, lane, releaseA)
 	env.worker.SetTransitionLane(lane)
 
 	jA := defaultJob(99)
@@ -2082,7 +2105,6 @@ func TestU_WO_19(t *testing.T) {
 
 	claimA := captureClaim(t, env)
 	blockA := make(chan struct{})
-	unblockA := make(chan struct{})
 	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
 		close(blockA)
 		<-unblockA
@@ -2123,7 +2145,7 @@ func TestU_WO_19(t *testing.T) {
 		t.Fatal("expected TryAdd to fail while A is running in lane")
 	}
 
-	close(unblockA)
+	releaseA()
 
 	select {
 	case <-emitCalled:
@@ -2196,12 +2218,11 @@ func TestU_WO_20(t *testing.T) {
 
 	w := NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
 
+	unblockA := make(chan struct{})
+	releaseA := sync.OnceFunc(func() { close(unblockA) })
 	lane := NewTransitionLane(1, 10, metrics)
 	lane.Start(context.Background())
-	defer func() {
-		lane.Close()
-		lane.Wait()
-	}()
+	defer stopBlockedLane(t, lane, releaseA)
 	w.SetTransitionLane(lane)
 
 	// Job A
@@ -2227,7 +2248,6 @@ func TestU_WO_20(t *testing.T) {
 	trans.DefaultDiscoverResp.StorageClass = "STANDARD"
 
 	blockA := make(chan struct{})
-	unblockA := make(chan struct{})
 
 	var cas1CountC atomic.Int32
 	var capturedLeaseUntilC uint64
@@ -2280,7 +2300,7 @@ func TestU_WO_20(t *testing.T) {
 	expectedLeaseUntil := uint64((nowSec+600)*1000) + uint64(cfg.LeaseMs)
 
 	// Unblock A so C runs
-	close(unblockA)
+	releaseA()
 
 	select {
 	case <-doneC:
@@ -2315,12 +2335,11 @@ func TestU_WO_21(t *testing.T) {
 	nowSec := int64(100*60 + 20)
 	env := newTestEnv(nowSec)
 
+	unblockA := make(chan struct{})
+	releaseA := sync.OnceFunc(func() { close(unblockA) })
 	lane := NewTransitionLane(1, 10, env.metrics)
 	lane.Start(context.Background())
-	defer func() {
-		lane.Close()
-		lane.Wait()
-	}()
+	defer stopBlockedLane(t, lane, releaseA)
 	env.worker.SetTransitionLane(lane)
 
 	// Job A
@@ -2348,7 +2367,6 @@ func TestU_WO_21(t *testing.T) {
 	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
 
 	blockA := make(chan struct{})
-	unblockA := make(chan struct{})
 
 	var cas1CountC atomic.Int32
 	var transitionCallsC atomic.Int32
@@ -2394,7 +2412,7 @@ func TestU_WO_21(t *testing.T) {
 	// Advance clock to day 101 (new day)
 	env.clk.Set(time.Unix(101*60+10, 0))
 
-	close(unblockA)
+	releaseA()
 
 	select {
 	case <-doneC:
@@ -2790,11 +2808,19 @@ func TestU_WO_29(t *testing.T) {
 	nowSec := int64(100*60 + 20)
 	env := newTestEnv(nowSec)
 
+	unblockA := make(chan struct{})
+	releaseA := sync.OnceFunc(func() { close(unblockA) })
+	doneC := make(chan struct{})
+	var cStarted atomic.Bool
+
 	lane := NewTransitionLane(1, 1, env.metrics)
 	lane.Start(context.Background())
 	defer func() {
-		lane.Close()
-		lane.Wait()
+		if cStarted.Load() {
+			stopBlockedLane(t, lane, releaseA, doneC)
+		} else {
+			stopBlockedLane(t, lane, releaseA)
+		}
 	}()
 	env.worker.SetTransitionLane(lane)
 
@@ -2833,7 +2859,6 @@ func TestU_WO_29(t *testing.T) {
 	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
 
 	blockA := make(chan struct{})
-	unblockA := make(chan struct{})
 
 	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
 		if string(req.Key) == jA.Key {
@@ -2877,7 +2902,7 @@ func TestU_WO_29(t *testing.T) {
 		close(cBeforeSend)
 	}
 
-	doneC := make(chan struct{})
+	cStarted.Store(true)
 	go func() {
 		env.worker.Handle(context.Background(), jC, emit)
 		close(doneC)
@@ -2906,7 +2931,7 @@ func TestU_WO_29(t *testing.T) {
 	}
 
 	// 4. Unblock A
-	close(unblockA)
+	releaseA()
 
 	// Wait for Handle of C to complete
 	select {
