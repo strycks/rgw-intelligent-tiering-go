@@ -43,6 +43,8 @@ U-SW-17	internal/fast	TestU_SW_17	Worker pool parallelism determinism and byte i
 U-SW-18	internal/fast	TestU_SW_18	Fail closed enforcement when max records limit is exceeded	active
 U-SW-19	internal/fast	TestU_SW_19	Theta grid limits bounded before allocation	active
 U-SW-20	internal/fast	TestU_SW_20	Coordinate descent 1D diff slice exact equivalence with EvaluateWindow	active
+U-SW-21	internal/fast	TestU_SW_21	Layer A sweep ignores base policy min object size	active
+U-SW-22	internal/fast	TestU_SW_22	Sweep transition pair counts match an independent oracle	active
 U-PLOT-01	internal/fast	TestU_PLOT_01	Grid cell metrics in plot files match brute force evaluation	deferred
 U-PLOT-02	internal/fast	TestU_PLOT_02	Histogram total count and bin boundary properties	deferred
 U-PLOT-03	internal/fast	TestU_PLOT_03	Alpha grid test ratio matches brute force evaluation of theta star	deferred

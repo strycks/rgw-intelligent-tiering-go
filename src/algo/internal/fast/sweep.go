@@ -1,5 +1,5 @@
 // Package fast implements candidate generation, alpha grid refinement, and coordinate descent search.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §9, §11, docs/PLANS/algo/FIX_v1.md §6.7, §7, docs/PLANS/algo/FIX_v2.md §6.3, §6.4
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §9, §11, docs/PLANS/algo/FIX_v1.md §6.7, §7, docs/PLANS/algo/FIX_v2.md §6.3, §6.4, docs/PLANS/algo/FIX_v3.md §4, §5
 // Key Invariant: A5: Candidate cost in fast sweep equals brute force; deterministic tie-breaking.
 // Boundary: Layer A candidate selector producing candidate pool for Layer B verification.
 
@@ -568,7 +568,9 @@ func Sweep(
 	for t := 0; t < numTiers; t++ {
 		tiers[t] = basePol.Tiers[t].StorageClass
 	}
-	m := basePol.MinObjectSizeBytes
+	// Invariant: L4 (FIX_v2 §2), D1 (FIX_v3 §2): Layer A always sweeps with m = 0;
+	// the base policy min size applies only to the Layer B baseline.
+	const sweepMinObjectSize int64 = 0
 
 	resolvedObj, err := config.ResolveObjective(exp, basePol)
 	if err != nil {
@@ -634,7 +636,7 @@ func Sweep(
 					job := jobs[idx]
 					alpha := job.alpha
 
-					tables, err := BuildAlphaTables(ds, cm, tiers, i0, alpha, grid, m, windows, int64(exp.MaxRecords))
+					tables, err := BuildAlphaTables(ds, cm, tiers, i0, alpha, grid, sweepMinObjectSize, windows, int64(exp.MaxRecords))
 					if err != nil {
 						errs[idx] = fmt.Errorf("build tables (alpha=%g): %w", alpha, err)
 						return
@@ -650,10 +652,10 @@ func Sweep(
 							feas, viol := CheckFeasibility(resolvedObj, trainMetrics)
 							feasTest, _ := CheckFeasibility(resolvedObj, testMetrics)
 							cands = append(cands, artifact.CandidateA{
-								ID:                 FormatCandidateID(alpha, []float64{grid[k0]}, m),
+								ID:                 FormatCandidateID(alpha, []float64{grid[k0]}, sweepMinObjectSize),
 								Alpha:              alpha,
 								Theta:              []float64{grid[k0]},
-								MinObjectSizeBytes: m,
+								MinObjectSizeBytes: sweepMinObjectSize,
 								Feasible:           feas,
 								Violation:          viol,
 								FeasibleTest:       feasTest,
@@ -673,10 +675,10 @@ func Sweep(
 								feas, viol := CheckFeasibility(resolvedObj, trainMetrics)
 								feasTest, _ := CheckFeasibility(resolvedObj, testMetrics)
 								cands = append(cands, artifact.CandidateA{
-									ID:                 FormatCandidateID(alpha, []float64{grid[i], grid[j]}, m),
+									ID:                 FormatCandidateID(alpha, []float64{grid[i], grid[j]}, sweepMinObjectSize),
 									Alpha:              alpha,
 									Theta:              []float64{grid[i], grid[j]},
-									MinObjectSizeBytes: m,
+									MinObjectSizeBytes: sweepMinObjectSize,
 									Feasible:           feas,
 									Violation:          viol,
 									FeasibleTest:       feasTest,
@@ -736,7 +738,7 @@ func Sweep(
 
 					// Verify A5 at runtime for kept candidates and best_unconstrained
 					verifyA5 := func(cand *artifact.CandidateA) error {
-						evalTrain, evalTest, err := Evaluate(ds, cm, tiers, i0, alpha, cand.Theta, m, windows)
+						evalTrain, evalTest, err := Evaluate(ds, cm, tiers, i0, alpha, cand.Theta, sweepMinObjectSize, windows)
 						if err != nil {
 							return fmt.Errorf("evaluate candidate %s: %w", cand.ID, err)
 						}
@@ -815,7 +817,7 @@ func Sweep(
 						return
 					}
 
-					outStats, err := CountOutOfRange(ds, alpha, exp.ThetaGrid.Min, exp.ThetaGrid.Max, m, windows)
+					outStats, err := CountOutOfRange(ds, alpha, exp.ThetaGrid.Min, exp.ThetaGrid.Max, sweepMinObjectSize, windows)
 					if err != nil {
 						errs[idx] = err
 						return
@@ -828,8 +830,8 @@ func Sweep(
 					counts := artifact.SweepCounts{
 						RecordsTrain: tables.Train.NPrefix[G+1] - tables.Train.NPrefix[0],
 						RecordsTest:  tables.Test.NPrefix[G+1] - tables.Test.NPrefix[0],
-						PairsTrain:   int64(len(tables.Train.Pairs)),
-						PairsTest:    int64(len(tables.Test.Pairs)),
+						PairsTrain:   tables.Train.NPairs,
+						PairsTest:    tables.Test.NPairs,
 					}
 					results[idx] = artifact.AlphaArtifact{
 						Alpha:             alpha,

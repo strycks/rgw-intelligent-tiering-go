@@ -1,5 +1,5 @@
 // Package report generates Markdown simulation reports from typed artifacts.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.3, docs/PLANS/algo/FIX_v2.md §7.4, §7.6, §12
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.3, docs/PLANS/algo/FIX_v2.md §7.4, §7.6, §12, docs/PLANS/algo/FIX_v3.md §4
 // Key Invariant: Fail-closed cross-checking of all category artifacts against manifest and summary.
 // Boundary: Simulation report renderer and consistency validator.
 
@@ -188,13 +188,15 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 			return "", fmt.Errorf("category %s: no baseline candidate in full.candidates", cat.Name)
 		}
 		for _, tk := range sweep.TopK {
-			expectedID := artifact.FormatCandidateID(tk.Alpha, tk.Theta, 0)
-			idx, exists := fullIDs[expectedID]
+			if tk.MinObjectSizeBytes != 0 {
+				return "", fmt.Errorf("category %s: sweep.top_k candidate %q has m = %d, want 0", cat.Name, tk.ID, tk.MinObjectSizeBytes)
+			}
+			idx, exists := fullIDs[tk.ID]
 			if !exists {
-				return "", fmt.Errorf("category %s: sweep.top_k candidate %q not found in full.candidates", cat.Name, expectedID)
+				return "", fmt.Errorf("category %s: sweep.top_k candidate %q not found in full.candidates", cat.Name, tk.ID)
 			}
 			if full.Candidates[idx].MinObjectSizeBytes != 0 {
-				return "", fmt.Errorf("category %s: sweep.top_k candidate %q in full has m = %d, want 0", cat.Name, expectedID, full.Candidates[idx].MinObjectSizeBytes)
+				return "", fmt.Errorf("category %s: sweep.top_k candidate %q in full has m = %d, want 0", cat.Name, tk.ID, full.Candidates[idx].MinObjectSizeBytes)
 			}
 		}
 

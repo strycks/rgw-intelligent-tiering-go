@@ -1,5 +1,5 @@
 // Package main provides the command-line interface for the RGW tiering simulator.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3, §9.5, docs/PLANS/algo/FIX_v2.md §5.1, §6.1, §6.2, §7.7
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3, §9.5, docs/PLANS/algo/FIX_v2.md §5.1, §6.1, §6.2, §7.7, docs/PLANS/algo/FIX_v3.md §6
 // Key Invariant: Independent size category pipelines; fail-closed on unknown categories and missing inputs.
 // Boundary: Simulator CLI entrypoint and subcommand dispatch.
 
@@ -310,7 +310,12 @@ func handleSweep(args []string) error {
 		return fmt.Errorf("sweep: resolve windows: %w", err)
 	}
 
-	sweepData, err := executeSweep(exp, ds, cm, basePol, windows, &optData, cat, *outPath)
+	thetaGrid, err := fast.BuildThetaGrid(exp.ThetaGrid, basePol)
+	if err != nil {
+		return fmt.Errorf("sweep: build theta grid: %w", err)
+	}
+
+	sweepData, err := executeSweep(exp, ds, cm, basePol, windows, thetaGrid, &optData, cat, *outPath)
 	if err != nil {
 		return fmt.Errorf("sweep: %w", err)
 	}
@@ -325,16 +330,12 @@ func executeSweep(
 	cm *cost.Model,
 	basePol policy.Policy,
 	windows config.Windows,
+	thetaGrid []float64,
 	optData *artifact.OPTData,
 	cat config.SizeCategory,
 	outPath string,
 ) (*artifact.SweepData, error) {
 	i0 := 0
-
-	thetaGrid, err := fast.BuildThetaGrid(exp.ThetaGrid, basePol)
-	if err != nil {
-		return nil, fmt.Errorf("build theta grid: %w", err)
-	}
 
 	sweepData, err := fast.Sweep(ds, cm, basePol, i0, windows, thetaGrid, exp, optData)
 	if err != nil {
@@ -643,6 +644,11 @@ func handleRun(args []string) error {
 		return fmt.Errorf("run: write payback.json: %w", err)
 	}
 
+	thetaGrid, err := fast.BuildThetaGrid(exp.ThetaGrid, basePol)
+	if err != nil {
+		return fmt.Errorf("run: build theta grid: %w", err)
+	}
+
 	// Step 4..7: For each category
 	for _, cat := range exp.SizeCategories {
 		catDir := filepath.Join(*outDir, "categories", cat.Name)
@@ -679,7 +685,7 @@ func handleRun(args []string) error {
 
 		// Sweep
 		sweepPath := filepath.Join(catDir, "sweep.json")
-		sweepData, err := executeSweep(exp, ds, cm, basePol, windows, optData, cat, sweepPath)
+		sweepData, err := executeSweep(exp, ds, cm, basePol, windows, thetaGrid, optData, cat, sweepPath)
 		if err != nil {
 			return fmt.Errorf("run [%s]: sweep: %w", cat.Name, err)
 		}

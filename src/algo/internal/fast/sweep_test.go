@@ -6,6 +6,8 @@
 package fast_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -13,14 +15,17 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"testing"
 
+	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/ewma"
 	"github.com/strycks/rgw-tiering-algo/internal/agentsnap/policy"
 	"github.com/strycks/rgw-tiering-algo/internal/aggregate"
 	"github.com/strycks/rgw-tiering-algo/internal/artifact"
 	"github.com/strycks/rgw-tiering-algo/internal/config"
 	"github.com/strycks/rgw-tiering-algo/internal/cost"
 	"github.com/strycks/rgw-tiering-algo/internal/fast"
+	"github.com/strycks/rgw-tiering-algo/internal/fullsim"
 	"github.com/strycks/rgw-tiering-algo/internal/testoracle"
 	"github.com/strycks/rgw-tiering-algo/internal/trace"
 )
@@ -40,6 +45,83 @@ func findAlgoRoot(t *testing.T) string {
 			t.Fatal("failed to find algo root")
 		}
 		dir = parent
+	}
+}
+
+func makeTestCostModel(t *testing.T, numTiers int) *cost.Model {
+	t.Helper()
+	tiersMap := make(map[string]map[string]any)
+	var transitions []map[string]any
+	for i := 0; i < numTiers; i++ {
+		name := fmt.Sprintf("T%d", i)
+		tiersMap[name] = map[string]any{
+			"media":               "ssd",
+			"ec_k":                2,
+			"ec_m":                1,
+			"storage_per_gib_day": 100 - i*15,
+			"get_per_1000":        40 + i*20,
+			"put_per_1000":        500 + i*50,
+			"min_billable_bytes":  0,
+			"latency_ms":          10 + i*5,
+		}
+		for j := 0; j < numTiers; j++ {
+			if i != j {
+				transitions = append(transitions, map[string]any{
+					"from":     name,
+					"to":       fmt.Sprintf("T%d", j),
+					"kind":     "lifecycle",
+					"per_1000": 1000 + i*10 + j,
+				})
+			}
+		}
+	}
+	raw := map[string]any{
+		"schema":  "rgw-tiering-algo/cost/v1",
+		"example": true,
+		"source":  "test helper",
+		"unit":    "cu",
+		"media": map[string]any{
+			"ssd": map[string]any{"io_per_gib": 100},
+		},
+		"tiers":       tiersMap,
+		"transitions": transitions,
+		"evaluation":  map[string]any{"per_job": 0},
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatalf("marshal cost model: %v", err)
+	}
+	cm, err := cost.Parse(data)
+	if err != nil {
+		t.Fatalf("parse cost model: %v", err)
+	}
+	return cm
+}
+
+func makeRandomCountTrace(nObjects, nDays int, rng *rand.Rand) *trace.CountTrace {
+	rows := make([]trace.Row, nObjects)
+	for i := 0; i < nObjects; i++ {
+		counts := make([]uint32, nDays)
+		counts[0] = uint32(1 + rng.IntN(5)) // y_0 >= 1 per L2
+		for d := 1; d < nDays; d++ {
+			if rng.Float64() < 0.4 {
+				counts[d] = uint32(1 + rng.IntN(5))
+			}
+		}
+		rows[i] = trace.Row{
+			ID:     fmt.Sprintf("obj_%07d", i),
+			Class:  "decay",
+			Counts: counts,
+		}
+	}
+	return &trace.CountTrace{
+		Meta: trace.Meta{
+			Schema:   "rgw-tiering-algo/trace/v2",
+			Source:   "test",
+			NDays:    int64(nDays),
+			NObjects: int64(nObjects),
+		},
+		Rows: rows,
 	}
 }
 
@@ -1171,33 +1253,24 @@ func TestU_SW_19(t *testing.T) {
 	}
 }
 
-// TestU_SW_20 verifies 1D slice exact equivalence with EvaluateWindow on T in {4, 5} per FIX_v2 §6.4, §10.3.
+// TestU_SW_20 verifies 1D slice exact equivalence with EvaluateWindow on T in {4, 5} per FIX_v2 §6.4, §10.3 and FIX_v3 §9.2.
 func TestU_SW_20(t *testing.T) {
 	for _, T := range []int{4, 5} {
 		tierOrder := make([]string, T)
-		tiersMap := make(map[string]cost.Tier)
-		var transList []cost.Transition
 		for i := 0; i < T; i++ {
-			name := fmt.Sprintf("T%d", i)
-			tierOrder[i] = name
-			tiersMap[name] = cost.Tier{
-				Media:            "m",
-				StoragePerGiBDay: int64(100 - i*15),
-				GetPer1000:       int64(10 + i*20),
-				LatencyMs:        int64(5 + i*10),
-			}
-			for j := 0; j < T; j++ {
-				if i != j {
-					transList = append(transList, cost.Transition{
-						From: name, To: fmt.Sprintf("T%d", j), Kind: "lifecycle", Per1000: int64(100 + i*10 + j),
-					})
+			tierOrder[i] = fmt.Sprintf("T%d", i)
+		}
+		cm := makeTestCostModel(t, T)
+
+		for a := 0; a < T; a++ {
+			for b := 0; b < T; b++ {
+				if a != b {
+					mc := cm.MoveCost(1048576, tierOrder[a], tierOrder[b])
+					if mc <= 0 {
+						t.Fatalf("T=%d MoveCost(%s->%s) = %g, want > 0", T, tierOrder[a], tierOrder[b], mc)
+					}
 				}
 			}
-		}
-		cm := &cost.Model{
-			Tiers:       tiersMap,
-			Media:       map[string]cost.Media{"m": {IOPerGiB: 100}},
-			Transitions: transList,
 		}
 
 		grid := []float64{0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4}
@@ -1215,6 +1288,8 @@ func TestU_SW_20(t *testing.T) {
 		for j := 0; j < T-1; j++ {
 			currentK[j] = len(grid) - 1 - j
 		}
+
+		hasNonZeroMove := false
 
 		// For each coordinate p:
 		for p := 0; p < T-1; p++ {
@@ -1238,6 +1313,9 @@ func TestU_SW_20(t *testing.T) {
 			for x := lo; x <= hi; x++ {
 				testK[p] = x
 				expectedM := tables.Train.EvaluateWindow(testK, cm)
+				if expectedM.Move > 0 {
+					hasNonZeroMove = true
+				}
 
 				actualTotal := dayPlusMove(x)
 				relTotal := math.Abs(actualTotal-expectedM.Total) / math.Max(1.0, expectedM.Total)
@@ -1262,6 +1340,10 @@ func TestU_SW_20(t *testing.T) {
 			}
 		}
 
+		if !hasNonZeroMove {
+			t.Fatalf("T=%d expected at least one slice evaluation with move > 0", T)
+		}
+
 		// Verify CDStats on CoordinateDescent run
 		cdCfg := config.CDConfig{Restarts: 2, MaxRounds: 3, Seed: 555}
 		baseK := make([]int, T-1)
@@ -1282,5 +1364,225 @@ func TestU_SW_20(t *testing.T) {
 		if stats.TestEvals != int64(len(cands)) {
 			t.Errorf("T=%d TestEvals %d != len(cands) %d", T, stats.TestEvals, len(cands))
 		}
+	}
+}
+
+// TestU_SW_21 verifies Layer A sweep ignores base policy min object size per FIX_v3 §9.1.
+func TestU_SW_21(t *testing.T) {
+	for _, T := range []int{2, 3, 4} {
+		rng := rand.New(rand.NewPCG(uint64(T), 4242))
+		tr := makeRandomCountTrace(25, 20, rng)
+		ds, err := aggregate.Build(tr, 4096)
+		if err != nil {
+			t.Fatalf("T=%d aggregate: %v", T, err)
+		}
+
+		windows := config.Windows{Start: 0, TrainStart: 2, Split: 11, End: 20}
+		exp := &config.Experiment{
+			AlphaGrid:    []float64{0.3, 0.5},
+			RefineRounds: 0,
+			KPerAlpha:    2,
+			TopK:         2,
+			ThetaGrid:    config.ThetaGridConfig{Min: 0.1, Max: 2.0, RelStep: 1.0, MaxPoints: 32},
+			CD:           config.CDConfig{Restarts: 2, MaxRounds: 3, Seed: 7},
+			Workers:      1,
+			MaxRecords:   100000,
+			Objective:    config.ObjectiveConfig{Minimize: "total_cost"},
+		}
+
+		cm := makeTestCostModel(t, T)
+		var tiers []policy.Tier
+		for i := 0; i < T; i++ {
+			th := 0.0
+			if i < T-1 {
+				th = float64(T-1-i) * 0.5
+			}
+			tiers = append(tiers, policy.Tier{
+				StorageClass: fmt.Sprintf("T%d", i),
+				MinScore:     th,
+			})
+		}
+		basePol := policy.Policy{
+			EWMAAlpha: 0.3,
+			Tiers:     tiers,
+		}
+
+		grid, err := fast.BuildThetaGrid(exp.ThetaGrid, basePol)
+		if err != nil {
+			t.Fatalf("T=%d build grid: %v", T, err)
+		}
+
+		var sweepJSONs [][]byte
+		for _, m := range []int64{0, 4096, 8192} {
+			pol := basePol
+			pol.MinObjectSizeBytes = m
+
+			sw, err := fast.Sweep(ds, cm, pol, 0, windows, grid, exp, nil)
+			if err != nil {
+				t.Fatalf("T=%d m=%d sweep: %v", T, m, err)
+			}
+			sw.Schema = artifact.SchemaSweepV3
+			sw.Category = artifact.Category{Name: "test", SizeBytes: 4096}
+			if err := sw.Validate(); err != nil {
+				t.Fatalf("T=%d m=%d validate: %v", T, m, err)
+			}
+
+			// Validate all candidates have m == 0 and ID ending with ";m=0"
+			for _, a := range sw.Alphas {
+				if a.BestUnconstrained.MinObjectSizeBytes != 0 || !strings.HasSuffix(a.BestUnconstrained.ID, ";m=0") {
+					t.Fatalf("T=%d m=%d best_unconstrained m != 0: %+v", T, m, a.BestUnconstrained)
+				}
+				for _, kept := range a.Kept {
+					if kept.MinObjectSizeBytes != 0 || !strings.HasSuffix(kept.ID, ";m=0") {
+						t.Fatalf("T=%d m=%d kept candidate m != 0: %+v", T, m, kept)
+					}
+				}
+			}
+			for _, tk := range sw.TopK {
+				if tk.MinObjectSizeBytes != 0 || !strings.HasSuffix(tk.ID, ";m=0") {
+					t.Fatalf("T=%d m=%d top_k candidate m != 0: %+v", T, m, tk)
+				}
+			}
+
+			data, err := json.Marshal(sw)
+			if err != nil {
+				t.Fatalf("T=%d m=%d marshal: %v", T, m, err)
+			}
+			sweepJSONs = append(sweepJSONs, data)
+
+			if m == 8192 {
+				bCands := fullsim.BuildCandidateList(pol, sw.TopK)
+				var baseCount int
+				for _, bc := range bCands {
+					if bc.IsBaseline {
+						baseCount++
+						if bc.MinObjectSizeBytes != 8192 {
+							t.Fatalf("T=%d baseline candidate m=%d, want 8192", T, bc.MinObjectSizeBytes)
+						}
+					} else {
+						if bc.MinObjectSizeBytes != 0 {
+							t.Fatalf("T=%d non-baseline candidate m=%d, want 0", T, bc.MinObjectSizeBytes)
+						}
+					}
+				}
+				if baseCount != 1 {
+					t.Fatalf("T=%d expected exactly 1 baseline candidate, got %d", T, baseCount)
+				}
+			}
+		}
+
+		if !bytes.Equal(sweepJSONs[0], sweepJSONs[1]) || !bytes.Equal(sweepJSONs[0], sweepJSONs[2]) {
+			t.Fatalf("T=%d sweep data not byte-identical across base m in {0, 4096, 8192}", T)
+		}
+	}
+}
+
+// TestU_SW_22 verifies sweep transition pair counts match an independent oracle per FIX_v3 §9.1.
+func TestU_SW_22(t *testing.T) {
+	grid := []float64{0.1, 0.5, 1.0, 2.0, 4.0}
+	alpha := 0.3
+	split := int64(9)
+	nDays := 15
+	hasPositiveOracleT23 := false
+
+	for _, T := range []int{2, 3, 4} {
+		tierOrder := make([]string, T)
+		for i := 0; i < T; i++ {
+			tierOrder[i] = fmt.Sprintf("T%d", i)
+		}
+		cm := makeTestCostModel(t, T)
+
+		for _, warmup := range []int64{0, 3} {
+			windows := config.Windows{
+				Start:      0,
+				TrainStart: warmup,
+				Split:      split,
+				End:        int64(nDays),
+			}
+
+			for dIdx := 0; dIdx < 10; dIdx++ {
+				rng := rand.New(rand.NewPCG(uint64(T*1000+int(warmup)*100+dIdx), 12345))
+				tr := makeRandomCountTrace(30, nDays, rng)
+				ds, err := aggregate.Build(tr, 1048576)
+				if err != nil {
+					t.Fatalf("T=%d warmup=%d dataset=%d: aggregate: %v", T, warmup, dIdx, err)
+				}
+
+				// Independent oracle
+				var oracleTrainPairs, oracleTestPairs int64
+				for _, obj := range ds.Objects {
+					accessMap := make(map[int64]uint32, len(obj.Accesses))
+					for _, a := range obj.Accesses {
+						accessMap[a.Day] = a.Count
+					}
+
+					S := make([]float64, nDays)
+					s0, err := ewma.Update(0, int64(accessMap[0]), 1, alpha)
+					if err != nil {
+						t.Fatalf("ewma day 0: %v", err)
+					}
+					S[0] = s0
+					for d := 1; d < nDays; d++ {
+						sd, err := ewma.Update(S[d-1], int64(accessMap[int64(d)]), 1, alpha)
+						if err != nil {
+							t.Fatalf("ewma day %d: %v", d, err)
+						}
+						S[d] = sd
+					}
+
+					// Initial pair at day 1
+					if 1 >= windows.TrainStart && 1 < windows.Split {
+						oracleTrainPairs++
+					} else if 1 >= windows.Split && 1 < windows.End {
+						oracleTestPairs++
+					}
+
+					// Regular pairs for d >= 2
+					for d := 2; d < nDays; d++ {
+						bPrev := fast.BucketOf(S[d-2], grid)
+						bCur := fast.BucketOf(S[d-1], grid)
+						if bPrev != bCur {
+							if int64(d) >= windows.TrainStart && int64(d) < windows.Split {
+								oracleTrainPairs++
+							} else if int64(d) >= windows.Split && int64(d) < windows.End {
+								oracleTestPairs++
+							}
+						}
+					}
+				}
+
+				if (T == 2 || T == 3) && (oracleTrainPairs > 0 || oracleTestPairs > 0) {
+					hasPositiveOracleT23 = true
+				}
+
+				tables, err := fast.BuildAlphaTables(ds, cm, tierOrder, 0, alpha, grid, 0, windows, 100000)
+				if err != nil {
+					t.Fatalf("T=%d warmup=%d dataset=%d: build tables: %v", T, warmup, dIdx, err)
+				}
+
+				if tables.Train.NPairs != oracleTrainPairs {
+					t.Fatalf("T=%d warmup=%d dataset=%d: Train.NPairs=%d != oracle=%d",
+						T, warmup, dIdx, tables.Train.NPairs, oracleTrainPairs)
+				}
+				if tables.Test.NPairs != oracleTestPairs {
+					t.Fatalf("T=%d warmup=%d dataset=%d: Test.NPairs=%d != oracle=%d",
+						T, warmup, dIdx, tables.Test.NPairs, oracleTestPairs)
+				}
+				if T == 4 {
+					if tables.Train.NPairs != int64(len(tables.Train.Pairs)) {
+						t.Fatalf("T=4 warmup=%d dataset=%d: Train.NPairs=%d != len(Pairs)=%d",
+							warmup, dIdx, tables.Train.NPairs, len(tables.Train.Pairs))
+					}
+					if tables.Test.NPairs != int64(len(tables.Test.Pairs)) {
+						t.Fatalf("T=4 warmup=%d dataset=%d: Test.NPairs=%d != len(Pairs)=%d",
+							warmup, dIdx, tables.Test.NPairs, len(tables.Test.Pairs))
+					}
+				}
+			}
+		}
+	}
+
+	if !hasPositiveOracleT23 {
+		t.Fatal("expected at least one combination with T in {2, 3} to have oracle pair count > 0")
 	}
 }

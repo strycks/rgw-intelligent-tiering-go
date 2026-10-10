@@ -1,5 +1,5 @@
 // Package fast implements Layer A fast threshold filtering via sort, prefix sums, and difference arrays.
-// Spec reference: docs/PLANS/algo/PLAN_v1.md §11, docs/PLANS/algo/FIX_v1.md §6, docs/PLANS/algo/FIX_v2.md §7.1
+// Spec reference: docs/PLANS/algo/PLAN_v1.md §11, docs/PLANS/algo/FIX_v1.md §6, docs/PLANS/algo/FIX_v2.md §7.1, docs/PLANS/algo/FIX_v3.md §5
 // Key Invariant: A1 (FIX_v1 §6.6): fast table evaluates via tierOfBucket on integer indices; exact evaluation delegates to policy.Desired.
 // Boundary: In-memory candidate search filter; outputs candidate shortlist and chart datasets.
 
@@ -85,6 +85,8 @@ type WindowTable struct {
 	D1D           []float64   // [G+1] for T = 2, prefix summed
 	D2D           [][]float64 // [G+1][G+1] for T = 3, 2D prefix summed
 	Pairs         []TransitionPair
+	// NPairs counts initial pairs and regular pairs with b_prev != b_cur (FIX_v3 D2); for T >= 4 it equals len(Pairs).
+	NPairs int64
 }
 
 // AlphaTables holds the train and test tables for a specific (alpha, m) pair.
@@ -327,6 +329,7 @@ type tableBuilder struct {
 	d1D          []float64    // [G+1]
 	d2D          [][]float64  // [G+1][G+1]
 	pairs        []TransitionPair
+	nPairs       int64
 }
 
 func newTableBuilder(G, numTiers int) *tableBuilder {
@@ -384,6 +387,7 @@ func (bld *tableBuilder) addRegularPair(cm *cost.Model, tiers []string, bPrev, b
 	if bPrev == bCur {
 		return
 	}
+	bld.nPairs++
 	numTiers := len(tiers)
 	if numTiers == 2 {
 		lo := minInt(bPrev, bCur)
@@ -429,6 +433,7 @@ func (bld *tableBuilder) addRegularPair(cm *cost.Model, tiers []string, bPrev, b
 }
 
 func (bld *tableBuilder) addInitialPair(cm *cost.Model, tiers []string, i0 int, bCur int, z int64, G int) {
+	bld.nPairs++
 	numTiers := len(tiers)
 	if numTiers == 2 {
 		if i0 == 0 {
@@ -543,6 +548,7 @@ func (bld *tableBuilder) build(G, numTiers, i0 int, tiers []string) WindowTable 
 		D1D:           bld.d1D,
 		D2D:           bld.d2D,
 		Pairs:         bld.pairs,
+		NPairs:        bld.nPairs,
 	}
 }
 

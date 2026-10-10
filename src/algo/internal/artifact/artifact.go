@@ -1,5 +1,5 @@
 // Package artifact manages typed input and output JSON artifacts for the tiering simulator.
-// Spec reference: docs/PLANS/algo/FIX_v1.md §9.5, §10, docs/PLANS/algo/FIX_v2.md §7.1, §7.2
+// Spec reference: docs/PLANS/algo/FIX_v1.md §9.5, §10, docs/PLANS/algo/FIX_v2.md §7.1, §7.2, docs/PLANS/algo/FIX_v3.md §4
 // Key Invariant: Fail-closed presence checking on raw JSON tree; strict type decoding; typed semantic validation.
 // Boundary: Simulation pipeline artifact reading, writing, and schema validation.
 
@@ -615,6 +615,9 @@ func validateWindows(w OPTWindows, prefix string) error {
 }
 
 func validateCandidateA(c CandidateA, T int, prefix string) error {
+	if c.MinObjectSizeBytes != 0 {
+		return fmt.Errorf("%s.min_object_size_bytes: must be 0 for layer A, got %d", prefix, c.MinObjectSizeBytes)
+	}
 	expectedID := FormatCandidateID(c.Alpha, c.Theta, c.MinObjectSizeBytes)
 	if c.ID != expectedID {
 		return fmt.Errorf("%s.id %q does not match format %q", prefix, c.ID, expectedID)
