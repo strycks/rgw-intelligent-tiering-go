@@ -54,16 +54,16 @@ func newTestEnv(nowSec int64) *testEnv {
 	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
 
 	cfg := &config.ResolvedConfig{
-		CloseGraceMs:           10000,
-		LeaseMs:                3600000,
-		DiscoverRpcTimeoutMs:   10000,
-		TransitionRpcTimeoutMs: 1800000,
+		CloseGraceMs:             10000,
+		LeaseMs:                  3600000,
+		DiscoverRpcTimeoutMs:     10000,
+		TransitionRpcTimeoutMs:   1800000,
 		TransitionRequeueDelayMs: 60000,
-		TransitionMaxAttempts:  3,
-		RetryBaseMs:            1,
-		RetryMaxMs:             5,
-		GCAfterDays:            1,
-		GCSpreadDays:           1,
+		TransitionMaxAttempts:    3,
+		RetryBaseMs:              1,
+		RetryMaxMs:               5,
+		GCAfterDays:              1,
+		GCSpreadDays:             1,
 		Policy: policy.Policy{
 			EWMAAlpha: 0.5,
 			Tiers: []policy.Tier{
@@ -368,7 +368,6 @@ func defaultJob(day int64) job.Job {
 	}
 }
 
-
 // U-WK-01: state absent, tot=4, DISCOVER STANDARD -> recalc; gen 1; score 2; last_cnt 4; next=today+2; entry D deleted; OID today+2 has K
 func TestU_WK_01(t *testing.T) {
 	env := newTestEnv(100*60 + 20)
@@ -622,11 +621,11 @@ func TestU_WK_06(t *testing.T) {
 		Level:             "info",
 		TransitionOutcome: "BUSY",
 		State: &state.State{
-			Generation:    6,
-			Score:         0.5,
-			LastEvalDay:   100,
-			NextEvalDay:   -1,
-			LastCnt:       0,
+			Generation:  6,
+			Score:       0.5,
+			LastEvalDay: 100,
+			NextEvalDay: -1,
+			LastCnt:     0,
 			Pending: &state.Pending{
 				Target:           "COLD",
 				LeaseUntilUnixMs: uint64((100*60+20)*1000 + 3600000),
@@ -685,11 +684,11 @@ func TestU_WK_07(t *testing.T) {
 		Level:             "info",
 		TransitionOutcome: "UNKNOWN",
 		State: &state.State{
-			Generation:    6,
-			Score:         0.5,
-			LastEvalDay:   100,
-			NextEvalDay:   -1,
-			LastCnt:       0,
+			Generation:  6,
+			Score:       0.5,
+			LastEvalDay: 100,
+			NextEvalDay: -1,
+			LastCnt:     0,
 			Pending: &state.Pending{
 				Target:           "COLD",
 				LeaseUntilUnixMs: uint64((100*60+20)*1000 + 3600000),
@@ -1210,11 +1209,11 @@ func TestU_WK_18(t *testing.T) {
 	// Concurrent state: LastEvalDay = 100 >= 99, NextEvalDay = 105, Pending = nil
 	otherSt := state.State{
 
-		Generation:    2,
-		Score:         1.0,
-		LastEvalDay:   100,
-		NextEvalDay:   105,
-		LastCnt:       0,
+		Generation:  2,
+		Score:       1.0,
+		LastEvalDay: 100,
+		NextEvalDay: 105,
+		LastCnt:     0,
 	}
 	otherRaw, err := state.Encode(otherSt)
 	if err != nil {
@@ -1276,11 +1275,11 @@ func TestU_WK_19(t *testing.T) {
 
 	pendingSt := state.State{
 
-		Generation:    6,
-		Score:         0.5,
-		LastEvalDay:   100,
-		NextEvalDay:   -1,
-		LastCnt:       0,
+		Generation:  6,
+		Score:       0.5,
+		LastEvalDay: 100,
+		NextEvalDay: -1,
+		LastCnt:     0,
 		Pending: &state.Pending{
 			LeaseUntilUnixMs: uint64((100*60+20)*1000 + 100000),
 			Target:           "COLD",
@@ -1400,7 +1399,7 @@ func TestU_WK_21(t *testing.T) {
 // U-WK-22: job.Day > closed_day -> commit but entry not deleted
 func TestU_WK_22(t *testing.T) {
 	env := newTestEnv(100*60 + 20) // today = 100, closed_day = 99
-	j := defaultJob(100)          // day 100 is open!
+	j := defaultJob(100)           // day 100 is open!
 	cntOID := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
 	env.counterStore.Set(cntOID, j.Key, 4)
 
@@ -1568,11 +1567,11 @@ func TestU_WK_27(t *testing.T) {
 	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
 	initSt := state.State{
 
-		Generation:    1,
-		Score:         2.0,
-		LastEvalDay:   105, // future day
-		NextEvalDay:   110,
-		LastCnt:       0,
+		Generation:  1,
+		Score:       2.0,
+		LastEvalDay: 105, // future day
+		NextEvalDay: 110,
+		LastCnt:     0,
 	}
 	initRaw, err := state.Encode(initSt)
 	if err != nil {
@@ -1835,11 +1834,11 @@ func TestU_WK_31(t *testing.T) {
 
 	otherSt := state.State{
 
-		Generation:    2,
-		Score:         1.0,
-		LastEvalDay:   100,
-		NextEvalDay:   105,
-		LastCnt:       0,
+		Generation:  2,
+		Score:       1.0,
+		LastEvalDay: 100,
+		NextEvalDay: 105,
+		LastCnt:     0,
 	}
 	otherRaw, err := state.Encode(otherSt)
 	if err != nil {
@@ -1913,11 +1912,11 @@ func TestU_WK_32(t *testing.T) {
 
 	otherSt := state.State{
 
-		Generation:    2,
-		Score:         1.0,
-		LastEvalDay:   100,
-		NextEvalDay:   105,
-		LastCnt:       0,
+		Generation:  2,
+		Score:       1.0,
+		LastEvalDay: 100,
+		NextEvalDay: 105,
+		LastCnt:     0,
 	}
 	otherRaw, err := state.Encode(otherSt)
 	if err != nil {
@@ -2065,8 +2064,8 @@ func TestU_WK_34(t *testing.T) {
 		DropReason:        "schedule_insert",
 		Level:             "warn",
 		TransitionOutcome: "ALREADY_IN_TARGET",
-		State:             &state.State{Generation: 4, Score: 2.0, LastEvalDay: 98, NextEvalDay:  104, LastCnt: 2},
-		Schedule:          map[string][]string{schedOID: {"k1"}, scheduleOID( 104, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard): {"k1"}},
+		State:             &state.State{Generation: 4, Score: 2.0, LastEvalDay: 98, NextEvalDay: 104, LastCnt: 2},
+		Schedule:          map[string][]string{schedOID: {"k1"}, scheduleOID(104, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard): {"k1"}},
 		Discover:          1,
 		Transition:        0,
 		CAS:               1,
@@ -2130,8 +2129,8 @@ func TestU_WK_35(t *testing.T) {
 		DropReason:        "schedule_insert",
 		Level:             "warn",
 		TransitionOutcome: "COMPLETED",
-		State:             &state.State{Generation: 5, Score: 2.0, LastEvalDay: 98, NextEvalDay:  104, LastCnt: 2},
-		Schedule:          map[string][]string{schedOID: {"k1"}, scheduleOID( 104, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard): {"k1"}},
+		State:             &state.State{Generation: 5, Score: 2.0, LastEvalDay: 98, NextEvalDay: 104, LastCnt: 2},
+		Schedule:          map[string][]string{schedOID: {"k1"}, scheduleOID(104, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard): {"k1"}},
 		Discover:          1,
 		Transition:        1,
 		CAS:               2,
@@ -2238,8 +2237,8 @@ func TestU_WK_37(t *testing.T) {
 		Path:         "recalc",
 		Result:       "committed",
 		Level:        "info",
-		State:        &state.State{Generation: 2, Score: 5.0, LastEvalDay: 101, NextEvalDay:  104, LastCnt: 2},
-		Schedule:     map[string][]string{schedOID: {}, scheduleOID( 104, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard): {"k1"}},
+		State:        &state.State{Generation: 2, Score: 5.0, LastEvalDay: 101, NextEvalDay: 104, LastCnt: 2},
+		Schedule:     map[string][]string{schedOID: {}, scheduleOID(104, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard): {"k1"}},
 		Discover:     1,
 		Transition:   0,
 		CAS:          1,
@@ -2330,8 +2329,8 @@ func TestU_WK_39(t *testing.T) {
 		Result:            "committed",
 		Level:             "info",
 		TransitionOutcome: "COMPLETED",
-		State:             &state.State{Generation: 3, Score:  0.25, LastEvalDay: 100, NextEvalDay: 101, LastCnt: 0},
-		Schedule:          map[string][]string{schedOID: {}, scheduleOID( 101, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard): {"k1"}},
+		State:             &state.State{Generation: 3, Score: 0.25, LastEvalDay: 100, NextEvalDay: 101, LastCnt: 0},
+		Schedule:          map[string][]string{schedOID: {}, scheduleOID(101, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard): {"k1"}},
 		Discover:          1,
 		Transition:        1,
 		CAS:               2,
@@ -2379,14 +2378,14 @@ func TestU_WK_40(t *testing.T) {
 	}
 
 	want := jobWant{
-		Path:         "transition",
-		Result:       "committed",
-		Level:        "info",
+		Path:              "transition",
+		Result:            "committed",
+		Level:             "info",
 		TransitionOutcome: "COMPLETED",
-		State:        &state.State{Generation:  2, Score: 0.5, LastEvalDay: 100, NextEvalDay: 102, LastCnt: 1},
-		Schedule:     map[string][]string{schedOID: {}, scheduleOID(102, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard): {"k1"}},
-		Discover:     1,
-		Transition:    1, CAS: 2,
+		State:             &state.State{Generation: 2, Score: 0.5, LastEvalDay: 100, NextEvalDay: 102, LastCnt: 1},
+		Schedule:          map[string][]string{schedOID: {}, scheduleOID(102, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard): {"k1"}},
+		Discover:          1,
+		Transition:        1, CAS: 2,
 		EntryDeleted: true,
 		HintMoved:    false,
 	}
@@ -2455,14 +2454,14 @@ func TestU_WK_42(t *testing.T) {
 	}
 
 	want := jobWant{
-		Path:         "transition",
-		Result:       "committed",
-		Level:        "info",
+		Path:              "transition",
+		Result:            "committed",
+		Level:             "info",
 		TransitionOutcome: "COMPLETED",
-		State:        &state.State{Generation:  2, Score: 0.5, LastEvalDay: 100, NextEvalDay: 102, LastCnt: 1},
-		Schedule:     map[string][]string{schedOID99: {}, scheduleOID(102, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard): {"k1"}},
-		Discover:     1,
-		Transition:    1, CAS: 2,
+		State:             &state.State{Generation: 2, Score: 0.5, LastEvalDay: 100, NextEvalDay: 102, LastCnt: 1},
+		Schedule:          map[string][]string{schedOID99: {}, scheduleOID(102, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard): {"k1"}},
+		Discover:          1,
+		Transition:        1, CAS: 2,
 		EntryDeleted: true,
 		HintMoved:    false,
 	}
@@ -2587,11 +2586,11 @@ func TestU_WK_43(t *testing.T) {
 					Level:             "info",
 					TransitionOutcome: tc.wantOutcome,
 					State: &state.State{
-						Generation:    6,
-						Score:         0.5,
-						LastEvalDay:   100,
-						NextEvalDay:   -1,
-						LastCnt:       4,
+						Generation:  6,
+						Score:       0.5,
+						LastEvalDay: 100,
+						NextEvalDay: -1,
+						LastCnt:     4,
 						Pending: &state.Pending{
 							Target:           "COLD",
 							LeaseUntilUnixMs: pendingLease,

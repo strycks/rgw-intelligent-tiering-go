@@ -26,41 +26,41 @@ var (
 )
 
 type Config struct {
-	CephCluster               *string       `json:"ceph_cluster,omitempty"`
-	CephConf                  string        `json:"ceph_conf"`
-	CephIdentity              string        `json:"ceph_identity"`
-	KeyringPath               string        `json:"keyring_path"`
-	RadosOsdOpTimeoutSeconds  *int          `json:"rados_osd_op_timeout_seconds,omitempty"`
-	RadosMonOpTimeoutSeconds  *int          `json:"rados_mon_op_timeout_seconds,omitempty"`
-	StatePool                 string        `json:"state_pool"`
-	ControlPool               string        `json:"control_pool"`
-	CounterPool               string        `json:"counter_pool"`
-	SchedulePool              string        `json:"schedule_pool"`
-	BaseNamespace             *string       `json:"base_namespace,omitempty"`
-	IngressIDsFile            string        `json:"ingress_ids_file"`
-	TransitionSocket          string        `json:"transition_socket"`
-	TransitionDialTimeoutMs   *int          `json:"transition_dial_timeout_ms,omitempty"`
-	DiscoverRpcTimeoutMs      *int          `json:"discover_rpc_timeout_ms,omitempty"`
-	TransitionRpcTimeoutMs    *int          `json:"transition_rpc_timeout_ms,omitempty"`
-	LeaseMs                   *int          `json:"lease_ms,omitempty"`
-	TransitionRequeueDelayMs  *int          `json:"transition_requeue_delay_ms,omitempty"`
-	TransitionMaxAttempts     *int          `json:"transition_max_attempts,omitempty"`
-	TransitionLaneSize        *int          `json:"transition_lane_size,omitempty"`
-	TransitionLaneCapacity    *int          `json:"transition_lane_capacity,omitempty"`
-	RetryBaseMs               *int          `json:"retry_base_ms,omitempty"`
-	RetryMaxMs                *int          `json:"retry_max_ms,omitempty"`
-	WorkerCount               *int          `json:"worker_count,omitempty"`
-	QueueCapacity             *int          `json:"queue_capacity,omitempty"`
-	SchedulerTickMs           *int          `json:"scheduler_tick_ms,omitempty"`
-	SchedulePageSize          *int          `json:"schedule_page_size,omitempty"`
-	CloseGraceMs              *int          `json:"close_grace_ms,omitempty"`
-	ReconcileOpsPerSec        *int          `json:"reconcile_ops_per_sec,omitempty"`
-	MetricsIntervalMs         *int          `json:"metrics_interval_ms,omitempty"`
-	ShutdownGraceMs           *int          `json:"shutdown_grace_ms,omitempty"`
-	GCAfterDays               *int          `json:"gc_after_days,omitempty"`
-	GCSpreadDays              *int          `json:"gc_spread_days,omitempty"`
-	Policy                    policy.Policy `json:"policy"`
-	hasPolicy                 bool
+	CephCluster              *string       `json:"ceph_cluster,omitempty"`
+	CephConf                 string        `json:"ceph_conf"`
+	CephIdentity             string        `json:"ceph_identity"`
+	KeyringPath              string        `json:"keyring_path"`
+	RadosOsdOpTimeoutSeconds *int          `json:"rados_osd_op_timeout_seconds,omitempty"`
+	RadosMonOpTimeoutSeconds *int          `json:"rados_mon_op_timeout_seconds,omitempty"`
+	StatePool                string        `json:"state_pool"`
+	ControlPool              string        `json:"control_pool"`
+	CounterPool              string        `json:"counter_pool"`
+	SchedulePool             string        `json:"schedule_pool"`
+	BaseNamespace            *string       `json:"base_namespace,omitempty"`
+	IngressIDsFile           string        `json:"ingress_ids_file"`
+	TransitionSocket         string        `json:"transition_socket"`
+	TransitionDialTimeoutMs  *int          `json:"transition_dial_timeout_ms,omitempty"`
+	DiscoverRpcTimeoutMs     *int          `json:"discover_rpc_timeout_ms,omitempty"`
+	TransitionRpcTimeoutMs   *int          `json:"transition_rpc_timeout_ms,omitempty"`
+	LeaseMs                  *int          `json:"lease_ms,omitempty"`
+	TransitionRequeueDelayMs *int          `json:"transition_requeue_delay_ms,omitempty"`
+	TransitionMaxAttempts    *int          `json:"transition_max_attempts,omitempty"`
+	TransitionLaneSize       *int          `json:"transition_lane_size,omitempty"`
+	TransitionLaneCapacity   *int          `json:"transition_lane_capacity,omitempty"`
+	RetryBaseMs              *int          `json:"retry_base_ms,omitempty"`
+	RetryMaxMs               *int          `json:"retry_max_ms,omitempty"`
+	WorkerCount              *int          `json:"worker_count,omitempty"`
+	QueueCapacity            *int          `json:"queue_capacity,omitempty"`
+	SchedulerTickMs          *int          `json:"scheduler_tick_ms,omitempty"`
+	SchedulePageSize         *int          `json:"schedule_page_size,omitempty"`
+	CloseGraceMs             *int          `json:"close_grace_ms,omitempty"`
+	ReconcileOpsPerSec       *int          `json:"reconcile_ops_per_sec,omitempty"`
+	MetricsIntervalMs        *int          `json:"metrics_interval_ms,omitempty"`
+	ShutdownGraceMs          *int          `json:"shutdown_grace_ms,omitempty"`
+	GCAfterDays              *int          `json:"gc_after_days,omitempty"`
+	GCSpreadDays             *int          `json:"gc_spread_days,omitempty"`
+	Policy                   policy.Policy `json:"policy"`
+	hasPolicy                bool
 }
 
 // ResolvedConfig holds the configuration with defaults filled in.

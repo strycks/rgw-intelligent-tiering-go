@@ -13,8 +13,8 @@ import (
 
 	"github.com/strycks/rgw-tiering-agent/internal/job"
 	"github.com/strycks/rgw-tiering-agent/internal/observability"
-	"github.com/strycks/rgw-tiering-ingress/protocol"
 	"github.com/strycks/rgw-tiering-agent/internal/state"
+	"github.com/strycks/rgw-tiering-ingress/protocol"
 )
 
 type transitionTask struct {

@@ -821,7 +821,6 @@ func (w *Worker) markBucketDeleted(
 	return *jlog
 }
 
-
 // acceptResponse reports whether resp answers req (WI7).
 // Invariant: WI7: An empty JobID in a response is accepted only for OVERLOADED or SHUTTING_DOWN outcomes.
 func acceptResponse(req tp.Request, resp tp.Response) bool {

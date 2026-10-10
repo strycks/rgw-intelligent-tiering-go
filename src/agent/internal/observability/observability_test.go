@@ -229,10 +229,10 @@ func TestMetricsSnapshot(t *testing.T) {
 func TestU_OBS_02(t *testing.T) {
 	// Table-driven test for section 5.9(f) level calculation and serialization order
 	cases := []struct {
-		name       string
-		job        JobLog
-		deleteKey  bool
-		wantLevel  string
+		name      string
+		job       JobLog
+		deleteKey bool
+		wantLevel string
 	}{
 		{
 			name: "error on rados_permanent",
