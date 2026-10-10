@@ -104,9 +104,10 @@ All artifacts enforce fail-closed presence checking (`ReadJSON` checks raw JSON 
 - `trace_summary/v2`: Total access counts, access distribution across windows (`warmup`, `train`, `test`), class counts, accesses per class, put-only object counts, and max daily count.
 - `payback/v2`: Break-even payback rows across all size categories and downward transition pairs.
 - `opt/v3`: Category metadata, tiers, initial tier, window bounds, and lower bound metrics.
-- `sweep/v3`: Shared theta grid, per-alpha statistics, out-of-range counts, `CDStats`, and Top-K candidates ($m = 0$).
+- `sweep/v3`: Shared theta grid, per-alpha statistics, out-of-range counts, `CDStats`, transition pair counts (`pairs_train`, `pairs_test`), and Top-K candidates ($m = 0$).
 - `full/v3`: Candidate list (baseline preserving base $m$, candidate entries with $m = 0$), Layer A vs Layer B deltas, `ratio_to_opt`, and `by_class` breakdowns.
 - `proposal/v2`: Selection status (`FEASIBLE` or `NO_FEASIBLE_CANDIDATE`), chosen candidate, baseline ID, Pareto front, stability (`k`, nullable `spearman`), and ties with chosen.
+- `report.md`: Complete audit report rendering Alpha Summary, Layer B vs Layer A comparison, Pareto front, and policy proposal metadata across FEASIBLE and NO_FEASIBLE_CANDIDATE states.
 - `proposed_policy.json`: Validated agent policy block for Ceph deployment.
 
 ---
