@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Scheduler service (time indexing, schedule scanning, and job dispatch).
-// Spec reference: PLAN_v1.md §5.3, §12.1, §12.2, §12.3; docs/PLANS/sched-recon/PLAN_v1.md §4.
+// Spec reference: PLAN_v1.md §5.3, §12.1, §12.2, §12.3; docs/PLANS/sched-recon/PLAN_v1.md §4; docs/PLANS/sched-recon/FIX_v1.md §3.2.
 // Key Invariant: Enqueues jobs in ascending day order; suppresses in-flight duplicates; removes only empty closed OIDs.
 // Boundary: Scans ScheduleStore and pushes to JobQueue; does not read StateStore or perform transitions.
 
@@ -193,6 +193,10 @@ func (s *Scheduler) listDue(ctx context.Context, sel Selection, maxDay int64) ([
 
 // scanOID pages one OID, pushes jobs (in-flight dedup unchanged) and removes it when empty and closed.
 // removed is true only when RemoveOID succeeded. err is non-nil only for ctx errors and Push errors.
+func isCtxErr(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func (s *Scheduler) scanOID(ctx context.Context, info *ScheduleOIDInfo) (removed bool, err error) {
 	pageSize := s.cfg.SchedulePageSize
 	if pageSize <= 0 {
@@ -208,6 +212,9 @@ func (s *Scheduler) scanOID(ctx context.Context, info *ScheduleOIDInfo) (removed
 		}
 		keys, more, err := s.store.ReadPage(ctx, info.Raw, startAfter, pageSize)
 		if err != nil {
+			if isCtxErr(err) {
+				return false, err
+			}
 			if s.metrics != nil {
 				s.metrics.IncListError()
 			}
@@ -230,6 +237,9 @@ func (s *Scheduler) scanOID(ctx context.Context, info *ScheduleOIDInfo) (removed
 			if cErr == nil && info.Day <= currentClosed {
 				rErr := s.store.RemoveOID(ctx, info.Raw)
 				if rErr != nil {
+					if isCtxErr(rErr) {
+						return false, rErr
+					}
 					if s.logger != nil {
 						_ = s.logger.Diag(observability.DiagLog{
 							Component: "scheduler",

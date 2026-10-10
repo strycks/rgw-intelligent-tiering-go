@@ -23,6 +23,16 @@ import (
 	"github.com/strycks/rgw-tiering-agent/internal/store"
 )
 
+// closedNow returns ClosedDay for the fake clock, as Run computes it.
+func closedNow(t *testing.T, clk *clock.FakeClock, cfg *config.ResolvedConfig) int64 {
+	t.Helper()
+	closed, err := ClosedDay(clk.Now().Unix(), cfg.CloseGraceMs, 60)
+	if err != nil {
+		t.Fatalf("ClosedDay: %v", err)
+	}
+	return closed
+}
+
 // U-SR-01: The 1st Tick lists exactly once and pushes keys in ascending day order;
 // the 2nd tick with the same closed_day does not list again (ListCalls=1), pushing again adds no new job because of inflight;
 // passes=2; schedule_oid_listings=1
@@ -294,6 +304,160 @@ func TestU_SR_04(t *testing.T) {
 	if snap2.ScheduleDueOids != 1 {
 		t.Fatalf("expected schedule_due_oids=1 (only oidData remains), got %d", snap2.ScheduleDueOids)
 	}
+
+	t.Run("ctx_canceled_in_read_page_tick", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		schedStore := store.NewFakeScheduleStore()
+		q := queue.NewChannelQueue(10)
+		inf := inflight.NewSet()
+		metrics := observability.NewMetrics()
+
+		clk := clock.NewFakeClock(time.Unix(200, 0))
+		cfg := &config.ResolvedConfig{
+			CloseGraceMs:     10000,
+			SchedulePageSize: 10,
+		}
+
+		oid := "1..b.0.0"
+		_ = schedStore.Insert(context.Background(), oid, "k1")
+
+		s := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
+
+		schedStore.ReadPageHook = func(n int, o, startAfter string, max int) error {
+			if n == 1 {
+				cancel()
+				return ctx.Err()
+			}
+			return nil
+		}
+
+		closed := closedNow(t, clk, cfg)
+		err := s.Tick(ctx, closed)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+
+		snap := metrics.Snapshot(0, 0)
+		if snap.ListError != 0 {
+			t.Fatalf("expected ListError=0, got %d", snap.ListError)
+		}
+		if schedStore.ReadPageCalls() != 1 {
+			t.Fatalf("expected ReadPageCalls=1, got %d", schedStore.ReadPageCalls())
+		}
+		if schedStore.RemoveOIDCalls() != 0 {
+			t.Fatalf("expected RemoveOIDCalls=0, got %d", schedStore.RemoveOIDCalls())
+		}
+		if schedStore.ListCalls() != 1 {
+			t.Fatalf("expected ListCalls=1, got %d", schedStore.ListCalls())
+		}
+		if q.Len() != 0 {
+			t.Fatalf("expected q.Len()=0, got %d", q.Len())
+		}
+		if len(s.due.oids) != 1 || s.due.oids[0].Raw != oid {
+			t.Fatalf("expected s.due.oids to have 1 element with Raw=%s, got %+v", oid, s.due.oids)
+		}
+
+		totalCallsBefore := schedStore.ListCalls() + schedStore.ReadPageCalls() + schedStore.RemoveOIDCalls()
+		totalCallsAfter := schedStore.ListCalls() + schedStore.ReadPageCalls() + schedStore.RemoveOIDCalls()
+		if totalCallsBefore != totalCallsAfter {
+			t.Fatalf("store calls changed after Tick returned: before %d, after %d", totalCallsBefore, totalCallsAfter)
+		}
+	})
+
+	t.Run("ctx_canceled_in_remove_oid_tick", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		schedStore := store.NewFakeScheduleStore()
+		q := queue.NewChannelQueue(10)
+		inf := inflight.NewSet()
+		metrics := observability.NewMetrics()
+
+		clk := clock.NewFakeClock(time.Unix(200, 0))
+		cfg := &config.ResolvedConfig{
+			CloseGraceMs:     10000,
+			SchedulePageSize: 10,
+		}
+
+		oid := "1..b.0.0"
+		_ = schedStore.Insert(context.Background(), oid, "temp")
+		_ = schedStore.DeleteKey(context.Background(), oid, "temp")
+
+		s := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
+
+		schedStore.RemoveOIDHook = func(n int, o string) error {
+			if n == 1 {
+				cancel()
+				return ctx.Err()
+			}
+			return nil
+		}
+
+		closed := closedNow(t, clk, cfg)
+		err := s.Tick(ctx, closed)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+
+		snap := metrics.Snapshot(0, 0)
+		if schedStore.RemoveOIDCalls() != 1 {
+			t.Fatalf("expected RemoveOIDCalls=1, got %d", schedStore.RemoveOIDCalls())
+		}
+		if snap.ScheduleOidRemoved != 0 {
+			t.Fatalf("expected ScheduleOidRemoved=0, got %d", snap.ScheduleOidRemoved)
+		}
+		if snap.ListError != 0 {
+			t.Fatalf("expected ListError=0, got %d", snap.ListError)
+		}
+		if len(s.due.oids) != 1 || s.due.oids[0].Raw != oid {
+			t.Fatalf("expected s.due.oids to have 1 element with Raw=%s, got %+v", oid, s.due.oids)
+		}
+	})
+
+	t.Run("ctx_canceled_in_read_page_runpass", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		schedStore := store.NewFakeScheduleStore()
+		q := queue.NewChannelQueue(10)
+		inf := inflight.NewSet()
+		metrics := observability.NewMetrics()
+
+		clk := clock.NewFakeClock(time.Unix(200, 0))
+		cfg := &config.ResolvedConfig{
+			CloseGraceMs:     10000,
+			SchedulePageSize: 10,
+		}
+
+		oid := "1..b.0.0"
+		_ = schedStore.Insert(context.Background(), oid, "k1")
+
+		s := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
+
+		schedStore.ReadPageHook = func(n int, o, startAfter string, max int) error {
+			if n == 1 {
+				cancel()
+				return ctx.Err()
+			}
+			return nil
+		}
+
+		closed := closedNow(t, clk, cfg)
+		err := s.RunPass(ctx, Selection{ClosedDay: closed})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+
+		snap := metrics.Snapshot(0, 0)
+		if snap.ListError != 0 {
+			t.Fatalf("expected ListError=0, got %d", snap.ListError)
+		}
+		if schedStore.ReadPageCalls() != 1 {
+			t.Fatalf("expected ReadPageCalls=1, got %d", schedStore.ReadPageCalls())
+		}
+		if s.due.valid {
+			t.Fatalf("expected s.due.valid=false, got true")
+		}
+	})
 }
 
 // U-SR-05: ListOIDs fails on tick 1: Tick returns an error, list_error +1, diag list_oids level error, schedule_due_oids=0;
