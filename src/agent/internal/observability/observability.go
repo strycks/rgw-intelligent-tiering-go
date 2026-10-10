@@ -1,5 +1,5 @@
 // Purpose: Structured JSON logging and cumulative atomic metrics for agent observability.
-// Spec reference: PLAN_v1.md section 15.1, section 15.2.
+// Spec reference: PLAN_v1.md section 15.1, section 15.2; docs/PLANS/worker-v1/PLAN_v1.md §8.8.
 // Key Invariant: JSON log keys follow exact specification order; metrics use thread-safe atomics.
 // Boundary: Stdout JSON formatting and metrics aggregation.
 
@@ -104,6 +104,7 @@ type MetricsSnapshot struct {
 	GCCounterDeleted        uint64 `json:"gc_counter_deleted"`
 	GCCounterConflict       uint64 `json:"gc_counter_conflict"`
 	BucketMarkedDeleted     uint64 `json:"bucket_marked_deleted"`
+	PendingCacheHit         uint64 `json:"pending_cache_hit"`
 }
 
 type Metrics struct {
@@ -146,6 +147,7 @@ type Metrics struct {
 	gcCounterDeleted        uint64
 	gcCounterConflict       uint64
 	bucketMarkedDeleted     uint64
+	pendingCacheHit         uint64
 }
 
 var (
@@ -196,6 +198,7 @@ func (m *Metrics) IncGCStateDeleted()          { atomic.AddUint64(&m.gcStateDele
 func (m *Metrics) AddGCCounterDeleted(n uint64) { atomic.AddUint64(&m.gcCounterDeleted, n) }
 func (m *Metrics) IncGCCounterConflict()       { atomic.AddUint64(&m.gcCounterConflict, 1) }
 func (m *Metrics) IncBucketMarkedDeleted()     { atomic.AddUint64(&m.bucketMarkedDeleted, 1) }
+func (m *Metrics) IncPendingCacheHit()         { atomic.AddUint64(&m.pendingCacheHit, 1) }
 
 func (m *Metrics) IncResult(res string) {
 	switch res {
@@ -284,6 +287,7 @@ func (m *Metrics) Snapshot(queueLen, inflight int) MetricsSnapshot {
 		GCCounterDeleted:        atomic.LoadUint64(&m.gcCounterDeleted),
 		GCCounterConflict:       atomic.LoadUint64(&m.gcCounterConflict),
 		BucketMarkedDeleted:     atomic.LoadUint64(&m.bucketMarkedDeleted),
+		PendingCacheHit:         atomic.LoadUint64(&m.pendingCacheHit),
 	}
 }
 

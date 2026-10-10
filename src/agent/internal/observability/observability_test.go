@@ -436,6 +436,7 @@ func TestU_OBS_04(t *testing.T) {
 		"gc_counter_deleted",
 		"gc_counter_conflict",
 		"bucket_marked_deleted",
+		"pending_cache_hit",
 	}
 
 	if !reflect.DeepEqual(snapKeys, expectedMetricsSnapshotKeys) {

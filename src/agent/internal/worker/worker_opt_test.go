@@ -15,9 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/strycks/rgw-tiering-agent/internal/job"
 	"github.com/strycks/rgw-tiering-agent/internal/state"
 	"github.com/strycks/rgw-tiering-agent/internal/store"
 	"github.com/strycks/rgw-tiering-ingress/protocol"
+	tp "github.com/strycks/rgw-tiering-transition/protocol"
 )
 
 type barrierCounterStore struct {
@@ -469,4 +471,450 @@ func TestU_WO_06(t *testing.T) {
 	if err != nil || !hasEntry {
 		t.Fatalf("expected entry 99 kept, has=%v err=%v", hasEntry, err)
 	}
+}
+
+// U-WO-07: PENDING with active lease, 2 ingress IDs:
+// defer_pending; 0 ReadRaw counter; 0 DISCOVER; 0 CAS;
+// correct today; state bytes unchanged; entry kept.
+func TestU_WO_07(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+	env := newTestEnv(nowSec)
+	j := defaultJob(100)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+	leaseUntil := uint64((nowSec + 3600) * 1000)
+	st := state.State{
+		Generation:  1,
+		Score:       1.0,
+		LastEvalDay: 99,
+		NextEvalDay: -1,
+		LastCnt:     5,
+		Pending: &state.Pending{
+			LeaseUntilUnixMs: leaseUntil,
+			Target:           "COLD",
+			JobID:            "0123456789abcdef",
+		},
+	}
+	raw, err := state.Encode(st)
+	if err != nil {
+		t.Fatalf("state.Encode failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
+
+	cntOID1 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	cntOID2 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 2, j.Shard)
+	env.counterStore.Set(cntOID1, j.Key, 10)
+	env.counterStore.Set(cntOID2, j.Key, 20)
+
+	schedOID100 := scheduleOID(100, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID100, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	readRawCalls := 0
+	env.counterStore.ReadRawHook = func(n int, oid, key string) error {
+		readRawCalls++
+		return nil
+	}
+	discoverCalls := 0
+	env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		discoverCalls++
+		return env.trans.DefaultDiscoverResp, nil
+	}
+
+	env.worker = NewWorker(0, env.cfg, env.ds, []uint32{1, 2}, env.clk, env.stateStore, env.counterStore, env.schedStore, env.ctlCache, env.trans, env.metrics, nil, nil)
+
+	log := env.worker.Process(context.Background(), j)
+
+	if log.Path != "defer_pending" || log.Result != "deferred" {
+		t.Fatalf("expected path=defer_pending result=deferred, got path=%s result=%s", log.Path, log.Result)
+	}
+	if readRawCalls != 0 {
+		t.Fatalf("expected 0 ReadRaw counter calls, got %d", readRawCalls)
+	}
+	if discoverCalls != 0 {
+		t.Fatalf("expected 0 DISCOVER calls, got %d", discoverCalls)
+	}
+	if env.stateStore.CASCalls() != 1 { // 1 was initial CAS during test setup
+		t.Fatalf("expected 0 worker CAS calls, got %d", env.stateStore.CASCalls()-1)
+	}
+	if log.Today != 100 {
+		t.Fatalf("expected today=100, got %d", log.Today)
+	}
+
+	stRaw, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if err != nil {
+		t.Fatalf("stateStore.Read failed: %v", err)
+	}
+	if !bytes.Equal(stRaw, raw) {
+		t.Fatal("expected state bytes unchanged")
+	}
+
+	hasEntry, err := env.schedStore.HasKey(context.Background(), schedOID100, j.Key)
+	if err != nil || !hasEntry {
+		t.Fatalf("expected entry 100 kept, has=%v err=%v", hasEntry, err)
+	}
+}
+
+// U-WO-08: PENDING with active lease but today < last_eval_day:
+// does not exit early; reads counters; result=dropped, drop_reason=clock_regression.
+func TestU_WO_08(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+	env := newTestEnv(nowSec)
+	j := defaultJob(100)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+	leaseUntil := uint64((nowSec + 3600) * 1000)
+	st := state.State{
+		Generation:  1,
+		Score:       1.0,
+		LastEvalDay: 105, // clock regression: last_eval_day > today (100)
+		NextEvalDay: -1,
+		LastCnt:     5,
+		Pending: &state.Pending{
+			LeaseUntilUnixMs: leaseUntil,
+			Target:           "COLD",
+			JobID:            "0123456789abcdef",
+		},
+	}
+	raw, err := state.Encode(st)
+	if err != nil {
+		t.Fatalf("state.Encode failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
+
+	cntOID1 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	cntOID2 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 2, j.Shard)
+	env.counterStore.Set(cntOID1, j.Key, 10)
+	env.counterStore.Set(cntOID2, j.Key, 20)
+
+	readRawCalls := 0
+	env.counterStore.ReadRawHook = func(n int, oid, key string) error {
+		readRawCalls++
+		return nil
+	}
+
+	env.worker = NewWorker(0, env.cfg, env.ds, []uint32{1, 2}, env.clk, env.stateStore, env.counterStore, env.schedStore, env.ctlCache, env.trans, env.metrics, nil, nil)
+
+	log := env.worker.Process(context.Background(), j)
+
+	if log.Result != "dropped" || log.DropReason != "clock_regression" {
+		t.Fatalf("expected result=dropped drop_reason=clock_regression, got result=%s drop_reason=%s", log.Result, log.DropReason)
+	}
+	if readRawCalls != 2 {
+		t.Fatalf("expected counters read (2 calls), got %d", readRawCalls)
+	}
+}
+
+// U-WO-09: PENDING with expired lease:
+// does not exit early; each counter read exactly once; path=resume.
+func TestU_WO_09(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+	env := newTestEnv(nowSec)
+	j := defaultJob(100)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+	expiredLease := uint64((nowSec - 10) * 1000)
+	st := state.State{
+		Generation:  1,
+		Score:       1.0,
+		LastEvalDay: 99,
+		NextEvalDay: -1,
+		LastCnt:     5,
+		Pending: &state.Pending{
+			LeaseUntilUnixMs: expiredLease,
+			Target:           "COLD",
+			JobID:            "0123456789abcdef",
+		},
+	}
+	raw, err := state.Encode(st)
+	if err != nil {
+		t.Fatalf("state.Encode failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
+
+	cntOID1 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
+	cntOID2 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 2, j.Shard)
+	env.counterStore.Set(cntOID1, j.Key, 10)
+	env.counterStore.Set(cntOID2, j.Key, 20)
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent
+	env.trans.DefaultDiscoverResp.StorageClass = "COLD" // already in target -> commits CAS2
+
+	readRawCalls := 0
+	env.counterStore.ReadRawHook = func(n int, oid, key string) error {
+		readRawCalls++
+		return nil
+	}
+
+	env.worker = NewWorker(0, env.cfg, env.ds, []uint32{1, 2}, env.clk, env.stateStore, env.counterStore, env.schedStore, env.ctlCache, env.trans, env.metrics, nil, nil)
+
+	log := env.worker.Process(context.Background(), j)
+
+	if log.Path != "resume" {
+		t.Fatalf("expected path=resume, got %s", log.Path)
+	}
+	if readRawCalls != 2 {
+		t.Fatalf("expected each counter read exactly once (2 calls), got %d", readRawCalls)
+	}
+}
+
+// U-WO-10: Cache: job 1 sees PENDING (lease until T) -> defers and saves to cache;
+// job 2 same K before T -> defer_pending, 0 Read state, 0 ReadRaw, pending_cache_hit=1;
+// clock reaches T -> job 3 reads state and enters resume;
+// job at the same time for different K is not deferred.
+func TestU_WO_10(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+	env := newTestEnv(nowSec)
+	pc := NewPendingCache()
+	env.worker.SetPendingCache(pc)
+
+	j1 := defaultJob(100)
+	oidState1 := protocol.StateOID(j1.Tenant, j1.BucketInstance, j1.ShardVersion, j1.Shard)
+
+	T := uint64((nowSec + 60) * 1000)
+	st1 := state.State{
+		Generation:  1,
+		Score:       1.0,
+		LastEvalDay: 99,
+		NextEvalDay: -1,
+		LastCnt:     5,
+		Pending: &state.Pending{
+			LeaseUntilUnixMs: T,
+			Target:           "COLD",
+			JobID:            "0123456789abcdef",
+		},
+	}
+	raw1, err := state.Encode(st1)
+	if err != nil {
+		t.Fatalf("state.Encode failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState1, j1.Key, nil, raw1); err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
+
+	// Job 1: sees PENDING -> defers and puts into cache
+	log1 := env.worker.Process(context.Background(), j1)
+	if log1.Path != "defer_pending" || log1.Result != "deferred" {
+		t.Fatalf("job 1: expected defer_pending/deferred, got %s/%s", log1.Path, log1.Result)
+	}
+	if pc.Len() != 1 {
+		t.Fatalf("job 1: expected cache len=1, got %d", pc.Len())
+	}
+
+	// Job 2: same key K before T -> hits cache, 0 state Read, 0 counter ReadRaw, pending_cache_hit=1
+	stateReadCalls := 0
+	env.stateStore.ReadHook = func(n int, oid, key string) error {
+		stateReadCalls++
+		return nil
+	}
+	counterReadCalls := 0
+	env.counterStore.ReadRawHook = func(n int, oid, key string) error {
+		counterReadCalls++
+		return nil
+	}
+
+	log2 := env.worker.Process(context.Background(), j1)
+	if log2.Path != "defer_pending" || log2.Result != "deferred" {
+		t.Fatalf("job 2: expected defer_pending/deferred, got %s/%s", log2.Path, log2.Result)
+	}
+	if stateReadCalls != 0 {
+		t.Fatalf("job 2: expected 0 state Read, got %d", stateReadCalls)
+	}
+	if counterReadCalls != 0 {
+		t.Fatalf("job 2: expected 0 counter ReadRaw, got %d", counterReadCalls)
+	}
+	snap := env.metrics.Snapshot(0, 0)
+	if snap.PendingCacheHit != 1 {
+		t.Fatalf("expected pending_cache_hit=1, got %d", snap.PendingCacheHit)
+	}
+
+	// Job for different key K2 at the same time: not deferred by cache
+	j2 := job.Job{
+		Day:            100,
+		Tenant:         "",
+		BucketInstance: "b1",
+		ShardVersion:   0,
+		Shard:          0,
+		Key:            "other-key",
+	}
+	stateReadCalls = 0
+	logK2 := env.worker.Process(context.Background(), j2)
+	if logK2.Path == "defer_pending" {
+		t.Fatalf("job K2: unexpected defer_pending")
+	}
+	if stateReadCalls == 0 {
+		t.Fatal("job K2: expected state read")
+	}
+
+	// Clock advances to T: job 3 for K reads state and enters resume
+	env.clk.Advance(61 * time.Second)
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent
+	env.trans.DefaultDiscoverResp.StorageClass = "COLD"
+
+	stateReadCalls = 0
+	log3 := env.worker.Process(context.Background(), j1)
+	if log3.Path != "resume" {
+		t.Fatalf("job 3: expected path=resume, got %s", log3.Path)
+	}
+	if stateReadCalls == 0 {
+		t.Fatal("job 3: expected state read for expired lease")
+	}
+}
+
+// U-WO-11: Cache edge cases:
+// (a) transition COMPLETED in process deletes cache entry for K;
+// (b) cache capacity 2: Put K3 when full is ignored, job K3 reads state;
+// (c) Put with expired lease is not stored;
+// (d) BUSY after CAS1 stores claim's lease.
+func TestU_WO_11(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+	env := newTestEnv(nowSec)
+	pc := NewPendingCache()
+	env.worker.SetPendingCache(pc)
+
+	// (a) transition COMPLETED deletes cache entry
+	t.Run("transition_completed_deletes_cache", func(t *testing.T) {
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+		st := state.State{
+			Generation:  1,
+			Score:       2.0,
+			LastEvalDay: 97,
+			NextEvalDay: 99,
+			LastCnt:     4,
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+
+		schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+
+		env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+		env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+		env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+		env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+			// Prime cache while in-flight to verify commit deletes it
+			pc.Put(j.InflightKey(), uint64((nowSec+100)*1000), uint64(nowSec*1000))
+			resp := env.trans.DefaultTransitionResp
+			resp.Outcome = tp.OutcomeCompleted
+			resp.JobID = req.JobID
+			return resp, nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+		if log.TransitionOutcome != "COMPLETED" || log.Result != "committed" {
+			t.Fatalf("expected COMPLETED/committed, got outcome=%s result=%s", log.TransitionOutcome, log.Result)
+		}
+		if _, ok := pc.Get(j.InflightKey(), uint64(nowSec*1000)); ok {
+			t.Fatal("expected cache entry to be deleted after COMPLETED transition")
+		}
+	})
+
+	// (b) cache capacity 2: Put K3 when full is ignored, job K3 reads state
+	t.Run("cache_cap_2_skips_when_full", func(t *testing.T) {
+		smallCache := newPendingCacheWithMax(2)
+		nowMs := uint64(nowSec * 1000)
+		future := nowMs + 100000
+
+		smallCache.Put("k1", future, nowMs)
+		smallCache.Put("k2", future, nowMs)
+		if smallCache.Len() != 2 {
+			t.Fatalf("expected len 2, got %d", smallCache.Len())
+		}
+
+		smallCache.Put("k3", future, nowMs) // full, none expired -> skipped
+		if smallCache.Len() != 2 {
+			t.Fatalf("expected len still 2, got %d", smallCache.Len())
+		}
+		if _, ok := smallCache.Get("k3", nowMs); ok {
+			t.Fatal("expected k3 not to be in cache")
+		}
+	})
+
+	// (c) Put with expired lease is not stored
+	t.Run("put_expired_not_stored", func(t *testing.T) {
+		c := newPendingCacheWithMax(10)
+		nowMs := uint64(nowSec * 1000)
+		c.Put("k_exp", nowMs-1, nowMs)
+		if c.Len() != 0 {
+			t.Fatalf("expected len 0, got %d", c.Len())
+		}
+		c.Put("k_exp", nowMs, nowMs)
+		if c.Len() != 0 {
+			t.Fatalf("expected len 0, got %d", c.Len())
+		}
+	})
+
+	// (d) BUSY after CAS1 stores lease of claim
+	t.Run("busy_stores_claim_lease", func(t *testing.T) {
+		envBusy := newTestEnv(nowSec)
+		cacheBusy := NewPendingCache()
+		envBusy.worker.SetPendingCache(cacheBusy)
+
+		j := defaultJob(99)
+		j.Key = "key-busy"
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+
+		st := state.State{
+			Generation:  1,
+			Score:       2.0,
+			LastEvalDay: 97,
+			NextEvalDay: 99,
+			LastCnt:     4,
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := envBusy.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+
+		schedOID := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		if err := envBusy.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+
+		envBusy.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+		envBusy.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+		envBusy.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+		envBusy.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+			resp := envBusy.trans.DefaultTransitionResp
+			resp.Outcome = tp.OutcomeBusy
+			resp.JobID = req.JobID
+			return resp, nil
+		}
+
+		log := envBusy.worker.Process(context.Background(), j)
+		if log.TransitionOutcome != "BUSY" || log.Result != "deferred" {
+			t.Fatalf("expected BUSY/deferred, got outcome=%s result=%s", log.TransitionOutcome, log.Result)
+		}
+
+		nowMs := uint64(nowSec * 1000)
+		lu, ok := cacheBusy.Get(j.InflightKey(), nowMs)
+		if !ok {
+			t.Fatal("expected claim lease to be stored in cache after BUSY")
+		}
+		expectedLease := nowMs + uint64(envBusy.cfg.LeaseMs)
+		if lu != expectedLease {
+			t.Fatalf("expected lease %d, got %d", expectedLease, lu)
+		}
+	})
 }

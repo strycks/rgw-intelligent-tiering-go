@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Worker execution engine (evaluation, transitions, CAS, and retry).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4, §5.
 // Key Invariant: All state mutations execute via CAS; transitions are fenced with leased PENDING state; clock read post-I/O.
 // Boundary: Consumes jobs from JobQueue or direct eval; interacts with stores, Transitioner, and Logger.
 
@@ -47,6 +47,11 @@ type Worker struct {
 	inflight     *inflight.Set
 	log          *observability.Logger
 	rng          *rand.Rand
+	pendingCache *PendingCache
+}
+
+func (w *Worker) SetPendingCache(c *PendingCache) {
+	w.pendingCache = c
 }
 
 func NewWorker(
@@ -136,6 +141,9 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 			}
 		}
 		jlog.Level = observability.JobLogLevel(jlog.DropReason, jlog.TransitionOutcome, jlog.BlockedReason, jlog.Result, deleteKeyErr)
+		if jlog.Result == "conflict" && w.pendingCache != nil {
+			w.pendingCache.Delete(j.InflightKey())
+		}
 		if w.metrics != nil {
 			w.metrics.IncJobsDone()
 			w.metrics.IncPath(jlog.Path)
@@ -177,6 +185,24 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 		return jlog
 	}
 
+	// Negative cache check (WI3: 0 RADOS ops)
+	if w.pendingCache != nil {
+		nowCache := w.clk.Now()
+		// Invariant: WI3: Early defer_pending (state or cache) writes nothing; cache never holds lease_until greater than the value this process read or wrote.
+		if _, ok := w.pendingCache.Get(j.InflightKey(), uint64(nowCache.UnixMilli())); ok {
+			td, err := protocol.DayIndex(nowCache.Unix(), w.ds)
+			if err == nil {
+				jlog.Today = td
+			}
+			jlog.Path = "defer_pending"
+			jlog.Result = "deferred"
+			if w.metrics != nil {
+				w.metrics.IncPendingCacheHit()
+			}
+			return jlog
+		}
+	}
+
 	// 2. Read state (no clock read)
 	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
 	raw, err := w.stateStore.Read(ctx, oidState, j.Key)
@@ -196,6 +222,22 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 		stPresent = true
 		jlog.GenBefore = &st.Generation
 		jlog.ScoreBefore = &st.Score
+	}
+
+	// W3: early defer when pending lease is still valid
+	if stPresent && st.Pending != nil {
+		now0 := w.clk.Now()
+		today0, err := protocol.DayIndex(now0.Unix(), w.ds)
+		if err == nil && today0 >= st.LastEvalDay && uint64(now0.UnixMilli()) < st.Pending.LeaseUntilUnixMs {
+			jlog.Today = today0
+			jlog.Path = "defer_pending"
+			jlog.Result = "deferred"
+			if w.pendingCache != nil {
+				// Invariant: WI3: Early defer_pending (state or cache) writes nothing; cache never holds lease_until greater than the value this process read or wrote.
+				w.pendingCache.Put(j.InflightKey(), st.Pending.LeaseUntilUnixMs, uint64(now0.UnixMilli()))
+			}
+			return jlog
+		}
 	}
 
 	// 3. Counter aggregation via countersum.TakeSnapshotParallel (no clock read)
@@ -232,6 +274,10 @@ func (w *Worker) Process(ctx context.Context, j job.Job) (jlog observability.Job
 	if stPresent && st.Pending != nil && nowMs < st.Pending.LeaseUntilUnixMs {
 		jlog.Path = "defer_pending"
 		jlog.Result = "deferred"
+		if w.pendingCache != nil {
+			// Invariant: WI3: Early defer_pending (state or cache) writes nothing; cache never holds lease_until greater than the value this process read or wrote.
+			w.pendingCache.Put(j.InflightKey(), st.Pending.LeaseUntilUnixMs, nowMs)
+		}
 		return jlog
 	}
 
@@ -299,6 +345,9 @@ func (w *Worker) deleteEntryIfClosed(ctx context.Context, j job.Job, jlog *obser
 }
 
 func (w *Worker) onConflict(ctx context.Context, j job.Job, oidState string, jlog *observability.JobLog, deleteKeyErr *bool) {
+	if w.pendingCache != nil {
+		w.pendingCache.Delete(j.InflightKey())
+	}
 	jlog.Result = "conflict"
 	raw2, err := w.stateStore.Read(ctx, oidState, j.Key)
 	if err != nil || raw2 == nil {
@@ -574,6 +623,10 @@ func (w *Worker) gcCollect(
 			jlog.Result = "dropped"
 			return *jlog
 		}
+	}
+
+	if w.pendingCache != nil {
+		w.pendingCache.Delete(j.InflightKey())
 	}
 
 	jlog.StateDeleted = true
@@ -871,6 +924,10 @@ func (w *Worker) evaluateDiscovered(
 
 		testhooks.Trigger(testhooks.PointAfterCasCommit)
 
+		if w.pendingCache != nil {
+			w.pendingCache.Delete(j.InflightKey())
+		}
+
 		jlog.GenAfter = &newSt.Generation
 		if nextEvalDay >= 0 {
 			schedOID := scheduleOID(nextEvalDay, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
@@ -1067,9 +1124,17 @@ func (w *Worker) commit(
 		return w.tombstone(ctx, j, oidState, prevRaw, true, prev, tot, today, jlog, deleteKeyErr)
 	case tp.OutcomeBusy, tp.OutcomeOverloaded, tp.OutcomeRetryable, tp.OutcomeShuttingDown, tp.OutcomeUnknown:
 		// Do not execute CAS2; retain PENDING and entry
+		if w.pendingCache != nil && prev.Pending != nil {
+			nowMs := uint64(w.clk.Now().UnixMilli())
+			w.pendingCache.Put(j.InflightKey(), prev.Pending.LeaseUntilUnixMs, nowMs)
+		}
 		jlog.Result = "deferred"
 		return *jlog
 	default:
+		if w.pendingCache != nil && prev.Pending != nil {
+			nowMs := uint64(w.clk.Now().UnixMilli())
+			w.pendingCache.Put(j.InflightKey(), prev.Pending.LeaseUntilUnixMs, nowMs)
+		}
 		jlog.Result = "deferred"
 		return *jlog
 	}
@@ -1107,6 +1172,10 @@ func (w *Worker) commit(
 			jlog.Result = "dropped"
 			return *jlog
 		}
+	}
+
+	if w.pendingCache != nil {
+		w.pendingCache.Delete(j.InflightKey())
 	}
 
 	jlog.GenAfter = &new2.Generation
@@ -1307,6 +1376,10 @@ func (w *Worker) tombstone(
 			jlog.Result = "dropped"
 			return *jlog
 		}
+	}
+
+	if w.pendingCache != nil {
+		w.pendingCache.Delete(j.InflightKey())
 	}
 
 	jlog.GenAfter = &newSt.Generation
