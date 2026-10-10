@@ -1,5 +1,5 @@
 // Purpose: Store interfaces and error classifications for tiering agent RADOS access.
-// Spec reference: PLAN_v1.md section 4.1, section 8.1; docs/PLANS/agent/FIX_v3.md §5.5.
+// Spec reference: PLAN_v1.md section 4.1, section 8.1; docs/PLANS/agent/FIX_v3.md §5.5; docs/PLANS/sched-recon/PLAN_v1.md §6.1.
 // Key Invariant: Interfaces hide backend specifics; error classification distinguishes CAS conflicts from transient/permanent failures.
 // Boundary: Data access contracts; implementations reside in fake_store.go and store_librados.go.
 
@@ -31,6 +31,9 @@ type KV struct {
 
 type StateStore interface {
 	Read(ctx context.Context, oid, key string) ([]byte, error) // (nil, nil) = absent
+	// ReadPage returns up to max key/value pairs of oid with key > startAfter, in key order;
+	// absent object -> (nil, false, nil). Values are returned as stored (not decoded).
+	ReadPage(ctx context.Context, oid, startAfter string, max int) (kvs []KV, more bool, err error)
 	CAS(ctx context.Context, oid, key string, old, new []byte) error
 	// CASDelete: omap_cmp2(key, EQ, old) + omap_rm_keys2(key); old must be non-empty.
 	// ErrCASConflict on mismatch, ErrObjectNotFound when the object is absent.

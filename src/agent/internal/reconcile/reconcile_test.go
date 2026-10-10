@@ -52,7 +52,7 @@ func TestU_RC_01(t *testing.T) {
 	ctlStore.Set("", "b1", ctl)
 
 	// 2. Setup counter OIDs
-	validCntOID := ".b1.0.1.0"   // T="", B="b1", V=0, I=1, S=0
+	validCntOID := ".b1.0.1.0"    // T="", B="b1", V=0, I=1, S=0
 	invalidCntOID := ".b1.0.99.0" // I=99 (not in ingress IDs [1])
 
 	oidState := ".b1.0.0"
@@ -279,15 +279,11 @@ func TestU_RC_03(t *testing.T) {
 		return nil
 	}
 	counterStore.ReadPageHook = func(n int, oid, startAfter string, max int) error {
-		addEvent("read_page")
+		addEvent("cnt_read_page")
 		return nil
 	}
-	counterStore.ReadHook = func(n int, oid, key string) error {
-		addEvent("cnt_read")
-		return nil
-	}
-	stateStore.ReadHook = func(n int, oid, key string) error {
-		addEvent("state_read")
+	stateStore.ReadPageHook = func(n int, oid, startAfter string, max int) error {
+		addEvent("state_read_page")
 		return nil
 	}
 	schedStore.InsertHook = func(n int, oid, key string) error {
@@ -321,15 +317,22 @@ func TestU_RC_03(t *testing.T) {
 		return -1
 	}
 
-	for _, hookEv := range []string{"ctl_read", "read_page", "cnt_read", "state_read", "insert"} {
+	for _, hookEv := range []string{"ctl_read", "cnt_read_page", "state_read_page", "insert"} {
 		idx := indexOf(hookEv)
 		if idx <= 0 || events[idx-1] != "token" {
 			t.Fatalf("expected %s to be immediately preceded by a token, but events[%d-1] = %v (all events: %v)", hookEv, idx, events[idx-1], events)
 		}
 	}
 
-	// FIX_v3 §5.8: 1 (open list control) + 1 (ctl read) + 3 (list counter) + 1 (read page) + 1 (cnt read) + 1 (state read) + 1 (insert)
-	expectedTotalTokens := 1 + 1 + 3 + 1 + 1 + 1 + 1
+	if counterStore.ReadCalls() != 0 || counterStore.ReadRawCalls() != 0 {
+		t.Fatalf("expected 0 Read/ReadRaw counter calls, got Read=%d ReadRaw=%d", counterStore.ReadCalls(), counterStore.ReadRawCalls())
+	}
+	if stateStore.ReadCalls() != 0 {
+		t.Fatalf("expected 0 Read state calls, got %d", stateStore.ReadCalls())
+	}
+
+	// 1 (open list control) + 1 (ctl read) + 3 (list counter) + 1 (cnt read page) + 1 (state read page) + 1 (insert)
+	expectedTotalTokens := 1 + 1 + 3 + 1 + 1 + 1
 	if lim.tokens != expectedTotalTokens {
 		t.Fatalf("expected %d total tokens, got %d (events: %v)", expectedTotalTokens, lim.tokens, events)
 	}
@@ -344,7 +347,7 @@ func TestU_RC_04(t *testing.T) {
 	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
 
 	cfg := &config.ResolvedConfig{
-		SchedulePageSize:   10,
+		SchedulePageSize:   1,
 		ReconcileOpsPerSec: 100000,
 	}
 
@@ -369,12 +372,12 @@ func TestU_RC_04(t *testing.T) {
 	totalStoreCalls := func() int {
 		return ctlStore.ReadCalls() + ctlStore.MarkDeletedCalls() + ctlStore.MarkPurgedCalls() + ctlStore.ListOIDsCalls() +
 			counterStore.ReadCalls() + counterStore.ReadRawCalls() + counterStore.ReadPageCalls() + counterStore.CmpDeleteCalls() + counterStore.RemoveOIDCalls() +
-			stateStore.ReadCalls() + stateStore.CASCalls() + stateStore.CASDeleteCalls() + stateStore.RemoveOIDCalls() + stateStore.ListOIDsCalls() +
+			stateStore.ReadCalls() + stateStore.ReadPageCalls() + stateStore.CASCalls() + stateStore.CASDeleteCalls() + stateStore.RemoveOIDCalls() + stateStore.ListOIDsCalls() +
 			schedStore.ListCalls() + schedStore.InsertCalls() + schedStore.DeleteKeyCalls() + schedStore.RemoveOIDCalls() + schedStore.HasKeyCalls()
 	}
 
 	var callsAtCancel int
-	counterStore.ReadHook = func(n int, oid, key string) error {
+	counterStore.ReadPageHook = func(n int, oid, startAfter string, max int) error {
 		if n == 2 {
 			callsAtCancel = totalStoreCalls()
 			cancel()
@@ -397,8 +400,8 @@ func TestU_RC_04(t *testing.T) {
 	if summary == nil {
 		t.Fatal("expected summary != nil")
 	}
-	if schedStore.InsertCalls() > 1 {
-		t.Fatalf("expected <= 1 Insert calls (only key 1), got %d", schedStore.InsertCalls())
+	if schedStore.InsertCalls() != 1 {
+		t.Fatalf("expected exactly 1 Insert calls (only key 1), got %d", schedStore.InsertCalls())
 	}
 	callsAfterRun := totalStoreCalls()
 	if callsAfterRun != callsAtCancel {
@@ -476,6 +479,23 @@ func TestU_RC_05(t *testing.T) {
 }
 
 // U-RC-06: Key present in counter page but ReadHook makes Read/ReadRaw observe absent (concurrent GC delete); state absent -> 0 Insert; hints=0; errors=0; keys=1
+type rc06CounterWrapper struct {
+	*store.FakeCounterStore
+	stateStore *store.FakeStateStore
+	cntOID     string
+	key        string
+}
+
+func (w *rc06CounterWrapper) ReadPage(ctx context.Context, oid, startAfter string, max int) ([]store.KV, bool, error) {
+	kvs, more, err := w.FakeCounterStore.ReadPage(ctx, oid, startAfter, max)
+	if err == nil {
+		w.FakeCounterStore.Delete(w.cntOID, w.key)
+		w.stateStore.Delete(".b1.0.0", w.key)
+	}
+	return kvs, more, err
+}
+
+// U-RC-06: Key is in the counter page, counter and state are deleted right after the page is read (concurrent GC): the hint is still inserted because the value comes from the page; hints=1; errors=0; keys=1; 0 Read/ReadRaw counter
 func TestU_RC_06(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -504,13 +524,14 @@ func TestU_RC_06(t *testing.T) {
 	cntOID := ".b1.0.1.0"
 	counterStore.Set(cntOID, "k1", 5)
 
-	// ReadHook deletes the key so Read sees it absent (GC just deleted it)
-	counterStore.ReadHook = func(n int, oid, key string) error {
-		counterStore.Delete(oid, key)
-		return nil
+	wrappedCounterStore := &rc06CounterWrapper{
+		FakeCounterStore: counterStore,
+		stateStore:       stateStore,
+		cntOID:           cntOID,
+		key:              "k1",
 	}
 
-	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, wrappedCounterStore, schedStore, ctlStore)
 
 	var out bytes.Buffer
 	summary, err := rec.Run(ctx, false, &out)
@@ -521,14 +542,17 @@ func TestU_RC_06(t *testing.T) {
 	if summary.Keys != 1 {
 		t.Fatalf("expected keys=1, got %d", summary.Keys)
 	}
-	if summary.Hints != 0 {
-		t.Fatalf("expected hints=0, got %d", summary.Hints)
+	if summary.Hints != 1 {
+		t.Fatalf("expected hints=1, got %d", summary.Hints)
 	}
 	if summary.Errors != 0 {
 		t.Fatalf("expected errors=0, got %d", summary.Errors)
 	}
-	if schedStore.InsertCalls() != 0 {
-		t.Fatalf("expected 0 inserts, got %d", schedStore.InsertCalls())
+	if schedStore.InsertCalls() != 1 {
+		t.Fatalf("expected 1 insert, got %d", schedStore.InsertCalls())
+	}
+	if counterStore.ReadCalls() != 0 || counterStore.ReadRawCalls() != 0 {
+		t.Fatalf("expected 0 Read/ReadRaw counter calls, got Read=%d ReadRaw=%d", counterStore.ReadCalls(), counterStore.ReadRawCalls())
 	}
 }
 
@@ -1378,9 +1402,8 @@ func (l *countNonBlockingLimiter) Wait(ctx context.Context) error {
 func TestU_RC_14(t *testing.T) {
 	boundaries := []string{
 		"control_read",
-		"read_page",
-		"counter_read",
-		"state_read",
+		"read_counter_page",
+		"read_state_page",
 		"insert",
 		"remove_schedule",
 		"remove_counter",
@@ -1410,7 +1433,7 @@ func TestU_RC_14(t *testing.T) {
 			totalStoreCalls := func() int {
 				return ctlStore.ReadCalls() + ctlStore.MarkDeletedCalls() + ctlStore.MarkPurgedCalls() + ctlStore.ListOIDsCalls() + stateStore.ListOIDsCalls() +
 					counterStore.ReadCalls() + counterStore.ReadRawCalls() + counterStore.ReadPageCalls() + counterStore.CmpDeleteCalls() + counterStore.RemoveOIDCalls() +
-					stateStore.ReadCalls() + stateStore.CASCalls() + stateStore.CASDeleteCalls() + stateStore.RemoveOIDCalls() +
+					stateStore.ReadCalls() + stateStore.ReadPageCalls() + stateStore.CASCalls() + stateStore.CASDeleteCalls() + stateStore.RemoveOIDCalls() +
 					schedStore.ListCalls() + schedStore.InsertCalls() + schedStore.DeleteKeyCalls() + schedStore.RemoveOIDCalls() + schedStore.HasKeyCalls()
 			}
 
@@ -1437,7 +1460,7 @@ func TestU_RC_14(t *testing.T) {
 					return context.Canceled
 				}
 
-			case "read_page":
+			case "read_counter_page":
 				ctl := &protocol.BucketControl{
 					BucketName:    "b1",
 					NumShards:     1,
@@ -1451,7 +1474,7 @@ func TestU_RC_14(t *testing.T) {
 					return context.Canceled
 				}
 
-			case "counter_read":
+			case "read_state_page":
 				ctl := &protocol.BucketControl{
 					BucketName:    "b1",
 					NumShards:     1,
@@ -1460,21 +1483,7 @@ func TestU_RC_14(t *testing.T) {
 				}
 				ctlStore.Set("", "b1", ctl)
 				counterStore.Set(".b1.0.1.0", "k1", 5)
-				counterStore.ReadHook = func(n int, oid, key string) error {
-					recordAndCancel()
-					return context.Canceled
-				}
-
-			case "state_read":
-				ctl := &protocol.BucketControl{
-					BucketName:    "b1",
-					NumShards:     1,
-					ShardVersion:  0,
-					ReshardStatus: "ACTIVE",
-				}
-				ctlStore.Set("", "b1", ctl)
-				counterStore.Set(".b1.0.1.0", "k1", 5)
-				stateStore.ReadHook = func(n int, oid, key string) error {
+				stateStore.ReadPageHook = func(n int, oid, startAfter string, max int) error {
 					recordAndCancel()
 					return context.Canceled
 				}

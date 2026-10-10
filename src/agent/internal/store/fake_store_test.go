@@ -1,5 +1,5 @@
 // Purpose: Unit tests for FakeStateStore CAS semantics (U-CAS-F).
-// Spec reference: PLAN_v1.md section 21.1 (U-CAS-F), section 8.2 (E6-E8).
+// Spec reference: PLAN_v1.md section 21.1 (U-CAS-F), section 8.2 (E6-E8); docs/PLANS/sched-recon/PLAN_v1.md §6.1, §8.1.
 // Key Invariant: Matches Ceph OMAP CMP2 semantics: empty old matches absent only; mismatch yields ErrCASConflict.
 // Boundary: In-memory store tests.
 
@@ -246,5 +246,101 @@ func TestU_CAS_F2(t *testing.T) {
 	raw2, present2, err = cs.ReadRaw(ctx, oidCnt, "k2")
 	if err != nil || present2 || raw2 != nil {
 		t.Fatalf("expected oidCnt to be completely removed, got %v, present=%v", err, present2)
+	}
+}
+
+// U-SR-12: FakeStateStore.ReadPage: keys in order, startAfter is exclusive, more is correct when max is exceeded,
+// an absent OID returns (nil,false,nil), values are not checked, ReadPageHook and NextReadPageError work, ReadPageCalls counts correctly
+func TestU_SR_12(t *testing.T) {
+	ctx := context.Background()
+	s := NewFakeStateStore()
+	oid := "state.oid"
+
+	// an absent OID returns (nil, false, nil)
+	kvs, more, err := s.ReadPage(ctx, "absent.oid", "", 10)
+	if err != nil || more || kvs != nil {
+		t.Fatalf("expected absent oid to return (nil, false, nil), got (%v, %v, %v)", kvs, more, err)
+	}
+
+	// Populate keys (not sorted in map, arbitrary values)
+	s.Set(oid, "k3", []byte("arbitrary-binary-\x00\xff"))
+	s.Set(oid, "k1", []byte("not-an-int"))
+	s.Set(oid, "k2", []byte("123"))
+	s.Set(oid, "k4", []byte("456"))
+
+	// ReadPage max=2, startAfter="" -> returns k1, k2; more=true; key in order; values not checked/validated
+	kvs, more, err = s.ReadPage(ctx, oid, "", 2)
+	if err != nil {
+		t.Fatalf("ReadPage failed: %v", err)
+	}
+	if !more {
+		t.Fatalf("expected more=true, got false")
+	}
+	if len(kvs) != 2 || kvs[0].Key != "k1" || kvs[1].Key != "k2" {
+		t.Fatalf("expected [k1, k2], got %+v", kvs)
+	}
+	if !bytes.Equal(kvs[0].Val, []byte("not-an-int")) || !bytes.Equal(kvs[1].Val, []byte("123")) {
+		t.Fatalf("unexpected values: %+v", kvs)
+	}
+
+	// ReadPage with startAfter="k2", max=2 -> returns k3, k4; more=false
+	kvs, more, err = s.ReadPage(ctx, oid, "k2", 2)
+	if err != nil {
+		t.Fatalf("ReadPage failed: %v", err)
+	}
+	if more {
+		t.Fatalf("expected more=false, got true")
+	}
+	if len(kvs) != 2 || kvs[0].Key != "k3" || kvs[1].Key != "k4" {
+		t.Fatalf("expected [k3, k4], got %+v", kvs)
+	}
+
+	// ReadPage with startAfter="k4", max=2 -> returns nil, more=false
+	kvs, more, err = s.ReadPage(ctx, oid, "k4", 2)
+	if err != nil || more || len(kvs) != 0 {
+		t.Fatalf("expected empty page, got (%+v, %v, %v)", kvs, more, err)
+	}
+
+	// ReadPageCalls count
+	initialCalls := s.ReadPageCalls()
+	if initialCalls != 4 {
+		t.Fatalf("expected 4 ReadPageCalls, got %d", initialCalls)
+	}
+
+	// Test NextReadPageError
+	injectedErr := errors.New("injected read page error")
+	s.NextReadPageError = injectedErr
+	_, _, err = s.ReadPage(ctx, oid, "", 10)
+	if !errors.Is(err, injectedErr) {
+		t.Fatalf("expected injected error, got %v", err)
+	}
+	if s.ReadPageCalls() != 5 {
+		t.Fatalf("expected 5 ReadPageCalls, got %d", s.ReadPageCalls())
+	}
+	// Next call without error
+	_, _, err = s.ReadPage(ctx, oid, "", 10)
+	if err != nil {
+		t.Fatalf("expected success after NextReadPageError cleared, got %v", err)
+	}
+	if s.ReadPageCalls() != 6 {
+		t.Fatalf("expected 6 ReadPageCalls, got %d", s.ReadPageCalls())
+	}
+
+	// Test ReadPageHook
+	hookCalled := false
+	hookErr := errors.New("hook error")
+	s.ReadPageHook = func(n int, o, after string, max int) error {
+		hookCalled = true
+		if o != oid || after != "k1" || max != 5 {
+			t.Fatalf("hook unexpected args: o=%s after=%s max=%d", o, after, max)
+		}
+		return hookErr
+	}
+	_, _, err = s.ReadPage(ctx, oid, "k1", 5)
+	if !hookCalled || !errors.Is(err, hookErr) {
+		t.Fatalf("expected hook called and hookErr returned, got called=%v err=%v", hookCalled, err)
+	}
+	if s.ReadPageCalls() != 7 {
+		t.Fatalf("expected 7 ReadPageCalls, got %d", s.ReadPageCalls())
 	}
 }

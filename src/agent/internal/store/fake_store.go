@@ -22,6 +22,7 @@ type FakeStateStore struct {
 	data map[string]map[string][]byte // oid -> key -> val
 
 	readCalls      int
+	readPageCalls  int
 	casCalls       int
 	casDeleteCalls int
 	removeOIDCalls int
@@ -30,9 +31,11 @@ type FakeStateStore struct {
 	// Fault injection hooks for unit tests per FIX_v1 section 6.2
 	NextCASError       error
 	NextReadError      error
+	NextReadPageError  error
 	NextCASDeleteError error
 	NextRemoveOIDError error
 	ReadHook           func(n int, oid, key string) error
+	ReadPageHook       func(n int, oid, startAfter string, max int) error
 	CASHook            func(n int, oid, key string, old, new []byte) error
 	CASDeleteHook      func(n int, oid, key string, old []byte) error
 	RemoveOIDHook      func(n int, oid string) error
@@ -49,6 +52,12 @@ func (s *FakeStateStore) ReadCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.readCalls
+}
+
+func (s *FakeStateStore) ReadPageCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readPageCalls
 }
 
 func (s *FakeStateStore) CASCalls() int {
@@ -126,6 +135,62 @@ func (s *FakeStateStore) Read(ctx context.Context, oid, key string) ([]byte, err
 	cp := make([]byte, len(val))
 	copy(cp, val)
 	return cp, nil
+}
+
+func (s *FakeStateStore) ReadPage(ctx context.Context, oid, startAfter string, max int) ([]KV, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	s.mu.Lock()
+	s.readPageCalls++
+	n := s.readPageCalls
+	hook := s.ReadPageHook
+	nextErr := s.NextReadPageError
+	s.NextReadPageError = nil
+
+	if hook != nil {
+		s.mu.Unlock()
+		if err := hook(n, oid, startAfter, max); err != nil {
+			return nil, false, err
+		}
+		s.mu.Lock()
+	}
+	if nextErr != nil {
+		s.mu.Unlock()
+		return nil, false, nextErr
+	}
+	defer s.mu.Unlock()
+
+	omap, ok := s.data[oid]
+	if !ok || len(omap) == 0 {
+		return nil, false, nil
+	}
+
+	var allKeys []string
+	for k := range omap {
+		if startAfter == "" || k > startAfter {
+			allKeys = append(allKeys, k)
+		}
+	}
+	sort.Strings(allKeys)
+
+	limit := len(allKeys)
+	more := false
+	if limit > max {
+		limit = max
+		more = true
+	}
+
+	res := make([]KV, 0, limit)
+	for i := 0; i < limit; i++ {
+		k := allKeys[i]
+		val := omap[k]
+		cp := make([]byte, len(val))
+		copy(cp, val)
+		res = append(res, KV{Key: k, Val: cp})
+	}
+	return res, more, nil
 }
 
 func (s *FakeStateStore) CAS(ctx context.Context, oid, key string, old, new []byte) error {

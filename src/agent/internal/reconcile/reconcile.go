@@ -1,6 +1,6 @@
 // Purpose: Tiering agent Reconciler service (discovering lost hints and repairing schedule entries).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.11, section 5.8, PLAN_v1.md section 16; docs/PLANS/agent/FIX_v2.md §5.3; docs/PLANS/agent/FIX_v3.md §5.6, §6; docs/PLANS/sched-recon/PLAN_v1.md §5.
-// Key Invariant: Inserts hints only for un-evaluated or un-indexed delta; rate-limited token budget on all RADOS boundaries.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.11, section 5.8, PLAN_v1.md section 16; docs/PLANS/agent/FIX_v2.md §5.3; docs/PLANS/agent/FIX_v3.md §5.6, §6; docs/PLANS/sched-recon/PLAN_v1.md §5, §6.
+// Key Invariant: Inserts hints only for un-evaluated or un-indexed delta; rate-limited token budget on all RADOS boundaries; SRI3, SRI4, SRI5.
 // Boundary: Subcommand reconcile logic; accesses ControlStore, CounterStore, StateStore, ScheduleStore.
 
 package reconcile
@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -19,7 +20,6 @@ import (
 
 	"github.com/strycks/rgw-tiering-agent/internal/clock"
 	"github.com/strycks/rgw-tiering-agent/internal/config"
-	"github.com/strycks/rgw-tiering-agent/internal/countersum"
 	"github.com/strycks/rgw-tiering-agent/internal/observability"
 	"github.com/strycks/rgw-tiering-agent/internal/policy"
 	"github.com/strycks/rgw-tiering-agent/internal/scheduler"
@@ -43,6 +43,8 @@ type Summary struct {
 	PurgeDueBuckets int    `json:"purge_due_buckets"`
 	PurgedBuckets   int    `json:"purged_buckets"`
 	RemovedOIDs     int    `json:"removed_oids"`
+	CounterPages    int    `json:"counter_pages"`
+	StatePages      int    `json:"state_pages"`
 }
 
 type ReconcileHintLog struct {
@@ -130,39 +132,252 @@ func (tb *tokenBucket) Wait(ctx context.Context) error {
 	}
 }
 
-type rateLimitedCounterStore struct {
-	cs      store.CounterStore
-	limiter Limiter
+type counterStream struct {
+	ingressID uint32
+	oid       string
 }
 
-func (s *rateLimitedCounterStore) Read(ctx context.Context, oid, key string) (int64, bool, error) {
-	if err := s.limiter.Wait(ctx); err != nil {
-		return 0, false, err
+type counterGroup struct {
+	tenant, bucketInstance string
+	shardVersion, shard    uint64
+	stateOID               string          // protocol.StateOID(T, B, V, S)
+	streams                []counterStream // sorted by position of ingressID in r.ingressIDs
+}
+
+type cursor struct {
+	oid   string
+	buf   []store.KV
+	pos   int
+	after string // last key read; "" before the first page
+	more  bool   // true before the first page
+}
+
+func (r *Reconciler) fillCursor(ctx context.Context, c *cursor, isCounter bool, read func(ctx context.Context, oid, startAfter string, max int) ([]store.KV, bool, error), pageSize int, summary *Summary) error {
+	if c.pos == len(c.buf) && c.more {
+		// Invariant: SRI5: rate-limited token budget on all RADOS boundaries. 1 token per ReadPage.
+		if err := r.limiter.Wait(ctx); err != nil {
+			return err
+		}
+		if isCounter {
+			summary.CounterPages++
+		} else {
+			summary.StatePages++
+		}
+		kvs, more, err := read(ctx, c.oid, c.after, pageSize)
+		if err != nil {
+			return err
+		}
+		c.buf = kvs
+		c.pos = 0
+		c.more = more && len(kvs) > 0
+		if len(kvs) > 0 {
+			c.after = kvs[len(kvs)-1].Key
+		}
 	}
-	return s.cs.Read(ctx, oid, key)
+	return nil
 }
 
-func (s *rateLimitedCounterStore) ListOIDs(ctx context.Context, fn func(oid string) error) error {
-	return s.cs.ListOIDs(ctx, fn)
-}
-
-func (s *rateLimitedCounterStore) ReadPage(ctx context.Context, oid, startAfter string, max int) ([]store.KV, bool, error) {
-	return s.cs.ReadPage(ctx, oid, startAfter, max)
-}
-
-func (s *rateLimitedCounterStore) ReadRaw(ctx context.Context, oid, key string) ([]byte, bool, error) {
-	if err := s.limiter.Wait(ctx); err != nil {
-		return nil, false, err
+// repairGroup repairs hints of one group. It returns only context errors; other errors are counted in summary.
+func (r *Reconciler) repairGroup(ctx context.Context, g *counterGroup, today int64, dryRun bool,
+	out io.Writer, summary *Summary) error {
+	pageSize := r.cfg.SchedulePageSize
+	if pageSize <= 0 {
+		pageSize = 256
 	}
-	return s.cs.ReadRaw(ctx, oid, key)
-}
 
-func (s *rateLimitedCounterStore) CmpDelete(ctx context.Context, oid, key string, expected []byte) error {
-	return s.cs.CmpDelete(ctx, oid, key, expected)
-}
+	counters := make([]*cursor, len(g.streams))
+	for idx, s := range g.streams {
+		counters[idx] = &cursor{
+			oid:  s.oid,
+			more: true,
+		}
+	}
+	st := &cursor{
+		oid:  g.stateOID,
+		more: true,
+	}
 
-func (s *rateLimitedCounterStore) RemoveOID(ctx context.Context, oid string) error {
-	return s.cs.RemoveOID(ctx, oid)
+	readCounter := r.counterStore.ReadPage
+	readState := r.stateStore.ReadPage
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, c := range counters {
+			if err := r.fillCursor(ctx, c, true, readCounter, pageSize, summary); err != nil {
+				if isCtxErr(err) {
+					return err
+				}
+				summary.Errors++
+				return nil // (C5)
+			}
+		}
+
+		allDone := true
+		for _, c := range counters {
+			if c.pos < len(c.buf) || c.more {
+				allDone = false
+				break
+			}
+		}
+		if allDone {
+			return nil
+		}
+
+		// Invariant: SRI3: bounded := some c has more ; hi := min(c.after over c.more)
+		bounded := false
+		var hi string
+		for _, c := range counters {
+			if c.more {
+				if !bounded || c.after < hi {
+					hi = c.after
+				}
+				bounded = true
+			}
+		}
+
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			var K string
+			foundK := false
+			for _, c := range counters {
+				if c.pos < len(c.buf) {
+					k := c.buf[c.pos].Key
+					if !foundK || k < K {
+						K = k
+						foundK = true
+					}
+				}
+			}
+			if !foundK {
+				break
+			}
+			if bounded && K > hi {
+				break
+			}
+
+			// Invariant: SRI4: vals follow stream order
+			type streamVal struct {
+				val []byte
+			}
+			var vals []streamVal
+			for _, c := range counters {
+				if c.pos < len(c.buf) && c.buf[c.pos].Key == K {
+					vals = append(vals, streamVal{val: c.buf[c.pos].Val})
+					c.pos++
+				}
+			}
+
+			summary.Keys++
+
+			var tot int64
+			overflow := false
+			parseErr := false
+			for _, sv := range vals {
+				valInt, err := protocol.ParseCanonicalInt64(string(sv.val))
+				if err != nil {
+					parseErr = true
+					break
+				}
+				if (valInt > 0 && tot > math.MaxInt64-valInt) || (valInt < 0 && tot < math.MinInt64-valInt) {
+					overflow = true
+					break
+				}
+				tot += valInt
+			}
+			if parseErr || overflow {
+				summary.Errors++
+				continue
+			}
+			if tot == 0 {
+				continue
+			}
+
+			// state lookup:
+			stateLookupErr := false
+			for {
+				for st.pos < len(st.buf) && st.buf[st.pos].Key < K {
+					st.pos++
+				}
+				if st.pos < len(st.buf) || !st.more {
+					break
+				}
+				if err := r.fillCursor(ctx, st, false, readState, pageSize, summary); err != nil {
+					if isCtxErr(err) {
+						return err
+					}
+					summary.Errors++
+					stateLookupErr = true
+					break
+				}
+			}
+			if stateLookupErr {
+				return nil // (C5)
+			}
+
+			var raw []byte
+			if st.pos < len(st.buf) && st.buf[st.pos].Key == K {
+				raw = st.buf[st.pos].Val
+			}
+
+			needsHint := false
+			if raw == nil {
+				needsHint = true
+			} else {
+				stObj, err := state.Decode(raw)
+				if err != nil {
+					summary.Errors++
+					continue
+				}
+				if tot > stObj.LastCnt {
+					needsHint = true
+				}
+			}
+
+			if needsHint {
+				summary.Hints++
+				inserted := false
+				if !dryRun {
+					todayOID, err := protocol.ScheduleOID(today, g.tenant, g.bucketInstance, g.shardVersion, g.shard)
+					if err != nil {
+						summary.Errors++
+						continue
+					}
+					// 1 token for Insert
+					if err := r.limiter.Wait(ctx); err != nil {
+						return err
+					}
+					if err := r.schedStore.Insert(ctx, todayOID, K); err != nil {
+						if isCtxErr(err) {
+							return err
+						}
+						summary.Errors++
+					} else {
+						inserted = true
+					}
+				}
+				hintLog := ReconcileHintLog{
+					Ts:             r.clk.Now().UTC().Format(time.RFC3339Nano),
+					Event:          "reconcile_hint",
+					DryRun:         dryRun,
+					Tenant:         g.tenant,
+					BucketInstance: g.bucketInstance,
+					ShardVersion:   g.shardVersion,
+					Shard:          g.shard,
+					KeyHex:         observability.KeyToHex(K),
+					Day:            today,
+					Inserted:       inserted,
+				}
+				data, err := json.Marshal(hintLog)
+				if err == nil {
+					fmt.Fprintf(out, "%s\n", data)
+				}
+			}
+		}
+	}
 }
 
 type Reconciler struct {
@@ -325,13 +540,7 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 	})
 
 	// 2. Scan counter OIDs
-	var matchedCounterOIDs []struct {
-		oid            string
-		tenant         string
-		bucketInstance string
-		shardVersion   uint64
-		shardNumber    uint64
-	}
+	groups := make(map[string]*counterGroup)
 	counterOIDsByDue := make(map[string][]string)
 
 	// Listing counter OIDs: 1 token before opening iterator
@@ -373,160 +582,52 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 
 		if v == entry.ctl.ShardVersion && s < entry.ctl.NumShards {
 			if _, ok := r.ingressSet[i]; ok {
-				matchedCounterOIDs = append(matchedCounterOIDs, struct {
-					oid            string
-					tenant         string
-					bucketInstance string
-					shardVersion   uint64
-					shardNumber    uint64
-				}{
-					oid:            oid,
-					tenant:         entry.tenant,
-					bucketInstance: entry.bucketInstance,
-					shardVersion:   v,
-					shardNumber:    s,
+				summary.CounterOIDs++
+				stOID := protocol.StateOID(t, b, v, s)
+				g, exists := groups[stOID]
+				if !exists {
+					g = &counterGroup{
+						tenant:         entry.tenant,
+						bucketInstance: entry.bucketInstance,
+						shardVersion:   v,
+						shard:          s,
+						stateOID:       stOID,
+					}
+					groups[stOID] = g
+				}
+				g.streams = append(g.streams, counterStream{
+					ingressID: i,
+					oid:       oid,
 				})
 			}
 		}
 		return nil
 	})
 	if listCntErr != nil {
+		if isCtxErr(listCntErr) {
+			return summary, listCntErr
+		}
 		return summary, fmt.Errorf("error listing counter oids: %w", listCntErr)
 	}
-	summary.CounterOIDs = len(matchedCounterOIDs)
 
-	seenKeys := make(map[string]struct{})
-	pageSize := r.cfg.SchedulePageSize
-	if pageSize <= 0 {
-		pageSize = 256
+	ingressPos := make(map[uint32]int, len(r.ingressIDs))
+	for idx, id := range r.ingressIDs {
+		ingressPos[id] = idx
 	}
 
-	rateLimitedCS := &rateLimitedCounterStore{
-		cs:      r.counterStore,
-		limiter: r.limiter,
+	var stateOIDs []string
+	for stOID, g := range groups {
+		sort.Slice(g.streams, func(i, j int) bool {
+			return ingressPos[g.streams[i].ingressID] < ingressPos[g.streams[j].ingressID]
+		})
+		stateOIDs = append(stateOIDs, stOID)
 	}
+	sort.Strings(stateOIDs)
 
-	for _, cntInfo := range matchedCounterOIDs {
-		startAfter := ""
-		for {
-			if err := ctx.Err(); err != nil {
-				return summary, err
-			}
-			// 1 token for ReadPage
-			if err := r.limiter.Wait(ctx); err != nil {
-				return summary, err
-			}
-			kvs, more, err := r.counterStore.ReadPage(ctx, cntInfo.oid, startAfter, pageSize)
-			if err != nil {
-				if isCtxErr(err) {
-					return summary, err
-				}
-				summary.Errors++
-				break
-			}
-
-			for _, kv := range kvs {
-				if err := ctx.Err(); err != nil {
-					return summary, err
-				}
-
-				keyDedup := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%s",
-					cntInfo.tenant, cntInfo.bucketInstance, cntInfo.shardVersion, cntInfo.shardNumber, kv.Key)
-
-				if _, seen := seenKeys[keyDedup]; seen {
-					continue
-				}
-				seenKeys[keyDedup] = struct{}{}
-				summary.Keys++
-
-				// Aggregate total counter across all ingress IDs via countersum.Total (charges 1 token per Read)
-				tot, err := countersum.Total(ctx, rateLimitedCS, r.ingressIDs, cntInfo.tenant, cntInfo.bucketInstance, cntInfo.shardVersion, cntInfo.shardNumber, kv.Key)
-				if err != nil {
-					if isCtxErr(err) {
-						return summary, err
-					}
-					summary.Errors++
-					continue
-				}
-
-				// If tot == 0: skip hint per PLAN_v1 section 11.1 (D8), not an error
-				if tot == 0 {
-					continue
-				}
-
-				// Read state: 1 token for StateStore.Read
-				oidState := protocol.StateOID(cntInfo.tenant, cntInfo.bucketInstance, cntInfo.shardVersion, cntInfo.shardNumber)
-				if err := r.limiter.Wait(ctx); err != nil {
-					return summary, err
-				}
-				raw, err := r.stateStore.Read(ctx, oidState, kv.Key)
-				if err != nil {
-					if isCtxErr(err) {
-						return summary, err
-					}
-					summary.Errors++
-					continue
-				}
-
-				needsHint := false
-				if raw == nil {
-					needsHint = true
-				} else {
-					st, err := state.Decode(raw)
-					if err != nil {
-						summary.Errors++
-						continue
-					}
-					if tot > st.LastCnt {
-						needsHint = true
-					}
-				}
-
-				if needsHint {
-					summary.Hints++
-					inserted := false
-					if !dryRun {
-						todayOID, err := protocol.ScheduleOID(today, cntInfo.tenant, cntInfo.bucketInstance, cntInfo.shardVersion, cntInfo.shardNumber)
-						if err != nil {
-							summary.Errors++
-							continue
-						}
-						// 1 token for Insert
-						if err := r.limiter.Wait(ctx); err != nil {
-							return summary, err
-						}
-						if err := r.schedStore.Insert(ctx, todayOID, kv.Key); err != nil {
-							if isCtxErr(err) {
-								return summary, err
-							}
-							summary.Errors++
-						} else {
-							inserted = true
-						}
-					}
-					hintLog := ReconcileHintLog{
-						Ts:             r.clk.Now().UTC().Format(time.RFC3339Nano),
-						Event:          "reconcile_hint",
-						DryRun:         dryRun,
-						Tenant:         cntInfo.tenant,
-						BucketInstance: cntInfo.bucketInstance,
-						ShardVersion:   cntInfo.shardVersion,
-						Shard:          cntInfo.shardNumber,
-						KeyHex:         observability.KeyToHex(kv.Key),
-						Day:            today,
-						Inserted:       inserted,
-					}
-					data, err := json.Marshal(hintLog)
-					if err == nil {
-						fmt.Fprintf(out, "%s\n", data)
-					}
-				}
-			}
-
-			if !more || len(kvs) == 0 {
-				break
-			}
-			startAfter = kvs[len(kvs)-1].Key
+	for _, stOID := range stateOIDs {
+		g := groups[stOID]
+		if err := r.repairGroup(ctx, g, today, dryRun, out, summary); err != nil {
+			return summary, err
 		}
 	}
 

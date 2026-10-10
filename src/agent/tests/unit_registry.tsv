@@ -84,8 +84,8 @@ U-OBS-03	agent	internal/observability	TestU_OBS_03
 U-SC-06	agent	internal/scheduler	TestU_SC_06
 U-SC-07	agent	internal/scheduler	TestU_SC_07
 U-RC-02	agent	internal/reconcile	TestU_RC_02
-U-RC-03	agent	internal/reconcile	TestU_RC_03	2500 counter OIDs of an unknown ingress and 1 valid counter OID with a delta: listing tokens match the formula; each Read/ReadPage/Insert has exactly 1 token before it
-U-RC-04	agent	internal/reconcile	TestU_RC_04	Cancel ctx at the counter read of the 2nd key: returns context.Canceled, Insert ≤ 1, no store call after the cancel
+U-RC-03	agent	internal/reconcile	TestU_RC_03	2500 counter OIDs of an unknown ingress and 1 valid counter OID with a delta: listing tokens match the formula; each counter ReadPage, state ReadPage and Insert has exactly 1 token before it; 0 calls to counter Read/ReadRaw and state Read
+U-RC-04	agent	internal/reconcile	TestU_RC_04	Cancel ctx at the 2nd counter ReadPage (page size 1, 3 key, state absent): returns context.Canceled, Insert exactly 1 (key 1), no store call after the cancel
 U-RC-05	agent	internal/reconcile	TestU_RC_05
 U-LUA-PUT-01	ingress	protocol	TestU_LUA_PUT_01
 U-LUA-OPS-01	ingress	protocol	TestU_LUA_OPS_01	Matrix of 29 requests through the real sender: only GET 200/206, PUT 200 without uploadId, copy_obj PUT 200 (destination), complete_multipart POST 200 are sent, in the right order and with the right kind; post_obj, delete, other multipart, HEAD, select, tagging, ACL, error, other placements are skipped
@@ -148,7 +148,7 @@ U-OBS-04	agent	internal/observability	TestU_OBS_04	Marshal JobLog and MetricsSna
 U-HOOK-02	agent	internal/testhooks	TestU_HOOK_02	ParseHookSpec("gc_after_counters:exit"), ("gc_after_counters:pause:/x"), ("gc_after_counter:exit")
 U-HOOK-03	agent	internal/testhooks	TestU_HOOK_03	Filter hooks by key hex: parse, configuration errors, TriggerKey fires only for the right key and only once
 U-HOOK-04	agent	internal/testhooks	TestU_HOOK_04	A key filter containing whitespace (all of it, leading/trailing, inside) is rejected in both builds; InitFromEnv fails and does not enable the hook
-U-RC-06	agent	internal/reconcile	TestU_RC_06	Key is in the counter page but ReadHook makes Read/ReadRaw see it absent (GC just deleted it); state absent
+U-RC-06	agent	internal/reconcile	TestU_RC_06	Key is in the counter page, counter and state are deleted right after the page is read (concurrent GC): the hint is still inserted because the value comes from the page; hints=1; errors=0; keys=1; 0 Read/ReadRaw counter
 U-RC-07	agent	internal/reconcile	TestU_RC_07	Bucket DELETED deleted_day=100, today 100 (not due yet, after 1), has counter/state/schedule
 U-RC-08	agent	internal/reconcile	TestU_RC_08	Bucket B="bk" DELETED deleted_day=98, today 100; OID: state .bk.0.3, .bk.1.7; cnt .bk.0.1.3, .bk.0.9.3 (ID 9 is not in the file); schedule 99..bk.0.3; control .bk; another bucket B2="bk.0" has state .bk.0.0.3, control .bk.0 (ACTIVE)
 U-RC-09	agent	internal/reconcile	TestU_RC_09	As U-RC-08 but RemoveOID of 1 counter OID has a transient error; the 2nd run has no error
@@ -205,3 +205,11 @@ U-SR-10	agent	internal/config	TestU_SR_10	scheduler_relist_interval_ms: default 
 U-SR-11	agent	internal/observability	TestU_SR_11	JSON snapshot has schedule_oid_listings and schedule_due_oids; SetScheduleDueOids overwrites the old value
 U-SR-13	agent	internal/reconcile	TestU_SR_13	splitCounterOID and splitStateOID: .b.0.1.3; .a.b.c.0.1.3 (B=a.b.c); t.b.0.1.3; error on too few tokens, V=01, I=0, I=4294967296, B empty (..0.1.3); state .b.0.3 and t.b.c.0.3
 U-SR-14	agent	internal/reconcile	TestU_SR_14	Control b, b.0 and x are all ACTIVE, shard_version 0, num_shards 1, ingress file {1}, state absent; counter .b.0.1.0 belongs to b, .b.0.0.1.0 belongs to b.0, .x.1.1.0 has the wrong shard version for x: counter_oids=2; hints have the right keys of b and b.0 with the right bucket_instance; no hint for x
+U-SR-12	agent	internal/store	TestU_SR_12	FakeStateStore.ReadPage: keys in order, startAfter is exclusive, more is correct when max is exceeded, an absent OID returns (nil,false,nil), values are not checked, ReadPageHook and NextReadPageError work, ReadPageCalls counts correctly
+U-SR-15	agent	internal/reconcile	TestU_SR_15	Merge 3 ingresses (ingress 3 has no OID), page size 2: ing1 {a:1,c:1,d:1,f:1}, ing2 {a:2,b:2,f:2}, state {a:last 3, b:last 1, d:last 1, e:last 9, f:last 2} → hints are exactly {b,c,f} in key order; keys=5; counter_pages=4; state_pages=3; 0 Read/ReadRaw counter; 0 Read state; total tokens = tokens for listing and control reads (same formula as U-RC-03) + 7 ReadPage + 3 Insert
+U-SR-16	agent	internal/reconcile	TestU_SR_16	Page boundary alignment: page size 2, ing1 {a:1,c:4} (ends after 1 page), ing2 {a:1,b:1,c:1}, state c last_cnt=4 → hint c (tot=5 summed over both ingresses); a, b have no state → hint; hints=3
+U-SR-17	agent	internal/reconcile	TestU_SR_17	Errors are isolated per group: counter ReadPage has a transient error on page 2 of group G1 → errors=1, page 1 keys of G1 are already processed, the rest of G1 is skipped; state ReadPage error at G2 → errors +1, G2 is skipped; G3 is fully processed, hints are inserted
+U-SR-18	agent	internal/reconcile	TestU_SR_18	A group with only tot=0 keys does not read state (state_pages=0, 0 hint); key overflows int64 across 2 ingresses → errors +1, no hint, other keys of the group are still processed
+U-SR-19	agent	internal/reconcile	TestU_SR_19	Dry run on the U-SR-15 data: 0 Insert; same set of hint key_hex as the non-dry run; every line has inserted=false; summary counter_pages/state_pages as in the non-dry run
+U-SR-20	agent	internal/reconcile	TestU_SR_20	Cancel ctx during the first state ReadPage: returns context.Canceled, 0 Insert, no store call after the cancel
+U-SR-21	agent	internal/reconcile	TestU_SR_21	the reconcile_summary JSON line has counter_pages and state_pages equal to Summary; old fields keep their names

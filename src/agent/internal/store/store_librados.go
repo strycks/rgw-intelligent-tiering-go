@@ -1,5 +1,5 @@
 // Purpose: librados backed store implementations for State, Schedule, Counter, Control, and Mode.
-// Spec reference: PLAN_v1.md section 5.1, section 8.1, section 8.3; docs/PLANS/agent/FIX_v3.md §5.5.
+// Spec reference: PLAN_v1.md section 5.1, section 8.1, section 8.3; docs/PLANS/agent/FIX_v3.md §5.5; docs/PLANS/sched-recon/PLAN_v1.md §6.1.
 // Key Invariant: Dedicated ioctx per worker/scheduler/reconciler; strict error mapping and CAS semantics.
 // Boundary: Interacts with Ceph cluster through go-ceph and radosop; requires librados build tag.
 
@@ -30,11 +30,11 @@ func mapWriteError(op, oid string, err error) error {
 }
 
 type LibradosConn struct {
-	conn       *rados.Conn
-	cfg        *config.ResolvedConfig
-	mu         sync.Mutex
-	allIoctx   []*rados.IOContext
-	modeIoctx  *rados.IOContext
+	conn      *rados.Conn
+	cfg       *config.ResolvedConfig
+	mu        sync.Mutex
+	allIoctx  []*rados.IOContext
+	modeIoctx *rados.IOContext
 }
 
 func NewLibradosConn(cfg *config.ResolvedConfig) (*LibradosConn, error) {
@@ -199,6 +199,34 @@ func (s *libradosStateStore) Read(ctx context.Context, oid, key string) ([]byte,
 		return nil, nil // absent
 	}
 	return entry.Value, nil
+}
+
+func (s *libradosStateStore) ReadPage(ctx context.Context, oid, startAfter string, max int) ([]KV, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	op := rados.CreateReadOp()
+	defer op.Release()
+	step := op.GetOmapValues(startAfter, "", uint64(max))
+	err := op.Operate(s.ioctx, oid, rados.OperationNoFlag)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return nil, false, nil
+		}
+		return nil, false, mapReadError("read_state_page", oid, err)
+	}
+	var kvs []KV
+	for {
+		entry, err := step.Next()
+		if err != nil {
+			return nil, false, mapReadError("read_state_page", oid, err)
+		}
+		if entry == nil {
+			break
+		}
+		kvs = append(kvs, KV{Key: entry.Key, Val: entry.Value})
+	}
+	return kvs, step.More(), nil
 }
 
 func (s *libradosStateStore) CAS(ctx context.Context, oid, key string, old, new []byte) error {
