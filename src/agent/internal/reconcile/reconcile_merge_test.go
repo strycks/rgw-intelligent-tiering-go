@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -744,5 +745,104 @@ func TestU_SR_21(t *testing.T) {
 	}
 	if int(rawMap["state_pages"].(float64)) != summary.StatePages {
 		t.Fatalf("state_pages in JSON (%v) != summary (%d)", rawMap["state_pages"], summary.StatePages)
+	}
+}
+
+// U-SR-23: Regression coverage: Group skips cleanly on ErrCounterInvalid during ReadPage without corrupted summary
+func TestU_SR_23(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	ctlStore.Set("", "b_inv", &protocol.BucketControl{
+		BucketName:    "b_inv",
+		NumShards:     1,
+		ShardVersion:  0,
+		ReshardStatus: protocol.ControlStatusActive,
+	})
+
+	counterStore.Set(".b_inv.0.1.0", "k1", 5)
+	counterStore.NextReadPageError = store.ErrCounterInvalid
+
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+	var out bytes.Buffer
+	summary, err := rec.Run(ctx, false, &out)
+	if err != nil {
+		t.Fatalf("Run should not return fatal error on ErrCounterInvalid: %v", err)
+	}
+
+	if summary.Errors != 1 {
+		t.Fatalf("expected errors=1, got %d", summary.Errors)
+	}
+	if summary.Hints != 0 {
+		t.Fatalf("expected hints=0, got %d", summary.Hints)
+	}
+}
+
+// U-SR-24: Regression coverage: Groups processed strictly in increasing stateOID order regardless of ListOIDs iteration order
+func TestU_SR_24(t *testing.T) {
+	ctx := context.Background()
+	nowSec := int64(100 * 60)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+	cfg := &config.ResolvedConfig{
+		SchedulePageSize:   10,
+		ReconcileOpsPerSec: 100000,
+	}
+
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	schedStore := store.NewFakeScheduleStore()
+	ctlStore := store.NewFakeControlStore()
+
+	// Insert 3 buckets: z_bucket, a_bucket, m_bucket
+	for _, b := range []string{"z_bucket", "a_bucket", "m_bucket"} {
+		ctlStore.Set("", b, &protocol.BucketControl{
+			BucketName:    b,
+			NumShards:     1,
+			ShardVersion:  0,
+			ReshardStatus: protocol.ControlStatusActive,
+		})
+		counterStore.Set(fmt.Sprintf(".%s.0.1.0", b), "k1", 5)
+	}
+
+	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+	var out bytes.Buffer
+	summary, err := rec.Run(ctx, false, &out)
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	if summary.Hints != 3 {
+		t.Fatalf("expected 3 hints, got %d", summary.Hints)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	var hintedBuckets []string
+	for _, l := range lines {
+		var h ReconcileHintLog
+		if err := json.Unmarshal([]byte(l), &h); err == nil && h.Event == "reconcile_hint" {
+			hintedBuckets = append(hintedBuckets, h.BucketInstance)
+		}
+	}
+
+	expectedOrder := []string{"a_bucket", "m_bucket", "z_bucket"}
+	if len(hintedBuckets) != 3 {
+		t.Fatalf("expected 3 hinted buckets, got %d", len(hintedBuckets))
+	}
+	for i := range expectedOrder {
+		if hintedBuckets[i] != expectedOrder[i] {
+			t.Fatalf("order mismatch at %d: expected %s, got %s", i, expectedOrder[i], hintedBuckets[i])
+		}
 	}
 }

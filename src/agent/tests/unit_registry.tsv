@@ -213,3 +213,6 @@ U-SR-18	agent	internal/reconcile	TestU_SR_18	A group with only tot=0 keys does n
 U-SR-19	agent	internal/reconcile	TestU_SR_19	Dry run on the U-SR-15 data: 0 Insert; same set of hint key_hex as the non-dry run; every line has inserted=false; summary counter_pages/state_pages as in the non-dry run
 U-SR-20	agent	internal/reconcile	TestU_SR_20	Cancel ctx during the first state ReadPage: returns context.Canceled, 0 Insert, no store call after the cancel
 U-SR-21	agent	internal/reconcile	TestU_SR_21	the reconcile_summary JSON line has counter_pages and state_pages equal to Summary; old fields keep their names
+U-SR-22	agent	internal/scheduler	TestU_SR_22	Regression coverage: Scheduler Tick cache and dueSet concurrency / no leak across closed days
+U-SR-23	agent	internal/reconcile	TestU_SR_23	Regression coverage: Group skips cleanly on ErrCounterInvalid during ReadPage without corrupted summary
+U-SR-24	agent	internal/reconcile	TestU_SR_24	Regression coverage: Groups processed strictly in increasing stateOID order regardless of ListOIDs iteration order

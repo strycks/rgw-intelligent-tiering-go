@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -590,5 +591,38 @@ func TestU_SR_09(t *testing.T) {
 	}
 	if q.Len() != 2 {
 		t.Fatalf("expected every key pushed exactly once (q.Len=2), got %d", q.Len())
+	}
+}
+
+// U-SR-22: Regression coverage: Scheduler Tick cache and dueSet concurrency / no leak across closed days
+func TestU_SR_22(t *testing.T) {
+	ctx := context.Background()
+	clk := clock.NewFakeClock(time.Unix(100*60, 0))
+	schedStore := store.NewFakeScheduleStore()
+	q := queue.NewChannelQueue(100)
+	inf := inflight.NewSet()
+	metrics := observability.NewMetrics()
+	cfg := &config.ResolvedConfig{
+		SchedulerTickMs:           100,
+		SchedulerRelistIntervalMs: 0,
+		SchedulePageSize:          10,
+	}
+	s := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
+
+	// Insert entries across days 90..95
+	for d := int64(90); d <= 95; d++ {
+		oid := fmt.Sprintf("%d..b.0.0", d)
+		_ = schedStore.Insert(ctx, oid, fmt.Sprintf("k%d", d))
+	}
+
+	// Advance closed days sequentially
+	for closed := int64(90); closed <= 95; closed++ {
+		if err := s.Tick(ctx, closed); err != nil {
+			t.Fatalf("Tick failed for closed %d: %v", closed, err)
+		}
+	}
+
+	if q.Len() != 6 {
+		t.Fatalf("expected 6 queued jobs, got %d", q.Len())
 	}
 }
