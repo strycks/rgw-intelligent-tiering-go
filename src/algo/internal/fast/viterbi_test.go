@@ -19,7 +19,8 @@ import (
 	"github.com/strycks/rgw-tiering-algo/internal/viterbi"
 )
 
-// TestU_VIT_03 verifies that OPT <= Layer A cost for all grid candidates across 100 random traces.
+// TestU_VIT_03 verifies that OPT <= Layer A cost and Layer B cost for all grid candidates across random traces per FIX_v3 §9.2.
+// Spec: §9.2 U-VIT-03.
 func TestU_VIT_03(t *testing.T) {
 	root := findAlgoRoot(t)
 	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
@@ -35,7 +36,7 @@ func TestU_VIT_03(t *testing.T) {
 	rng := rand.New(rand.NewPCG(2026, 1007))
 
 	for tr := 0; tr < 100; tr++ {
-		numDays := 8 + rng.IntN(8)
+		numDays := 8 + rng.IntN(8) // 8..15
 		obj := makeRandomObject("obj", numDays, rng)
 		alpha := 0.1 + rng.Float64()*0.6
 
@@ -47,12 +48,16 @@ func TestU_VIT_03(t *testing.T) {
 			grid = grid3
 		}
 
-		i0 := rng.IntN(len(tierOrder))
-		warmup := int64(tr % 4) // 0..3
-		split := int64(numDays)
-		if warmup >= split-1 {
-			warmup = 0
+		i0 := 0
+		warmup := int64(rng.IntN(4)) // {0..3}
+		split := warmup + (int64(numDays)-warmup)/2
+		if split-warmup < 2 {
+			t.Fatalf("tr %d: split - warmup < 2: %d", tr, split-warmup)
 		}
+		if int64(numDays)-split < 2 {
+			t.Fatalf("tr %d: numDays - split < 2: %d", tr, int64(numDays)-split)
+		}
+
 		windows := config.Windows{Start: 0, TrainStart: warmup, Split: split, End: int64(numDays)}
 
 		ds := &aggregate.Dataset{
@@ -60,8 +65,8 @@ func TestU_VIT_03(t *testing.T) {
 			Config:  aggregate.Config{StartDay: 0, NDays: int64(numDays)},
 		}
 
-		optSummary := viterbi.SolveDataset(ds, cm, tierOrder, warmup, split, i0)
-		optCost := optSummary.TotalCost
+		optTrainCost := viterbi.SolveDataset(ds, cm, tierOrder, warmup, split, i0).TotalCost
+		optTestCost := viterbi.SolveDataset(ds, cm, tierOrder, split, int64(numDays), i0).TotalCost
 
 		tables, err := fast.BuildAlphaTables(ds, cm, tierOrder, i0, alpha, grid, 0, windows, 100000)
 		if err != nil {
@@ -72,17 +77,24 @@ func TestU_VIT_03(t *testing.T) {
 			for k0 := 0; k0 < len(grid); k0++ {
 				k := []int{k0}
 				trainMetrics := tables.Train.EvaluateWindow(k, cm)
-				if optCost > trainMetrics.Total+1e-9 {
-					t.Fatalf("tr %d T=2 k0 %d: OPT (%.6f) > Table (%.6f)", tr, k0, optCost, trainMetrics.Total)
+				if optTrainCost > trainMetrics.Total+1e-9 {
+					t.Fatalf("tr %d T=2 k0 %d: OPT Train (%.6f) > Table (%.6f)", tr, k0, optTrainCost, trainMetrics.Total)
+				}
+				testMetrics := tables.Test.EvaluateWindow(k, cm)
+				if optTestCost > testMetrics.Total+1e-9 {
+					t.Fatalf("tr %d T=2 k0 %d: OPT Test (%.6f) > Table (%.6f)", tr, k0, optTestCost, testMetrics.Total)
 				}
 
 				th := []float64{grid[k0]}
-				evalTrain, _, err := fast.Evaluate(ds, cm, tierOrder, i0, alpha, th, 0, windows)
+				evalTrain, evalTest, err := fast.Evaluate(ds, cm, tierOrder, i0, alpha, th, 0, windows)
 				if err != nil {
 					t.Fatalf("Evaluate: %v", err)
 				}
-				if optCost > evalTrain.Total+1e-9 {
-					t.Fatalf("tr %d T=2 k0 %d: OPT (%.6f) > Evaluate (%.6f)", tr, k0, optCost, evalTrain.Total)
+				if optTrainCost > evalTrain.Total+1e-9 {
+					t.Fatalf("tr %d T=2 k0 %d: OPT Train (%.6f) > Evaluate (%.6f)", tr, k0, optTrainCost, evalTrain.Total)
+				}
+				if optTestCost > evalTest.Total+1e-9 {
+					t.Fatalf("tr %d T=2 k0 %d: OPT Test (%.6f) > Evaluate (%.6f)", tr, k0, optTestCost, evalTest.Total)
 				}
 
 				// Check Layer B
@@ -113,9 +125,13 @@ func TestU_VIT_03(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Layer B run error: %v", err)
 				}
-				layerBCost := resB.Train.StorageCost + resB.Train.AccessCost + resB.Train.MoveCost
-				if optCost > layerBCost+1e-9 {
-					t.Fatalf("tr %d T=2 k0 %d: OPT (%.6f) > Layer B (%.6f)", tr, k0, optCost, layerBCost)
+				layerBTrainCost := resB.Train.StorageCost + resB.Train.AccessCost + resB.Train.MoveCost
+				if optTrainCost > layerBTrainCost+1e-9 {
+					t.Fatalf("tr %d T=2 k0 %d: OPT Train (%.6f) > Layer B (%.6f)", tr, k0, optTrainCost, layerBTrainCost)
+				}
+				layerBTestCost := resB.Test.StorageCost + resB.Test.AccessCost + resB.Test.MoveCost
+				if optTestCost > layerBTestCost+1e-9 {
+					t.Fatalf("tr %d T=2 k0 %d: OPT Test (%.6f) > Layer B (%.6f)", tr, k0, optTestCost, layerBTestCost)
 				}
 			}
 		} else {
@@ -126,17 +142,24 @@ func TestU_VIT_03(t *testing.T) {
 					}
 					k := []int{i, j}
 					trainMetrics := tables.Train.EvaluateWindow(k, cm)
-					if optCost > trainMetrics.Total+1e-9 {
-						t.Fatalf("tr %d T=3 k (%d,%d): OPT (%.6f) > Table (%.6f)", tr, i, j, optCost, trainMetrics.Total)
+					if optTrainCost > trainMetrics.Total+1e-9 {
+						t.Fatalf("tr %d T=3 k (%d,%d): OPT Train (%.6f) > Table (%.6f)", tr, i, j, optTrainCost, trainMetrics.Total)
+					}
+					testMetrics := tables.Test.EvaluateWindow(k, cm)
+					if optTestCost > testMetrics.Total+1e-9 {
+						t.Fatalf("tr %d T=3 k (%d,%d): OPT Test (%.6f) > Table (%.6f)", tr, i, j, optTestCost, testMetrics.Total)
 					}
 
 					th := []float64{grid[i], grid[j]}
-					evalTrain, _, err := fast.Evaluate(ds, cm, tierOrder, i0, alpha, th, 0, windows)
+					evalTrain, evalTest, err := fast.Evaluate(ds, cm, tierOrder, i0, alpha, th, 0, windows)
 					if err != nil {
 						t.Fatalf("Evaluate: %v", err)
 					}
-					if optCost > evalTrain.Total+1e-9 {
-						t.Fatalf("tr %d T=3 k (%d,%d): OPT (%.6f) > Evaluate (%.6f)", tr, i, j, optCost, evalTrain.Total)
+					if optTrainCost > evalTrain.Total+1e-9 {
+						t.Fatalf("tr %d T=3 k (%d,%d): OPT Train (%.6f) > Evaluate (%.6f)", tr, i, j, optTrainCost, evalTrain.Total)
+					}
+					if optTestCost > evalTest.Total+1e-9 {
+						t.Fatalf("tr %d T=3 k (%d,%d): OPT Test (%.6f) > Evaluate (%.6f)", tr, i, j, optTestCost, evalTest.Total)
 					}
 
 					// Check Layer B
@@ -168,9 +191,13 @@ func TestU_VIT_03(t *testing.T) {
 					if err != nil {
 						t.Fatalf("Layer B run error: %v", err)
 					}
-					layerBCost := resB.Train.StorageCost + resB.Train.AccessCost + resB.Train.MoveCost
-					if optCost > layerBCost+1e-9 {
-						t.Fatalf("tr %d T=3 k (%d,%d): OPT (%.6f) > Layer B (%.6f)", tr, i, j, optCost, layerBCost)
+					layerBTrainCost := resB.Train.StorageCost + resB.Train.AccessCost + resB.Train.MoveCost
+					if optTrainCost > layerBTrainCost+1e-9 {
+						t.Fatalf("tr %d T=3 k (%d,%d): OPT Train (%.6f) > Layer B (%.6f)", tr, i, j, optTrainCost, layerBTrainCost)
+					}
+					layerBTestCost := resB.Test.StorageCost + resB.Test.AccessCost + resB.Test.MoveCost
+					if optTestCost > layerBTestCost+1e-9 {
+						t.Fatalf("tr %d T=3 k (%d,%d): OPT Test (%.6f) > Layer B (%.6f)", tr, i, j, optTestCost, layerBTestCost)
 					}
 				}
 			}

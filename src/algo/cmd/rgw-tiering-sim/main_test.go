@@ -11,8 +11,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/strycks/rgw-tiering-algo/internal/artifact"
@@ -190,94 +192,463 @@ func TestU_PROP_02(t *testing.T) {
 	}
 }
 
-// TestU_CLI_01 verifies that subcommands fail closed on unwritable outputs and corrupted inputs.
-// Spec: §11.2 U-CLI-01.
-func TestU_CLI_01(t *testing.T) {
-	expPath, _, _ := createMinimalValidSetup(t)
-	tmpDir := t.TempDir()
+var (
+	builtBinOnce sync.Once
+	builtBinPath string
+	builtBinErr  error
+)
 
-	// Create a regular file that blocks creation of a directory with the same path
-	blockingFile := filepath.Join(tmpDir, "blocking_file")
-	if err := os.WriteFile(blockingFile, []byte("blocker"), 0644); err != nil {
+func getBuiltBinary(t *testing.T) string {
+	t.Helper()
+	builtBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "rgw-tiering-sim-bin-*")
+		if err != nil {
+			builtBinErr = err
+			return
+		}
+		bin := filepath.Join(dir, "rgw-tiering-sim")
+		cmd := exec.Command("go", "build", "-o", bin, ".")
+		cmd.Dir = "."
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			builtBinErr = fmt.Errorf("go build failed: %v\noutput: %s", err, string(out))
+			return
+		}
+		builtBinPath = bin
+	})
+	if builtBinErr != nil {
+		t.Fatalf("build binary: %v", builtBinErr)
+	}
+	return builtBinPath
+}
+
+type fsSnapshot struct {
+	dirs  map[string]bool
+	files map[string]string // relPath -> sha256
+}
+
+func takeFSSnapshot(t *testing.T, root string) fsSnapshot {
+	t.Helper()
+	snap := fsSnapshot{
+		dirs:  make(map[string]bool),
+		files: make(map[string]string),
+	}
+	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		if info.IsDir() {
+			snap.dirs[rel] = true
+		} else {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			h := sha256.Sum256(data)
+			snap.files[rel] = hex.EncodeToString(h[:])
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("takeFSSnapshot on %s failed: %v", root, err)
+	}
+	return snap
+}
+
+type cliPipelineSetup struct {
+	rootDir    string
+	bin        string
+	tinyConfig string
+	traceDir   string
+	costPath   string
+	polPath    string
+	expPath    string
+	optPath    string
+	sweepPath  string
+	fullPath   string
+	propDir    string
+	runDir     string
+}
+
+func setupCLIPipeline(t *testing.T) *cliPipelineSetup {
+	t.Helper()
+	bin := getBuiltBinary(t)
+	rootDir := t.TempDir()
+
+	tinyPath, err := filepath.Abs(filepath.Join("..", "..", "examples", "synthetic", "tiny.json"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	unwritableOut := filepath.Join(blockingFile, "subfile.json")
-	unwritableDir := filepath.Join(blockingFile, "subdir")
 
-	// 1. Test unwritable output paths
-	if err := handleOpt([]string{"--experiment", expPath, "--category", "4KiB", "--out", unwritableOut}); err == nil {
-		t.Error("opt should fail when out path is unwritable")
+	costData, err := os.ReadFile(filepath.Join("..", "..", "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := handleSweep([]string{"--experiment", expPath, "--category", "4KiB", "--opt", expPath, "--out", unwritableOut}); err == nil {
-		t.Error("sweep should fail when out path is unwritable")
-	}
-	if err := handleSimulate([]string{"--experiment", expPath, "--category", "4KiB", "--sweep", expPath, "--opt", expPath, "--out", unwritableOut}); err == nil {
-		t.Error("simulate should fail when out path is unwritable")
-	}
-	if err := handlePropose([]string{"--experiment", expPath, "--category", "4KiB", "--full", expPath, "--out-dir", unwritableDir}); err == nil {
-		t.Error("propose should fail when out-dir is unwritable")
-	}
-	if err := handleReport([]string{"--run-dir", expPath, "--out", unwritableOut}); err == nil {
-		t.Error("report should fail when out path is unwritable")
-	}
-	if err := handleGen([]string{"--config", expPath, "--out-dir", unwritableDir}); err == nil {
-		t.Error("gen should fail when out-dir is unwritable")
-	}
-	if err := handleRun([]string{"--experiment", expPath, "--out-dir", unwritableDir}); err == nil {
-		t.Error("run should fail when out-dir is unwritable")
-	}
-
-	// 2. Test corrupted input JSON files
-	corruptJSONPath := filepath.Join(tmpDir, "corrupted.json")
-	if err := os.WriteFile(corruptJSONPath, []byte("NOT_A_VALID_JSON{{{"), 0644); err != nil {
+	costPath := filepath.Join(rootDir, "cost.json")
+	if err := os.WriteFile(costPath, costData, 0644); err != nil {
 		t.Fatal(err)
 	}
 
-	validOut := filepath.Join(tmpDir, "valid_out.json")
-	if err := handleOpt([]string{"--experiment", corruptJSONPath, "--category", "4KiB", "--out", validOut}); err == nil {
-		t.Error("opt should fail on corrupt experiment JSON")
+	polData, err := os.ReadFile(filepath.Join("..", "..", "examples", "base_policy.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(validOut); err == nil {
-		t.Errorf("no output file should be created on error: %s", validOut)
+	polPath := filepath.Join(rootDir, "policy.json")
+	if err := os.WriteFile(polPath, polData, 0644); err != nil {
+		t.Fatal(err)
 	}
 
-	if err := handleGen([]string{"--config", corruptJSONPath, "--out-dir", filepath.Join(tmpDir, "gen_out")}); err == nil {
-		t.Error("gen should fail on corrupt config JSON")
+	// 1. gen
+	traceDir := filepath.Join(rootDir, "trace")
+	cmdGen := exec.Command(bin, "gen", "--config", tinyPath, "--out-dir", traceDir)
+	if out, err := cmdGen.CombinedOutput(); err != nil {
+		t.Fatalf("gen failed: %v\noutput: %s", err, string(out))
+	}
+	tracePath := filepath.Join(traceDir, "trace.csv.gz")
+
+	// 2. experiment inline
+	expContent := fmt.Sprintf(`{
+  "schema": "rgw-tiering-algo/experiment/v3",
+  "trace": %q,
+  "cost": %q,
+  "base_policy": %q,
+  "size_categories": [
+    {"name": "4KiB", "size_bytes": 4096}
+  ],
+  "warmup_days": 2,
+  "train_fraction": 0.5,
+  "objective": {"minimize": "total_cost", "constraints": []},
+  "alpha_grid": [0.3, 0.5],
+  "refine_rounds": 0,
+  "refine_top": 2,
+  "refine_points": 2,
+  "theta_grid": {"min": 0.1, "max": 2.0, "rel_step": 1.0, "max_points": 32},
+  "k_per_alpha": 2,
+  "top_k": 2,
+  "cd": {"restarts": 1, "max_rounds": 1, "seed": 7},
+  "workers": 1,
+  "max_objects": 50,
+  "max_records": 50000
+}`, tracePath, costPath, polPath)
+	expPath := filepath.Join(rootDir, "experiment.json")
+	if err := os.WriteFile(expPath, []byte(expContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. opt
+	optPath := filepath.Join(rootDir, "opt.json")
+	cmdOpt := exec.Command(bin, "opt", "--experiment", expPath, "--category", "4KiB", "--out", optPath)
+	if out, err := cmdOpt.CombinedOutput(); err != nil {
+		t.Fatalf("opt failed: %v\noutput: %s", err, string(out))
+	}
+
+	// 4. sweep
+	sweepPath := filepath.Join(rootDir, "sweep.json")
+	cmdSweep := exec.Command(bin, "sweep", "--experiment", expPath, "--category", "4KiB", "--opt", optPath, "--out", sweepPath)
+	if out, err := cmdSweep.CombinedOutput(); err != nil {
+		t.Fatalf("sweep failed: %v\noutput: %s", err, string(out))
+	}
+
+	// 5. simulate
+	fullPath := filepath.Join(rootDir, "full.json")
+	cmdSim := exec.Command(bin, "simulate", "--experiment", expPath, "--category", "4KiB", "--sweep", sweepPath, "--opt", optPath, "--out", fullPath)
+	if out, err := cmdSim.CombinedOutput(); err != nil {
+		t.Fatalf("simulate failed: %v\noutput: %s", err, string(out))
+	}
+
+	// 6. propose
+	propDir := filepath.Join(rootDir, "proposal")
+	cmdProp := exec.Command(bin, "propose", "--experiment", expPath, "--category", "4KiB", "--full", fullPath, "--out-dir", propDir)
+	if out, err := cmdProp.CombinedOutput(); err != nil {
+		t.Fatalf("propose failed: %v\noutput: %s", err, string(out))
+	}
+
+	// 7. run (for report input)
+	runDir := filepath.Join(rootDir, "run")
+	cmdRun := exec.Command(bin, "run", "--experiment", expPath, "--out-dir", runDir, "--run-id", "RUN_PREP")
+	if out, err := cmdRun.CombinedOutput(); err != nil {
+		t.Fatalf("run failed: %v\noutput: %s", err, string(out))
+	}
+
+	return &cliPipelineSetup{
+		rootDir:    rootDir,
+		bin:        bin,
+		tinyConfig: tinyPath,
+		traceDir:   traceDir,
+		costPath:   costPath,
+		polPath:    polPath,
+		expPath:    expPath,
+		optPath:    optPath,
+		sweepPath:  sweepPath,
+		fullPath:   fullPath,
+		propDir:    propDir,
+		runDir:     runDir,
 	}
 }
 
-// TestU_CLI_02 verifies that subcommands do not write or modify files outside their specified output targets.
-// Spec: §11.2 U-CLI-02.
-func TestU_CLI_02(t *testing.T) {
-	expPath, _, _ := createMinimalValidSetup(t)
-	runDir := t.TempDir()
+// TestU_CLI_01 verifies that subcommands fail closed on unwritable outputs and corrupted inputs per FIX_v3 §9.3.
+// Spec: §11.2 U-CLI-01, FIX_v3 §9.3.
+func TestU_CLI_01(t *testing.T) {
+	setup := setupCLIPipeline(t)
+	bin := setup.bin
 
-	// Snapshot files before
-	beforeFiles := make(map[string]bool)
-	_ = filepath.Walk(runDir, func(path string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			beforeFiles[path] = true
-		}
-		return nil
-	})
+	blockerFile := filepath.Join(setup.rootDir, "blocker_regular_file")
+	if err := os.WriteFile(blockerFile, []byte("i_am_a_file"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	unwritableChild := filepath.Join(blockerFile, "child_output")
 
-	outDir := filepath.Join(runDir, "run_output")
-	if err := handleRun([]string{"--experiment", expPath, "--out-dir", outDir, "--run-id", "RUN_CLI_02"}); err != nil {
-		t.Fatalf("handleRun failed: %v", err)
+	type subcmdCase struct {
+		name string
+		args []string
 	}
 
-	// Check files after
-	_ = filepath.Walk(runDir, func(path string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			rel, _ := filepath.Rel(runDir, path)
-			if !strings.HasPrefix(rel, "run_output") {
-				if !beforeFiles[path] {
-					t.Errorf("subcommand wrote file outside out-dir: %s", path)
+	cases := []subcmdCase{
+		{
+			name: "gen",
+			args: []string{"gen", "--config", setup.tinyConfig, "--out-dir", unwritableChild},
+		},
+		{
+			name: "opt",
+			args: []string{"opt", "--experiment", setup.expPath, "--category", "4KiB", "--out", unwritableChild},
+		},
+		{
+			name: "sweep",
+			args: []string{"sweep", "--experiment", setup.expPath, "--category", "4KiB", "--opt", setup.optPath, "--out", unwritableChild},
+		},
+		{
+			name: "simulate",
+			args: []string{"simulate", "--experiment", setup.expPath, "--category", "4KiB", "--sweep", setup.sweepPath, "--opt", setup.optPath, "--out", unwritableChild},
+		},
+		{
+			name: "propose",
+			args: []string{"propose", "--experiment", setup.expPath, "--category", "4KiB", "--full", setup.fullPath, "--out-dir", unwritableChild},
+		},
+		{
+			name: "report",
+			args: []string{"report", "--run-dir", setup.runDir, "--out", unwritableChild},
+		},
+		{
+			name: "run",
+			args: []string{"run", "--experiment", setup.expPath, "--out-dir", unwritableChild, "--run-id", "RUN_FAIL"},
+		},
+	}
+
+	for _, sc := range cases {
+		t.Run(sc.name, func(t *testing.T) {
+			snapBefore := takeFSSnapshot(t, setup.rootDir)
+
+			cmd := exec.Command(bin, sc.args...)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			if err == nil {
+				t.Fatalf("expected subcommand %s to fail with exit != 0, got success", sc.name)
+			}
+
+			errStr := strings.TrimRight(stderr.String(), "\r\n")
+			lines := strings.Split(errStr, "\n")
+			if len(lines) != 1 {
+				t.Fatalf("expected exactly 1 line of stderr for %s, got %d lines:\n%s", sc.name, len(lines), errStr)
+			}
+			expectedPrefix := "error: " + sc.name
+			if !strings.HasPrefix(lines[0], expectedPrefix) {
+				t.Errorf("stderr line does not start with %q: %s", expectedPrefix, lines[0])
+			}
+			if !strings.Contains(lines[0], unwritableChild) {
+				t.Errorf("stderr line does not contain out path %q: %s", unwritableChild, lines[0])
+			}
+
+			snapAfter := takeFSSnapshot(t, setup.rootDir)
+			if !compareSnapshots(t, snapBefore, snapAfter) {
+				t.Errorf("filesystem tree modified after failed subcommand %s", sc.name)
+			}
+		})
+	}
+
+	// Case: opt --category nope -> exit != 0
+	t.Run("opt_unknown_category", func(t *testing.T) {
+		dummyOut := filepath.Join(setup.rootDir, "dummy_opt_out.json")
+		cmd := exec.Command(bin, "opt", "--experiment", setup.expPath, "--category", "nope", "--out", dummyOut)
+		if err := cmd.Run(); err == nil {
+			t.Fatalf("expected opt with unknown category to fail, got success")
+		}
+		if _, statErr := os.Stat(dummyOut); statErr == nil {
+			t.Errorf("out file must not be created on error")
+		}
+	})
+
+	// Case: simulate with sweep.json cut in half -> exit != 0
+	t.Run("simulate_truncated_sweep", func(t *testing.T) {
+		sweepRaw, err := os.ReadFile(setup.sweepPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		truncSweepPath := filepath.Join(setup.rootDir, "truncated_sweep.json")
+		if err := os.WriteFile(truncSweepPath, sweepRaw[:len(sweepRaw)/2], 0644); err != nil {
+			t.Fatal(err)
+		}
+		dummyOut := filepath.Join(setup.rootDir, "dummy_sim_out.json")
+		cmd := exec.Command(bin, "simulate", "--experiment", setup.expPath, "--category", "4KiB",
+			"--sweep", truncSweepPath, "--opt", setup.optPath, "--out", dummyOut)
+		if err := cmd.Run(); err == nil {
+			t.Fatalf("expected simulate with truncated sweep to fail, got success")
+		}
+		if _, statErr := os.Stat(dummyOut); statErr == nil {
+			t.Errorf("out file must not be created on error")
+		}
+	})
+}
+
+// TestU_CLI_02 verifies that subcommands do not write or modify files outside their specified output targets per FIX_v3 §9.3.
+// Spec: §11.2 U-CLI-02, FIX_v3 §9.3.
+func TestU_CLI_02(t *testing.T) {
+	setup := setupCLIPipeline(t)
+	bin := setup.bin
+
+	type validSubcmd struct {
+		name    string
+		outPath string
+		isDir   bool
+		args    func(out string) []string
+	}
+
+	subcmds := []validSubcmd{
+		{
+			name:    "gen",
+			outPath: filepath.Join(setup.rootDir, "target_gen"),
+			isDir:   true,
+			args: func(out string) []string {
+				return []string{"gen", "--config", setup.tinyConfig, "--out-dir", out}
+			},
+		},
+		{
+			name:    "opt",
+			outPath: filepath.Join(setup.rootDir, "target_opt.json"),
+			isDir:   false,
+			args: func(out string) []string {
+				return []string{"opt", "--experiment", setup.expPath, "--category", "4KiB", "--out", out}
+			},
+		},
+		{
+			name:    "sweep",
+			outPath: filepath.Join(setup.rootDir, "target_sweep.json"),
+			isDir:   false,
+			args: func(out string) []string {
+				return []string{"sweep", "--experiment", setup.expPath, "--category", "4KiB", "--opt", setup.optPath, "--out", out}
+			},
+		},
+		{
+			name:    "simulate",
+			outPath: filepath.Join(setup.rootDir, "target_full.json"),
+			isDir:   false,
+			args: func(out string) []string {
+				return []string{"simulate", "--experiment", setup.expPath, "--category", "4KiB", "--sweep", setup.sweepPath, "--opt", setup.optPath, "--out", out}
+			},
+		},
+		{
+			name:    "propose",
+			outPath: filepath.Join(setup.rootDir, "target_propose"),
+			isDir:   true,
+			args: func(out string) []string {
+				return []string{"propose", "--experiment", setup.expPath, "--category", "4KiB", "--full", setup.fullPath, "--out-dir", out}
+			},
+		},
+		{
+			name:    "report",
+			outPath: filepath.Join(setup.rootDir, "target_report.md"),
+			isDir:   false,
+			args: func(out string) []string {
+				return []string{"report", "--run-dir", setup.runDir, "--out", out}
+			},
+		},
+		{
+			name:    "run",
+			outPath: filepath.Join(setup.rootDir, "target_run"),
+			isDir:   true,
+			args: func(out string) []string {
+				return []string{"run", "--experiment", setup.expPath, "--out-dir", out, "--run-id", "RUN_TARGET"}
+			},
+		},
+	}
+
+	for _, sc := range subcmds {
+		t.Run(sc.name, func(t *testing.T) {
+			snapBefore := takeFSSnapshot(t, setup.rootDir)
+
+			cmdArgs := sc.args(sc.outPath)
+			cmd := exec.Command(bin, cmdArgs...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("subcommand %s failed: %v\noutput: %s", sc.name, err, string(out))
+			}
+
+			snapAfter := takeFSSnapshot(t, setup.rootDir)
+
+			targetRel, err := filepath.Rel(setup.rootDir, sc.outPath)
+			if err != nil {
+				t.Fatalf("filepath.Rel failed: %v", err)
+			}
+
+			// Check all added or modified files are strictly within target
+			for f := range snapAfter.files {
+				if _, exists := snapBefore.files[f]; !exists {
+					// New file: must match targetRel exactly or be under targetRel/
+					if sc.isDir {
+						if !strings.HasPrefix(f, targetRel+string(filepath.Separator)) {
+							t.Errorf("subcommand %s added file outside out-dir: %s (target=%s)", sc.name, f, targetRel)
+						}
+					} else {
+						if f != targetRel {
+							t.Errorf("subcommand %s added file other than --out: %s (target=%s)", sc.name, f, targetRel)
+						}
+					}
+				} else if snapBefore.files[f] != snapAfter.files[f] {
+					t.Errorf("subcommand %s modified pre-existing file: %s", sc.name, f)
 				}
 			}
+
+			// Check no pre-existing files were deleted
+			for f := range snapBefore.files {
+				if _, exists := snapAfter.files[f]; !exists {
+					t.Errorf("subcommand %s deleted pre-existing file: %s", sc.name, f)
+				}
+			}
+
+			// Check added directories are strictly targetRel or under targetRel/
+			for d := range snapAfter.dirs {
+				if !snapBefore.dirs[d] {
+					if !strings.HasPrefix(d, targetRel) {
+						t.Errorf("subcommand %s created directory outside target: %s", sc.name, d)
+					}
+				}
+			}
+		})
+	}
+}
+
+func compareSnapshots(t *testing.T, s1, s2 fsSnapshot) bool {
+	t.Helper()
+	if len(s1.dirs) != len(s2.dirs) || len(s1.files) != len(s2.files) {
+		return false
+	}
+	for d := range s1.dirs {
+		if !s2.dirs[d] {
+			return false
 		}
-		return nil
-	})
+	}
+	for f, h1 := range s1.files {
+		if h2, ok := s2.files[f]; !ok || h1 != h2 {
+			return false
+		}
+	}
+	return true
 }
 
 // TestU_CAT_01 verifies independent size category pipelines and determinism per FIX_v2 §10.3.

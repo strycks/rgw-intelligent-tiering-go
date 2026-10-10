@@ -152,7 +152,7 @@ func handleGen(args []string) error {
 	}
 
 	if err := os.MkdirAll(*outDir, 0755); err != nil {
-		return fmt.Errorf("failed to create out-dir: %w", err)
+		return fmt.Errorf("failed to create out-dir %s: %w", *outDir, err)
 	}
 
 	meta, err := gen.Generate(cfg, cfgSHA256, *outDir)

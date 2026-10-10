@@ -540,7 +540,7 @@ func TestU_SW_06(t *testing.T) {
 				}
 			}
 
-			// 2. Candidate result not worse than initial candidate of each restart
+			// 2. Candidate result not worse than initial candidate of each restart per FIX_v3 §9.2
 			rngInit := rand.New(rand.NewPCG(cdCfg.Seed, math.Float64bits(0.3)))
 			for r := 0; r < restarts; r++ {
 				initK := make([]int, 3)
@@ -566,15 +566,17 @@ func TestU_SW_06(t *testing.T) {
 					Train:     oracleInitTrain,
 				}
 
-				foundBetterOrEqual := false
-				for _, cand := range cands {
-					if fast.Better(cand, initCand) || cand.Train.Total <= initCand.Train.Total+1e-9 {
-						foundBetterOrEqual = true
-						break
-					}
+				singleCdCfg := config.CDConfig{Restarts: 1, MaxRounds: maxRounds, Seed: cdCfg.Seed}
+				singleRes, _, err := fast.CoordinateDescent(tables, grid, singleCdCfg, initK, 0.3, obj, cm)
+				if err != nil {
+					t.Fatalf("single restart CD error (r=%d): %v", r, err)
 				}
-				if !foundBetterOrEqual {
-					t.Errorf("no candidate in results is better than or equal to restart %d init candidate", r)
+				if len(singleRes) != 1 {
+					t.Fatalf("expected 1 candidate from single restart CD, got %d", len(singleRes))
+				}
+				res := singleRes[0]
+				if fast.Better(initCand, res) {
+					t.Errorf("restart %d: CD result is worse than initial point according to Better", r)
 				}
 			}
 		}
@@ -947,71 +949,98 @@ func TestU_SW_15(t *testing.T) {
 		t.Fatalf("sweep error: %v", err)
 	}
 
-	// Calculate expected points independently per formula
-	calcRefined := func(tested []float64, star float64, refinePoints int) []float64 {
-		sort.Float64s(tested)
-		starIdx := -1
-		for i, v := range tested {
-			if v == star {
-				starIdx = i
-				break
+	// Calculate expected points independently per formula for rounds 1 and 2 per FIX_v3 §9.2
+	calcRefinedRound := func(tested []float64, artifacts []artifact.AlphaArtifact, refineTop, refinePoints int) []float64 {
+		testedSorted := make([]float64, len(tested))
+		copy(testedSorted, tested)
+		sort.Float64s(testedSorted)
+
+		type alphaRank struct {
+			alpha float64
+			cand  artifact.CandidateA
+		}
+		var ranked []alphaRank
+		for _, art := range artifacts {
+			if len(art.Kept) > 0 {
+				ranked = append(ranked, alphaRank{alpha: art.Alpha, cand: art.Kept[0]})
 			}
 		}
-		var neighbors []float64
-		if starIdx > 0 {
-			neighbors = append(neighbors, tested[starIdx-1])
+		sort.SliceStable(ranked, func(i, j int) bool {
+			return fast.Better(ranked[i].cand, ranked[j].cand)
+		})
+
+		top := refineTop
+		if top > len(ranked) {
+			top = len(ranked)
 		}
-		if starIdx < len(tested)-1 {
-			neighbors = append(neighbors, tested[starIdx+1])
-		}
+
 		var newPts []float64
-		for _, nb := range neighbors {
-			for i := 1; i <= refinePoints; i++ {
-				p := float64(i) / float64(refinePoints+1)
-				candAlpha := star * math.Pow(nb/star, p)
-				if candAlpha <= 0 || candAlpha >= 1 {
-					continue
+		for tIdx := 0; tIdx < top; tIdx++ {
+			star := ranked[tIdx].alpha
+			starIdx := -1
+			for i, v := range testedSorted {
+				if v == star {
+					starIdx = i
+					break
 				}
-				isDup := false
-				for _, ex := range append(tested, newPts...) {
-					if math.Abs(candAlpha-ex) <= 1e-9*math.Max(candAlpha, ex) {
-						isDup = true
-						break
+			}
+			if starIdx < 0 {
+				continue
+			}
+
+			var neighbors []float64
+			if starIdx > 0 {
+				neighbors = append(neighbors, testedSorted[starIdx-1])
+			}
+			if starIdx < len(testedSorted)-1 {
+				neighbors = append(neighbors, testedSorted[starIdx+1])
+			}
+
+			for _, nb := range neighbors {
+				for i := 1; i <= refinePoints; i++ {
+					p := float64(i) / float64(refinePoints+1)
+					candAlpha := star * math.Pow(nb/star, p)
+					if candAlpha <= 0 || candAlpha >= 1 || math.IsNaN(candAlpha) || math.IsInf(candAlpha, 0) {
+						continue
 					}
-				}
-				if !isDup {
-					newPts = append(newPts, candAlpha)
+					isDup := false
+					for _, ex := range append(tested, newPts...) {
+						if math.Abs(candAlpha-ex) <= 1e-9*math.Max(candAlpha, ex) {
+							isDup = true
+							break
+						}
+					}
+					if !isDup {
+						newPts = append(newPts, candAlpha)
+					}
 				}
 			}
 		}
 		return newPts
 	}
 
-	// Find best coarse alpha
-	var bestCoarseAlpha float64
-	var bestCoarseCand artifact.CandidateA
+	// 1. Round 1 oracle calculation and comparison
+	var coarseArts []artifact.AlphaArtifact
+	testedR0 := []float64{0.1, 0.3, 0.7}
 	for _, a := range sweep.Alphas {
 		if a.Round == 0 {
-			if bestCoarseCand.ID == "" || fast.Better(a.BestUnconstrained, bestCoarseCand) {
-				bestCoarseCand = a.BestUnconstrained
-				bestCoarseAlpha = a.Alpha
-			}
+			coarseArts = append(coarseArts, a)
 		}
 	}
-
-	// Expected round 1 points
-	expR1 := calcRefined([]float64{0.1, 0.3, 0.7}, bestCoarseAlpha, 2)
+	expR1 := calcRefinedRound(testedR0, coarseArts, 1, 2)
 	if len(expR1) < 1 {
 		t.Fatalf("round 1 must add >= 1 point, got %d", len(expR1))
 	}
 
 	var actualR1 []float64
+	var r1Arts []artifact.AlphaArtifact
 	for _, a := range sweep.Alphas {
-		if a.Alpha <= 0 || a.Alpha >= 1 {
-			t.Errorf("alpha %g outside (0, 1)", a.Alpha)
-		}
 		if a.Round == 1 {
+			if a.Source != "refine" {
+				t.Errorf("round 1 alpha %g source = %q, want 'refine'", a.Alpha, a.Source)
+			}
 			actualR1 = append(actualR1, a.Alpha)
+			r1Arts = append(r1Arts, a)
 		}
 	}
 
@@ -1024,6 +1053,47 @@ func TestU_SW_15(t *testing.T) {
 		relErr := math.Abs(actualR1[i]-expR1[i]) / expR1[i]
 		if relErr > 1e-12 {
 			t.Errorf("round 1 point[%d] relErr %g exceeds 1e-12: got %g, want %g", i, relErr, actualR1[i], expR1[i])
+		}
+	}
+
+	// 2. Round 2 oracle calculation and comparison
+	testedR1 := append(testedR0, actualR1...)
+	artsBeforeR2 := append(coarseArts, r1Arts...)
+	expR2 := calcRefinedRound(testedR1, artsBeforeR2, 1, 2)
+
+	var actualR2 []float64
+	for _, a := range sweep.Alphas {
+		if a.Round == 2 {
+			if a.Source != "refine" {
+				t.Errorf("round 2 alpha %g source = %q, want 'refine'", a.Alpha, a.Source)
+			}
+			actualR2 = append(actualR2, a.Alpha)
+		}
+	}
+
+	if len(actualR2) != len(expR2) {
+		t.Fatalf("round 2 point count mismatch: got %d, want %d", len(actualR2), len(expR2))
+	}
+	sort.Float64s(actualR2)
+	sort.Float64s(expR2)
+	for i := range expR2 {
+		relErr := math.Abs(actualR2[i]-expR2[i]) / expR2[i]
+		if relErr > 1e-12 {
+			t.Errorf("round 2 point[%d] relErr %g exceeds 1e-12: got %g, want %g", i, relErr, actualR2[i], expR2[i])
+		}
+	}
+
+	// 3. Verify no tolerance duplicates across all final alphas
+	allAlphas := make([]float64, len(sweep.Alphas))
+	for i, a := range sweep.Alphas {
+		allAlphas[i] = a.Alpha
+	}
+	for i := 0; i < len(allAlphas); i++ {
+		for j := i + 1; j < len(allAlphas); j++ {
+			tol := 1e-9 * math.Max(allAlphas[i], allAlphas[j])
+			if math.Abs(allAlphas[i]-allAlphas[j]) <= tol {
+				t.Errorf("duplicate alpha pair (%g, %g) within tolerance %g", allAlphas[i], allAlphas[j], tol)
+			}
 		}
 	}
 }
@@ -1082,33 +1152,65 @@ func TestU_SW_16(t *testing.T) {
 		t.Error("expected error when exceeding max_points, got nil")
 	}
 
-	// Known out of range counts:
+	// Known out of range counts per FIX_v3 §9.2:
 	// Construct a dataset with known counts of s = 0, 0 < s < min, s > max
+	alpha := 0.99
+	minVal := 1e-4
+	maxVal := 1.0
+	numDays := int64(180)
+
 	obj := &aggregate.Object{
 		ID:        "obj_out",
 		Index:     0,
 		CreateDay: 0,
-		EndDay:    5,
+		EndDay:    numDays,
 		Size:      4096,
 		Accesses: []aggregate.DayCount{
-			{Day: 0, Count: 10}, // s0 = 5.0 (> 1.0, aboveMax at day 1)
-			// Days 1..3 count 0:
-			// s1 = 2.5 (> 1.0, aboveMax at day 2)
-			// s2 = 1.25 (> 1.0, aboveMax at day 3)
-			// s3 = 0.625 (in [min, max] at day 4)
+			{Day: 0, Count: 10},
 		},
 	}
 	ds := &aggregate.Dataset{
 		Objects: []*aggregate.Object{obj},
-		Config:  aggregate.Config{StartDay: 0, NDays: 5},
+		Config:  aggregate.Config{StartDay: 0, NDays: numDays},
 	}
-	windows := config.Windows{Start: 0, TrainStart: 0, Split: 5, End: 5}
-	stats, err := fast.CountOutOfRange(ds, 0.5, 1e-3, 1.0, 0, windows)
+	windows := config.Windows{Start: 0, TrainStart: 0, Split: numDays, End: numDays}
+
+	// Independent oracle: loop using ewma.Update
+	sPrev, err := ewma.Update(0, 10, 1, alpha)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stats.Records != 4 || stats.AboveMax != 3 || stats.BelowMin != 0 || stats.Zero != 0 {
-		t.Errorf("out_of_range counts mismatch: %+v (want records=4, aboveMax=3, belowMin=0, zero=0)", stats)
+	var expRecords, expZero, expBelowMin, expAboveMax int64
+	for d := int64(1); d < numDays; d++ {
+		if d >= windows.TrainStart && d < windows.Split {
+			expRecords++
+			if sPrev == 0 {
+				expZero++
+			} else if sPrev < minVal {
+				expBelowMin++
+			} else if sPrev > maxVal {
+				expAboveMax++
+			}
+		}
+		sNext, err := ewma.Update(sPrev, 0, 1, alpha)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sPrev = sNext
+	}
+
+	if expZero <= 0 || expBelowMin <= 0 || expAboveMax <= 0 {
+		t.Fatalf("oracle expected zero > 0, below_min > 0, above_max > 0; got zero=%d, below_min=%d, above_max=%d",
+			expZero, expBelowMin, expAboveMax)
+	}
+
+	stats, err := fast.CountOutOfRange(ds, alpha, minVal, maxVal, 0, windows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Records != expRecords || stats.AboveMax != expAboveMax || stats.BelowMin != expBelowMin || stats.Zero != expZero {
+		t.Errorf("out_of_range counts mismatch: got %+v, want records=%d, above_max=%d, below_min=%d, zero=%d",
+			stats, expRecords, expAboveMax, expBelowMin, expZero)
 	}
 }
 
