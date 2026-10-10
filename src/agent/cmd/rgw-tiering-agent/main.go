@@ -1,5 +1,5 @@
 // Purpose: CLI entrypoint and subcommand dispatch for rgw-tiering-agent.
-// Spec reference: PLAN_v1.md §5.1, §13, §14.1, §14.2, §15, §16.
+// Spec reference: PLAN_v1.md §5.1, §13, §14.1, §14.2, §15, §16; docs/PLANS/worker-v1/PLAN_v1.md §8.1; docs/PLANS/worker-v1/FIX_v1.md §2.3.
 // Key Invariant: Strict adherence to exit codes (0=success, 1=runtime, 2=usage/config/mode); structured JSON outputs.
 // Boundary: Exposes CLI commands (run, once, eval, inspect, reconcile, mode) to external callers.
 
@@ -163,6 +163,32 @@ func initCommon(configPath string, forMode bool) (*commonConfig, int) {
 	}, 0
 }
 
+type startupLog struct {
+	Event                  string        `json:"event"`
+	DaySeconds             int64         `json:"day_seconds"`
+	Namespace              string        `json:"namespace"`
+	WorkerCount            int           `json:"worker_count"`
+	IngressIDs             []uint32      `json:"ingress_ids"`
+	TransitionSocket       string        `json:"transition_socket"`
+	TransitionLaneSize     int           `json:"transition_lane_size"`
+	TransitionLaneCapacity int           `json:"transition_lane_capacity"`
+	Policy                 policy.Policy `json:"policy"`
+}
+
+func newStartupLog(cfg *config.ResolvedConfig, ds int64, ns string, ingressIDs []uint32) startupLog {
+	return startupLog{
+		Event:                  "startup",
+		DaySeconds:             ds,
+		Namespace:              ns,
+		WorkerCount:            cfg.WorkerCount,
+		IngressIDs:             ingressIDs,
+		TransitionSocket:       cfg.TransitionSocket,
+		TransitionLaneSize:     cfg.TransitionLaneSize,
+		TransitionLaneCapacity: cfg.TransitionLaneCapacity,
+		Policy:                 cfg.Policy,
+	}
+}
+
 func runDaemon(args []string) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	configPath := fs.String("config", "", "path to config JSON")
@@ -197,25 +223,7 @@ func runDaemon(args []string) {
 		wStoresList[i] = ws
 	}
 
-	// Startup log per §14.2
-	type startupLog struct {
-		Event            string        `json:"event"`
-		DaySeconds       int64         `json:"day_seconds"`
-		Namespace        string        `json:"namespace"`
-		WorkerCount      int           `json:"worker_count"`
-		IngressIDs       []uint32      `json:"ingress_ids"`
-		TransitionSocket string        `json:"transition_socket"`
-		Policy           policy.Policy `json:"policy"`
-	}
-	sLog := startupLog{
-		Event:            "startup",
-		DaySeconds:       ds,
-		Namespace:        effNS,
-		WorkerCount:      cfg.WorkerCount,
-		IngressIDs:       ingressIDs,
-		TransitionSocket: cfg.TransitionSocket,
-		Policy:           cfg.Policy,
-	}
+	sLog := newStartupLog(cfg, ds, effNS, ingressIDs)
 	sData, _ := json.Marshal(sLog)
 	fmt.Println(string(sData))
 
