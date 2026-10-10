@@ -1,5 +1,5 @@
 // Purpose: Comprehensive unit tests for Worker execution logic covering U-WK-01 through U-WK-43 and GC.
-// Spec reference: PLAN_v1.md section 21.2, FIX_v1.md section 6, FIX_v2.md section 6; docs/PLANS/agent/FIX_v3.md §7.2.
+// Spec reference: PLAN_v1.md section 21.2, FIX_v1.md section 6, FIX_v2.md section 6; docs/PLANS/agent/FIX_v3.md §7.2; docs/PLANS/worker-v1/FIX_v2.md §2.3.
 // Key Invariant: Verifies path, result, state mutation, schedule entries, and metrics across all scenarios.
 // Boundary: Unit tests using fake store, fake transitioner, and fake clock.
 
@@ -2340,7 +2340,7 @@ func TestU_WK_39(t *testing.T) {
 	assertJob(t, env, before, log, want)
 }
 
-// U-WK-40: job.Day = closed_day(t_start)+1; clock advance during processing so day is closed at deletion -> entry deleted (uses clock at deletion)
+// U-WK-40: job.Day = closed_day(t_start)+1; clock advances inside TRANSITION (after CAS1) so the day is closed at deletion -> entry deleted (uses clock at deletion)
 func TestU_WK_40(t *testing.T) {
 	env := newTestEnv(100*60 + 30) // clock starts at 100*60 + 30
 	cDayBefore, err := scheduler.ClosedDay(env.clk.Now().Unix(), env.cfg.CloseGraceMs, env.ds)

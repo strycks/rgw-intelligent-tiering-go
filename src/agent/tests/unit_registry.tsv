@@ -69,7 +69,7 @@ U-WK-36	agent	internal/worker	TestU_WK_36
 U-WK-37	agent	internal/worker	TestU_WK_37
 U-WK-38	agent	internal/worker	TestU_WK_38
 U-WK-39	agent	internal/worker	TestU_WK_39
-U-WK-40	agent	internal/worker	TestU_WK_40	job.Day = a day that is not closed at the start; clock advances during DISCOVER so that day closes; the entry is deleted according to the clock at delete time
+U-WK-40	agent	internal/worker	TestU_WK_40	job.Day = a day that is not closed at the start; clock advances during TRANSITION (after CAS1) so that day closes; the entry is deleted according to the clock at delete time
 U-WK-41	agent	internal/worker	TestU_WK_41
 U-WK-42	agent	internal/worker	TestU_WK_42
 U-WK-43	agent	internal/worker	TestU_WK_43	TRANSITION is retried only if backoff plus one RPC timeout still ends before lease_until: just enough, right at the boundary, too little
