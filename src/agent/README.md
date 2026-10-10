@@ -114,6 +114,7 @@ Example configuration (`config.example.json`):
   "worker_count": 2,
   "queue_capacity": 64,
   "scheduler_tick_ms": 60000,
+  "scheduler_relist_interval_ms": 0,
   "schedule_page_size": 256,
   "close_grace_ms": 600000,
   "reconcile_ops_per_sec": 100,
@@ -145,6 +146,12 @@ Example configuration (`config.example.json`):
 
 Set `transition_lane_size` to at most the transitiond `worker_threads` minus one when this agent is the daemon's only client, so DISCOVER requests always find a free daemon thread. When several agents share one daemon, the sum of their lane sizes must stay below `worker_threads`; the daemon does not separate DISCOVER from TRANSITION yet.
 
+### 4.2. Scheduler Parameters
+
+| Field | Default | Valid range | Meaning |
+|---|---:|---|---|
+| `scheduler_relist_interval_ms` | 0 | 0, 1000..86400000 | Minimum interval in milliseconds between full listings of the schedule pool in `run` mode. With the default `0`, `run` lists the schedule pool only at start-up and whenever the closed day changes; other ticks re-read only the cached due OIDs. A non-zero value also re-lists after that many milliseconds. |
+
 ## 5. Operation Modes and Subcommands
 
 The CLI follows the format:
@@ -160,6 +167,8 @@ Exit codes:
 ### 5.1. `run` (Daemon Mode)
 
 Runs the scheduler, worker pool, and periodic metrics logger. Handles graceful shutdown on `SIGINT` or `SIGTERM` in strict order (scheduler stops -> workers drain -> metrics logger flushes -> stores close).
+
+In `run` mode, the scheduler maintains a cached due OID set (`Day <= closed_day`). It lists the schedule pool at start-up, whenever `closed_day` changes, and when `scheduler_relist_interval_ms` has elapsed since the last successful listing. Intermediate ticks re-read only the cached due OIDs from RAM without listing the pool, evicting an OID only when empty. In contrast, `once` mode always performs a full listing of the schedule pool on every pass.
 
 ```bash
 rgw-tiering-agent run --config /path/to/agent.json
@@ -201,7 +210,7 @@ Output:
 
 ### 5.5. `reconcile` (State Repair and Bucket Purge)
 
-Scans counter OMAP keys across ingress IDs, charges rate limits, and repairs missing schedule hints (keys whose counter total is `0` get no hint; buckets whose control is `DELETED` or `PURGED` are skipped). It then purges deleted buckets that are due (§6.2):
+Scans counter and state pools using cursored pages grouped by `(tenant, bucket_instance, shard_version, shard)`. For each group, it merges counter streams across ingress IDs in key order, aligns keys to page boundaries, and streams state pages on demand without point reads. Keys whose counter total is `0` get no hint; buckets whose control is `DELETED` or `PURGED` are skipped. Reconcile hint lines (`reconcile_hint`) are emitted in ascending state OID and key order. It then purges deleted buckets that are due (§6.2):
 
 ```bash
 rgw-tiering-agent reconcile --config /path/to/agent.json [--dry-run]
@@ -277,7 +286,7 @@ Both fields are validated strictly like every other field: `null`, a wrong JSON 
   {"ts":"...","event":"reconcile_purge","dry_run":false,"tenant":"","bucket_instance":"...","deleted_day":123,"state_oids":2,"counter_oids":2,"schedule_oids":1,"removed":5,"errors":0,"purged":true}
   ```
 
-  `state_oids`, `counter_oids` and `schedule_oids` are the OIDs found; `removed` counts successful removals (0 in dry-run); `errors` counts failed removals and a failed `PURGED` update; `purged` is true only when the control became `PURGED`. The `reconcile_summary` line ends with `deleted_buckets`, `purge_due_buckets`, `purged_buckets`, `removed_oids`.
+  `state_oids`, `counter_oids` and `schedule_oids` are the OIDs found; `removed` counts successful removals (0 in dry-run); `errors` counts failed removals and a failed `PURGED` update; `purged` is true only when the control became `PURGED`. The `reconcile_summary` line includes `counter_pages` and `state_pages`, followed by `deleted_buckets`, `purge_due_buckets`, `purged_buckets`, `removed_oids`.
 
 ## 7. Observability, Logging, and Drop Reasons
 
@@ -303,6 +312,8 @@ Structured JSON logs are emitted on stdout:
   - `lane_wait_ms` (int or null): time spent waiting in milliseconds for a slot in the transition lane.
 
 - Metrics snapshot keys:
+  - `schedule_oid_listings`: cumulative count of schedule pool listings performed by the scheduler.
+  - `schedule_due_oids`: current number of due schedule OIDs held in the scheduler's cached due set.
   - `transition_lane_queued`: number of tasks currently waiting in the transition lane buffer.
   - `transition_lane_active`: number of tasks currently executing in the transition lane.
   - `transition_requeued`: cumulative count of leases shortened on terminal transient errors.
@@ -319,7 +330,7 @@ Per design specifications (PLAN_v1 §23 and GC PLAN_v1 §20 and ingress PLAN_v4 
 5. **Ingress Control Cache Invalidation**: Ingress caches bucket control for its process lifetime; if an ingress worker holds an `ACTIVE` cache entry for a deleted bucket, an in-memory batch could create a counter after purge.
 6. **Discover Bucket-Not-Found Dependency**: Bucket deletion detection depends on `get_bucket` using the `bucket_name` stored in bucket control; bucket renaming via admin tools is out of scope.
 7. **Promotion Delay**: Objects returning to a higher tier (e.g. `COLD` $\to$ `STANDARD`) require at least one closed evaluation day to elapse before being promoted (intended behavior).
-8. **Full Schedule Scan**: The scheduler lists all OIDs in the schedule pool on every tick.
+8. **Full Schedule Scan**: In `once` mode, the scheduler lists all OIDs in the schedule pool on every pass. In `run` mode, listing is amortized using the cached due OID set (see limitation 28).
 9. **Late Hints on Closed OID Removal**: Removing an empty closed-day schedule OID is not atomic with ingress hint writes; any hint arriving concurrently between read and delete may be lost and will be recovered by `reconcile`.
 10. **Clock Skew Sensitivity**: Clock skew larger than `close_grace_ms` will cause accesses to be processed in a later evaluation cycle or recovered by `reconcile`.
 11. **Mode Change Requires Restart**: Changing `tiering.mode` requires an administrative restart of all ingress and agent services; mode skew is not dynamically checked.
@@ -339,3 +350,6 @@ Per design specifications (PLAN_v1 §23 and GC PLAN_v1 §20 and ingress PLAN_v4 
 25. **Parallel GC Counter Deletion Partial Conflicts**: GC deletes counter keys across ingress IDs in parallel. If one counter key conflicts (ingress wrote concurrently) while other keys match the snapshot, the matching keys are still deleted. A subsequent evaluation cycle for this object will observe `tot < last_cnt` and take the interrupted-GC recovery path.
 26. **Process-Local Pending Negative Cache**: The negative cache for pending leases is maintained in-process memory only; concurrent agent instances do not share the cache.
 27. **Shared Daemon Threads for DISCOVER and TRANSITION**: `rgw-tier-transitiond` worker threads serve both DISCOVER and TRANSITION requests without separation. Set `transition_lane_size` to at most `worker_threads - 1` (or ensure the sum across agents stays below `worker_threads`) to prevent transitions from starving DISCOVER requests.
+28. **Late Schedule OID Re-creation**: In `run` mode, if an empty schedule OID of an already closed day is removed and later re-created (e.g. by a late ingress hint or manual write), it will only be observed on the next schedule pool listing (typically when `closed_day` advances or after `scheduler_relist_interval_ms`).
+29. **Reconcile Paged Values and Partial Group Skip**: Counter and state values in `reconcile` are read from paged chunks. If a counter changes or is deleted by GC after its page is fetched, it is not re-read, potentially generating a redundant hint (harmless) or deferring an un-hinted key to a later run. Furthermore, an unrecoverable `ReadPage` error (such as an invalid counter format) increments `errors` and skips the remainder of that group for the current pass.
+30. **OID Splitting Token Convention**: Splitting counter and state OIDs relies on counting fixed numeric tokens from the right, assuming bucket tenants do not contain `.` characters.
