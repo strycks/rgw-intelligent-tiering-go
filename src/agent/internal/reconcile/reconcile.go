@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Reconciler service (discovering lost hints and repairing schedule entries).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.11, section 5.8, PLAN_v1.md section 16; docs/PLANS/agent/FIX_v2.md §5.3; docs/PLANS/agent/FIX_v3.md §5.6, §6.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.11, section 5.8, PLAN_v1.md section 16; docs/PLANS/agent/FIX_v2.md §5.3; docs/PLANS/agent/FIX_v3.md §5.6, §6; docs/PLANS/sched-recon/PLAN_v1.md §5.
 // Key Invariant: Inserts hints only for un-evaluated or un-indexed delta; rate-limited token budget on all RADOS boundaries.
 // Boundary: Subcommand reconcile logic; accesses ControlStore, CounterStore, StateStore, ScheduleStore.
 
@@ -350,53 +350,42 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 			}
 		}
 
-		// Find matching control (T, B)
-		for bKey, entry := range controls {
-			prefix := entry.tenant + "." + entry.bucketInstance + "."
-			if !strings.HasPrefix(oid, prefix) {
-				continue
-			}
-			rem := oid[len(prefix):]
-			subParts := strings.Split(rem, ".")
-			if len(subParts) != 3 {
-				continue
-			}
+		t, b, v, i, s, ok := splitCounterOID(oid)
+		if !ok {
+			return nil
+		}
+		bKey := t + "\x00" + b
+		entry, exists := controls[bKey]
+		if !exists {
+			return nil
+		}
 
-			v, err1 := protocol.ParseCanonicalUint64(subParts[0], 0, 18446744073709551615)
-			i, err2 := protocol.ParseCanonicalUint64(subParts[1], 1, 4294967295)
-			s, err3 := protocol.ParseCanonicalUint64(subParts[2], 0, 18446744073709551615)
-			if err1 != nil || err2 != nil || err3 != nil {
-				continue
-			}
+		// If bucket is due for purge, record for counter purge per PLAN_v1 section 11.2
+		if _, isDue := dueMap[bKey]; isDue {
+			counterOIDsByDue[bKey] = append(counterOIDsByDue[bKey], oid)
+			return nil
+		}
 
-			// If bucket is due for purge, record for counter purge per PLAN_v1 section 11.2
-			if _, isDue := dueMap[bKey]; isDue {
-				counterOIDsByDue[bKey] = append(counterOIDsByDue[bKey], oid)
-				break
-			}
+		// Skip counter OIDs for buckets with status DELETED / PURGED during hint processing
+		if entry.ctl.ReshardStatus == protocol.ControlStatusDeleted || entry.ctl.ReshardStatus == protocol.ControlStatusPurged {
+			return nil
+		}
 
-			// Skip counter OIDs for buckets with status DELETED / PURGED during hint processing
-			if entry.ctl.ReshardStatus == protocol.ControlStatusDeleted || entry.ctl.ReshardStatus == protocol.ControlStatusPurged {
-				break
-			}
-
-			if v == entry.ctl.ShardVersion && s < entry.ctl.NumShards {
-				if _, ok := r.ingressSet[uint32(i)]; ok {
-					matchedCounterOIDs = append(matchedCounterOIDs, struct {
-						oid            string
-						tenant         string
-						bucketInstance string
-						shardVersion   uint64
-						shardNumber    uint64
-					}{
-						oid:            oid,
-						tenant:         entry.tenant,
-						bucketInstance: entry.bucketInstance,
-						shardVersion:   v,
-						shardNumber:    s,
-					})
-					break
-				}
+		if v == entry.ctl.ShardVersion && s < entry.ctl.NumShards {
+			if _, ok := r.ingressSet[i]; ok {
+				matchedCounterOIDs = append(matchedCounterOIDs, struct {
+					oid            string
+					tenant         string
+					bucketInstance string
+					shardVersion   uint64
+					shardNumber    uint64
+				}{
+					oid:            oid,
+					tenant:         entry.tenant,
+					bucketInstance: entry.bucketInstance,
+					shardVersion:   v,
+					shardNumber:    s,
+				})
 			}
 		}
 		return nil
@@ -563,23 +552,14 @@ func (r *Reconciler) Run(ctx context.Context, dryRun bool, out io.Writer) (*Summ
 
 			// Invariant: I9: only OIDs of DELETED buckets that are due are removed. The state pool holds only state OIDs
 			// T.B.V.S (controls live in the control pool, FIX_v3 §5.1) and a match needs exactly two canonical tokens after
-			// "T.B.", so a bucket ID that extends another bucket ID never matches.
-			for bKey, db := range dueMap {
-				prefix := db.tenant + "." + db.bucketInstance + "."
-				if !strings.HasPrefix(oid, prefix) {
-					continue
-				}
-				rem := oid[len(prefix):]
-				subParts := strings.Split(rem, ".")
-				if len(subParts) != 2 {
-					continue
-				}
-				_, err1 := protocol.ParseCanonicalUint64(subParts[0], 0, 18446744073709551615)
-				_, err2 := protocol.ParseCanonicalUint64(subParts[1], 0, 18446744073709551615)
-				if err1 == nil && err2 == nil {
-					stateOIDsByDue[bKey] = append(stateOIDsByDue[bKey], oid)
-					break
-				}
+			// "T.B."; parsing from the right ensures a bucket ID extending another bucket ID never matches incorrectly.
+			t, b, _, _, ok := splitStateOID(oid)
+			if !ok {
+				return nil
+			}
+			bKey := t + "\x00" + b
+			if _, isDue := dueMap[bKey]; isDue {
+				stateOIDsByDue[bKey] = append(stateOIDsByDue[bKey], oid)
 			}
 			return nil
 		})
@@ -744,4 +724,55 @@ func splitControlOID(oid string) (tenant, bucketInstance string, ok bool) {
 		return "", "", false
 	}
 	return parts[0], parts[1], true
+}
+
+// splitCounterOID parses T.B.V.I.S from the right: T = first token, B = middle tokens joined by ".",
+// V, S canonical uint64, I canonical in 1..4294967295. B must be non-empty.
+func splitCounterOID(oid string) (tenant, bucketInstance string, shardVersion uint64, ingressID uint32, shard uint64, ok bool) {
+	parts := strings.Split(oid, ".")
+	n := len(parts)
+	if n < 5 {
+		return "", "", 0, 0, 0, false
+	}
+	tenant = parts[0]
+	bucketInstance = strings.Join(parts[1:n-3], ".")
+	if bucketInstance == "" {
+		return "", "", 0, 0, 0, false
+	}
+	v, err := protocol.ParseCanonicalUint64(parts[n-3], 0, 18446744073709551615)
+	if err != nil {
+		return "", "", 0, 0, 0, false
+	}
+	i, err := protocol.ParseCanonicalUint64(parts[n-2], 1, 4294967295)
+	if err != nil {
+		return "", "", 0, 0, 0, false
+	}
+	s, err := protocol.ParseCanonicalUint64(parts[n-1], 0, 18446744073709551615)
+	if err != nil {
+		return "", "", 0, 0, 0, false
+	}
+	return tenant, bucketInstance, v, uint32(i), s, true
+}
+
+// splitStateOID parses T.B.V.S the same way (two trailing canonical uint64 tokens).
+func splitStateOID(oid string) (tenant, bucketInstance string, shardVersion, shard uint64, ok bool) {
+	parts := strings.Split(oid, ".")
+	n := len(parts)
+	if n < 4 {
+		return "", "", 0, 0, false
+	}
+	tenant = parts[0]
+	bucketInstance = strings.Join(parts[1:n-2], ".")
+	if bucketInstance == "" {
+		return "", "", 0, 0, false
+	}
+	v, err := protocol.ParseCanonicalUint64(parts[n-2], 0, 18446744073709551615)
+	if err != nil {
+		return "", "", 0, 0, false
+	}
+	s, err := protocol.ParseCanonicalUint64(parts[n-1], 0, 18446744073709551615)
+	if err != nil {
+		return "", "", 0, 0, false
+	}
+	return tenant, bucketInstance, v, s, true
 }
