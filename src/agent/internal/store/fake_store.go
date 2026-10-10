@@ -1,5 +1,5 @@
 // Purpose: In-memory fake RADOS store implementations for agent unit testing.
-// Spec reference: PLAN_v1.md section 4.1, section 8.1, section 8.3, section 21.1 (U-CAS-F); docs/PLANS/agent/FIX_v3.md §5.7.
+// Spec reference: PLAN_v1.md section 4.1, section 8.1, section 8.3, section 21.1 (U-CAS-F); docs/PLANS/agent/FIX_v3.md §5.7; docs/PLANS/sched-recon/PLAN_v1.md §4.2, §6.1.
 // Key Invariant: Replicates Ceph OMAP semantics and strict CAS comparison (E6-E8).
 // Boundary: In-memory only; no network or librados cgo dependencies.
 
@@ -331,12 +331,14 @@ type FakeScheduleStore struct {
 	hasKeyCalls    int
 
 	ListHook      func(n int) error
+	ReadPageHook  func(n int, oid, startAfter string, max int) error
 	InsertHook    func(n int, oid, key string) error
 	DeleteKeyHook func(n int, oid, key string) error
 	RemoveOIDHook func(n int, oid string) error
 	HasKeyHook    func(n int, oid, key string) error
 
 	NextListError      error
+	NextReadPageError  error
 	NextInsertError    error
 	NextRemoveOIDError error
 	NextDeleteKeyError error
@@ -353,6 +355,12 @@ func (s *FakeScheduleStore) ListCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.listCalls
+}
+
+func (s *FakeScheduleStore) ReadPageCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readPageCalls
 }
 
 func (s *FakeScheduleStore) InsertCalls() int {
@@ -423,8 +431,24 @@ func (s *FakeScheduleStore) ReadPage(ctx context.Context, oid, startAfter string
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.readPageCalls++
+	n := s.readPageCalls
+	hook := s.ReadPageHook
+	nextErr := s.NextReadPageError
+	s.NextReadPageError = nil
+
+	if hook != nil {
+		s.mu.Unlock()
+		if err := hook(n, oid, startAfter, max); err != nil {
+			return nil, false, err
+		}
+		s.mu.Lock()
+	}
+	if nextErr != nil {
+		s.mu.Unlock()
+		return nil, false, nextErr
+	}
+	defer s.mu.Unlock()
 
 	omap, ok := s.data[oid]
 	if !ok || len(omap) == 0 {
@@ -576,7 +600,7 @@ func (s *FakeScheduleStore) HasKey(ctx context.Context, oid, key string) (bool, 
 
 // FakeCounterStore implements CounterStore in-memory.
 type FakeCounterStore struct {
-	mu        sync.Mutex
+	mu             sync.Mutex
 	data           map[string]map[string]string // oid -> key -> string (decimal)
 	readCalls      int
 	readRawCalls   int

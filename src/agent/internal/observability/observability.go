@@ -1,5 +1,5 @@
 // Purpose: Structured JSON logging and cumulative atomic metrics for agent observability.
-// Spec reference: PLAN_v1.md section 15.1, section 15.2; docs/PLANS/worker-v1/PLAN_v1.md §8.8.
+// Spec reference: PLAN_v1.md section 15.1, section 15.2; docs/PLANS/worker-v1/PLAN_v1.md §8.8; docs/PLANS/sched-recon/PLAN_v1.md §4.4.
 // Key Invariant: JSON log keys follow exact specification order; metrics use thread-safe atomics.
 // Boundary: Stdout JSON formatting and metrics aggregation.
 
@@ -110,6 +110,8 @@ type MetricsSnapshot struct {
 	TransitionRequeued     uint64 `json:"transition_requeued"`
 	TransitionLaneQueued   int    `json:"transition_lane_queued"`
 	TransitionLaneActive   int    `json:"transition_lane_active"`
+	ScheduleOidListings    uint64 `json:"schedule_oid_listings"`
+	ScheduleDueOids        int    `json:"schedule_due_oids"`
 }
 
 type Metrics struct {
@@ -156,6 +158,8 @@ type Metrics struct {
 	transitionRequeued     uint64
 	transitionLaneQueued   int64
 	transitionLaneActive   int64
+	scheduleOidListings    uint64
+	scheduleDueOids        int64
 }
 
 func NewMetrics() *Metrics {
@@ -209,6 +213,8 @@ func (m *Metrics) SetTransitionLaneQueued(n int) {
 }
 func (m *Metrics) IncTransitionLaneActive() { atomic.AddInt64(&m.transitionLaneActive, 1) }
 func (m *Metrics) DecTransitionLaneActive() { atomic.AddInt64(&m.transitionLaneActive, -1) }
+func (m *Metrics) IncScheduleOidListings()  { atomic.AddUint64(&m.scheduleOidListings, 1) }
+func (m *Metrics) SetScheduleDueOids(n int) { atomic.StoreInt64(&m.scheduleDueOids, int64(n)) }
 
 func (m *Metrics) IncResult(res string) {
 	switch res {
@@ -301,6 +307,8 @@ func (m *Metrics) Snapshot(queueLen, inflight int) MetricsSnapshot {
 		TransitionRequeued:     atomic.LoadUint64(&m.transitionRequeued),
 		TransitionLaneQueued:   int(atomic.LoadInt64(&m.transitionLaneQueued)),
 		TransitionLaneActive:   int(atomic.LoadInt64(&m.transitionLaneActive)),
+		ScheduleOidListings:    atomic.LoadUint64(&m.scheduleOidListings),
+		ScheduleDueOids:        int(atomic.LoadInt64(&m.scheduleDueOids)),
 	}
 }
 

@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Scheduler service (time indexing, schedule scanning, and job dispatch).
-// Spec reference: PLAN_v1.md §5.3, §12.1, §12.2, §12.3.
+// Spec reference: PLAN_v1.md §5.3, §12.1, §12.2, §12.3; docs/PLANS/sched-recon/PLAN_v1.md §4.
 // Key Invariant: Enqueues jobs in ascending day order; suppresses in-flight duplicates; removes only empty closed OIDs.
 // Boundary: Scans ScheduleStore and pushes to JobQueue; does not read StateStore or perform transitions.
 
@@ -97,6 +97,13 @@ type Selection struct {
 	IncludeOpenDay bool
 }
 
+type dueSet struct {
+	valid      bool
+	closed     int64
+	listedAtMs int64
+	oids       []*ScheduleOIDInfo // sorted by (Day, Raw)
+}
+
 type Scheduler struct {
 	cfg      *config.ResolvedConfig
 	ds       int64
@@ -107,6 +114,7 @@ type Scheduler struct {
 	metrics  *observability.Metrics
 	logger   *observability.Logger
 	passMu   sync.Mutex
+	due      dueSet
 }
 
 func NewScheduler(
@@ -129,6 +137,149 @@ func NewScheduler(
 		metrics:  m,
 		logger:   l,
 	}
+}
+
+// listDue lists the schedule pool and returns OIDs with Day <= maxDay (and == FilterDay when set),
+// sorted by (Day, Raw). It counts schedule_oid_listings, oid_unparsed and, on error, list_error + diag list_oids.
+func (s *Scheduler) listDue(ctx context.Context, sel Selection, maxDay int64) ([]*ScheduleOIDInfo, error) {
+	if s.metrics != nil {
+		s.metrics.IncScheduleOidListings()
+	}
+
+	var oids []*ScheduleOIDInfo
+	listErr := s.store.ListOIDs(ctx, func(oid string) error {
+		info, err := ParseScheduleOID(oid)
+		if err != nil {
+			if s.metrics != nil {
+				s.metrics.IncOidUnparsed()
+			}
+			return nil // skip unparsed
+		}
+
+		if sel.FilterDay != nil && info.Day != *sel.FilterDay {
+			return nil
+		}
+		if info.Day <= maxDay {
+			oids = append(oids, info)
+		}
+		return nil
+	})
+
+	if listErr != nil {
+		if s.metrics != nil {
+			s.metrics.IncListError()
+		}
+		if s.logger != nil {
+			_ = s.logger.Diag(observability.DiagLog{
+				Component: "scheduler",
+				Op:        "list_oids",
+				Level:     "error",
+				Error:     listErr.Error(),
+			})
+		}
+		return nil, listErr
+	}
+
+	// Sort oids by (Day ascending, OID raw bytes ascending)
+	sort.Slice(oids, func(i, j int) bool {
+		if oids[i].Day != oids[j].Day {
+			return oids[i].Day < oids[j].Day
+		}
+		return oids[i].Raw < oids[j].Raw
+	})
+
+	return oids, nil
+}
+
+// scanOID pages one OID, pushes jobs (in-flight dedup unchanged) and removes it when empty and closed.
+// removed is true only when RemoveOID succeeded. err is non-nil only for ctx errors and Push errors.
+func (s *Scheduler) scanOID(ctx context.Context, info *ScheduleOIDInfo) (removed bool, err error) {
+	pageSize := s.cfg.SchedulePageSize
+	if pageSize <= 0 {
+		pageSize = 256
+	}
+
+	startAfter := ""
+	firstPage := true
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		keys, more, err := s.store.ReadPage(ctx, info.Raw, startAfter, pageSize)
+		if err != nil {
+			if s.metrics != nil {
+				s.metrics.IncListError()
+			}
+			if s.logger != nil {
+				_ = s.logger.Diag(observability.DiagLog{
+					Component: "scheduler",
+					Op:        "read_page",
+					Level:     "warn",
+					Oid:       info.Raw,
+					Error:     err.Error(),
+				})
+			}
+			return false, nil
+		}
+
+		if firstPage && len(keys) == 0 && !more {
+			// Empty OID: remove only if closed_day(now) covers it
+			currentNowSec := s.clk.Now().Unix()
+			currentClosed, cErr := ClosedDay(currentNowSec, s.cfg.CloseGraceMs, s.ds)
+			if cErr == nil && info.Day <= currentClosed {
+				rErr := s.store.RemoveOID(ctx, info.Raw)
+				if rErr != nil {
+					if s.logger != nil {
+						_ = s.logger.Diag(observability.DiagLog{
+							Component: "scheduler",
+							Op:        "remove_oid",
+							Level:     "warn",
+							Oid:       info.Raw,
+							Error:     rErr.Error(),
+						})
+					}
+					return false, nil
+				}
+				if s.metrics != nil {
+					s.metrics.IncScheduleOidRemoved()
+				}
+				return true, nil
+			}
+			return false, nil
+		}
+		firstPage = false
+
+		for _, k := range keys {
+			j := job.Job{
+				Day:            info.Day,
+				Tenant:         info.Tenant,
+				BucketInstance: info.BucketInstance,
+				ShardVersion:   info.ShardVersion,
+				Shard:          info.Shard,
+				Key:            k,
+			}
+
+			if !s.inflight.TryAdd(j.InflightKey()) {
+				continue
+			}
+
+			if err := s.queue.Push(ctx, j); err != nil {
+				s.inflight.Remove(j.InflightKey())
+				return false, err
+			}
+			if s.metrics != nil {
+				s.metrics.IncJobsPushed()
+			}
+		}
+
+		if !more || len(keys) == 0 {
+			break
+		}
+		startAfter = keys[len(keys)-1]
+	}
+
+	return false, nil
 }
 
 // RunPass executes a single scheduler scan over schedule OIDs per FIX_v1 §5.1.
@@ -163,137 +314,72 @@ func (s *Scheduler) RunPass(ctx context.Context, sel Selection) error {
 		maxDay = today
 	}
 
-	var oids []*ScheduleOIDInfo
-	listErr := s.store.ListOIDs(ctx, func(oid string) error {
-		info, err := ParseScheduleOID(oid)
-		if err != nil {
-			if s.metrics != nil {
-				s.metrics.IncOidUnparsed()
-			}
-			return nil // skip unparsed
-		}
-
-		if sel.FilterDay != nil && info.Day != *sel.FilterDay {
-			return nil
-		}
-		if info.Day <= maxDay {
-			oids = append(oids, info)
-		}
-		return nil
-	})
-
-	if listErr != nil {
-		if s.metrics != nil {
-			s.metrics.IncListError()
-		}
-		if s.logger != nil {
-			_ = s.logger.Diag(observability.DiagLog{
-				Component: "scheduler",
-				Op:        "list_oids",
-				Level:     "error",
-				Error:     listErr.Error(),
-			})
-		}
-		return listErr
-	}
-
-	// Sort oids by (Day ascending, OID raw bytes ascending)
-	sort.Slice(oids, func(i, j int) bool {
-		if oids[i].Day != oids[j].Day {
-			return oids[i].Day < oids[j].Day
-		}
-		return oids[i].Raw < oids[j].Raw
-	})
-
-	pageSize := s.cfg.SchedulePageSize
-	if pageSize <= 0 {
-		pageSize = 256
+	oids, err := s.listDue(ctx, sel, maxDay)
+	if err != nil {
+		return err
 	}
 
 	for _, info := range oids {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		startAfter := ""
-		firstPage := true
-
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			keys, more, err := s.store.ReadPage(ctx, info.Raw, startAfter, pageSize)
-			if err != nil {
-				if s.metrics != nil {
-					s.metrics.IncListError()
-				}
-				if s.logger != nil {
-					_ = s.logger.Diag(observability.DiagLog{
-						Component: "scheduler",
-						Op:        "read_page",
-						Level:     "warn",
-						Oid:       info.Raw,
-						Error:     err.Error(),
-					})
-				}
-				break
-			}
-
-			if firstPage && len(keys) == 0 && !more {
-				// Empty OID: remove only if closed_day(now) covers it
-				currentNowSec := s.clk.Now().Unix()
-				currentClosed, cErr := ClosedDay(currentNowSec, s.cfg.CloseGraceMs, s.ds)
-				if cErr == nil && info.Day <= currentClosed {
-					rErr := s.store.RemoveOID(ctx, info.Raw)
-					if rErr != nil {
-						if s.logger != nil {
-							_ = s.logger.Diag(observability.DiagLog{
-								Component: "scheduler",
-								Op:        "remove_oid",
-								Level:     "warn",
-								Oid:       info.Raw,
-								Error:     rErr.Error(),
-							})
-						}
-					} else {
-						if s.metrics != nil {
-							s.metrics.IncScheduleOidRemoved()
-						}
-					}
-				}
-				break
-			}
-			firstPage = false
-
-			for _, k := range keys {
-				j := job.Job{
-					Day:            info.Day,
-					Tenant:         info.Tenant,
-					BucketInstance: info.BucketInstance,
-					ShardVersion:   info.ShardVersion,
-					Shard:          info.Shard,
-					Key:            k,
-				}
-
-				if !s.inflight.TryAdd(j.InflightKey()) {
-					continue
-				}
-
-				if err := s.queue.Push(ctx, j); err != nil {
-					s.inflight.Remove(j.InflightKey())
-					return err
-				}
-				if s.metrics != nil {
-					s.metrics.IncJobsPushed()
-				}
-			}
-
-			if !more || len(keys) == 0 {
-				break
-			}
-			startAfter = keys[len(keys)-1]
+		_, err := s.scanOID(ctx, info)
+		if err != nil {
+			return err
 		}
 	}
 
+	return nil
+}
+
+// Tick runs one pass of the run loop for closed day closed, using the cached due set (D1).
+func (s *Scheduler) Tick(ctx context.Context, closed int64) error {
+	s.passMu.Lock()
+	defer s.passMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if s.metrics != nil {
+		s.metrics.IncPasses()
+	}
+
+	nowMs := s.clk.Now().UnixMilli()
+	// Invariant: SRI2: Tick lists pool when no valid cache, closed day changes, or relist interval expires; listing error invalidates cache.
+	relist := !s.due.valid || closed != s.due.closed ||
+		(s.cfg.SchedulerRelistIntervalMs > 0 && nowMs-s.due.listedAtMs >= int64(s.cfg.SchedulerRelistIntervalMs))
+	if relist {
+		oids, err := s.listDue(ctx, Selection{ClosedDay: closed}, closed)
+		if err != nil {
+			s.due.valid = false
+			if s.metrics != nil {
+				s.metrics.SetScheduleDueOids(0)
+			}
+			return err
+		}
+		s.due = dueSet{valid: true, closed: closed, listedAtMs: nowMs, oids: oids}
+	}
+
+	keep := make([]*ScheduleOIDInfo, 0, len(s.due.oids))
+	for i, info := range s.due.oids {
+		removed, err := s.scanOID(ctx, info)
+		if err != nil {
+			s.due.oids = append(keep, s.due.oids[i:]...)
+			if s.metrics != nil {
+				s.metrics.SetScheduleDueOids(len(s.due.oids))
+			}
+			return err
+		}
+		if !removed {
+			// Invariant: SRI1: Due schedule OIDs retain only unremoved OIDs with Day <= closed_day.
+			keep = append(keep, info)
+		}
+	}
+	s.due.oids = keep
+	if s.metrics != nil {
+		s.metrics.SetScheduleDueOids(len(keep))
+	}
 	return nil
 }
 
@@ -320,7 +406,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			})
 		}
 	} else {
-		_ = s.RunPass(ctx, Selection{ClosedDay: closed})
+		_ = s.Tick(ctx, closed)
 	}
 
 	for {
@@ -341,7 +427,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 				}
 				continue
 			}
-			_ = s.RunPass(ctx, Selection{ClosedDay: closed})
+			_ = s.Tick(ctx, closed)
 		}
 	}
 }

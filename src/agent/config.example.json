@@ -25,6 +25,7 @@
   "worker_count": 2,
   "queue_capacity": 64,
   "scheduler_tick_ms": 60000,
+  "scheduler_relist_interval_ms": 0,
   "schedule_page_size": 256,
   "close_grace_ms": 600000,
   "reconcile_ops_per_sec": 100,

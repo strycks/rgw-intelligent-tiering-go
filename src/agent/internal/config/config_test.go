@@ -1,5 +1,5 @@
 // Purpose: Unit tests for agent config parsing, validation, and ingress IDs file parsing.
-// Spec reference: PLAN_v1.md section 21.1 (U-CFG-01, U-IDS-01).
+// Spec reference: PLAN_v1.md section 21.1 (U-CFG-01, U-IDS-01); docs/PLANS/sched-recon/PLAN_v1.md §4.1, §8.1 (U-SR-10).
 // Key Invariant: Rejects unknown fields, invalid values, and invalid IDs with proper errors.
 // Boundary: Unit tests only; uses temp files.
 
@@ -566,5 +566,107 @@ func TestU_WO_25(t *testing.T) {
 	}
 	if cfgVs.TransitionLaneSize != 2 || cfgVs.TransitionLaneCapacity != 64 || cfgVs.TransitionRequeueDelayMs != 60000 {
 		t.Fatalf("unexpected values in config.vstart.json: size=%d cap=%d delay=%d", cfgVs.TransitionLaneSize, cfgVs.TransitionLaneCapacity, cfgVs.TransitionRequeueDelayMs)
+	}
+}
+
+// U-SR-10: scheduler_relist_interval_ms: default 0; 999 is an error; 1000 is valid; 86400000 is valid; 86400001 is an error; null is an error; config.example.json and config.vstart.json load
+func TestU_SR_10(t *testing.T) {
+	cephConf := writeTempFile(t, "[global]\n")
+	keyring := writeTempFile(t, "[client.admin]\nkey = AQB\n")
+	ingressFile := writeTempFile(t, "1\n")
+
+	base := validMinimalJSON(cephConf, keyring, ingressFile)
+
+	// 1. Default value when omitted is 0
+	cfg, err := Load(strings.NewReader(base))
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.SchedulerRelistIntervalMs != 0 {
+		t.Fatalf("expected default 0, got %d", cfg.SchedulerRelistIntervalMs)
+	}
+
+	// 2. 999 is invalid
+	json999 := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"scheduler_relist_interval_ms": 999}`
+	_, err = Load(strings.NewReader(json999))
+	if err == nil || !strings.Contains(err.Error(), "scheduler_relist_interval_ms must be 0 or 1000..86400000") {
+		t.Fatalf("expected 0 or 1000..86400000 error for 999, got: %v", err)
+	}
+
+	// 3. 1000 is valid
+	json1000 := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"scheduler_relist_interval_ms": 1000}`
+	cfg1000, err := Load(strings.NewReader(json1000))
+	if err != nil {
+		t.Fatalf("expected valid for 1000, got: %v", err)
+	}
+	if cfg1000.SchedulerRelistIntervalMs != 1000 {
+		t.Fatalf("expected 1000, got %d", cfg1000.SchedulerRelistIntervalMs)
+	}
+
+	// 4. 86400000 is valid
+	json86400k := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"scheduler_relist_interval_ms": 86400000}`
+	cfg86400k, err := Load(strings.NewReader(json86400k))
+	if err != nil {
+		t.Fatalf("expected valid for 86400000, got: %v", err)
+	}
+	if cfg86400k.SchedulerRelistIntervalMs != 86400000 {
+		t.Fatalf("expected 86400000, got %d", cfg86400k.SchedulerRelistIntervalMs)
+	}
+
+	// 5. 86400001 is invalid
+	json86400001 := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"scheduler_relist_interval_ms": 86400001}`
+	_, err = Load(strings.NewReader(json86400001))
+	if err == nil || !strings.Contains(err.Error(), "scheduler_relist_interval_ms must be 0 or 1000..86400000") {
+		t.Fatalf("expected 0 or 1000..86400000 error for 86400001, got: %v", err)
+	}
+
+	// 6. null is rejected
+	jsonNull := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"scheduler_relist_interval_ms": null}`
+	_, err = Load(strings.NewReader(jsonNull))
+	if err == nil || !strings.Contains(err.Error(), "null value not allowed") {
+		t.Fatalf("expected null error, got: %v", err)
+	}
+
+	// 7. config.example.json loads
+	exampleData, err := os.ReadFile("../../config.example.json")
+	if err != nil {
+		t.Fatalf("failed to read config.example.json: %v", err)
+	}
+	var exMap map[string]interface{}
+	if err := json.Unmarshal(exampleData, &exMap); err != nil {
+		t.Fatalf("unmarshal config.example.json failed: %v", err)
+	}
+	exMap["ceph_conf"] = cephConf
+	exMap["keyring_path"] = keyring
+	exMap["ingress_ids_file"] = ingressFile
+	exJSON, _ := json.Marshal(exMap)
+	cfgEx, err := Load(bytes.NewReader(exJSON))
+	if err != nil {
+		t.Fatalf("Load config.example.json failed: %v", err)
+	}
+	if cfgEx.SchedulerRelistIntervalMs != 0 {
+		t.Fatalf("expected 0 in config.example.json, got %d", cfgEx.SchedulerRelistIntervalMs)
+	}
+
+	// 8. config.vstart.json loads
+	vstartData, err := os.ReadFile("../../config.vstart.json")
+	if err != nil {
+		t.Fatalf("failed to read config.vstart.json: %v", err)
+	}
+	var vsMap map[string]interface{}
+	if err := json.Unmarshal(vstartData, &vsMap); err != nil {
+		t.Fatalf("unmarshal config.vstart.json failed: %v", err)
+	}
+	vsMap["ceph_conf"] = cephConf
+	vsMap["keyring_path"] = keyring
+	vsMap["ingress_ids_file"] = ingressFile
+	vsMap["transition_socket"] = "/tmp/transition.sock"
+	vsJSON, _ := json.Marshal(vsMap)
+	cfgVs, err := Load(bytes.NewReader(vsJSON))
+	if err != nil {
+		t.Fatalf("Load config.vstart.json failed: %v", err)
+	}
+	if cfgVs.SchedulerRelistIntervalMs != 0 {
+		t.Fatalf("expected 0 in config.vstart.json, got %d", cfgVs.SchedulerRelistIntervalMs)
 	}
 }

@@ -1,5 +1,5 @@
 // Purpose: Unit tests for observability log format and metrics (U-OBS-01).
-// Spec reference: PLAN_v1.md section 15.1, section 15.2, section 21.1 (U-OBS-01).
+// Spec reference: PLAN_v1.md section 15.1, section 15.2, section 21.1 (U-OBS-01); docs/PLANS/sched-recon/PLAN_v1.md §4.4, §8.1 (U-SR-11).
 // Key Invariant: JSON keys match exact specified ordering; key_hex correctly encodes raw bytes including 0xFF.
 // Boundary: In-memory serialization tests.
 
@@ -95,6 +95,8 @@ var expectedMetricsSnapshotKeys = []string{
 	"transition_requeued",
 	"transition_lane_queued",
 	"transition_lane_active",
+	"schedule_oid_listings",
+	"schedule_due_oids",
 }
 
 func extractJSONKeysInOrder(t *testing.T, data []byte) []string {
@@ -504,5 +506,37 @@ func TestU_WO_26(t *testing.T) {
 	keys := extractJSONKeysInOrder(t, data)
 	if !reflect.DeepEqual(keys, expectedMetricsSnapshotKeys) {
 		t.Fatalf("metrics keys mismatch:\nexpected: %v\ngot:      %v", expectedMetricsSnapshotKeys, keys)
+	}
+}
+
+// U-SR-11: JSON snapshot has schedule_oid_listings and schedule_due_oids; SetScheduleDueOids overwrites the old value
+func TestU_SR_11(t *testing.T) {
+	m := NewMetrics()
+	m.IncScheduleOidListings()
+	m.IncScheduleOidListings()
+	m.SetScheduleDueOids(10)
+	m.SetScheduleDueOids(5)
+
+	snap := m.Snapshot(0, 0)
+	if snap.ScheduleOidListings != 2 {
+		t.Fatalf("expected ScheduleOidListings=2, got %d", snap.ScheduleOidListings)
+	}
+	if snap.ScheduleDueOids != 5 {
+		t.Fatalf("expected ScheduleDueOids=5, got %d", snap.ScheduleDueOids)
+	}
+
+	data, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if raw["schedule_oid_listings"] != float64(2) {
+		t.Fatalf("expected schedule_oid_listings=2, got %v", raw["schedule_oid_listings"])
+	}
+	if raw["schedule_due_oids"] != float64(5) {
+		t.Fatalf("expected schedule_due_oids=5, got %v", raw["schedule_due_oids"])
 	}
 }
