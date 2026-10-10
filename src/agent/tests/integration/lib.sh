@@ -127,7 +127,9 @@ stop_pid() {
     return 1
   fi
   exe="${exe% (deleted)}"
-  if [[ "$exe" != "$expected_exe" ]]; then
+  local resolved_expected=""
+  resolved_expected=$(readlink -f "$expected_exe" 2>/dev/null) || resolved_expected=""
+  if [[ "$exe" != "$expected_exe" && ( -z "$resolved_expected" || "$exe" != "$resolved_expected" ) ]]; then
     echo "stop_pid: pid $pid exe '$exe' != expected '$expected_exe'" >&2
     return 1
   fi
@@ -685,6 +687,9 @@ start_transitiond_instance() {
   local t_bin="${CEPH_BUILD}/bin/rgw-tier-transitiond"
   if [[ ! -x "$t_bin" && -x "${WS}/bin/rgw-tier-transitiond" ]]; then
     t_bin="${WS}/bin/rgw-tier-transitiond"
+  fi
+  if [[ -L "$t_bin" ]]; then
+    t_bin="$(readlink -f "$t_bin")"
   fi
   if [[ ! -x "$t_bin" ]]; then
     echo "transitiond binary not found at $t_bin" >&2
