@@ -43,6 +43,7 @@ var expectedJobLogKeys = []string{
 	"k",
 	"next_eval_day",
 	"duration_ms",
+	"lease_requeued",
 }
 
 func extractJSONKeysInOrder(t *testing.T, data []byte) []string {
@@ -437,6 +438,7 @@ func TestU_OBS_04(t *testing.T) {
 		"gc_counter_conflict",
 		"bucket_marked_deleted",
 		"pending_cache_hit",
+		"transition_requeued",
 	}
 
 	if !reflect.DeepEqual(snapKeys, expectedMetricsSnapshotKeys) {

@@ -1,5 +1,5 @@
 // Purpose: Agent configuration parsing, validation, and ingress IDs file parsing.
-// Spec reference: PLAN_v1.md section 5.4, section 7.2, section 14.1; docs/PLANS/agent/FIX_v3.md §5.4.
+// Spec reference: PLAN_v1.md section 5.4, section 7.2, section 14.1; docs/PLANS/agent/FIX_v3.md §5.4; docs/PLANS/worker-v1/PLAN_v1.md §7.1.
 // Key Invariant: Unknown fields, invalid bounds, non-canonical numbers, or missing files are rejected.
 // Boundary: Pure configuration logic; does not establish RADOS or transition RPC connections.
 
@@ -43,6 +43,7 @@ type Config struct {
 	DiscoverRpcTimeoutMs      *int          `json:"discover_rpc_timeout_ms,omitempty"`
 	TransitionRpcTimeoutMs    *int          `json:"transition_rpc_timeout_ms,omitempty"`
 	LeaseMs                   *int          `json:"lease_ms,omitempty"`
+	TransitionRequeueDelayMs  *int          `json:"transition_requeue_delay_ms,omitempty"`
 	TransitionMaxAttempts     *int          `json:"transition_max_attempts,omitempty"`
 	RetryBaseMs               *int          `json:"retry_base_ms,omitempty"`
 	RetryMaxMs                *int          `json:"retry_max_ms,omitempty"`
@@ -79,6 +80,7 @@ type ResolvedConfig struct {
 	DiscoverRpcTimeoutMs     int
 	TransitionRpcTimeoutMs   int
 	LeaseMs                  int
+	TransitionRequeueDelayMs int
 	TransitionMaxAttempts    int
 	RetryBaseMs              int
 	RetryMaxMs               int
@@ -225,6 +227,7 @@ func Load(r io.Reader) (*ResolvedConfig, error) {
 		DiscoverRpcTimeoutMs:     defaultInt(raw.DiscoverRpcTimeoutMs, 10000),
 		TransitionRpcTimeoutMs:   defaultInt(raw.TransitionRpcTimeoutMs, 1800000),
 		LeaseMs:                  defaultInt(raw.LeaseMs, 3600000),
+		TransitionRequeueDelayMs: defaultInt(raw.TransitionRequeueDelayMs, 60000),
 		TransitionMaxAttempts:    defaultInt(raw.TransitionMaxAttempts, 3),
 		RetryBaseMs:              defaultInt(raw.RetryBaseMs, 200),
 		RetryMaxMs:               defaultInt(raw.RetryMaxMs, 5000),
@@ -412,6 +415,9 @@ func (c *ResolvedConfig) ValidateStatic() error {
 	}
 	if c.LeaseMs > 86400000 {
 		return fmt.Errorf("%w: lease_ms must be <= 86400000", ErrConfigValidation)
+	}
+	if c.TransitionRequeueDelayMs < 1000 || c.TransitionRequeueDelayMs >= c.LeaseMs {
+		return fmt.Errorf("%w: transition_requeue_delay_ms must be 1000..lease_ms-1", ErrConfigValidation)
 	}
 	if c.TransitionMaxAttempts < 1 || c.TransitionMaxAttempts > 20 {
 		return fmt.Errorf("%w: transition_max_attempts must be 1..20", ErrConfigValidation)

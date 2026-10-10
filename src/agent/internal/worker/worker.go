@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Worker execution engine (evaluation, transitions, CAS, and retry).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4, §5, §6.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4, §5, §6, §7.
 // Key Invariant: All state mutations execute via CAS; transitions are fenced with leased PENDING state; clock read post-I/O.
 // Boundary: Consumes jobs from JobQueue or direct eval; interacts with stores, Transitioner, and Logger.
 
@@ -1131,7 +1131,70 @@ func (w *Worker) commit(
 		}
 	case tp.OutcomeNotFound:
 		return w.tombstone(ctx, j, oidState, prevRaw, true, prev, tot, today, jlog, deleteKeyErr)
-	case tp.OutcomeBusy, tp.OutcomeOverloaded, tp.OutcomeRetryable, tp.OutcomeShuttingDown, tp.OutcomeUnknown:
+	case tp.OutcomeOverloaded, tp.OutcomeShuttingDown, tp.OutcomeRetryable:
+		// Invariant: WI6: When the final attempt returns OVERLOADED, SHUTTING_DOWN, or RETRYABLE, no TRANSITION RPC is running for this claim, so the lease can safely be shortened to transition_requeue_delay_ms.
+		nowMs := uint64(w.clk.Now().UnixMilli())
+		newLease := nowMs + uint64(w.cfg.TransitionRequeueDelayMs)
+		if prev.Pending == nil || newLease >= prev.Pending.LeaseUntilUnixMs {
+			if w.pendingCache != nil && prev.Pending != nil {
+				w.pendingCache.Put(j.InflightKey(), prev.Pending.LeaseUntilUnixMs, nowMs)
+			}
+			jlog.Result = "deferred"
+			return *jlog
+		}
+		nextState := prev
+		nextState.Generation = prev.Generation + 1
+		nextState.Pending = &state.Pending{
+			LeaseUntilUnixMs: newLease,
+			Target:           prev.Pending.Target,
+			JobID:            prev.Pending.JobID,
+		}
+		nextRaw, err := state.Encode(nextState)
+		if err != nil {
+			jlog.DropReason = "state_corrupt"
+			jlog.Result = "dropped"
+			return *jlog
+		}
+		err = w.stateStore.CAS(ctx, oidState, j.Key, prevRaw, nextRaw)
+		if err != nil {
+			if errors.Is(err, store.ErrCASConflict) || errors.Is(err, store.ErrObjectNotFound) {
+				if w.pendingCache != nil {
+					w.pendingCache.Delete(j.InflightKey())
+				}
+				jlog.Result = "conflict"
+				return *jlog
+			}
+			if errors.Is(err, store.ErrUnknownOutcome) {
+				applied, outcomeErr := w.resolveUnknownCAS(ctx, oidState, j.Key, prevRaw, nextRaw)
+				if outcomeErr != nil {
+					jlog.DropReason = outcomeErr.Error()
+					jlog.Result = "dropped"
+					return *jlog
+				}
+				if !applied {
+					if w.pendingCache != nil {
+						w.pendingCache.Delete(j.InflightKey())
+					}
+					jlog.Result = "conflict"
+					return *jlog
+				}
+			} else {
+				jlog.DropReason = w.dropReason("state_write", err)
+				jlog.Result = "dropped"
+				return *jlog
+			}
+		}
+		jlog.Result = "deferred"
+		jlog.LeaseRequeued = true
+		jlog.GenAfter = &nextState.Generation
+		if w.metrics != nil {
+			w.metrics.IncTransitionRequeued()
+		}
+		if w.pendingCache != nil {
+			w.pendingCache.Put(j.InflightKey(), newLease, nowMs)
+		}
+		return *jlog
+	case tp.OutcomeBusy, tp.OutcomeUnknown:
 		// Do not execute CAS2; retain PENDING and entry
 		if w.pendingCache != nil && prev.Pending != nil {
 			nowMs := uint64(w.clk.Now().UnixMilli())

@@ -56,6 +56,7 @@ func newTestEnv(nowSec int64) *testEnv {
 		LeaseMs:                3600000,
 		DiscoverRpcTimeoutMs:   10000,
 		TransitionRpcTimeoutMs: 1800000,
+		TransitionRequeueDelayMs: 60000,
 		TransitionMaxAttempts:  3,
 		RetryBaseMs:            1,
 		RetryMaxMs:             5,

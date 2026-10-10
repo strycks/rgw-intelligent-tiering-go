@@ -1176,3 +1176,413 @@ func TestU_WO_12(t *testing.T) {
 		}
 	})
 }
+
+// U-WO-13: Table of final outcomes OVERLOADED, SHUTTING_DOWN, RETRYABLE (transition_max_attempts=2):
+// CAS shortens lease; generation +1; JobID and target kept; lease_until = now + requeue_delay;
+// entry kept; no schedule Insert; result=deferred; lease_requeued=true; transition_requeued +1.
+func TestU_WO_13(t *testing.T) {
+	outcomes := []tp.Outcome{tp.OutcomeOverloaded, tp.OutcomeShuttingDown, tp.OutcomeRetryable}
+
+	for _, outcome := range outcomes {
+		t.Run(outcome.String(), func(t *testing.T) {
+			nowSec := int64(100*60 + 20)
+			env := newTestEnv(nowSec)
+			env.cfg.TransitionMaxAttempts = 2
+			env.cfg.TransitionRequeueDelayMs = 60000
+
+			j := defaultJob(99)
+			oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+			st := state.State{
+				Generation:  1,
+				Score:       2.0,
+				LastEvalDay: 97,
+				NextEvalDay: 99,
+				LastCnt:     4,
+			}
+			raw, err := state.Encode(st)
+			if err != nil {
+				t.Fatalf("state.Encode failed: %v", err)
+			}
+			if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+				t.Fatalf("stateStore.CAS failed: %v", err)
+			}
+
+			schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+			if err := env.schedStore.Insert(context.Background(), schedOID99, j.Key); err != nil {
+				t.Fatalf("schedStore.Insert failed: %v", err)
+			}
+
+			env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+			env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+			env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+			var capturedJobID string
+			env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+				capturedJobID = req.JobID
+				resp := env.trans.DefaultTransitionResp
+				resp.JobID = req.JobID
+				resp.Outcome = outcome
+				return resp, nil
+			}
+
+			insertsBefore := env.schedStore.InsertCalls()
+			requeuedBefore := env.metrics.Snapshot(0, 0).TransitionRequeued
+
+			log := env.worker.Process(context.Background(), j)
+
+			if log.Result != "deferred" {
+				t.Fatalf("expected result=deferred, got %s", log.Result)
+			}
+			if !log.LeaseRequeued {
+				t.Fatal("expected lease_requeued=true")
+			}
+			if log.GenAfter == nil || *log.GenAfter != 3 { // gen 1 -> CAS1 gen 2 -> requeue gen 3
+				t.Fatalf("expected gen_after=3, got %v", log.GenAfter)
+			}
+			if env.metrics.Snapshot(0, 0).TransitionRequeued != requeuedBefore+1 {
+				t.Fatalf("expected transition_requeued +1, got before=%d after=%d", requeuedBefore, env.metrics.Snapshot(0, 0).TransitionRequeued)
+			}
+
+			rawAfter, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+			if err != nil {
+				t.Fatalf("stateStore.Read failed: %v", err)
+			}
+			stAfter, err := state.Decode(rawAfter)
+			if err != nil {
+				t.Fatalf("state.Decode failed: %v", err)
+			}
+			if stAfter.Generation != 3 {
+				t.Fatalf("expected generation 3, got %d", stAfter.Generation)
+			}
+			if stAfter.Pending == nil {
+				t.Fatal("expected PENDING to be present")
+			}
+			if stAfter.Pending.JobID != capturedJobID {
+				t.Fatalf("expected JobID %s kept, got %s", capturedJobID, stAfter.Pending.JobID)
+			}
+			if stAfter.Pending.Target != "COLD" {
+				t.Fatalf("expected Target COLD kept, got %s", stAfter.Pending.Target)
+			}
+			nowMs := uint64(nowSec * 1000)
+			expectedLease := nowMs + 60000
+			if stAfter.Pending.LeaseUntilUnixMs != expectedLease {
+				t.Fatalf("expected lease_until %d, got %d", expectedLease, stAfter.Pending.LeaseUntilUnixMs)
+			}
+
+			// Entry 99 kept
+			hasKey, err := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+			if err != nil || !hasKey {
+				t.Fatalf("expected entry 99 kept, hasKey=%v err=%v", hasKey, err)
+			}
+
+			// No schedule Insert
+			if env.schedStore.InsertCalls() != insertsBefore {
+				t.Fatalf("expected no schedule insert, got calls before=%d after=%d", insertsBefore, env.schedStore.InsertCalls())
+			}
+		})
+	}
+}
+
+// U-WO-14: Final outcome BUSY and UNKNOWN:
+// no CAS after CAS1; raw PENDING matches bytes right after CAS1; lease_requeued=false.
+func TestU_WO_14(t *testing.T) {
+	outcomes := []tp.Outcome{tp.OutcomeBusy, tp.OutcomeUnknown}
+
+	for _, outcome := range outcomes {
+		t.Run(outcome.String(), func(t *testing.T) {
+			nowSec := int64(100*60 + 20)
+			env := newTestEnv(nowSec)
+
+			j := defaultJob(99)
+			oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+			st := state.State{
+				Generation:  1,
+				Score:       2.0,
+				LastEvalDay: 97,
+				NextEvalDay: 99,
+				LastCnt:     4,
+			}
+			raw, err := state.Encode(st)
+			if err != nil {
+				t.Fatalf("state.Encode failed: %v", err)
+			}
+			if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+				t.Fatalf("stateStore.CAS failed: %v", err)
+			}
+
+			schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+			if err := env.schedStore.Insert(context.Background(), schedOID99, j.Key); err != nil {
+				t.Fatalf("schedStore.Insert failed: %v", err)
+			}
+
+			env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+			env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+			env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+			var rawAfterCAS1 []byte
+			env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+				// Capture raw state after CAS1
+				rawAfterCAS1, _ = env.stateStore.Read(ctx, oidState, j.Key)
+				resp := env.trans.DefaultTransitionResp
+				resp.JobID = req.JobID
+				resp.Outcome = outcome
+				return resp, nil
+			}
+
+			casCallsBefore := env.stateStore.CASCalls()
+
+			log := env.worker.Process(context.Background(), j)
+
+			if log.Result != "deferred" {
+				t.Fatalf("expected result=deferred, got %s", log.Result)
+			}
+			if log.LeaseRequeued {
+				t.Fatal("expected lease_requeued=false")
+			}
+			// Only CAS1 was executed (1 call)
+			if env.stateStore.CASCalls()-casCallsBefore != 1 {
+				t.Fatalf("expected exactly 1 CAS call (CAS1), got %d", env.stateStore.CASCalls()-casCallsBefore)
+			}
+
+			rawAfter, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+			if err != nil {
+				t.Fatalf("stateStore.Read failed: %v", err)
+			}
+			if !bytes.Equal(rawAfter, rawAfterCAS1) {
+				t.Fatal("expected raw PENDING to match exact bytes after CAS1")
+			}
+		})
+	}
+}
+
+// U-WO-15: Lease shortening does not extend:
+// now + requeue_delay >= current lease_until -> no CAS, deferred, lease_requeued=false.
+func TestU_WO_15(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+	env := newTestEnv(nowSec)
+	env.cfg.TransitionRequeueDelayMs = 60000
+
+	j := defaultJob(99)
+	oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	st := state.State{
+		Generation:  1,
+		Score:       2.0,
+		LastEvalDay: 97,
+		NextEvalDay: 99,
+		LastCnt:     4,
+	}
+	raw, err := state.Encode(st)
+	if err != nil {
+		t.Fatalf("state.Encode failed: %v", err)
+	}
+	if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+		t.Fatalf("stateStore.CAS failed: %v", err)
+	}
+
+	schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID99, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+	// During transition, advance clock so that now + requeue_delay >= lease_until
+	// Initial lease_ms is 3600000. If we advance clock by 3550000 ms, remaining lease is 50000 ms (< 60000 ms requeue_delay).
+	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		env.clk.Advance(3550 * time.Second)
+		resp := env.trans.DefaultTransitionResp
+		resp.JobID = req.JobID
+		resp.Outcome = tp.OutcomeOverloaded
+		return resp, nil
+	}
+
+	casCallsBefore := env.stateStore.CASCalls()
+
+	log := env.worker.Process(context.Background(), j)
+
+	if log.Result != "deferred" {
+		t.Fatalf("expected result=deferred, got %s", log.Result)
+	}
+	if log.LeaseRequeued {
+		t.Fatal("expected lease_requeued=false")
+	}
+	// No CAS after CAS1
+	if env.stateStore.CASCalls()-casCallsBefore != 1 {
+		t.Fatalf("expected no CAS after CAS1, got %d", env.stateStore.CASCalls()-casCallsBefore)
+	}
+}
+
+// U-WO-16: CAS shortening lease error handling:
+// conflict -> result=conflict, no further write;
+// unknown but applied -> deferred, lease_requeued=true;
+// unknown not applied -> dropped cas_unknown_not_applied.
+func TestU_WO_16(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+
+	// 1. Conflict on lease shortening CAS
+	t.Run("conflict", func(t *testing.T) {
+		env := newTestEnv(nowSec)
+		env.cfg.TransitionRequeueDelayMs = 60000
+
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		st := state.State{
+			Generation:  1,
+			Score:       2.0,
+			LastEvalDay: 97,
+			NextEvalDay: 99,
+			LastCnt:     4,
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+
+		schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		if err := env.schedStore.Insert(context.Background(), schedOID99, j.Key); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+
+		env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+		env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+		env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+		env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+			resp := env.trans.DefaultTransitionResp
+			resp.JobID = req.JobID
+			resp.Outcome = tp.OutcomeOverloaded
+			return resp, nil
+		}
+
+		// Inject conflict only on the second CAS (requeue CAS)
+		casCount := 0
+		env.stateStore.CASHook = func(n int, oid, key string, cur, next []byte) error {
+			casCount++
+			if casCount == 2 {
+				return store.ErrCASConflict
+			}
+			return nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+		if log.Result != "conflict" {
+			t.Fatalf("expected result=conflict, got %s", log.Result)
+		}
+	})
+
+	// 2. Unknown outcome but applied
+	t.Run("unknown_applied", func(t *testing.T) {
+		env := newTestEnv(nowSec)
+		env.cfg.TransitionRequeueDelayMs = 60000
+
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		st := state.State{
+			Generation:  1,
+			Score:       2.0,
+			LastEvalDay: 97,
+			NextEvalDay: 99,
+			LastCnt:     4,
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+
+		schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		if err := env.schedStore.Insert(context.Background(), schedOID99, j.Key); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+
+		env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+		env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+		env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+		env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+			resp := env.trans.DefaultTransitionResp
+			resp.JobID = req.JobID
+			resp.Outcome = tp.OutcomeOverloaded
+			return resp, nil
+		}
+
+		casCount := 0
+		env.stateStore.CASHook = func(n int, oid, key string, cur, next []byte) error {
+			casCount++
+			if casCount == 2 {
+				// Apply it anyway to the underlying store via CAS, then return ErrUnknownOutcome
+				if err := env.stateStore.CAS(context.Background(), oid, key, cur, next); err != nil {
+					t.Fatalf("internal CAS failed: %v", err)
+				}
+				return store.ErrUnknownOutcome
+			}
+			return nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+		if log.Result != "deferred" || !log.LeaseRequeued {
+			t.Fatalf("expected deferred/lease_requeued=true, got result=%s lease_requeued=%v", log.Result, log.LeaseRequeued)
+		}
+	})
+
+	// 3. Unknown outcome not applied
+	t.Run("unknown_not_applied", func(t *testing.T) {
+		env := newTestEnv(nowSec)
+		env.cfg.TransitionRequeueDelayMs = 60000
+
+		j := defaultJob(99)
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		st := state.State{
+			Generation:  1,
+			Score:       2.0,
+			LastEvalDay: 97,
+			NextEvalDay: 99,
+			LastCnt:     4,
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+
+		schedOID99 := scheduleOID(99, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		if err := env.schedStore.Insert(context.Background(), schedOID99, j.Key); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+
+		env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+		env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+		env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+		env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+			resp := env.trans.DefaultTransitionResp
+			resp.JobID = req.JobID
+			resp.Outcome = tp.OutcomeOverloaded
+			return resp, nil
+		}
+
+		casCount := 0
+		env.stateStore.CASHook = func(n int, oid, key string, cur, next []byte) error {
+			casCount++
+			if casCount == 2 {
+				// Do not apply to store, return ErrUnknownOutcome
+				return store.ErrUnknownOutcome
+			}
+			return nil
+		}
+
+		log := env.worker.Process(context.Background(), j)
+		if log.Result != "dropped" || log.DropReason != "cas_unknown_not_applied" {
+			t.Fatalf("expected dropped/cas_unknown_not_applied, got result=%s drop_reason=%s", log.Result, log.DropReason)
+		}
+	})
+}

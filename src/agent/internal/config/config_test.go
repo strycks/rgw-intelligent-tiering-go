@@ -410,3 +410,53 @@ func TestU_CFG_04(t *testing.T) {
 		}
 	})
 }
+
+// U-WO-17: transition_requeue_delay_ms:
+// default 60000; 999 error; equal to lease_ms error; lease_ms-1 valid; null error.
+func TestU_WO_17(t *testing.T) {
+	cephConf := writeTempFile(t, "[global]\n")
+	keyring := writeTempFile(t, "[client.admin]\nkey = AQB\n")
+	ingressFile := writeTempFile(t, "1\n")
+
+	base := validMinimalJSON(cephConf, keyring, ingressFile)
+
+	// 1. Default value when omitted
+	cfg, err := Load(strings.NewReader(base))
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.TransitionRequeueDelayMs != 60000 {
+		t.Fatalf("expected default 60000, got %d", cfg.TransitionRequeueDelayMs)
+	}
+
+	// 2. Value 999 is invalid (< 1000)
+	json999 := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"transition_requeue_delay_ms": 999}`
+	_, err = Load(strings.NewReader(json999))
+	if err == nil || !strings.Contains(err.Error(), "transition_requeue_delay_ms must be 1000..lease_ms-1") {
+		t.Fatalf("expected 1000..lease_ms-1 error for 999, got: %v", err)
+	}
+
+	// 3. Value equal to lease_ms (default 3600000) is invalid
+	jsonEqual := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"transition_requeue_delay_ms": 3600000}`
+	_, err = Load(strings.NewReader(jsonEqual))
+	if err == nil || !strings.Contains(err.Error(), "transition_requeue_delay_ms must be 1000..lease_ms-1") {
+		t.Fatalf("expected 1000..lease_ms-1 error for equal, got: %v", err)
+	}
+
+	// 4. Value lease_ms - 1 is valid
+	jsonValid := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"transition_requeue_delay_ms": 3599999}`
+	cfgValid, err := Load(strings.NewReader(jsonValid))
+	if err != nil {
+		t.Fatalf("expected valid for lease_ms-1, got err: %v", err)
+	}
+	if cfgValid.TransitionRequeueDelayMs != 3599999 {
+		t.Fatalf("expected 3599999, got %d", cfgValid.TransitionRequeueDelayMs)
+	}
+
+	// 5. Value null is rejected
+	jsonNull := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"transition_requeue_delay_ms": null}`
+	_, err = Load(strings.NewReader(jsonNull))
+	if err == nil || !strings.Contains(err.Error(), "null value not allowed") {
+		t.Fatalf("expected null error, got: %v", err)
+	}
+}
