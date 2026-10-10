@@ -24,7 +24,7 @@ I_WO_01() {
 
   # 2. Add extra counters for ingress ID 2 and 3 using rados setomapval
   local ident
-  identity ident "$NS" "$B" "$KH"
+  identity ident "$NS" "it-unver" "$KH"
   local shard shard_ver
   shard=$(jq -r '.shard' <<< "$ident")
   shard_ver=$(jq -r '.shard_version' <<< "$ident")
@@ -141,7 +141,7 @@ I_WO_02() {
   unregister_cleanup rm_big
 
   local id_big
-  identity id_big "$NS" "$B" "$kb_hex"
+  identity id_big "$NS" "it-unver" "$kb_hex"
   local target_shard
   target_shard=$(jq -r '.shard' <<< "$id_big")
 
@@ -152,7 +152,7 @@ I_WO_02() {
     local c_hex
     c_hex=$(key_hex "$candidate")
     local c_id
-    identity c_id "$NS" "$B" "$c_hex"
+    identity c_id "$NS" "it-unver" "$c_hex"
     local c_shard
     c_shard=$(jq -r '.shard' <<< "$c_id")
     if [[ "$c_shard" -eq "$target_shard" ]]; then
