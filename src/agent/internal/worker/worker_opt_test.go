@@ -185,16 +185,23 @@ func TestU_WO_03(t *testing.T) {
 
 		// return relevant summary
 		return observabilityJobLog{
-			Path:   log.Path,
-			Result: log.Result,
+			Path:            log.Path,
+			Result:          log.Result,
+			DropReason:      log.DropReason,
+			DiscoverCalls:   env.trans.DiscoverCalls,
+			TransitionCalls: env.trans.TransitionCalls,
+			CASCalls:        env.stateStore.CASCalls() - 1, // subtract initial setup CAS
 		}, stAfter
 	}
 
 	parLog, parState := runTest(true)
 	seqLog, seqState := runTest(false)
 
-	if parLog.Result != "committed" || parLog.Path != "recalc" {
-		t.Fatalf("expected path=recalc result=committed, got %+v", parLog)
+	if parLog.Result != "committed" || parLog.Path != "recalc" || parLog.DropReason != "" {
+		t.Fatalf("expected path=recalc result=committed drop_reason=\"\", got %+v", parLog)
+	}
+	if parLog.DiscoverCalls != 1 || parLog.TransitionCalls != 0 || parLog.CASCalls != 1 {
+		t.Fatalf("expected 1 DISCOVER, 0 TRANSITION, 1 CAS, got %+v", parLog)
 	}
 	if parLog != seqLog {
 		t.Fatalf("parallel vs sequential log mismatch: par=%+v seq=%+v", parLog, seqLog)
@@ -205,8 +212,12 @@ func TestU_WO_03(t *testing.T) {
 }
 
 type observabilityJobLog struct {
-	Path   string
-	Result string
+	Path            string
+	Result          string
+	DropReason      string
+	DiscoverCalls   int
+	TransitionCalls int
+	CASCalls        int
 }
 
 // U-WO-04: GC due with 3 matching counters:
@@ -263,8 +274,17 @@ func TestU_WO_04(t *testing.T) {
 	env.worker = NewWorker(0, env.cfg, env.ds, []uint32{1, 2, 3}, env.clk, env.stateStore, bcs, env.schedStore, env.ctlCache, env.trans, env.metrics, nil, nil)
 
 	log := env.worker.Process(context.Background(), j)
-	if log.Path != "gc" || log.Result != "committed" {
-		t.Fatalf("expected path=gc result=committed, got path=%s result=%s", log.Path, log.Result)
+	if log.Path != "gc" || log.Result != "committed" || log.DropReason != "" {
+		t.Fatalf("expected path=gc result=committed drop_reason=\"\", got path=%s result=%s drop_reason=%s", log.Path, log.Result, log.DropReason)
+	}
+	if env.trans.DiscoverCalls != 0 {
+		t.Fatalf("expected 0 DISCOVER calls, got %d", env.trans.DiscoverCalls)
+	}
+	if env.trans.TransitionCalls != 0 {
+		t.Fatalf("expected 0 TRANSITION calls, got %d", env.trans.TransitionCalls)
+	}
+	if env.stateStore.CASDeleteCalls() != 1 {
+		t.Fatalf("expected 1 CASDelete call, got %d", env.stateStore.CASDeleteCalls())
 	}
 	if log.CountersDeleted != 3 {
 		t.Fatalf("expected counters_deleted=3, got %d", log.CountersDeleted)
@@ -343,8 +363,17 @@ func TestU_WO_05(t *testing.T) {
 	env.worker = NewWorker(0, env.cfg, env.ds, []uint32{1, 2, 3}, env.clk, env.stateStore, bcs, env.schedStore, env.ctlCache, env.trans, env.metrics, nil, nil)
 
 	log := env.worker.Process(context.Background(), j)
-	if log.Path != "gc" || log.Result != "conflict" {
-		t.Fatalf("expected path=gc result=conflict, got path=%s result=%s", log.Path, log.Result)
+	if log.Path != "gc" || log.Result != "conflict" || log.DropReason != "" {
+		t.Fatalf("expected path=gc result=conflict drop_reason=\"\", got path=%s result=%s drop_reason=%s", log.Path, log.Result, log.DropReason)
+	}
+	if env.trans.DiscoverCalls != 0 {
+		t.Fatalf("expected 0 DISCOVER calls, got %d", env.trans.DiscoverCalls)
+	}
+	if env.trans.TransitionCalls != 0 {
+		t.Fatalf("expected 0 TRANSITION calls, got %d", env.trans.TransitionCalls)
+	}
+	if env.stateStore.CASCalls() != 1 { // 1 was setup CAS
+		t.Fatalf("expected 0 worker CAS calls, got %d", env.stateStore.CASCalls()-1)
 	}
 	if bcs.cmpDelCalls.Load() != 3 {
 		t.Fatalf("expected all 3 CmpDelete calls, got %d", bcs.cmpDelCalls.Load())
@@ -448,6 +477,15 @@ func TestU_WO_06(t *testing.T) {
 	if log.Path != "gc" || log.Result != "dropped" || log.DropReason != "gc_counter_unknown" {
 		t.Fatalf("expected path=gc result=dropped drop_reason=gc_counter_unknown, got path=%s result=%s drop_reason=%s", log.Path, log.Result, log.DropReason)
 	}
+	if env.trans.DiscoverCalls != 0 {
+		t.Fatalf("expected 0 DISCOVER calls, got %d", env.trans.DiscoverCalls)
+	}
+	if env.trans.TransitionCalls != 0 {
+		t.Fatalf("expected 0 TRANSITION calls, got %d", env.trans.TransitionCalls)
+	}
+	if env.stateStore.CASCalls() != 1 { // 1 was setup CAS
+		t.Fatalf("expected 0 worker CAS calls, got %d", env.stateStore.CASCalls()-1)
+	}
 
 	// Ingress 2 matching was deleted
 	if log.CountersDeleted != 1 {
@@ -535,14 +573,17 @@ func TestU_WO_07(t *testing.T) {
 
 	log := env.worker.Process(context.Background(), j)
 
-	if log.Path != "defer_pending" || log.Result != "deferred" {
-		t.Fatalf("expected path=defer_pending result=deferred, got path=%s result=%s", log.Path, log.Result)
+	if log.Path != "defer_pending" || log.Result != "deferred" || log.DropReason != "" {
+		t.Fatalf("expected path=defer_pending result=deferred drop_reason=\"\", got path=%s result=%s drop_reason=%s", log.Path, log.Result, log.DropReason)
 	}
 	if readRawCalls != 0 {
 		t.Fatalf("expected 0 ReadRaw counter calls, got %d", readRawCalls)
 	}
 	if discoverCalls != 0 {
 		t.Fatalf("expected 0 DISCOVER calls, got %d", discoverCalls)
+	}
+	if env.trans.TransitionCalls != 0 {
+		t.Fatalf("expected 0 TRANSITION calls, got %d", env.trans.TransitionCalls)
 	}
 	if env.stateStore.CASCalls() != 1 { // 1 was initial CAS during test setup
 		t.Fatalf("expected 0 worker CAS calls, got %d", env.stateStore.CASCalls()-1)
@@ -594,26 +635,66 @@ func TestU_WO_08(t *testing.T) {
 		t.Fatalf("stateStore.CAS failed: %v", err)
 	}
 
+	schedOID100 := scheduleOID(100, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID100, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
 	cntOID1 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
 	cntOID2 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 2, j.Shard)
 	env.counterStore.Set(cntOID1, j.Key, 10)
 	env.counterStore.Set(cntOID2, j.Key, 20)
 
-	readRawCalls := 0
+	var hookMu sync.Mutex
+	oidCounts := make(map[string]int)
 	env.counterStore.ReadRawHook = func(n int, oid, key string) error {
-		readRawCalls++
+		hookMu.Lock()
+		oidCounts[oid]++
+		hookMu.Unlock()
 		return nil
 	}
+
+	casBefore := env.stateStore.CASCalls()
 
 	env.worker = NewWorker(0, env.cfg, env.ds, []uint32{1, 2}, env.clk, env.stateStore, env.counterStore, env.schedStore, env.ctlCache, env.trans, env.metrics, nil, nil)
 
 	log := env.worker.Process(context.Background(), j)
 
-	if log.Result != "dropped" || log.DropReason != "clock_regression" {
-		t.Fatalf("expected result=dropped drop_reason=clock_regression, got result=%s drop_reason=%s", log.Result, log.DropReason)
+	if log.Result != "dropped" || log.DropReason != "clock_regression" || log.Path != "dropped" {
+		t.Fatalf("expected result=dropped drop_reason=clock_regression path=dropped, got result=%s drop_reason=%s path=%s", log.Result, log.DropReason, log.Path)
 	}
-	if readRawCalls != 2 {
-		t.Fatalf("expected counters read (2 calls), got %d", readRawCalls)
+
+	hookMu.Lock()
+	totalReads := 0
+	for _, c := range oidCounts {
+		totalReads += c
+	}
+	hookMu.Unlock()
+	if totalReads != 2 {
+		t.Fatalf("expected total 2 counter reads, got %d", totalReads)
+	}
+
+	if env.trans.DiscoverCalls != 0 {
+		t.Fatalf("expected 0 DISCOVER calls, got %d", env.trans.DiscoverCalls)
+	}
+	if env.trans.TransitionCalls != 0 {
+		t.Fatalf("expected 0 TRANSITION calls, got %d", env.trans.TransitionCalls)
+	}
+	if env.stateStore.CASCalls()-casBefore != 0 {
+		t.Fatalf("expected 0 CAS calls, got %d", env.stateStore.CASCalls()-casBefore)
+	}
+
+	rawAfter, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if err != nil {
+		t.Fatalf("stateStore.Read failed: %v", err)
+	}
+	if !bytes.Equal(rawAfter, raw) {
+		t.Fatal("expected raw state unchanged")
+	}
+
+	hasKey, err := env.schedStore.HasKey(context.Background(), schedOID100, j.Key)
+	if err != nil || !hasKey {
+		t.Fatalf("expected schedule entry kept, hasKey=%v err=%v", hasKey, err)
 	}
 }
 
@@ -646,6 +727,11 @@ func TestU_WO_09(t *testing.T) {
 		t.Fatalf("stateStore.CAS failed: %v", err)
 	}
 
+	schedOID100 := scheduleOID(100, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+	if err := env.schedStore.Insert(context.Background(), schedOID100, j.Key); err != nil {
+		t.Fatalf("schedStore.Insert failed: %v", err)
+	}
+
 	cntOID1 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 1, j.Shard)
 	cntOID2 := protocol.CounterOID(j.Tenant, j.BucketInstance, j.ShardVersion, 2, j.Shard)
 	env.counterStore.Set(cntOID1, j.Key, 10)
@@ -655,21 +741,63 @@ func TestU_WO_09(t *testing.T) {
 	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent
 	env.trans.DefaultDiscoverResp.StorageClass = "COLD" // already in target -> commits CAS2
 
-	readRawCalls := 0
+	var hookMu sync.Mutex
+	oidCounts := make(map[string]int)
 	env.counterStore.ReadRawHook = func(n int, oid, key string) error {
-		readRawCalls++
+		hookMu.Lock()
+		oidCounts[oid]++
+		hookMu.Unlock()
 		return nil
 	}
+
+	casBefore := env.stateStore.CASCalls()
 
 	env.worker = NewWorker(0, env.cfg, env.ds, []uint32{1, 2}, env.clk, env.stateStore, env.counterStore, env.schedStore, env.ctlCache, env.trans, env.metrics, nil, nil)
 
 	log := env.worker.Process(context.Background(), j)
 
-	if log.Path != "resume" {
-		t.Fatalf("expected path=resume, got %s", log.Path)
+	if log.Path != "resume" || log.Result != "committed" || log.DropReason != "" {
+		t.Fatalf("expected path=resume result=committed drop_reason=\"\", got path=%s result=%s drop_reason=%s", log.Path, log.Result, log.DropReason)
 	}
-	if readRawCalls != 2 {
-		t.Fatalf("expected each counter read exactly once (2 calls), got %d", readRawCalls)
+
+	hookMu.Lock()
+	c1 := oidCounts[cntOID1]
+	c2 := oidCounts[cntOID2]
+	totalReads := 0
+	for _, c := range oidCounts {
+		totalReads += c
+	}
+	hookMu.Unlock()
+
+	if c1 != 1 || c2 != 1 || totalReads != 2 {
+		t.Fatalf("expected ingress 1 and 2 read exactly once each and total 2, got c1=%d c2=%d total=%d", c1, c2, totalReads)
+	}
+
+	if env.trans.DiscoverCalls != 1 {
+		t.Fatalf("expected 1 DISCOVER call, got %d", env.trans.DiscoverCalls)
+	}
+	if env.trans.TransitionCalls != 0 {
+		t.Fatalf("expected 0 TRANSITION calls, got %d", env.trans.TransitionCalls)
+	}
+	if env.stateStore.CASCalls()-casBefore != 1 {
+		t.Fatalf("expected 1 CAS call (CAS2), got %d", env.stateStore.CASCalls()-casBefore)
+	}
+
+	rawAfter, err := env.stateStore.Read(context.Background(), oidState, j.Key)
+	if err != nil {
+		t.Fatalf("stateStore.Read failed: %v", err)
+	}
+	stAfter, err := state.Decode(rawAfter)
+	if err != nil {
+		t.Fatalf("state.Decode failed: %v", err)
+	}
+	if stAfter.Pending != nil {
+		t.Fatal("expected PENDING to be cleared after resume commit")
+	}
+
+	hasKey, err := env.schedStore.HasKey(context.Background(), schedOID100, j.Key)
+	if err != nil || !hasKey {
+		t.Fatalf("expected schedule entry kept (open day 100), hasKey=%v err=%v", hasKey, err)
 	}
 }
 
@@ -709,8 +837,8 @@ func TestU_WO_10(t *testing.T) {
 
 	// Job 1: sees PENDING -> defers and puts into cache
 	log1 := env.worker.Process(context.Background(), j1)
-	if log1.Path != "defer_pending" || log1.Result != "deferred" {
-		t.Fatalf("job 1: expected defer_pending/deferred, got %s/%s", log1.Path, log1.Result)
+	if log1.Path != "defer_pending" || log1.Result != "deferred" || log1.DropReason != "" {
+		t.Fatalf("job 1: expected defer_pending/deferred drop_reason=\"\", got %s/%s/%s", log1.Path, log1.Result, log1.DropReason)
 	}
 	if pc.Len() != 1 {
 		t.Fatalf("job 1: expected cache len=1, got %d", pc.Len())
@@ -729,8 +857,8 @@ func TestU_WO_10(t *testing.T) {
 	}
 
 	log2 := env.worker.Process(context.Background(), j1)
-	if log2.Path != "defer_pending" || log2.Result != "deferred" {
-		t.Fatalf("job 2: expected defer_pending/deferred, got %s/%s", log2.Path, log2.Result)
+	if log2.Path != "defer_pending" || log2.Result != "deferred" || log2.DropReason != "" {
+		t.Fatalf("job 2: expected defer_pending/deferred drop_reason=\"\", got %s/%s/%s", log2.Path, log2.Result, log2.DropReason)
 	}
 	if stateReadCalls != 0 {
 		t.Fatalf("job 2: expected 0 state Read, got %d", stateReadCalls)
@@ -769,8 +897,8 @@ func TestU_WO_10(t *testing.T) {
 
 	stateReadCalls = 0
 	log3 := env.worker.Process(context.Background(), j1)
-	if log3.Path != "resume" {
-		t.Fatalf("job 3: expected path=resume, got %s", log3.Path)
+	if log3.Path != "resume" || log3.Result != "committed" || log3.DropReason != "" {
+		t.Fatalf("job 3: expected path=resume result=committed drop_reason=\"\", got path=%s result=%s drop_reason=%s", log3.Path, log3.Result, log3.DropReason)
 	}
 	if stateReadCalls == 0 {
 		t.Fatal("job 3: expected state read for expired lease")
@@ -825,12 +953,24 @@ func TestU_WO_11(t *testing.T) {
 			return resp, nil
 		}
 
+		claim := captureClaim(t, env)
+
 		log := env.worker.Process(context.Background(), j)
-		if log.TransitionOutcome != "COMPLETED" || log.Result != "committed" {
-			t.Fatalf("expected COMPLETED/committed, got outcome=%s result=%s", log.TransitionOutcome, log.Result)
+		if claim.State == nil || claim.State.Pending == nil {
+			t.Fatal("expected captured claim with PENDING")
+		}
+		if log.TransitionOutcome != "COMPLETED" || log.Result != "committed" || log.DropReason != "" || log.Path != "transition" {
+			t.Fatalf("expected COMPLETED/committed drop_reason=\"\" path=transition, got outcome=%s result=%s drop_reason=%s path=%s", log.TransitionOutcome, log.Result, log.DropReason, log.Path)
+		}
+		if env.trans.DiscoverCalls != 1 || env.trans.TransitionCalls != 1 {
+			t.Fatalf("expected 1 DISCOVER and 1 TRANSITION call, got %d and %d", env.trans.DiscoverCalls, env.trans.TransitionCalls)
 		}
 		if _, ok := pc.Get(j.InflightKey(), uint64(nowSec*1000)); ok {
 			t.Fatal("expected cache entry to be deleted after COMPLETED transition")
+		}
+		hasEntry, _ := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+		if hasEntry {
+			t.Fatal("expected entry to be deleted after commit")
 		}
 	})
 
@@ -909,9 +1049,24 @@ func TestU_WO_11(t *testing.T) {
 			return resp, nil
 		}
 
+		claim := captureClaim(t, envBusy)
+
 		log := envBusy.worker.Process(context.Background(), j)
-		if log.TransitionOutcome != "BUSY" || log.Result != "deferred" {
-			t.Fatalf("expected BUSY/deferred, got outcome=%s result=%s", log.TransitionOutcome, log.Result)
+		if log.TransitionOutcome != "BUSY" || log.Result != "deferred" || log.DropReason != "" || log.Path != "transition" {
+			t.Fatalf("expected BUSY/deferred drop_reason=\"\" path=transition, got outcome=%s result=%s drop_reason=%s path=%s", log.TransitionOutcome, log.Result, log.DropReason, log.Path)
+		}
+		if envBusy.trans.DiscoverCalls != 1 || envBusy.trans.TransitionCalls != envBusy.cfg.TransitionMaxAttempts {
+			t.Fatalf("expected 1 DISCOVER and %d TRANSITION calls, got %d and %d", envBusy.cfg.TransitionMaxAttempts, envBusy.trans.DiscoverCalls, envBusy.trans.TransitionCalls)
+		}
+
+		rawAfter, _ := envBusy.stateStore.Read(context.Background(), oidState, j.Key)
+		stAfter, _ := state.Decode(rawAfter)
+		if stAfter.Pending == nil || stAfter.Pending.JobID != claim.State.Pending.JobID {
+			t.Fatalf("expected PENDING with JobID %v, got %+v", claim.State.Pending.JobID, stAfter.Pending)
+		}
+		hasEntry, _ := envBusy.schedStore.HasKey(context.Background(), schedOID, j.Key)
+		if !hasEntry {
+			t.Fatal("expected entry to be kept after BUSY")
 		}
 
 		nowMs := uint64(nowSec * 1000)
@@ -980,13 +1135,24 @@ func TestU_WO_12(t *testing.T) {
 			return resp, nil
 		}
 
+		claim := captureClaim(t, env)
 		log := env.worker.Process(context.Background(), j)
 
 		if transitionCalls != 2 {
 			t.Fatalf("expected 2 transition calls, got %d", transitionCalls)
 		}
-		if log.TransitionOutcome != "COMPLETED" || log.Result != "committed" {
-			t.Fatalf("expected COMPLETED/committed, got outcome=%s result=%s", log.TransitionOutcome, log.Result)
+		if log.TransitionOutcome != "COMPLETED" || log.Result != "committed" || log.DropReason != "" || log.Path != "transition" {
+			t.Fatalf("expected COMPLETED/committed drop_reason=\"\" path=transition, got outcome=%s result=%s drop_reason=%s path=%s", log.TransitionOutcome, log.Result, log.DropReason, log.Path)
+		}
+		if env.trans.DiscoverCalls != 1 {
+			t.Fatalf("expected 1 discover call, got %d", env.trans.DiscoverCalls)
+		}
+		if claim.State == nil || claim.State.Pending == nil {
+			t.Fatal("expected captured claim with PENDING")
+		}
+		hasEntry, _ := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+		if hasEntry {
+			t.Fatal("expected schedule entry to be deleted")
 		}
 	})
 
@@ -1035,13 +1201,24 @@ func TestU_WO_12(t *testing.T) {
 			return resp, nil
 		}
 
+		claim := captureClaim(t, env)
 		log := env.worker.Process(context.Background(), j)
 
 		if transitionCalls != 2 {
 			t.Fatalf("expected 2 transition calls, got %d", transitionCalls)
 		}
-		if log.TransitionOutcome != "COMPLETED" || log.Result != "committed" {
-			t.Fatalf("expected COMPLETED/committed, got outcome=%s result=%s", log.TransitionOutcome, log.Result)
+		if log.TransitionOutcome != "COMPLETED" || log.Result != "committed" || log.DropReason != "" || log.Path != "transition" {
+			t.Fatalf("expected COMPLETED/committed drop_reason=\"\" path=transition, got outcome=%s result=%s drop_reason=%s path=%s", log.TransitionOutcome, log.Result, log.DropReason, log.Path)
+		}
+		if env.trans.DiscoverCalls != 1 {
+			t.Fatalf("expected 1 discover call, got %d", env.trans.DiscoverCalls)
+		}
+		if claim.State == nil || claim.State.Pending == nil {
+			t.Fatal("expected captured claim with PENDING")
+		}
+		hasEntry, _ := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+		if hasEntry {
+			t.Fatal("expected schedule entry to be deleted")
 		}
 	})
 
@@ -1083,6 +1260,7 @@ func TestU_WO_12(t *testing.T) {
 			return resp, nil
 		}
 
+		claim := captureClaim(t, env)
 		log := env.worker.Process(context.Background(), j)
 
 		if transitionCalls != 1 {
@@ -1091,8 +1269,8 @@ func TestU_WO_12(t *testing.T) {
 		if log.TransitionOutcome != "UNKNOWN" {
 			t.Fatalf("expected transition outcome UNKNOWN, got %s", log.TransitionOutcome)
 		}
-		if log.Result != "deferred" {
-			t.Fatalf("expected result deferred, got %s", log.Result)
+		if log.Result != "deferred" || log.DropReason != "" || log.Path != "transition" {
+			t.Fatalf("expected result deferred drop_reason=\"\" path=transition, got %s drop_reason=%s path=%s", log.Result, log.DropReason, log.Path)
 		}
 
 		// PENDING state kept
@@ -1104,8 +1282,12 @@ func TestU_WO_12(t *testing.T) {
 		if err != nil {
 			t.Fatalf("state.Decode failed: %v", err)
 		}
-		if stAfter.Pending == nil {
-			t.Fatal("expected PENDING to be kept")
+		if stAfter.Pending == nil || stAfter.Pending.JobID != claim.State.Pending.JobID {
+			t.Fatalf("expected PENDING with JobID %v, got %+v", claim.State.Pending.JobID, stAfter.Pending)
+		}
+		hasEntry, _ := env.schedStore.HasKey(context.Background(), schedOID, j.Key)
+		if !hasEntry {
+			t.Fatal("expected schedule entry kept")
 		}
 	})
 
@@ -1141,8 +1323,12 @@ func TestU_WO_12(t *testing.T) {
 		if log.DropReason != "discover_OVERLOADED" {
 			t.Fatalf("expected drop_reason=discover_OVERLOADED, got %s", log.DropReason)
 		}
-		if log.Result != "dropped" {
-			t.Fatalf("expected result dropped, got %s", log.Result)
+		if log.Result != "dropped" || log.Path != "dropped" {
+			t.Fatalf("expected result dropped path=dropped, got %s path=%s", log.Result, log.Path)
+		}
+		rawAfter, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+		if !bytes.Equal(rawAfter, raw) {
+			t.Fatal("expected state unchanged")
 		}
 	})
 
@@ -1178,8 +1364,12 @@ func TestU_WO_12(t *testing.T) {
 		if log.DropReason != "discover_rpc" {
 			t.Fatalf("expected drop_reason=discover_rpc, got %s", log.DropReason)
 		}
-		if log.Result != "dropped" {
-			t.Fatalf("expected result dropped, got %s", log.Result)
+		if log.Result != "dropped" || log.Path != "dropped" {
+			t.Fatalf("expected result dropped path=dropped, got %s path=%s", log.Result, log.Path)
+		}
+		rawAfter, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+		if !bytes.Equal(rawAfter, raw) {
+			t.Fatal("expected state unchanged")
 		}
 	})
 }
@@ -1223,57 +1413,83 @@ func TestU_WO_13(t *testing.T) {
 			env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
 			env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
 
-			var capturedJobID string
+			claim := captureClaim(t, env)
+
 			env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
-				capturedJobID = req.JobID
 				resp := env.trans.DefaultTransitionResp
 				resp.JobID = req.JobID
 				resp.Outcome = outcome
 				return resp, nil
 			}
 
+			casBefore := env.stateStore.CASCalls()
 			insertsBefore := env.schedStore.InsertCalls()
+			deletesBefore := env.schedStore.DeleteKeyCalls()
 			requeuedBefore := env.metrics.Snapshot(0, 0).TransitionRequeued
 
 			log := env.worker.Process(context.Background(), j)
 
+			if log.Path != "transition" {
+				t.Fatalf("expected path=transition, got %s", log.Path)
+			}
+			if log.DropReason != "" {
+				t.Fatalf("expected drop_reason=\"\", got %s", log.DropReason)
+			}
+			if log.TransitionOutcome != outcome.String() {
+				t.Fatalf("expected transition_outcome=%s, got %s", outcome.String(), log.TransitionOutcome)
+			}
 			if log.Result != "deferred" {
 				t.Fatalf("expected result=deferred, got %s", log.Result)
 			}
 			if !log.LeaseRequeued {
 				t.Fatal("expected lease_requeued=true")
 			}
-			if log.GenAfter == nil || *log.GenAfter != 3 { // gen 1 -> CAS1 gen 2 -> requeue gen 3
-				t.Fatalf("expected gen_after=3, got %v", log.GenAfter)
+			if claim.State == nil || claim.State.Pending == nil {
+				t.Fatal("expected captured claim with PENDING")
 			}
-			if env.metrics.Snapshot(0, 0).TransitionRequeued != requeuedBefore+1 {
-				t.Fatalf("expected transition_requeued +1, got before=%d after=%d", requeuedBefore, env.metrics.Snapshot(0, 0).TransitionRequeued)
+			expectedGenAfter := claim.State.Generation + 1
+			if log.GenAfter == nil || *log.GenAfter != expectedGenAfter {
+				t.Fatalf("expected gen_after=%d, got %v", expectedGenAfter, log.GenAfter)
+			}
+
+			if env.trans.DiscoverCalls != 1 {
+				t.Fatalf("expected 1 DISCOVER call, got %d", env.trans.DiscoverCalls)
+			}
+			if env.trans.TransitionCalls != 2 {
+				t.Fatalf("expected 2 TRANSITION calls, got %d", env.trans.TransitionCalls)
+			}
+			if env.stateStore.CASCalls()-casBefore != 2 {
+				t.Fatalf("expected stateStore.CASCalls to increase by 2 (CAS1 and requeue CAS), got %d", env.stateStore.CASCalls()-casBefore)
+			}
+
+			if len(env.trans.TransitionRequests) != 2 {
+				t.Fatalf("expected 2 TransitionRequests, got %d", len(env.trans.TransitionRequests))
+			}
+			for idx, req := range env.trans.TransitionRequests {
+				if req.JobID != claim.State.Pending.JobID {
+					t.Fatalf("request %d: expected JobID %s, got %s", idx, claim.State.Pending.JobID, req.JobID)
+				}
+			}
+
+			// raw state after job byte-identical to state.Encode of claim with Gen+1 and LeaseUntil=now+requeue_delay
+			nowMs := uint64(nowSec * 1000)
+			expectedState := *claim.State
+			expectedState.Generation = claim.State.Generation + 1
+			pCopy := *claim.State.Pending
+			pCopy.LeaseUntilUnixMs = nowMs + 60000
+			expectedState.Pending = &pCopy
+
+			expectedRaw, err := state.Encode(expectedState)
+			if err != nil {
+				t.Fatalf("state.Encode expectedState failed: %v", err)
 			}
 
 			rawAfter, err := env.stateStore.Read(context.Background(), oidState, j.Key)
 			if err != nil {
 				t.Fatalf("stateStore.Read failed: %v", err)
 			}
-			stAfter, err := state.Decode(rawAfter)
-			if err != nil {
-				t.Fatalf("state.Decode failed: %v", err)
-			}
-			if stAfter.Generation != 3 {
-				t.Fatalf("expected generation 3, got %d", stAfter.Generation)
-			}
-			if stAfter.Pending == nil {
-				t.Fatal("expected PENDING to be present")
-			}
-			if stAfter.Pending.JobID != capturedJobID {
-				t.Fatalf("expected JobID %s kept, got %s", capturedJobID, stAfter.Pending.JobID)
-			}
-			if stAfter.Pending.Target != "COLD" {
-				t.Fatalf("expected Target COLD kept, got %s", stAfter.Pending.Target)
-			}
-			nowMs := uint64(nowSec * 1000)
-			expectedLease := nowMs + 60000
-			if stAfter.Pending.LeaseUntilUnixMs != expectedLease {
-				t.Fatalf("expected lease_until %d, got %d", expectedLease, stAfter.Pending.LeaseUntilUnixMs)
+			if !bytes.Equal(rawAfter, expectedRaw) {
+				t.Fatal("expected raw state after job to match byte-for-byte encoded expectedState")
 			}
 
 			// Entry 99 kept
@@ -1282,9 +1498,16 @@ func TestU_WO_13(t *testing.T) {
 				t.Fatalf("expected entry 99 kept, hasKey=%v err=%v", hasKey, err)
 			}
 
-			// No schedule Insert
+			// InsertCalls and DeleteKeyCalls unchanged
 			if env.schedStore.InsertCalls() != insertsBefore {
-				t.Fatalf("expected no schedule insert, got calls before=%d after=%d", insertsBefore, env.schedStore.InsertCalls())
+				t.Fatalf("expected no schedule insert, got before=%d after=%d", insertsBefore, env.schedStore.InsertCalls())
+			}
+			if env.schedStore.DeleteKeyCalls() != deletesBefore {
+				t.Fatalf("expected no schedule delete_key, got before=%d after=%d", deletesBefore, env.schedStore.DeleteKeyCalls())
+			}
+
+			if env.metrics.Snapshot(0, 0).TransitionRequeued != requeuedBefore+1 {
+				t.Fatalf("expected transition_requeued +1, got before=%d after=%d", requeuedBefore, env.metrics.Snapshot(0, 0).TransitionRequeued)
 			}
 		})
 	}
@@ -1326,6 +1549,8 @@ func TestU_WO_14(t *testing.T) {
 			env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
 			env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
 
+			claim := captureClaim(t, env)
+
 			var rawAfterCAS1 []byte
 			env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
 				// Capture raw state after CAS1
@@ -1340,11 +1565,22 @@ func TestU_WO_14(t *testing.T) {
 
 			log := env.worker.Process(context.Background(), j)
 
-			if log.Result != "deferred" {
-				t.Fatalf("expected result=deferred, got %s", log.Result)
+			if log.Result != "deferred" || log.Path != "transition" || log.DropReason != "" || log.TransitionOutcome != outcome.String() {
+				t.Fatalf("expected result=deferred path=transition drop_reason=\"\" outcome=%s, got result=%s path=%s drop_reason=%s outcome=%s",
+					outcome.String(), log.Result, log.Path, log.DropReason, log.TransitionOutcome)
 			}
 			if log.LeaseRequeued {
 				t.Fatal("expected lease_requeued=false")
+			}
+			if env.trans.DiscoverCalls != 1 {
+				t.Fatalf("expected 1 DISCOVER call, got %d", env.trans.DiscoverCalls)
+			}
+			expectedTransCalls := 1
+			if outcome == tp.OutcomeBusy {
+				expectedTransCalls = env.cfg.TransitionMaxAttempts
+			}
+			if env.trans.TransitionCalls != expectedTransCalls {
+				t.Fatalf("expected %d TRANSITION calls, got %d", expectedTransCalls, env.trans.TransitionCalls)
 			}
 			// Only CAS1 was executed (1 call)
 			if env.stateStore.CASCalls()-casCallsBefore != 1 {
@@ -1357,6 +1593,14 @@ func TestU_WO_14(t *testing.T) {
 			}
 			if !bytes.Equal(rawAfter, rawAfterCAS1) {
 				t.Fatal("expected raw PENDING to match exact bytes after CAS1")
+			}
+			stAfter, _ := state.Decode(rawAfter)
+			if stAfter.Pending == nil || stAfter.Pending.JobID != claim.State.Pending.JobID {
+				t.Fatalf("expected PENDING with JobID %v, got %+v", claim.State.Pending.JobID, stAfter.Pending)
+			}
+			hasEntry, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+			if !hasEntry {
+				t.Fatal("expected schedule entry 99 kept")
 			}
 		})
 	}
@@ -1395,6 +1639,8 @@ func TestU_WO_15(t *testing.T) {
 	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
 	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
 
+	claim := captureClaim(t, env)
+
 	// During transition, advance clock so that now + requeue_delay >= lease_until
 	// Initial lease_ms is 3600000. If we advance clock by 3550000 ms, remaining lease is 50000 ms (< 60000 ms requeue_delay).
 	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
@@ -1409,15 +1655,31 @@ func TestU_WO_15(t *testing.T) {
 
 	log := env.worker.Process(context.Background(), j)
 
-	if log.Result != "deferred" {
-		t.Fatalf("expected result=deferred, got %s", log.Result)
+	if log.Result != "deferred" || log.Path != "transition" || log.DropReason != "" || log.TransitionOutcome != "OVERLOADED" {
+		t.Fatalf("expected result=deferred path=transition drop_reason=\"\" outcome=OVERLOADED, got result=%s path=%s drop_reason=%s outcome=%s",
+			log.Result, log.Path, log.DropReason, log.TransitionOutcome)
 	}
 	if log.LeaseRequeued {
 		t.Fatal("expected lease_requeued=false")
 	}
+	if env.trans.DiscoverCalls != 1 {
+		t.Fatalf("expected 1 DISCOVER call, got %d", env.trans.DiscoverCalls)
+	}
+	if env.trans.TransitionCalls != 1 {
+		t.Fatalf("expected 1 TRANSITION call, got %d", env.trans.TransitionCalls)
+	}
 	// No CAS after CAS1
 	if env.stateStore.CASCalls()-casCallsBefore != 1 {
 		t.Fatalf("expected no CAS after CAS1, got %d", env.stateStore.CASCalls()-casCallsBefore)
+	}
+	rawAfter, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+	stAfter, _ := state.Decode(rawAfter)
+	if stAfter.Pending == nil || stAfter.Pending.JobID != claim.State.Pending.JobID {
+		t.Fatalf("expected PENDING with JobID %v, got %+v", claim.State.Pending.JobID, stAfter.Pending)
+	}
+	hasEntry, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+	if !hasEntry {
+		t.Fatal("expected schedule entry 99 kept")
 	}
 }
 
@@ -1476,9 +1738,19 @@ func TestU_WO_16(t *testing.T) {
 			return nil
 		}
 
+		claim := captureClaim(t, env)
 		log := env.worker.Process(context.Background(), j)
-		if log.Result != "conflict" {
-			t.Fatalf("expected result=conflict, got %s", log.Result)
+		if log.Result != "conflict" || log.Path != "transition" || log.DropReason != "" {
+			t.Fatalf("expected result=conflict path=transition drop_reason=\"\", got result=%s path=%s drop_reason=%s", log.Result, log.Path, log.DropReason)
+		}
+		rawAfter, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+		stAfter, _ := state.Decode(rawAfter)
+		if stAfter.Pending == nil || stAfter.Pending.JobID != claim.State.Pending.JobID {
+			t.Fatalf("expected PENDING with JobID %v, got %+v", claim.State.Pending.JobID, stAfter.Pending)
+		}
+		hasEntry, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+		if !hasEntry {
+			t.Fatal("expected schedule entry 99 kept")
 		}
 	})
 
@@ -1533,9 +1805,20 @@ func TestU_WO_16(t *testing.T) {
 			return nil
 		}
 
+		claim := captureClaim(t, env)
 		log := env.worker.Process(context.Background(), j)
-		if log.Result != "deferred" || !log.LeaseRequeued {
-			t.Fatalf("expected deferred/lease_requeued=true, got result=%s lease_requeued=%v", log.Result, log.LeaseRequeued)
+		if log.Result != "deferred" || !log.LeaseRequeued || log.Path != "transition" || log.DropReason != "" {
+			t.Fatalf("expected deferred/lease_requeued=true path=transition drop_reason=\"\", got result=%s lease_requeued=%v path=%s drop_reason=%s",
+				log.Result, log.LeaseRequeued, log.Path, log.DropReason)
+		}
+		rawAfter, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+		stAfter, _ := state.Decode(rawAfter)
+		if stAfter.Pending == nil || stAfter.Pending.JobID != claim.State.Pending.JobID {
+			t.Fatalf("expected PENDING with JobID %v, got %+v", claim.State.Pending.JobID, stAfter.Pending)
+		}
+		hasEntry, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+		if !hasEntry {
+			t.Fatal("expected schedule entry 99 kept")
 		}
 	})
 
@@ -1587,9 +1870,19 @@ func TestU_WO_16(t *testing.T) {
 			return nil
 		}
 
+		claim := captureClaim(t, env)
 		log := env.worker.Process(context.Background(), j)
-		if log.Result != "dropped" || log.DropReason != "cas_unknown_not_applied" {
-			t.Fatalf("expected dropped/cas_unknown_not_applied, got result=%s drop_reason=%s", log.Result, log.DropReason)
+		if log.Result != "dropped" || log.DropReason != "cas_unknown_not_applied" || log.Path != "transition" {
+			t.Fatalf("expected dropped/cas_unknown_not_applied path=transition, got result=%s drop_reason=%s path=%s", log.Result, log.DropReason, log.Path)
+		}
+		rawAfter, _ := env.stateStore.Read(context.Background(), oidState, j.Key)
+		stAfter, _ := state.Decode(rawAfter)
+		if stAfter.Pending == nil || stAfter.Pending.JobID != claim.State.Pending.JobID {
+			t.Fatalf("expected PENDING with JobID %v, got %+v", claim.State.Pending.JobID, stAfter.Pending)
+		}
+		hasEntry, _ := env.schedStore.HasKey(context.Background(), schedOID99, j.Key)
+		if !hasEntry {
+			t.Fatal("expected schedule entry 99 kept")
 		}
 	})
 }
@@ -1660,6 +1953,7 @@ func TestU_WO_18(t *testing.T) {
 	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
 	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
 
+	claimA := captureClaim(t, env)
 	blockA := make(chan struct{})
 	unblockA := make(chan struct{})
 	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
@@ -1740,8 +2034,15 @@ func TestU_WO_18(t *testing.T) {
 	if len(logsA) != 1 {
 		t.Fatalf("expected exactly 1 log for A, got %d", len(logsA))
 	}
-	if logsA[0].Path != "transition" || logsA[0].Result != "committed" {
-		t.Fatalf("expected A path=transition result=committed, got path=%s result=%s", logsA[0].Path, logsA[0].Result)
+	if logsA[0].Path != "transition" || logsA[0].Result != "committed" || logsA[0].DropReason != "" {
+		t.Fatalf("expected A path=transition result=committed drop_reason=\"\", got path=%s result=%s drop_reason=%s", logsA[0].Path, logsA[0].Result, logsA[0].DropReason)
+	}
+	if claimA.State == nil {
+		t.Fatal("expected claimA")
+	}
+	hasEntryA, _ := env.schedStore.HasKey(context.Background(), schedOIDA, jA.Key)
+	if hasEntryA {
+		t.Fatal("expected entry A deleted after commit")
 	}
 	if len(logsB) != 1 {
 		t.Fatalf("expected exactly 1 log for B, got %d", len(logsB))
@@ -1779,6 +2080,7 @@ func TestU_WO_19(t *testing.T) {
 	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
 	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
 
+	claimA := captureClaim(t, env)
 	blockA := make(chan struct{})
 	unblockA := make(chan struct{})
 	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
@@ -1829,8 +2131,15 @@ func TestU_WO_19(t *testing.T) {
 		t.Fatal("timed out waiting for emitCalled")
 	}
 
-	if emitLog.Result != "committed" {
-		t.Fatalf("expected committed, got %s", emitLog.Result)
+	if emitLog.Result != "committed" || emitLog.Path != "transition" || emitLog.DropReason != "" {
+		t.Fatalf("expected committed path=transition drop_reason=\"\", got %s path=%s drop_reason=%s", emitLog.Result, emitLog.Path, emitLog.DropReason)
+	}
+	if claimA.State == nil {
+		t.Fatal("expected claimA")
+	}
+	hasEntryA, _ := env.schedStore.HasKey(context.Background(), schedOIDA, jA.Key)
+	if hasEntryA {
+		t.Fatal("expected entry A deleted after commit")
 	}
 
 	// After emit, TryAdd must succeed
@@ -1979,8 +2288,12 @@ func TestU_WO_20(t *testing.T) {
 		t.Fatal("timed out waiting for C to complete")
 	}
 
-	if logC.Result != "committed" {
-		t.Fatalf("expected C committed, got %s", logC.Result)
+	if logC.Result != "committed" || logC.Path != "transition" || logC.DropReason != "" {
+		t.Fatalf("expected C committed path=transition drop_reason=\"\", got %s path=%s drop_reason=%s", logC.Result, logC.Path, logC.DropReason)
+	}
+	hasEntryC, _ := schedStore.HasKey(context.Background(), schedOIDC, jC.Key)
+	if hasEntryC {
+		t.Fatal("expected entry C deleted after commit")
 	}
 	if logC.LaneWaitMs == nil {
 		t.Fatal("expected C lane_wait_ms != nil")
@@ -2219,11 +2532,19 @@ func TestU_WO_22(t *testing.T) {
 	if maxConcurrent.Load() < 2 {
 		t.Fatalf("expected max concurrent transitions >= 2, got %d", maxConcurrent.Load())
 	}
-	if log1.Result != "committed" {
-		t.Fatalf("expected job 1 committed, got %s", log1.Result)
+	if log1.Result != "committed" || log1.Path != "transition" || log1.DropReason != "" {
+		t.Fatalf("expected job 1 committed path=transition drop_reason=\"\", got %s path=%s drop_reason=%s", log1.Result, log1.Path, log1.DropReason)
 	}
-	if log2.Result != "committed" {
-		t.Fatalf("expected job 2 committed, got %s", log2.Result)
+	if log2.Result != "committed" || log2.Path != "transition" || log2.DropReason != "" {
+		t.Fatalf("expected job 2 committed path=transition drop_reason=\"\", got %s path=%s drop_reason=%s", log2.Result, log2.Path, log2.DropReason)
+	}
+	hasEntry1, _ := env.schedStore.HasKey(context.Background(), schedOID1, j1.Key)
+	if hasEntry1 {
+		t.Fatal("expected entry 1 deleted")
+	}
+	hasEntry2, _ := env.schedStore.HasKey(context.Background(), schedOID2, j2.Key)
+	if hasEntry2 {
+		t.Fatal("expected entry 2 deleted")
 	}
 }
 

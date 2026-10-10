@@ -2359,10 +2359,11 @@ func TestU_WK_40(t *testing.T) {
 		t.Fatalf("schedStore.Insert failed: %v", err)
 	}
 
-	env.trans.DiscoverFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
 		env.clk.Set(time.Unix(101*60+11, 0))
-		resp := env.trans.DefaultDiscoverResp
+		resp := env.trans.DefaultTransitionResp
 		resp.JobID = req.JobID
+		resp.Outcome = tp.OutcomeCompleted
 		return resp, nil
 	}
 

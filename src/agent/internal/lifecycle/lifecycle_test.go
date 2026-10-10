@@ -6,8 +6,11 @@
 package lifecycle
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -637,6 +640,12 @@ func (s *safeBuffer) String() string {
 	return s.buf.String()
 }
 
+func (s *safeBuffer) Bytes() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]byte(nil), s.buf.Bytes()...)
+}
+
 // U-WO-23: Once with lane size 1, capacity 1: 3 transition jobs and 2 recalc jobs -> summary Jobs=5, Committed=5; max concurrent TRANSITION = 1; 5 logs
 func TestU_WO_23(t *testing.T) {
 	nowSec := int64(300)
@@ -817,23 +826,65 @@ func TestU_WO_24(t *testing.T) {
 	raw2, _ := state.Encode(st2)
 	_ = stateStore.CAS(context.Background(), oidState, "k_trans2", nil, raw2)
 
-	var cas1CountJ2 atomic.Int32
+	var rawCAS1_J1 []byte
+	var claimJ1 *state.State
+	var claimMu sync.Mutex
+	var casCallsJ2 atomic.Int32
+	var casDeleteCallsJ2 atomic.Int32
 	stateStore.CASHook = func(n int, oid, key string, cur, next []byte) error {
-		if key == "k_trans2" {
-			st, err := state.Decode(next)
-			if err == nil && st.Pending != nil {
-				cas1CountJ2.Add(1)
+		if key == "k_trans1" {
+			claimMu.Lock()
+			if rawCAS1_J1 == nil {
+				rawCAS1_J1 = append([]byte(nil), next...)
+				if st, err := state.Decode(next); err == nil {
+					claimJ1 = &st
+				}
 			}
+			claimMu.Unlock()
+		}
+		if key == "k_trans2" {
+			casCallsJ2.Add(1)
+		}
+		return nil
+	}
+	stateStore.CASDeleteHook = func(n int, oid, key string, cur []byte) error {
+		if key == "k_trans2" {
+			casDeleteCallsJ2.Add(1)
 		}
 		return nil
 	}
 
+	var insertCallsJ2 atomic.Int32
+	var deleteKeyCallsJ2 atomic.Int32
+	schedStore.InsertHook = func(n int, oid, key string) error {
+		if key == "k_trans2" {
+			insertCallsJ2.Add(1)
+		}
+		return nil
+	}
+	schedStore.DeleteKeyHook = func(n int, oid, key string) error {
+		if key == "k_trans2" {
+			deleteKeyCallsJ2.Add(1)
+		}
+		return nil
+	}
+
+	var transitionCallsJ2 atomic.Int32
+	var capturedTransitionReqJ1 tp.Request
+	var transReqMu sync.Mutex
+
 	j1Running := make(chan struct{})
 	trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
 		if string(req.Key) == "k_trans1" {
+			transReqMu.Lock()
+			capturedTransitionReqJ1 = req
+			transReqMu.Unlock()
 			close(j1Running)
 			<-ctx.Done()
 			return tp.Response{}, ctx.Err()
+		}
+		if string(req.Key) == "k_trans2" {
+			transitionCallsJ2.Add(1)
 		}
 		resp := trans.DefaultTransitionResp
 		resp.JobID = req.JobID
@@ -873,6 +924,20 @@ func TestU_WO_24(t *testing.T) {
 		t.Fatal("timed out waiting for j1 to enter TransitionFunc")
 	}
 
+	// Barrier: wait until metrics has transition_lane_queued = 1 and transition_lane_active = 1
+	barrierDeadline := time.Now().Add(2 * time.Second)
+	for {
+		snap := metrics.Snapshot(0, 0)
+		if snap.TransitionLaneActive == 1 && snap.TransitionLaneQueued == 1 {
+			break
+		}
+		if time.Now().After(barrierDeadline) {
+			t.Fatalf("timed out waiting for lane active=1 and queued=1 (snap: active=%d queued=%d)",
+				snap.TransitionLaneActive, snap.TransitionLaneQueued)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	// Stop signal while j1 is in transition and j2 is in lane
 	cancelSig()
 
@@ -885,26 +950,90 @@ func TestU_WO_24(t *testing.T) {
 		t.Fatal("Run timed out on shutdown")
 	}
 
-	if cas1CountJ2.Load() != 0 {
-		t.Fatalf("expected 0 CAS1 calls for j2, got %d", cas1CountJ2.Load())
+	lane.Wait()
+
+	// Parse logs: exactly 2 job logs, one per key_hex
+	scanner := bufio.NewScanner(bytes.NewReader(safeBuf.Bytes()))
+	jobLogs := make(map[string]map[string]any)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal(line, &m); err != nil {
+			continue
+		}
+		if m["event"] == "job" {
+			kHex, _ := m["key_hex"].(string)
+			jobLogs[kHex] = m
+		}
 	}
 
-	// Verify j1's PENDING is kept
+	hex1 := hex.EncodeToString([]byte("k_trans1"))
+	hex2 := hex.EncodeToString([]byte("k_trans2"))
+
+	if len(jobLogs) != 2 {
+		t.Fatalf("expected exactly 2 job logs, got %d. Logs:\n%s", len(jobLogs), safeBuf.String())
+	}
+
+	log1, ok1 := jobLogs[hex1]
+	if !ok1 {
+		t.Fatalf("expected job log for k_trans1 (hex %s)", hex1)
+	}
+	if log1["path"] != "transition" || log1["result"] != "deferred" || log1["transition_outcome"] != "UNKNOWN" || log1["lease_requeued"] != false {
+		t.Fatalf("job 1 log mismatch: path=%v result=%v outcome=%v requeued=%v",
+			log1["path"], log1["result"], log1["transition_outcome"], log1["lease_requeued"])
+	}
+
+	log2, ok2 := jobLogs[hex2]
+	if !ok2 {
+		t.Fatalf("expected job log for k_trans2 (hex %s)", hex2)
+	}
+	if log2["result"] != "dropped" || log2["drop_reason"] != "transition_lane_canceled" {
+		t.Fatalf("job 2 log mismatch: result=%v drop_reason=%v", log2["result"], log2["drop_reason"])
+	}
+	if outcome2, ok := log2["transition_outcome"]; ok && outcome2 != "" {
+		t.Fatalf("job 2 transition_outcome expected \"\", got %v", outcome2)
+	}
+
+	// Job 1 assertions
 	rawJ1, err := stateStore.Read(context.Background(), oidState, "k_trans1")
 	if err != nil {
 		t.Fatalf("stateStore.Read j1 failed: %v", err)
 	}
-	stJ1, err := state.Decode(rawJ1)
-	if err != nil {
-		t.Fatalf("state.Decode j1 failed: %v", err)
+	claimMu.Lock()
+	if !bytes.Equal(rawJ1, rawCAS1_J1) {
+		t.Fatal("expected j1 raw state byte-identical to raw CAS1")
 	}
-	if stJ1.Pending == nil {
-		t.Fatal("expected j1 PENDING to be kept")
+	transReqMu.Lock()
+	if capturedTransitionReqJ1.JobID != claimJ1.Pending.JobID {
+		t.Fatalf("expected j1 TRANSITION req JobID %s, got %s", claimJ1.Pending.JobID, capturedTransitionReqJ1.JobID)
 	}
+	transReqMu.Unlock()
+	claimMu.Unlock()
 
-	// Verify exactly 2 logs
-	numLogs := safeBuf.Count([]byte("\n"))
-	if numLogs != 2 {
-		t.Fatalf("expected 2 logs, got %d. Logs:\n%s", numLogs, safeBuf.String())
+	// Job 2 assertions
+	if casCallsJ2.Load() != 0 {
+		t.Fatalf("expected 0 CAS calls for j2, got %d", casCallsJ2.Load())
+	}
+	if casDeleteCallsJ2.Load() != 0 {
+		t.Fatalf("expected 0 CASDelete calls for j2, got %d", casDeleteCallsJ2.Load())
+	}
+	rawJ2, err := stateStore.Read(context.Background(), oidState, "k_trans2")
+	if err != nil {
+		t.Fatalf("stateStore.Read j2 failed: %v", err)
+	}
+	if !bytes.Equal(rawJ2, raw2) {
+		t.Fatal("expected j2 raw state byte-identical to raw2")
+	}
+	if insertCallsJ2.Load() != 0 {
+		t.Fatalf("expected 0 schedule Insert calls for j2, got %d", insertCallsJ2.Load())
+	}
+	if deleteKeyCallsJ2.Load() != 0 {
+		t.Fatalf("expected 0 schedule DeleteKey calls for j2, got %d", deleteKeyCallsJ2.Load())
+	}
+	if transitionCallsJ2.Load() != 0 {
+		t.Fatalf("expected 0 TRANSITION calls for j2, got %d", transitionCallsJ2.Load())
 	}
 }
