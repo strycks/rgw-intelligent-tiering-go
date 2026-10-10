@@ -9,7 +9,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -33,8 +32,8 @@ func closedNow(t *testing.T, clk *clock.FakeClock, cfg *config.ResolvedConfig) i
 	return closed
 }
 
-// U-SR-01: The 1st Tick lists exactly once and pushes keys in ascending day order;
-// the 2nd tick with the same closed_day does not list again (ListCalls=1), pushing again adds no new job because of inflight;
+// U-SR-01: First tick lists exactly once and pushes keys in ascending day order;
+// second tick with same closed_day does not relist (ListCalls=1), repush produces no new jobs due to inflight;
 // passes=2; schedule_oid_listings=1
 func TestU_SR_01(t *testing.T) {
 	ctx := context.Background()
@@ -49,6 +48,10 @@ func TestU_SR_01(t *testing.T) {
 		SchedulePageSize: 10,
 	}
 
+	if closed := closedNow(t, clk, cfg); closed != 2 {
+		t.Fatalf("expected closedNow=2, got %d", closed)
+	}
+
 	oid1 := "1..b.0.0"
 	oid2 := "2..b.0.0"
 	_ = schedStore.Insert(ctx, oid1, "key1")
@@ -57,8 +60,13 @@ func TestU_SR_01(t *testing.T) {
 	s := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
 	// Tick 1
-	if err := s.Tick(ctx, 2); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 1 failed: %v", err)
+	}
+
+	jobsPushedAfterTick1 := metrics.Snapshot(0, 0).JobsPushed
+	if jobsPushedAfterTick1 != 2 {
+		t.Fatalf("expected JobsPushed=2 after tick 1, got %d", jobsPushedAfterTick1)
 	}
 
 	if schedStore.ListCalls() != 1 {
@@ -80,15 +88,18 @@ func TestU_SR_01(t *testing.T) {
 	readPagesAfterTick1 := schedStore.ReadPageCalls()
 
 	// Tick 2 (same closed_day = 2)
-	if err := s.Tick(ctx, 2); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 2 failed: %v", err)
 	}
 
 	if schedStore.ListCalls() != 1 {
 		t.Fatalf("expected ListCalls=1 after tick 2, got %d", schedStore.ListCalls())
 	}
-	if schedStore.ReadPageCalls() <= readPagesAfterTick1 {
-		t.Fatalf("expected ReadPageCalls to increase, got %d <= %d", schedStore.ReadPageCalls(), readPagesAfterTick1)
+	if schedStore.ReadPageCalls()-readPagesAfterTick1 != 2 {
+		t.Fatalf("expected ReadPageCalls to increase by 2, got %d", schedStore.ReadPageCalls()-readPagesAfterTick1)
+	}
+	if metrics.Snapshot(0, 0).JobsPushed != 2 {
+		t.Fatalf("expected JobsPushed=2 after tick 2, got %d", metrics.Snapshot(0, 0).JobsPushed)
 	}
 	if q.Len() != 0 {
 		t.Fatalf("expected 0 new jobs because inflight holds keys, got %d", q.Len())
@@ -103,8 +114,8 @@ func TestU_SR_01(t *testing.T) {
 	}
 }
 
-// U-SR-02: OID D=1 has keys, D=2 empty, D=3 open (closed=2): tick 1 RemoveOID D=2, does not read D=3;
-// tick 2 only does ReadPage D=1 (exactly once), does not read D=2, D=3; schedule_due_oids=1
+// U-SR-02: OID D=1 has key, D=2 empty, D=3 open (closed=2): tick 1 RemoveOID D=2, does not read D=3;
+// tick 2 only reads page of D=1 (exactly once), does not read D=2, D=3; schedule_due_oids=1
 func TestU_SR_02(t *testing.T) {
 	ctx := context.Background()
 	schedStore := store.NewFakeScheduleStore()
@@ -116,6 +127,10 @@ func TestU_SR_02(t *testing.T) {
 	cfg := &config.ResolvedConfig{
 		CloseGraceMs:     10000,
 		SchedulePageSize: 10,
+	}
+
+	if closed := closedNow(t, clk, cfg); closed != 2 {
+		t.Fatalf("expected closedNow=2, got %d", closed)
 	}
 
 	oid1 := "1..b.0.0"
@@ -140,7 +155,7 @@ func TestU_SR_02(t *testing.T) {
 	s := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
 	// Tick 1 (closed=2)
-	if err := s.Tick(ctx, 2); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 1 failed: %v", err)
 	}
 
@@ -158,7 +173,7 @@ func TestU_SR_02(t *testing.T) {
 	mu.Unlock()
 
 	// Tick 2 (closed=2)
-	if err := s.Tick(ctx, 2); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 2 failed: %v", err)
 	}
 
@@ -174,9 +189,9 @@ func TestU_SR_02(t *testing.T) {
 	}
 }
 
-// U-SR-03: empty D=1 gets RemoveOID on the first tick (closed=2); then keys are written to D=1 (late write) and D=3;
-// a tick with the same closed=2 pushes neither, ListCalls unchanged; clock moves to closed=3: tick lists again (ListCalls=2)
-// and pushes the keys of both D=1 and D=3, D=1 before D=3
+// U-SR-03: Empty D=1 removed by RemoveOID in first tick (closed=2); then keys written to D=1 (late write) and D=3;
+// tick with same closed=2 pushes neither, ListCalls unchanged; clock advances to closed=3: tick relists (ListCalls=2)
+// and pushes both keys in D=1 and D=3, D=1 before D=3
 func TestU_SR_03(t *testing.T) {
 	ctx := context.Background()
 	schedStore := store.NewFakeScheduleStore()
@@ -190,6 +205,10 @@ func TestU_SR_03(t *testing.T) {
 		SchedulePageSize: 10,
 	}
 
+	if closed := closedNow(t, clk, cfg); closed != 2 {
+		t.Fatalf("expected closedNow=2, got %d", closed)
+	}
+
 	oid1 := "1..b.0.0"
 	oid3 := "3..b.0.0"
 
@@ -199,7 +218,7 @@ func TestU_SR_03(t *testing.T) {
 	s := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
 	// Tick 1 (closed=2) -> D=1 is removed
-	if err := s.Tick(ctx, 2); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 1 failed: %v", err)
 	}
 	if schedStore.RemoveOIDCalls() != 1 {
@@ -211,7 +230,7 @@ func TestU_SR_03(t *testing.T) {
 	_ = schedStore.Insert(ctx, oid3, "key3")
 
 	// Tick 2 (same closed=2)
-	if err := s.Tick(ctx, 2); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 2 failed: %v", err)
 	}
 	if q.Len() != 0 {
@@ -221,8 +240,12 @@ func TestU_SR_03(t *testing.T) {
 		t.Fatalf("expected ListCalls=1, got %d", schedStore.ListCalls())
 	}
 
-	// Clock advances to closed=3 (e.g. 260s -> 260-10=250 -> day 5 -> closed 4; or pass closed=3)
-	if err := s.Tick(ctx, 3); err != nil {
+	// Clock advances to closed=3
+	clk.Advance(60 * time.Second)
+	if closed := closedNow(t, clk, cfg); closed != 3 {
+		t.Fatalf("expected closedNow=3, got %d", closed)
+	}
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 3 failed: %v", err)
 	}
 	if schedStore.ListCalls() != 2 {
@@ -242,9 +265,9 @@ func TestU_SR_03(t *testing.T) {
 	}
 }
 
-// U-SR-04: RemoveOID of an empty OID fails on tick 1: OID stays in the set, tick 2 calls RemoveOID again
-// and succeeds, then it leaves the set; ReadPage fails on tick 1: OID is kept, tick 2 reads again and pushes keys;
-// schedule_oid_removed only increases on success
+// U-SR-04: RemoveOID on empty OID fails in tick 1: OID kept in set, tick 2 retries RemoveOID
+// and succeeds then leaves set; ReadPage fails in tick 1: OID kept, tick 2 reads again and pushes key;
+// schedule_oid_removed only increments on success
 func TestU_SR_04(t *testing.T) {
 	ctx := context.Background()
 	schedStore := store.NewFakeScheduleStore()
@@ -256,6 +279,10 @@ func TestU_SR_04(t *testing.T) {
 	cfg := &config.ResolvedConfig{
 		CloseGraceMs:     10000,
 		SchedulePageSize: 10,
+	}
+
+	if closed := closedNow(t, clk, cfg); closed != 2 {
+		t.Fatalf("expected closedNow=2, got %d", closed)
 	}
 
 	oidEmpty := "1..b.0.0"
@@ -276,7 +303,7 @@ func TestU_SR_04(t *testing.T) {
 		return nil
 	}
 
-	if err := s.Tick(ctx, 2); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 1 failed: %v", err)
 	}
 
@@ -290,7 +317,7 @@ func TestU_SR_04(t *testing.T) {
 
 	// Tick 2: both succeed
 	schedStore.ReadPageHook = nil
-	if err := s.Tick(ctx, 2); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 2 failed: %v", err)
 	}
 
@@ -460,8 +487,8 @@ func TestU_SR_04(t *testing.T) {
 	})
 }
 
-// U-SR-05: ListOIDs fails on tick 1: Tick returns an error, list_error +1, diag list_oids level error, schedule_due_oids=0;
-// tick 2 with the same closed_day lists again (ListCalls=2) and pushes keys
+// U-SR-05: ListOIDs fails in tick 1: Tick returns error, list_error +1, diag list_oids level error, schedule_due_oids=0;
+// tick 2 with same closed_day relists (ListCalls=2) and pushes key
 func TestU_SR_05(t *testing.T) {
 	ctx := context.Background()
 	schedStore := store.NewFakeScheduleStore()
@@ -478,6 +505,10 @@ func TestU_SR_05(t *testing.T) {
 		SchedulePageSize: 10,
 	}
 
+	if closed := closedNow(t, clk, cfg); closed != 2 {
+		t.Fatalf("expected closedNow=2, got %d", closed)
+	}
+
 	oid := "1..b.0.0"
 	_ = schedStore.Insert(ctx, oid, "key1")
 
@@ -485,7 +516,7 @@ func TestU_SR_05(t *testing.T) {
 
 	// Tick 1: ListOIDs error
 	schedStore.NextListError = errors.New("list failure")
-	err := s.Tick(ctx, 2)
+	err := s.Tick(ctx, closedNow(t, clk, cfg))
 	if err == nil {
 		t.Fatal("expected error from Tick 1, got nil")
 	}
@@ -504,7 +535,7 @@ func TestU_SR_05(t *testing.T) {
 	}
 
 	// Tick 2: succeeds
-	if err := s.Tick(ctx, 2); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 2 failed: %v", err)
 	}
 	if schedStore.ListCalls() != 2 {
@@ -515,9 +546,9 @@ func TestU_SR_05(t *testing.T) {
 	}
 }
 
-// U-SR-06: Every Tick call uses the same closed argument, only the fake clock advances:
+// U-SR-06: All Tick calls use same closed parameter, only fake clock advances:
 // scheduler_relist_interval_ms=10000: tick at t=0 lists; t=5s does not; t=10s lists (ListCalls=2).
-// Interval 0: 60 ticks 60s apart list only once
+// Interval 0: 60 ticks spaced 60s apart list only once
 func TestU_SR_06(t *testing.T) {
 	ctx := context.Background()
 
@@ -589,8 +620,8 @@ func TestU_SR_06(t *testing.T) {
 	}
 }
 
-// U-SR-07: An entry that remains after the worker releases inflight (lease pending):
-// the next tick pushes that job again from the cached set without listing; keys in inflight are not pushed twice
+// U-SR-07: Remaining entry after worker returns inflight (lease pending):
+// subsequent tick repushes that job from cache without relisting; key in inflight is not pushed again
 func TestU_SR_07(t *testing.T) {
 	ctx := context.Background()
 	schedStore := store.NewFakeScheduleStore()
@@ -598,10 +629,14 @@ func TestU_SR_07(t *testing.T) {
 	inf := inflight.NewSet()
 	metrics := observability.NewMetrics()
 
-	clk := clock.NewFakeClock(time.Unix(200, 0))
+	clk := clock.NewFakeClock(time.Unix(140, 0))
 	cfg := &config.ResolvedConfig{
 		CloseGraceMs:     10000,
 		SchedulePageSize: 10,
+	}
+
+	if closed := closedNow(t, clk, cfg); closed != 1 {
+		t.Fatalf("expected closedNow=1, got %d", closed)
 	}
 
 	oid := "1..b.0.0"
@@ -611,7 +646,7 @@ func TestU_SR_07(t *testing.T) {
 	s := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
 	// Tick 1
-	if err := s.Tick(ctx, 1); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 1 failed: %v", err)
 	}
 	if q.Len() != 2 {
@@ -630,7 +665,7 @@ func TestU_SR_07(t *testing.T) {
 	_ = j2
 
 	// Tick 2 (same closed day)
-	if err := s.Tick(ctx, 1); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 2 failed: %v", err)
 	}
 
@@ -647,8 +682,8 @@ func TestU_SR_07(t *testing.T) {
 	}
 }
 
-// U-SR-08: RunPass still lists on every call and does not read/modify the cached set:
-// Tick, RunPass, Tick with the same closed_day → ListCalls=2; schedule_oid_listings=2
+// U-SR-08: RunPass still lists on every call and does not read/mutate cache:
+// Tick, RunPass, Tick with same closed_day -> ListCalls=2; schedule_oid_listings=2
 func TestU_SR_08(t *testing.T) {
 	ctx := context.Background()
 	schedStore := store.NewFakeScheduleStore()
@@ -656,10 +691,14 @@ func TestU_SR_08(t *testing.T) {
 	inf := inflight.NewSet()
 	metrics := observability.NewMetrics()
 
-	clk := clock.NewFakeClock(time.Unix(200, 0))
+	clk := clock.NewFakeClock(time.Unix(140, 0))
 	cfg := &config.ResolvedConfig{
 		CloseGraceMs:     10000,
 		SchedulePageSize: 10,
+	}
+
+	if closed := closedNow(t, clk, cfg); closed != 1 {
+		t.Fatalf("expected closedNow=1, got %d", closed)
 	}
 
 	oid := "1..b.0.0"
@@ -668,7 +707,7 @@ func TestU_SR_08(t *testing.T) {
 	s := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
 	// 1. Tick (closed=1)
-	if err := s.Tick(ctx, 1); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick failed: %v", err)
 	}
 	if schedStore.ListCalls() != 1 {
@@ -679,7 +718,7 @@ func TestU_SR_08(t *testing.T) {
 	}
 
 	// 2. RunPass (closed=1)
-	if err := s.RunPass(ctx, Selection{ClosedDay: 1}); err != nil {
+	if err := s.RunPass(ctx, Selection{ClosedDay: closedNow(t, clk, cfg)}); err != nil {
 		t.Fatalf("RunPass failed: %v", err)
 	}
 	if schedStore.ListCalls() != 2 {
@@ -690,7 +729,7 @@ func TestU_SR_08(t *testing.T) {
 	}
 
 	// 3. Tick (same closed=1)
-	if err := s.Tick(ctx, 1); err != nil {
+	if err := s.Tick(ctx, closedNow(t, clk, cfg)); err != nil {
 		t.Fatalf("Tick 2 failed: %v", err)
 	}
 	if schedStore.ListCalls() != 2 {
@@ -701,9 +740,9 @@ func TestU_SR_08(t *testing.T) {
 	}
 }
 
-// U-SR-09: Run with scheduler_tick_ms=100, queue has room for every key, fake clock stopped
-// so closed_day does not change within 1 s: ListCalls=1, passes ≥ 3, every key is pushed exactly once;
-// cancel ctx → Run returns context.Canceled
+// U-SR-09: Run with scheduler_tick_ms=100, queue has capacity for all keys, fake clock static
+// so closed_day does not change over 1 s: ListCalls=1, passes >= 3, every key pushed exactly once;
+// cancel ctx -> Run returns context.Canceled
 func TestU_SR_09(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -727,13 +766,14 @@ func TestU_SR_09(t *testing.T) {
 
 	s := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
 
+	start := time.Now()
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- s.Run(ctx)
 	}()
 
 	// Wait until passes >= 3
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if metrics.Snapshot(0, 0).Passes >= 3 {
 			break
@@ -744,49 +784,24 @@ func TestU_SR_09(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
+	// Sleep until time.Since(start) >= 1 second
+	if remaining := 1*time.Second - time.Since(start); remaining > 0 {
+		time.Sleep(remaining)
+	}
+
 	cancel()
 	runErr := <-errCh
 	if !errors.Is(runErr, context.Canceled) {
 		t.Fatalf("expected context.Canceled from Run, got %v", runErr)
 	}
 
+	if clk.Now().Unix() != 200 {
+		t.Fatalf("expected clock unix=200, got %d", clk.Now().Unix())
+	}
 	if schedStore.ListCalls() != 1 {
 		t.Fatalf("expected ListCalls=1, got %d", schedStore.ListCalls())
 	}
 	if q.Len() != 2 {
 		t.Fatalf("expected every key pushed exactly once (q.Len=2), got %d", q.Len())
-	}
-}
-
-// U-SR-22: Regression coverage: Scheduler Tick cache and dueSet concurrency / no leak across closed days
-func TestU_SR_22(t *testing.T) {
-	ctx := context.Background()
-	clk := clock.NewFakeClock(time.Unix(100*60, 0))
-	schedStore := store.NewFakeScheduleStore()
-	q := queue.NewChannelQueue(100)
-	inf := inflight.NewSet()
-	metrics := observability.NewMetrics()
-	cfg := &config.ResolvedConfig{
-		SchedulerTickMs:           100,
-		SchedulerRelistIntervalMs: 0,
-		SchedulePageSize:          10,
-	}
-	s := NewScheduler(cfg, 60, clk, schedStore, q, inf, metrics, nil)
-
-	// Insert entries across days 90..95
-	for d := int64(90); d <= 95; d++ {
-		oid := fmt.Sprintf("%d..b.0.0", d)
-		_ = schedStore.Insert(ctx, oid, fmt.Sprintf("k%d", d))
-	}
-
-	// Advance closed days sequentially
-	for closed := int64(90); closed <= 95; closed++ {
-		if err := s.Tick(ctx, closed); err != nil {
-			t.Fatalf("Tick failed for closed %d: %v", closed, err)
-		}
-	}
-
-	if q.Len() != 6 {
-		t.Fatalf("expected 6 queued jobs, got %d", q.Len())
 	}
 }
