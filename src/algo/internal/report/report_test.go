@@ -1261,6 +1261,226 @@ func TestU_RPT_08(t *testing.T) {
 	if !strings.Contains(md, "Train Ties With Chosen**: 3") {
 		t.Errorf("expected Train Ties With Chosen: 3, got:\n%s", md)
 	}
+
+	// Mutate categories/1GiB to NO_FEASIBLE_CANDIDATE with null ties, null chosen gap
+	full1GPath := filepath.Join(dir, "categories", "1GiB", "full.json")
+	var full1G artifact.FullData
+	if err := artifact.ReadJSON(full1GPath, &full1G, artifact.SchemaFullV3); err != nil {
+		t.Fatal(err)
+	}
+	for i := range full1G.Candidates {
+		full1G.Candidates[i].Feasible = false
+	}
+	writeJSONFile(t, full1GPath, &full1G)
+
+	prop1GPath := filepath.Join(dir, "categories", "1GiB", "proposal.json")
+	var prop1G artifact.ProposalData
+	if err := artifact.ReadJSON(prop1GPath, &prop1G, artifact.SchemaProposalV2); err != nil {
+		t.Fatal(err)
+	}
+	prop1G.Status = "NO_FEASIBLE_CANDIDATE"
+	prop1G.ChosenID = nil
+	prop1G.Chosen = nil
+	prop1G.ChosenGap = nil
+	prop1G.TrainTiesWithChosen = nil
+	prop1G.Stability = &artifact.StabilityStats{K: 2, Spearman: nil}
+	writeJSONFile(t, prop1GPath, &prop1G)
+	_ = os.Remove(filepath.Join(dir, "categories", "1GiB", "proposed_policy.json"))
+
+	md, err = report.GenerateMarkdownReport(dir)
+	if err != nil {
+		t.Fatalf("GenerateMarkdownReport with NO_FEASIBLE_CANDIDATE: %v", err)
+	}
+	cat1GIdx := strings.Index(md, "## Category 1GiB")
+	if cat1GIdx == -1 {
+		t.Fatalf("Category 1GiB not found in report")
+	}
+	md1G := md[cat1GIdx:]
+	if !strings.Contains(md1G, "- **Stability**: k=2, Spearman=-") {
+		t.Errorf("expected NO_FEASIBLE Category 1GiB to have Stability: k=2, Spearman=-")
+	}
+	if !strings.Contains(md1G, "- **Train Ties With Chosen**: -") {
+		t.Errorf("expected NO_FEASIBLE Category 1GiB to have Train Ties: -")
+	}
+	if !strings.Contains(md1G, "- **Chosen Gap**: -") {
+		t.Errorf("expected NO_FEASIBLE Category 1GiB to have Chosen Gap: -")
+	}
+}
+
+// TestU_RPT_09 verifies report renders alpha summary, layer B versus layer A, Pareto and proposal fields per FIX_v3 §9.1.
+// Spec: §9.1 U-RPT-09.
+func TestU_RPT_09(t *testing.T) {
+	dir := createRunDirFixture(t, false)
+
+	// In categories/4KiB:
+	// 1. In sweep.json, create 2 alphas:
+	//    alpha 0.5: kept has feasible candidate
+	//    alpha 0.8: kept has NO feasible candidate
+	swPath := filepath.Join(dir, "categories", "4KiB", "sweep.json")
+	var sw artifact.SweepData
+	if err := artifact.ReadJSON(swPath, &sw, artifact.SchemaSweepV3); err != nil {
+		t.Fatal(err)
+	}
+	rA1 := 0.91
+	rA2 := 0.92
+	candA1 := sw.Alphas[0].Kept[0]
+	candA1.Train.RatioToOpt = &rA1
+	candA1.Test.RatioToOpt = &rA2
+	sw.Alphas[0].Kept[0] = candA1
+	sw.Alphas[0].BestUnconstrained = candA1
+	sw.Alphas[0].Counts = artifact.SweepCounts{
+		RecordsTrain: 11, RecordsTest: 12, PairsTrain: 13, PairsTest: 14,
+	}
+
+	candA2 := candA1
+	candA2.Alpha = 0.8
+	candA2.ID = artifact.FormatCandidateID(0.8, candA2.Theta, 0)
+	candA2.Feasible = false
+	candA2.Train.Total = 145.0
+	rA3 := 1.15
+	candA2.Train.RatioToOpt = &rA3
+	alpha2 := artifact.AlphaArtifact{
+		Alpha:             0.8,
+		Source:            "coarse",
+		Round:             0,
+		NCandidates:       4,
+		ThetaStarID:       candA2.ID,
+		BestUnconstrained: candA2,
+		Kept:              []artifact.CandidateA{candA2},
+		Counts: artifact.SweepCounts{
+			RecordsTrain: 21, RecordsTest: 22, PairsTrain: 23, PairsTest: 24,
+		},
+	}
+	sw.Alphas = append(sw.Alphas, alpha2)
+	writeJSONFile(t, swPath, &sw)
+
+	// 2. In full.json:
+	//    candidate 0 (chosen): transitions null, distinct layer_a ratio
+	//    candidate 1 (baseline): transitions non-null
+	fullPath := filepath.Join(dir, "categories", "4KiB", "full.json")
+	var full artifact.FullData
+	if err := artifact.ReadJSON(fullPath, &full, artifact.SchemaFullV3); err != nil {
+		t.Fatal(err)
+	}
+	full.Candidates[0].Train.Transitions = nil
+	full.Candidates[0].Test.Transitions = nil
+	full.Candidates[0].Train.EvalJobs = 5
+	full.Candidates[0].Test.EvalJobs = 6
+	full.Candidates[0].DeltaTotalTrain = 2.5
+	full.Candidates[0].DeltaTotalTest = 1.25
+	rLayerTrain := 0.888
+	rLayerTest := 0.889
+	full.Candidates[0].LayerA.Train.RatioToOpt = &rLayerTrain
+	full.Candidates[0].LayerA.Test.RatioToOpt = &rLayerTest
+
+	full.Candidates[1].Train.Transitions = map[string]int64{"COLD": 7}
+	full.Candidates[1].Test.Transitions = map[string]int64{"COLD": 8}
+	full.Candidates[1].Train.EvalJobs = 9
+	full.Candidates[1].Test.EvalJobs = 10
+	full.Candidates[1].DeltaTotalTrain = 4.0
+	full.Candidates[1].DeltaTotalTest = 2.0
+	rLayerTrainBase := 0.991
+	rLayerTestBase := 0.992
+	full.Candidates[1].LayerA.Train.RatioToOpt = &rLayerTrainBase
+	full.Candidates[1].LayerA.Test.RatioToOpt = &rLayerTestBase
+	writeJSONFile(t, fullPath, &full)
+
+	// 3. In proposal.json:
+	propPath := filepath.Join(dir, "categories", "4KiB", "proposal.json")
+	var prop artifact.ProposalData
+	if err := artifact.ReadJSON(propPath, &prop, artifact.SchemaProposalV2); err != nil {
+		t.Fatal(err)
+	}
+	prop.Chosen = &full.Candidates[0]
+	prop.Pareto = []string{full.Candidates[0].ID, full.Candidates[1].ID}
+	writeJSONFile(t, propPath, &prop)
+
+	// 4. Mutate category 1GiB to NO_FEASIBLE_CANDIDATE:
+	full1GPath := filepath.Join(dir, "categories", "1GiB", "full.json")
+	var full1G artifact.FullData
+	if err := artifact.ReadJSON(full1GPath, &full1G, artifact.SchemaFullV3); err != nil {
+		t.Fatal(err)
+	}
+	for i := range full1G.Candidates {
+		full1G.Candidates[i].Feasible = false
+	}
+	writeJSONFile(t, full1GPath, &full1G)
+
+	prop1GPath := filepath.Join(dir, "categories", "1GiB", "proposal.json")
+	var prop1G artifact.ProposalData
+	if err := artifact.ReadJSON(prop1GPath, &prop1G, artifact.SchemaProposalV2); err != nil {
+		t.Fatal(err)
+	}
+	prop1G.Status = "NO_FEASIBLE_CANDIDATE"
+	prop1G.ChosenID = nil
+	prop1G.Chosen = nil
+	prop1G.ChosenGap = nil
+	prop1G.TrainTiesWithChosen = nil
+	prop1G.Stability = &artifact.StabilityStats{K: 2, Spearman: nil}
+	writeJSONFile(t, prop1GPath, &prop1G)
+	_ = os.Remove(filepath.Join(dir, "categories", "1GiB", "proposed_policy.json"))
+
+	md, err := report.GenerateMarkdownReport(dir)
+	if err != nil {
+		t.Fatalf("GenerateMarkdownReport: %v", err)
+	}
+
+	// Assert VCS Modified line
+	if !strings.Contains(md, "- **VCS Modified**: `true`") {
+		t.Errorf("expected '- **VCS Modified**: `true`', got:\n%s", md)
+	}
+
+	// Expected Alpha Summary row 1 (feasible candidate exists)
+	expectedAlphaRow1 := fmt.Sprintf("| 0.5 | coarse | 0 | 4 | 11 | 12 | 13 | 14 | 130 | 0.91 | 130 | `%s` | 65 | 0.92 |", candA1.ID)
+	if !strings.Contains(md, expectedAlphaRow1) {
+		t.Errorf("expected Alpha Summary row 1:\n%s\nnot found in report", expectedAlphaRow1)
+	}
+
+	// Expected Alpha Summary row 2 (NO feasible candidate in kept -> '-' for best feasible)
+	expectedAlphaRow2 := fmt.Sprintf("| 0.8 | coarse | 0 | 4 | 21 | 22 | 23 | 24 | - | - | 145 | `%s` | 65 | 0.92 |", candA2.ID)
+	if !strings.Contains(md, expectedAlphaRow2) {
+		t.Errorf("expected Alpha Summary row 2:\n%s\nnot found in report", expectedAlphaRow2)
+	}
+
+	// Expected Layer B vs Layer A row for candidate 0 (transitions null, Layer A ratio train/test)
+	expectedLayerBRow := fmt.Sprintf("| `%s` | 0 | - | - | 5 | 6 | 2.5 | 1.25 | 0.888 | 0.889 |", full.Candidates[0].ID)
+	if !strings.Contains(md, expectedLayerBRow) {
+		t.Errorf("expected Layer B vs Layer A row:\n%s\nnot found in report", expectedLayerBRow)
+	}
+
+	// Expected Pareto line
+	expectedPareto := fmt.Sprintf("- **Pareto**: `%s`, `%s`", full.Candidates[0].ID, full.Candidates[1].ID)
+	if !strings.Contains(md, expectedPareto) {
+		t.Errorf("expected Pareto line:\n%s\nnot found in report", expectedPareto)
+	}
+
+	// Under Category 1GiB: Stability, Train Ties: -, Chosen Gap: -
+	cat1GIdx := strings.Index(md, "## Category 1GiB")
+	if cat1GIdx == -1 {
+		t.Fatalf("Category 1GiB not found in report")
+	}
+	md1G := md[cat1GIdx:]
+	if !strings.Contains(md1G, "- **Stability**: k=2, Spearman=-") {
+		t.Errorf("expected NO_FEASIBLE Category 1GiB to contain '- **Stability**: k=2, Spearman=-'")
+	}
+	if !strings.Contains(md1G, "- **Train Ties With Chosen**: -") {
+		t.Errorf("expected NO_FEASIBLE Category 1GiB to contain '- **Train Ties With Chosen**: -'")
+	}
+	if !strings.Contains(md1G, "- **Chosen Gap**: -") {
+		t.Errorf("expected NO_FEASIBLE Category 1GiB to contain '- **Chosen Gap**: -'")
+	}
+
+	// Test error when theta_star_id is not in kept
+	sw.Alphas[0].ThetaStarID = "not_in_kept_id"
+	writeJSONFile(t, swPath, &sw)
+	outReport := filepath.Join(dir, "report.md")
+	_, badErr := report.GenerateMarkdownReport(dir)
+	if badErr == nil || !strings.Contains(badErr.Error(), `theta_star_id "not_in_kept_id" not in kept`) {
+		t.Fatalf("expected error containing 'theta_star_id \"not_in_kept_id\" not in kept', got: %v", badErr)
+	}
+	if _, statErr := os.Stat(outReport); statErr == nil {
+		t.Fatalf("report.md should not be created on error")
+	}
 }
 
 // TestU_PROP_03 verifies stability calculation with tied rankings and small candidate sets per FIX_v2 §7.6, §10.3.

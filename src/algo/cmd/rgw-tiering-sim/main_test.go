@@ -619,3 +619,124 @@ func TestU_MAN_01(t *testing.T) {
 		}
 	}
 }
+
+// TestU_LOG_01 verifies run logs report the full window from train start and real pair counts per FIX_v3 §9.1.
+// Spec: §9.1 U-LOG-01, §8.2.
+func TestU_LOG_01(t *testing.T) {
+	dir := t.TempDir()
+
+	costData, err := os.ReadFile(filepath.Join("..", "..", "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	costPath := filepath.Join(dir, "cost.json")
+	if err := os.WriteFile(costPath, costData, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	polData, err := os.ReadFile(filepath.Join("..", "..", "examples", "base_policy.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	polPath := filepath.Join(dir, "policy.json")
+	if err := os.WriteFile(polPath, polData, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	tinyPath, err := filepath.Abs(filepath.Join("..", "..", "examples", "synthetic", "tiny.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expContent := fmt.Sprintf(`{
+  "schema": "rgw-tiering-algo/experiment/v3",
+  "generator_config": %q,
+  "cost": %q,
+  "base_policy": %q,
+  "size_categories": [
+    {"name": "4KiB", "size_bytes": 4096}
+  ],
+  "warmup_days": 2,
+  "train_fraction": 0.5,
+  "objective": {
+    "minimize": "total_cost",
+    "constraints": []
+  },
+  "alpha_grid": [0.3, 0.5],
+  "refine_rounds": 0,
+  "refine_top": 2,
+  "refine_points": 2,
+  "theta_grid": {
+    "min": 0.1,
+    "max": 2.0,
+    "rel_step": 1.0,
+    "max_points": 32
+  },
+  "k_per_alpha": 2,
+  "top_k": 2,
+  "cd": {
+    "restarts": 1,
+    "max_rounds": 1,
+    "seed": 7
+  },
+  "workers": 1,
+  "max_objects": 50,
+  "max_records": 50000
+}`, tinyPath, costPath, polPath)
+
+	expPath := filepath.Join(dir, "experiment.json")
+	if err := os.WriteFile(expPath, []byte(expContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(dir, "out")
+	if err := handleRun([]string{"--experiment", expPath, "--out-dir", outDir, "--run-id", "RUN_LOG_01"}); err != nil {
+		t.Fatalf("handleRun failed: %v", err)
+	}
+
+	// Read opt.json to get S and E
+	var optData artifact.OPTData
+	if err := artifact.ReadJSON(filepath.Join(outDir, "categories", "4KiB", "opt.json"), &optData, artifact.SchemaOptV3); err != nil {
+		t.Fatalf("read opt.json: %v", err)
+	}
+	s := optData.Windows.Split
+	e := optData.Windows.End
+
+	// Read opt.log
+	optLogBytes, err := os.ReadFile(filepath.Join(outDir, "logs", "4KiB", "opt.log"))
+	if err != nil {
+		t.Fatalf("read opt.log: %v", err)
+	}
+	expectedOptWin := fmt.Sprintf("windows: train=[2,%d) test=[%d,%d) full=[2,%d)", s, s, e, e)
+	if !strings.Contains(string(optLogBytes), expectedOptWin) {
+		t.Errorf("opt.log expected %q, got:\n%s", expectedOptWin, string(optLogBytes))
+	}
+
+	// Read sweep.json
+	var sweepData artifact.SweepData
+	if err := artifact.ReadJSON(filepath.Join(outDir, "categories", "4KiB", "sweep.json"), &sweepData, artifact.SchemaSweepV3); err != nil {
+		t.Fatalf("read sweep.json: %v", err)
+	}
+
+	// Read sweep.log
+	swLogBytes, err := os.ReadFile(filepath.Join(outDir, "logs", "4KiB", "sweep.log"))
+	if err != nil {
+		t.Fatalf("read sweep.log: %v", err)
+	}
+	swLogStr := string(swLogBytes)
+
+	hasPositivePairsTrain := false
+	for _, a := range sweepData.Alphas {
+		if a.Counts.PairsTrain > 0 {
+			hasPositivePairsTrain = true
+		}
+		expectedPairs := fmt.Sprintf("alpha=%.6g records_train=%d records_test=%d pairs_train=%d pairs_test=%d",
+			a.Alpha, a.Counts.RecordsTrain, a.Counts.RecordsTest, a.Counts.PairsTrain, a.Counts.PairsTest)
+		if !strings.Contains(swLogStr, expectedPairs) {
+			t.Errorf("sweep.log missing expected pairs %q", expectedPairs)
+		}
+	}
+	if !hasPositivePairsTrain {
+		t.Errorf("expected at least one alpha with pairs_train > 0")
+	}
+}

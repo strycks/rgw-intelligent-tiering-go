@@ -681,7 +681,7 @@ func handleRun(args []string) error {
 			return fmt.Errorf("run [%s]: opt: %w", cat.Name, err)
 		}
 		optLog := fmt.Sprintf("step: opt\ncategory: %s\nsize_bytes: %d\nobjects: %d\nwindows: train=[%d,%d) test=[%d,%d) full=[%d,%d)\ntrain_total: %.6g\ntest_total: %.6g\nfull_total: %.6g\n",
-			cat.Name, cat.SizeBytes, len(ds.Objects), windows.TrainStart, windows.Split, windows.Split, windows.End, windows.Start, windows.End,
+			cat.Name, cat.SizeBytes, len(ds.Objects), windows.TrainStart, windows.Split, windows.Split, windows.End, windows.TrainStart, windows.End,
 			optData.Train.Total, optData.Test.Total, optData.Full.Total)
 		if err := os.WriteFile(filepath.Join(catLogsDir, "opt.log"), []byte(optLog), 0644); err != nil {
 			return fmt.Errorf("run [%s]: write opt.log: %w", cat.Name, err)

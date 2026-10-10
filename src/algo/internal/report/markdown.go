@@ -47,6 +47,17 @@ func fmtFloatSlice(vals []float64) string {
 	return "[" + strings.Join(strs, ", ") + "]"
 }
 
+func sumTransitions(m map[string]int64) string {
+	if m == nil {
+		return "-"
+	}
+	var sum int64
+	for _, v := range m {
+		sum += v
+	}
+	return fmt.Sprintf("%d", sum)
+}
+
 type categoryArtifacts struct {
 	cat      config.SizeCategory
 	opt      artifact.OPTData
@@ -182,6 +193,19 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 		}
 		if baselineCand == nil {
 			return "", fmt.Errorf("category %s: no baseline candidate in full.candidates", cat.Name)
+		}
+
+		for _, a := range sweep.Alphas {
+			found := false
+			for _, k := range a.Kept {
+				if k.ID == a.ThetaStarID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return "", fmt.Errorf("category %s: alpha %.6g: theta_star_id %q not in kept", cat.Name, a.Alpha, a.ThetaStarID)
+			}
 		}
 		for _, tk := range sweep.TopK {
 			if tk.MinObjectSizeBytes != 0 {
@@ -329,6 +353,11 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 	sb.WriteString("## 1. Run Metadata\n\n")
 	sb.WriteString(fmt.Sprintf("- **Run ID**: `%s`\n", manifest.RunID))
 	sb.WriteString(fmt.Sprintf("- **Simulator Revision**: `%s`\n", manifest.SimulatorRevision))
+	if manifest.VCSModified != nil {
+		sb.WriteString(fmt.Sprintf("- **VCS Modified**: `%t`\n", *manifest.VCSModified))
+	} else {
+		sb.WriteString("- **VCS Modified**: -\n")
+	}
 	sb.WriteString(fmt.Sprintf("- **Go Version**: `%s`\n", manifest.GoVersion))
 	sb.WriteString(fmt.Sprintf("- **Cost Source**: `%s` (Unit: `%s`, Note: `%s`)\n",
 		manifest.CostSource, manifest.CostUnit, manifest.CostUnitNote))
@@ -458,6 +487,43 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 			fmtFloatVal(ca.sweep.ThetaGrid.Min), fmtFloatVal(ca.sweep.ThetaGrid.Max),
 			fmtFloatVal(ca.sweep.ThetaGrid.RelStep), ca.sweep.ThetaGrid.MaxPoints, len(ca.sweep.ThetaGrid.Values)))
 
+		sb.WriteString("#### Alpha Summary\n\n")
+		sb.WriteString("| Alpha | Source | Round | Candidates | Records train | Records test | Pairs train | Pairs test | Best feasible train | Best feasible ratio train | Best unconstrained train | Theta* id | Theta* test | Theta* ratio test |\n")
+		sb.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+		for _, a := range ca.sweep.Alphas {
+			bestFeasTrain := "-"
+			bestFeasRatioTrain := "-"
+			for _, c := range a.Kept {
+				if c.Feasible {
+					bestFeasTrain = fmtFloatVal(c.Train.Total)
+					bestFeasRatioTrain = fmtFloat(c.Train.RatioToOpt)
+					break
+				}
+			}
+			bestUnconstrainedTrain := fmtFloatVal(a.BestUnconstrained.Train.Total)
+
+			var thetaStarCand *artifact.CandidateA
+			for i := range a.Kept {
+				if a.Kept[i].ID == a.ThetaStarID {
+					thetaStarCand = &a.Kept[i]
+					break
+				}
+			}
+			if thetaStarCand == nil {
+				return "", fmt.Errorf("category %s: alpha %.6g: theta_star_id %q not in kept", ca.cat.Name, a.Alpha, a.ThetaStarID)
+			}
+			thetaStarIDStr := fmt.Sprintf("`%s`", thetaStarCand.ID)
+			thetaStarTestStr := fmtFloatVal(thetaStarCand.Test.Total)
+			thetaStarRatioTestStr := fmtFloat(thetaStarCand.Test.RatioToOpt)
+
+			sb.WriteString(fmt.Sprintf("| %s | %s | %d | %d | %d | %d | %d | %d | %s | %s | %s | %s | %s | %s |\n",
+				fmtFloatVal(a.Alpha), a.Source, a.Round, a.NCandidates,
+				a.Counts.RecordsTrain, a.Counts.RecordsTest, a.Counts.PairsTrain, a.Counts.PairsTest,
+				bestFeasTrain, bestFeasRatioTrain, bestUnconstrainedTrain,
+				thetaStarIDStr, thetaStarTestStr, thetaStarRatioTestStr))
+		}
+		sb.WriteString("\n")
+
 		sb.WriteString("#### Out-of-Range Statistics by Alpha\n\n")
 		sb.WriteString("| Alpha | Records | Zero % | Below Min % | Above Max % |\n")
 		sb.WriteString("|---|---|---|---|---|\n")
@@ -503,25 +569,58 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 		}
 		sb.WriteString("\n")
 
+		sb.WriteString("#### Layer B vs Layer A\n\n")
+		sb.WriteString("| ID | m | Transitions train | Transitions test | Eval jobs train | Eval jobs test | Delta total train | Delta total test | Layer A ratio train | Layer A ratio test |\n")
+		sb.WriteString("|---|---|---|---|---|---|---|---|---|---|\n")
+		for _, c := range ca.full.Candidates {
+			trTrain := sumTransitions(c.Train.Transitions)
+			trTest := sumTransitions(c.Test.Transitions)
+			sb.WriteString(fmt.Sprintf("| `%s` | %d | %s | %s | %d | %d | %s | %s | %s | %s |\n",
+				c.ID, c.MinObjectSizeBytes, trTrain, trTest,
+				c.Train.EvalJobs, c.Test.EvalJobs,
+				fmtFloatVal(c.DeltaTotalTrain), fmtFloatVal(c.DeltaTotalTest),
+				fmtFloat(c.LayerA.Train.RatioToOpt), fmtFloat(c.LayerA.Test.RatioToOpt)))
+		}
+		sb.WriteString("\n")
+
+		if len(ca.proposal.Pareto) == 0 {
+			sb.WriteString("- **Pareto**: -\n\n")
+		} else {
+			paretoIDs := make([]string, len(ca.proposal.Pareto))
+			for i, pid := range ca.proposal.Pareto {
+				paretoIDs[i] = fmt.Sprintf("`%s`", pid)
+			}
+			sb.WriteString(fmt.Sprintf("- **Pareto**: %s\n\n", strings.Join(paretoIDs, ", ")))
+		}
+
 		// Proposal
 		sb.WriteString("### Policy Proposal\n\n")
 		sb.WriteString(fmt.Sprintf("- **Status**: `%s`\n", ca.proposal.Status))
 		if ca.proposal.Status == "FEASIBLE" && ca.proposal.ChosenID != nil {
 			sb.WriteString(fmt.Sprintf("- **Chosen Candidate ID**: `%s`\n", *ca.proposal.ChosenID))
-			if ca.proposal.Stability != nil {
-				spStr := "-"
-				if ca.proposal.Stability.Spearman != nil {
-					spStr = fmtFloatVal(*ca.proposal.Stability.Spearman)
-				}
-				sb.WriteString(fmt.Sprintf("- **Stability**: k=%d, Spearman=%s\n", ca.proposal.Stability.K, spStr))
+		}
+		if ca.proposal.Stability != nil {
+			spStr := "-"
+			if ca.proposal.Stability.Spearman != nil {
+				spStr = fmtFloatVal(*ca.proposal.Stability.Spearman)
 			}
-			if ca.proposal.TrainTiesWithChosen != nil {
-				sb.WriteString(fmt.Sprintf("- **Train Ties With Chosen**: %d\n", *ca.proposal.TrainTiesWithChosen))
-			}
-			if ca.proposal.ChosenGap != nil {
-				sb.WriteString(fmt.Sprintf("- **Chosen Gap**: Train Total=%s, Test Total=%s\n",
-					fmtFloatVal(ca.proposal.ChosenGap.TrainTotal), fmtFloatVal(ca.proposal.ChosenGap.TestTotal)))
-			}
+			sb.WriteString(fmt.Sprintf("- **Stability**: k=%d, Spearman=%s\n", ca.proposal.Stability.K, spStr))
+		} else {
+			sb.WriteString("- **Stability**: -\n")
+		}
+		if ca.proposal.TrainTiesWithChosen != nil {
+			sb.WriteString(fmt.Sprintf("- **Train Ties With Chosen**: %d\n", *ca.proposal.TrainTiesWithChosen))
+		} else {
+			sb.WriteString("- **Train Ties With Chosen**: -\n")
+		}
+		if ca.proposal.ChosenGap != nil {
+			sb.WriteString(fmt.Sprintf("- **Chosen Gap**: Train Total=%s, Test Total=%s\n",
+				fmtFloatVal(ca.proposal.ChosenGap.TrainTotal), fmtFloatVal(ca.proposal.ChosenGap.TestTotal)))
+		} else {
+			sb.WriteString("- **Chosen Gap**: -\n")
+		}
+
+		if ca.proposal.Status == "FEASIBLE" && ca.proposal.ChosenID != nil {
 			sb.WriteString("\n#### Proposed Policy (`proposed_policy.json`)\n\n```json\n")
 			sb.WriteString(strings.TrimRight(string(ca.polBytes), "\r\n"))
 			sb.WriteString("\n```\n\n")
