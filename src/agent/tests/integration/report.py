@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Purpose: Generate Markdown validation report from JSON artifacts (FIX_v1 section 9.2).
-# Spec reference: docs/PLANS/agent/FIX_v1.md section 9.2; docs/PLANS/ingress/PLAN_v4.md §5.5.
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 9.2; docs/PLANS/ingress/PLAN_v4.md §5.5; docs/PLANS/sched-recon/PLAN_v1.md; docs/PLANS/sched-recon/FIX_v1.md.
 # Key Invariant: All outputs derived strictly from files; zero canned conclusions or hardcoded PASS.
 # Boundary: Reads manifest.json, build rc files, unit test JSON logs, and integration results.
 

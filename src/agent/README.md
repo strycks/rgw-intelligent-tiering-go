@@ -168,7 +168,7 @@ Exit codes:
 
 Runs the scheduler, worker pool, and periodic metrics logger. Handles graceful shutdown on `SIGINT` or `SIGTERM` in strict order (scheduler stops -> workers drain -> metrics logger flushes -> stores close).
 
-In `run` mode, the scheduler maintains a cached due OID set (`Day <= closed_day`). It lists the schedule pool at start-up, whenever `closed_day` changes, and when `scheduler_relist_interval_ms` has elapsed since the last successful listing. Intermediate ticks re-read only the cached due OIDs from RAM without listing the pool, evicting an OID only when empty. In contrast, `once` mode always performs a full listing of the schedule pool on every pass.
+In `run` mode, the scheduler maintains a cached due OID set (`Day <= closed_day`). It lists the schedule pool at start-up, whenever `closed_day` changes, and, when `scheduler_relist_interval_ms` is non-zero, once that many milliseconds have elapsed since the last successful listing. Intermediate ticks re-read only the cached due OIDs without listing the pool; an OID leaves the cached set only after its `RemoveOID` succeeds, so an empty OID whose removal fails stays cached and is retried on the next tick. In contrast, `once` mode always performs a full listing of the schedule pool on every pass.
 
 ```bash
 rgw-tiering-agent run --config /path/to/agent.json
@@ -286,7 +286,7 @@ Both fields are validated strictly like every other field: `null`, a wrong JSON 
   {"ts":"...","event":"reconcile_purge","dry_run":false,"tenant":"","bucket_instance":"...","deleted_day":123,"state_oids":2,"counter_oids":2,"schedule_oids":1,"removed":5,"errors":0,"purged":true}
   ```
 
-  `state_oids`, `counter_oids` and `schedule_oids` are the OIDs found; `removed` counts successful removals (0 in dry-run); `errors` counts failed removals and a failed `PURGED` update; `purged` is true only when the control became `PURGED`. The `reconcile_summary` line includes `counter_pages` and `state_pages`, followed by `deleted_buckets`, `purge_due_buckets`, `purged_buckets`, `removed_oids`.
+  `state_oids`, `counter_oids` and `schedule_oids` are the OIDs found; `removed` counts successful removals (0 in dry-run); `errors` counts failed removals and a failed `PURGED` update; `purged` is true only when the control became `PURGED`. The `reconcile_summary` line includes `deleted_buckets`, `purge_due_buckets`, `purged_buckets` and `removed_oids`, preceded by `counter_pages` and `state_pages`.
 
 ## 7. Observability, Logging, and Drop Reasons
 
