@@ -2463,3 +2463,153 @@ func TestU_WO_28(t *testing.T) {
 		t.Fatalf("expected schedule entry kept")
 	}
 }
+
+// U-WO-29: Gauge lane size 1, capacity 1: A blocked in TransitionFunc, B in queue, C waiting to send (past beforeSend, Handle not returned) -> transition_lane_queued=1, transition_lane_active=1; unblock A, wait for all 3 logs, Close and Wait lane -> both gauges 0
+func TestU_WO_29(t *testing.T) {
+	nowSec := int64(100*60 + 20)
+	env := newTestEnv(nowSec)
+
+	lane := NewTransitionLane(1, 1, env.metrics)
+	lane.Start(context.Background())
+	defer func() {
+		lane.Close()
+		lane.Wait()
+	}()
+	env.worker.SetTransitionLane(lane)
+
+	// Setup jobs A, B, C
+	setupJob := func(key string) job.Job {
+		j := defaultJob(100)
+		j.Key = key
+		oidState := protocol.StateOID(j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		st := state.State{
+			Generation:  1,
+			Score:       2.0,
+			LastEvalDay: 98,
+			NextEvalDay: 100,
+			LastCnt:     4,
+		}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode %s failed: %v", key, err)
+		}
+		if err := env.stateStore.CAS(context.Background(), oidState, j.Key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS %s failed: %v", key, err)
+		}
+		schedOID := scheduleOID(100, j.Tenant, j.BucketInstance, j.ShardVersion, j.Shard)
+		if err := env.schedStore.Insert(context.Background(), schedOID, j.Key); err != nil {
+			t.Fatalf("schedStore.Insert %s failed: %v", key, err)
+		}
+		return j
+	}
+
+	jA := setupJob("k_A")
+	jB := setupJob("k_B")
+	jC := setupJob("k_C")
+
+	env.trans.DefaultDiscoverResp.Outcome = tp.OutcomeDiscovered
+	env.trans.DefaultDiscoverResp.SnapshotFlags = tp.SnapshotPresent | tp.SnapshotIDTagReal | tp.SnapshotIsCurrent
+	env.trans.DefaultDiscoverResp.StorageClass = "STANDARD"
+
+	blockA := make(chan struct{})
+	unblockA := make(chan struct{})
+
+	env.trans.TransitionFunc = func(ctx context.Context, req tp.Request) (tp.Response, error) {
+		if string(req.Key) == jA.Key {
+			close(blockA)
+			<-unblockA
+		}
+		resp := env.trans.DefaultTransitionResp
+		resp.JobID = req.JobID
+		resp.Outcome = tp.OutcomeCompleted
+		return resp, nil
+	}
+
+	var logsMu sync.Mutex
+	logs := []observability.JobLog{}
+	allLogsDone := make(chan struct{})
+
+	emit := func(l observability.JobLog) {
+		logsMu.Lock()
+		logs = append(logs, l)
+		if len(logs) == 3 {
+			close(allLogsDone)
+		}
+		logsMu.Unlock()
+	}
+
+	// 1. Submit A: blocks in TransitionFunc
+	env.worker.Handle(context.Background(), jA, emit)
+
+	select {
+	case <-blockA:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for job A to block in TransitionFunc")
+	}
+
+	// 2. Submit B: occupies channel buffer (capacity 1)
+	env.worker.Handle(context.Background(), jB, emit)
+
+	// 3. Set beforeSend seam and submit C in a separate goroutine
+	cBeforeSend := make(chan struct{})
+	lane.beforeSend = func() {
+		close(cBeforeSend)
+	}
+
+	doneC := make(chan struct{})
+	go func() {
+		env.worker.Handle(context.Background(), jC, emit)
+		close(doneC)
+	}()
+
+	select {
+	case <-cBeforeSend:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for C to reach beforeSend")
+	}
+
+	// Verify Handle for C has not returned yet (still blocked on channel send)
+	select {
+	case <-doneC:
+		t.Fatal("expected Handle for C to not have returned yet")
+	default:
+	}
+
+	// Check gauges while C is waiting to send
+	snap := env.metrics.Snapshot(0, 0)
+	if snap.TransitionLaneActive != 1 {
+		t.Fatalf("expected transition_lane_active = 1, got %d", snap.TransitionLaneActive)
+	}
+	if snap.TransitionLaneQueued != 1 {
+		t.Fatalf("expected transition_lane_queued = 1, got %d", snap.TransitionLaneQueued)
+	}
+
+	// 4. Unblock A
+	close(unblockA)
+
+	// Wait for Handle of C to complete
+	select {
+	case <-doneC:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Handle of C to complete")
+	}
+
+	// Wait for all 3 logs
+	select {
+	case <-allLogsDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for all 3 logs")
+	}
+
+	// Close and Wait lane
+	lane.Close()
+	lane.Wait()
+
+	snapFinal := env.metrics.Snapshot(0, 0)
+	if snapFinal.TransitionLaneActive != 0 {
+		t.Fatalf("expected final transition_lane_active = 0, got %d", snapFinal.TransitionLaneActive)
+	}
+	if snapFinal.TransitionLaneQueued != 0 {
+		t.Fatalf("expected final transition_lane_queued = 0, got %d", snapFinal.TransitionLaneQueued)
+	}
+}
