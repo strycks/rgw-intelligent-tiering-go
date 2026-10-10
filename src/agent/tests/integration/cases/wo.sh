@@ -228,11 +228,12 @@ while True:
   # Verify timing: start_big < ts_small < ts_big
   local timing_ok
   timing_ok=$(python3 -c '
-import json, sys
+import json, sys, re
 from datetime import datetime, timezone
 
 def parse_iso(s):
-    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    s_clean = re.sub(r"(\.\d{6})\d+", r"\1", s.replace("Z", "+00:00"))
+    dt = datetime.fromisoformat(s_clean)
     return dt.timestamp() * 1000
 
 jb = json.loads(sys.argv[1])
