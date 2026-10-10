@@ -149,16 +149,9 @@ I_WO_02() {
   # 2. Pick small object key that sorts AFTER k_big and matches target_shard
   local k_small
   k_small=$(python3 -c '
-import sys
-
-def djb32(data):
-    h = 5381
-    for b in data:
-        h = ((h << 5) + h + b) & 0xFFFFFFFF
-    return h
-
-def object_shard_id(h, n):
-    return (h ^ (h >> 16)) % n
+import sys, os
+sys.path.insert(0, os.path.dirname(os.environ["ITLIB_PY"]))
+from itlib import djb32, object_shard_id
 
 k_big = sys.argv[1]
 target = int(sys.argv[2])
