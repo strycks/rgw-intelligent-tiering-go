@@ -1,79 +1,237 @@
 #!/usr/bin/env bash
-# lookup.sh — Integration test cases LK01–LK14 for index point lookup per PLAN_v1 §8.
-# Responsibility: Validate correctness, invariants, edge cases and fallback for point lookup.
+# lookup.sh — Index point lookup cases LK01–LK14 per transition-lookup PLAN_v1 §8.
+#
+# Responsibility: Compares point and list index lookup on the same fixtures and checks lookup paths.
 # Inputs/Outputs: Environment from lib.sh -> evidence under $CURRENT_CASE_DIR/.
+# Ownership: Integration test suite component.
+# What it does NOT do: Does not modify lib.sh or other cases; writes bucket index only via the pending tool (LK09, LK10).
+# Spec: docs/PLANS/transition-lookup/PLAN_v1.md §8, FIX_v1.md §3.2-§3.3
 
-set -euo pipefail
+LK_CLEANUP=()
 
-lk_get_transition_field() {
-  local jid="$1"
-  local field="$2"
-  local val=""
-  for out in "$CURRENT_CASE_DIR/daemon/"*/stdout "$CURRENT_CASE_DIR/daemon.stdout"; do
-    [ -f "$out" ] || continue
-    val="$(grep "\"job_id\":\"$jid\"" "$out" 2>/dev/null | grep '"event":"transition"' | jq -r ".$field // empty" | head -n1 || true)"
-    [ -n "$val" ] && break
+lk_cleanup_push() {
+  if [ ${#LK_CLEANUP[@]} -eq 0 ]; then
+    trap lk_cleanup_run EXIT
+  fi
+  local cmd_str=""
+  for arg in "$@"; do
+    if [ -n "$cmd_str" ]; then
+      cmd_str="$cmd_str $(printf '%q' "$arg")"
+    else
+      cmd_str="$(printf '%q' "$arg")"
+    fi
   done
-  echo "$val"
+  LK_CLEANUP+=("$cmd_str")
 }
 
-lk_run_variants() {
+lk_cleanup_run() {
+  local rc=$?
+  set +e
+  trap - ERR
+  local log_file="$CURRENT_CASE_DIR/lk_cleanup.log"
+  local i
+  for (( i=${#LK_CLEANUP[@]}-1; i>=0; i-- )); do
+    local cmd="${LK_CLEANUP[i]}"
+    local cmd_rc=0
+    eval "$cmd" >> "$log_file" 2>&1 || cmd_rc=$?
+    echo "rc=$cmd_rc cmd=$cmd" >> "$log_file"
+  done
+  exit "$rc"
+}
+
+lk_pending_cancel() {
+  local tool="$1" cfg="$2" b="$3" bid="$4" key="$5" tag="$6"
+  mkdir -p "$CURRENT_CASE_DIR/tool"
+  local rc=0
+  "$tool" --config "$cfg" --bucket "$b" --bucket-id "$bid" --object "$key" --tag "$tag" cancel \
+    > "$CURRENT_CASE_DIR/tool/cancel.out" 2> "$CURRENT_CASE_DIR/tool/cancel.err" || rc=$?
+  echo "$rc" > "$CURRENT_CASE_DIR/tool/cancel.rc"
+}
+
+lk_abort_upload() {
+  local b="$1" key="$2" up_id="$3"
+  local rc=0
+  s3 abort-multipart-upload --bucket "$b" --key "$key" --upload-id "$up_id" \
+    > "$CURRENT_CASE_DIR/lk11-abort.out" 2> "$CURRENT_CASE_DIR/lk11-abort.err" || rc=$?
+  echo "$rc" > "$CURRENT_CASE_DIR/lk11-abort.rc"
+}
+
+lk_resp_field() {
+  local resp_name="$1"
+  local field="$2"
+  local fpath="$CURRENT_CASE_DIR/responses/${resp_name}.json"
+  if [ ! -f "$fpath" ]; then
+    echo "not_evidenced"
+    return 0
+  fi
+  local val
+  val="$(jq -r --arg f "$field" 'if type == "object" and has($f) and .[$f] != null then .[$f] | tostring else "not_evidenced" end' "$fpath" 2>/dev/null || echo "not_evidenced")"
+  echo "${val:-not_evidenced}"
+  return 0
+}
+
+lk_log_field() {
+  local resp_name="$1"
+  local event="$2"
+  local field="$3"
+  local resp_file="$CURRENT_CASE_DIR/responses/${resp_name}.json"
+  local meta_file="$CURRENT_CASE_DIR/responses/${resp_name}.meta.json"
+  if [ ! -f "$resp_file" ] || [ ! -f "$meta_file" ]; then
+    echo "not_evidenced"
+    return 0
+  fi
+  local job
+  job="$(jq -r 'if type=="object" and (.job_id | type=="string") and .job_id != "" then .job_id else empty end' "$resp_file" 2>/dev/null || true)"
+  if [ -z "$job" ]; then
+    echo "not_evidenced"
+    return 0
+  fi
+  local inv
+  inv="$(jq -r --arg j "$job" 'if type=="object" and .job_id == $j and (.invocation_id | type=="string") and .invocation_id != "" then .invocation_id else empty end' "$meta_file" 2>/dev/null || true)"
+  if [ -z "$inv" ]; then
+    echo "not_evidenced"
+    return 0
+  fi
+  local stdout_file="$CURRENT_CASE_DIR/daemon/${inv}/stdout"
+  if [ ! -f "$stdout_file" ]; then
+    echo "not_evidenced"
+    return 0
+  fi
+  local records=()
+  while IFS= read -r line; do
+    [ -n "$line" ] && records+=("$line")
+  done < <(jq -cR --arg j "$job" --arg e "$event" 'fromjson? | select(type=="object" and .event==$e and .job_id==$j)' "$stdout_file" 2>/dev/null || true)
+  if [ ${#records[@]} -ne 1 ]; then
+    echo "not_evidenced"
+    return 0
+  fi
+  local val
+  val="$(jq -r --arg f "$field" 'if has($f) and .[$f] != null then .[$f] | tostring else "not_evidenced" end' <<< "${records[0]}" 2>/dev/null || echo "not_evidenced")"
+  echo "${val:-not_evidenced}"
+  return 0
+}
+
+lk_metrics_field() {
+  local label="$1"
+  local field="$2"
+  local dirs=()
+  for d in "$CURRENT_CASE_DIR/daemon/"*"-${label}"; do
+    [ -d "$d" ] && dirs+=("$d")
+  done
+  if [ ${#dirs[@]} -ne 1 ]; then
+    echo "not_evidenced"
+    return 0
+  fi
+  local stdout_file="${dirs[0]}/stdout"
+  if [ ! -f "$stdout_file" ]; then
+    echo "not_evidenced"
+    return 0
+  fi
+  local last_record=""
+  while IFS= read -r line; do
+    [ -n "$line" ] && last_record="$line"
+  done < <(jq -cR 'fromjson? | select(type=="object" and .event=="metrics")' "$stdout_file" 2>/dev/null || true)
+  if [ -z "$last_record" ]; then
+    echo "not_evidenced"
+    return 0
+  fi
+  local val
+  val="$(jq -r --arg f "$field" 'if has($f) and (.[$f] | type == "number") then .[$f] | tostring else "not_evidenced" end' <<< "$last_record" 2>/dev/null || echo "not_evidenced")"
+  echo "${val:-not_evidenced}"
+  return 0
+}
+
+lk_is_uint() {
+  [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+lk_dump_index() {
+  local b="$1" key="$2" label="$3"
+  mkdir -p "$CURRENT_CASE_DIR/bi_dump"
+  local rc=0
+  radmin bi list --bucket "$b" --object "$key" \
+    > "$CURRENT_CASE_DIR/bi_dump/${label}.out" \
+    2> "$CURRENT_CASE_DIR/bi_dump/${label}.err" || rc=$?
+  echo "$rc" > "$CURRENT_CASE_DIR/bi_dump/${label}.rc"
+}
+
+lk_invoke() {
+  local mode="$1" b="$2" bid="$3" pre_fn="${4:-}"
+  local cfg="$CURRENT_CASE_DIR/cfg-${mode}.json"
+  if [ "$mode" = "list" ]; then
+    it_config "$cfg" index_lookup=list log_discover=true
+  else
+    it_config "$cfg" log_discover=true
+  fi
+  daemon_start --label "$mode" "$DAEMON_BIN" "$cfg"
+  if [ -n "$pre_fn" ]; then
+    "$pre_fn"
+  fi
+  while IFS=$'\t' read -r name key ver raw_exp_path raw_exp_outcome || [ -n "$name" ]; do
+    [[ "$name" =~ ^#.* ]] && continue
+    [ -z "$name" ] && continue
+    local actual_ver=""
+    if [ "$ver" != '""' ] && [ -n "$ver" ]; then
+      actual_ver="$ver"
+    fi
+    cli_discover "$b" "$bid" "$key" "$actual_ver" "${mode}-${name}" < /dev/null || true
+  done < "$CURRENT_CASE_DIR/variants.tsv"
+  daemon_stop
+}
+
+lk_assert_variants() {
   local b="$1"
-  local bid="$2"
-  local cfg_point="$CURRENT_CASE_DIR/cfg-point.json"
-  local cfg_list="$CURRENT_CASE_DIR/cfg-list.json"
-  it_config "$cfg_point" log_discover=true
-  it_config "$cfg_list" index_lookup=list log_discover=true
+  local cmp_rc=0
+  python3 "$SCRIPT_DIR/lookup_compare.py" "$CURRENT_CASE_DIR" > "$CURRENT_CASE_DIR/compare_output.tsv" 2> "$CURRENT_CASE_DIR/compare_output.err" || cmp_rc=$?
+  if [ "$cmp_rc" -ne 0 ]; then
+    case_error "lookup_compare_failed"
+    return 1
+  fi
 
-  # Invocation point
-  daemon_start "$DAEMON_BIN" "$cfg_point"
+  local var_count=0
   while IFS=$'\t' read -r name key ver raw_exp_path raw_exp_outcome || [ -n "$name" ]; do
     [[ "$name" =~ ^#.* ]] && continue
     [ -z "$name" ] && continue
-    local actual_ver=""
-    if [ "$ver" != '""' ] && [ -n "$ver" ]; then
-      actual_ver="$ver"
-    fi
-    cli_discover "$b" "$bid" "$key" "$actual_ver" "point-$name" || true
+    var_count=$((var_count + 1))
   done < "$CURRENT_CASE_DIR/variants.tsv"
-  daemon_stop
 
-  # Invocation list
-  daemon_start "$DAEMON_BIN" "$cfg_list"
-  while IFS=$'\t' read -r name key ver raw_exp_path raw_exp_outcome || [ -n "$name" ]; do
-    [[ "$name" =~ ^#.* ]] && continue
-    [ -z "$name" ] && continue
-    local actual_ver=""
-    if [ "$ver" != '""' ] && [ -n "$ver" ]; then
-      actual_ver="$ver"
-    fi
-    cli_discover "$b" "$bid" "$key" "$actual_ver" "list-$name" || true
-  done < "$CURRENT_CASE_DIR/variants.tsv"
-  daemon_stop
+  local cmp_count=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] && cmp_count=$((cmp_count + 1))
+  done < "$CURRENT_CASE_DIR/compare_output.tsv"
 
-  # Compare
-  python3 "$SCRIPT_DIR/lookup_compare.py" "$CURRENT_CASE_DIR" > "$CURRENT_CASE_DIR/compare_output.tsv"
+  if [ "$cmp_count" -ne "$var_count" ]; then
+    case_error "lookup_compare_incomplete"
+    return 1
+  fi
 
   while IFS=$'\t' read -r name equal point_path list_path || [ -n "$name" ]; do
     [ -z "$name" ] && continue
-    assert_eq "equal_${name}" "$equal" "true"
-
-    local exp_path exp_outcome point_out
+    local key exp_path exp_outcome point_outcome
+    key="$(jq -r --arg n "$name" '.variants[] | select(.name == $n) | .key' "$CURRENT_CASE_DIR/lookup_compare.json")"
     exp_path="$(jq -r --arg n "$name" '.variants[] | select(.name == $n) | .expected_path' "$CURRENT_CASE_DIR/lookup_compare.json")"
     exp_outcome="$(jq -r --arg n "$name" '.variants[] | select(.name == $n) | .expected_outcome' "$CURRENT_CASE_DIR/lookup_compare.json")"
-    point_out="$(jq -r --arg n "$name" '.variants[] | select(.name == $n) | .point_outcome' "$CURRENT_CASE_DIR/lookup_compare.json")"
+    point_outcome="$(jq -r --arg n "$name" '.variants[] | select(.name == $n) | .point_outcome' "$CURRENT_CASE_DIR/lookup_compare.json")"
 
-    if [ "$point_path" != "$exp_path" ] && [ "$equal" = "true" ]; then
-      # TLI assertion path mismatch dump per §8.7
-      radmin bi list --bucket "$b" > "$CURRENT_CASE_DIR/bi_list_${name}.dump" 2>&1 || true
+    assert_eq "equal_${name}" "$equal" "true"
+
+    if [ "$point_path" != "$exp_path" ] && [ "$point_path" != "not_evidenced" ] && [ "$equal" = "true" ]; then
+      lk_dump_index "$b" "$key" "path_point_${name}"
     fi
 
     assert_eq "path_point_${name}" "$point_path" "$exp_path"
     assert_eq "path_list_${name}" "$list_path" "list"
     if [ "$exp_outcome" != "-" ]; then
-      assert_eq "outcome_${name}" "$point_out" "$exp_outcome"
+      assert_eq "outcome_${name}" "$point_outcome" "$exp_outcome"
     fi
   done < "$CURRENT_CASE_DIR/compare_output.tsv"
+}
+
+lk_run_variants() {
+  local b="$1" bid="$2" pre_fn="${3:-}"
+  lk_invoke point "$b" "$bid" "$pre_fn"
+  lk_invoke list "$b" "$bid"
+  lk_assert_variants "$b"
 }
 
 case_LK01() {
@@ -110,8 +268,8 @@ v3	lk03-a	$v3	P	D
 empty	lk03-a	""	FA	NF
 EOF
   lk_run_variants "$b" "$bid"
-  assert_eq "is_current_v3" "$(jq -r .is_current "$CURRENT_CASE_DIR/responses/point-v3.json")" "true"
-  assert_eq "is_current_v1" "$(jq -r .is_current "$CURRENT_CASE_DIR/responses/point-v1.json")" "false"
+  assert_eq "is_current_v3" "$(lk_resp_field point-v3 is_current)" "true"
+  assert_eq "is_current_v1" "$(lk_resp_field point-v1 is_current)" "false"
 }
 
 case_LK04() {
@@ -148,7 +306,7 @@ null	lk05-a	""	P	D
 v1	lk05-a	$v1	P	D
 EOF
   lk_run_variants "$b" "$bid"
-  assert_eq "is_current_null" "$(jq -r .is_current "$CURRENT_CASE_DIR/responses/point-null.json")" "true"
+  assert_eq "is_current_null" "$(lk_resp_field point-null is_current)" "true"
 }
 
 case_LK06() {
@@ -176,8 +334,8 @@ au2	lk07-a	$u2	P	D
 bnull	lk07-b	""	P	D
 EOF
   lk_run_variants "$b" "$bid"
-  assert_eq "is_current_anull" "$(jq -r .is_current "$CURRENT_CASE_DIR/responses/point-anull.json")" "false"
-  assert_eq "is_current_bnull" "$(jq -r .is_current "$CURRENT_CASE_DIR/responses/point-bnull.json")" "true"
+  assert_eq "is_current_anull" "$(lk_resp_field point-anull is_current)" "false"
+  assert_eq "is_current_bnull" "$(lk_resp_field point-bnull is_current)" "true"
 }
 
 case_LK08() {
@@ -187,128 +345,100 @@ case_LK08() {
   done
 
   radmin bucket stats --bucket "$b" > "$CURRENT_CASE_DIR/stats-before.json"
-  local cur_shards
-  cur_shards="$(jq -r '.num_shards // 7' "$CURRENT_CASE_DIR/stats-before.json")"
-  local n_new=13
-  if [ "$cur_shards" -eq 13 ]; then
-    n_new=7
+  local before
+  before="$(jq -r '.num_shards' "$CURRENT_CASE_DIR/stats-before.json")"
+  if ! lk_is_uint "$before"; then
+    case_error "lk08_stats_invalid"
+    return 1
+  fi
+
+  local n_new=7
+  if [ "$before" -eq 7 ]; then
+    n_new=13
   fi
 
   radmin bucket reshard --bucket "$b" --num-shards "$n_new" --yes-i-really-mean-it >/dev/null
   radmin bucket stats --bucket "$b" > "$CURRENT_CASE_DIR/stats-after.json"
   radmin bucket layout --bucket "$b" > "$CURRENT_CASE_DIR/layout-after.json" 2> "$CURRENT_CASE_DIR/layout-after.err" || true
 
-  assert_eq "num_shards_changed" "$(jq -r '.num_shards // 0' "$CURRENT_CASE_DIR/stats-after.json")" "$n_new"
+  local after
+  after="$(jq -r '.num_shards' "$CURRENT_CASE_DIR/stats-after.json")"
+  assert_eq "num_shards_changed" "before=$before after=$after" "before=$before after=$n_new"
+
   if [ -s "$CURRENT_CASE_DIR/layout-after.json" ]; then
     local gen
-    gen="$(jq -r '.layout.current_index.gen // 0' "$CURRENT_CASE_DIR/layout-after.json")"
-    if [ "$gen" -ge 1 ]; then
+    gen="$(jq -r '.layout.current_index.gen' "$CURRENT_CASE_DIR/layout-after.json")"
+    if lk_is_uint "$gen" && [ "$gen" -ge 1 ]; then
       assert_eq "layout_gen_ge_1" "true" "true"
     else
-      assert_eq "layout_gen_ge_1" "false" "true"
+      assert_eq "layout_gen_ge_1" "$gen" "true"
     fi
   fi
 
   > "$CURRENT_CASE_DIR/variants.tsv"
   for i in $(seq -w 0 19); do
-    echo -e "o$i\tlk08-$i\t\"\"\tP\tD" >> "$CURRENT_CASE_DIR/variants.tsv"
+    printf 'o%s\tlk08-%s\t""\tP\tD\n' "$i" "$i" >> "$CURRENT_CASE_DIR/variants.tsv"
   done
   lk_run_variants "$b" "$bid"
 }
 
+lk_pending_prepare() {
+  mkdir -p "$CURRENT_CASE_DIR/tool"
+  lk_cleanup_push lk_pending_cancel "$LK_PENDING_TOOL" "$LK_PENDING_CFG" "$LK_PENDING_B" "$LK_PENDING_BID" "$LK_PENDING_KEY" "$LK_PENDING_TAG"
+  local rc=0
+  "$LK_PENDING_TOOL" --config "$LK_PENDING_CFG" --bucket "$LK_PENDING_B" --bucket-id "$LK_PENDING_BID" --object "$LK_PENDING_KEY" --tag "$LK_PENDING_TAG" prepare \
+    > "$CURRENT_CASE_DIR/tool/prepare.out" 2> "$CURRENT_CASE_DIR/tool/prepare.err" || rc=$?
+  echo "$rc" > "$CURRENT_CASE_DIR/tool/prepare.rc"
+  assert_eq "pending_prepare_rc" "$rc" "0"
+}
+
 case_LK09() {
-  local pending_tool="${PENDING_TOOL_BIN:-$(dirname "$DAEMON_BIN")/rgw-tier-index-pending-tool}"
-  if [ ! -x "$pending_tool" ]; then
+  if [ -z "${PENDING_TOOL_BIN:-}" ] || [ ! -x "$PENDING_TOOL_BIN" ]; then
     case_error "pending_tool_missing"
     return 1
   fi
   bucket_new none b bid
   echo "content-a" | s3 put-object --bucket "$b" --key "lk09-a" --body /dev/stdin >/dev/null
 
-  local cfg_point="$CURRENT_CASE_DIR/cfg-point.json"
-  local cfg_list="$CURRENT_CASE_DIR/cfg-list.json"
   local cfg_tool="$CURRENT_CASE_DIR/cfg-tool.json"
-  it_config "$cfg_point" log_discover=true
-  it_config "$cfg_list" index_lookup=list log_discover=true
-  jq --arg asok "$CURRENT_CASE_DIR/tool.asok" '.admin_socket_path = $asok' "$cfg_point" > "$cfg_tool"
+  it_config "$cfg_tool" admin_socket_path="$CURRENT_CASE_DIR/tool.asok"
 
   cat <<'EOF' > "$CURRENT_CASE_DIR/variants.tsv"
 a	lk09-a	""	FP	D
 EOF
 
-  local tag="lk09-$RANDOM"
-  mkdir -p "$CURRENT_CASE_DIR/tool"
+  LK_PENDING_TOOL="$PENDING_TOOL_BIN"
+  LK_PENDING_CFG="$cfg_tool"
+  LK_PENDING_B="$b"
+  LK_PENDING_BID="$bid"
+  LK_PENDING_KEY="lk09-a"
+  LK_PENDING_TAG="lk09-$RANDOM"
 
-  daemon_start "$DAEMON_BIN" "$cfg_point"
-  local tool_rc=0
-  "$pending_tool" --config "$cfg_tool" --bucket "$b" --bucket-id "$bid" --object "lk09-a" --tag "$tag" prepare > "$CURRENT_CASE_DIR/tool/prepare.out" 2> "$CURRENT_CASE_DIR/tool/prepare.err" || tool_rc=$?
-  echo "$tool_rc" > "$CURRENT_CASE_DIR/tool/prepare.rc"
-  assert_eq "pending_prepare_rc" "$tool_rc" "0"
-
-  cli_discover "$b" "$bid" "lk09-a" "" "point-a" || true
-  daemon_stop
-
-  "$pending_tool" --config "$cfg_tool" --bucket "$b" --bucket-id "$bid" --object "lk09-a" --tag "$tag" cancel > "$CURRENT_CASE_DIR/tool/cancel.out" 2> "$CURRENT_CASE_DIR/tool/cancel.err" || true
-
-  daemon_start "$DAEMON_BIN" "$cfg_list"
-  cli_discover "$b" "$bid" "lk09-a" "" "list-a" || true
-  daemon_stop
-
-  python3 "$SCRIPT_DIR/lookup_compare.py" "$CURRENT_CASE_DIR" > "$CURRENT_CASE_DIR/compare_output.tsv"
-  while IFS=$'\t' read -r name equal point_path list_path || [ -n "$name" ]; do
-    [ -z "$name" ] && continue
-    assert_eq "equal_${name}" "$equal" "true"
-    assert_eq "path_point_${name}" "$point_path" "fallback_pending"
-    assert_eq "path_list_${name}" "$list_path" "list"
-    assert_eq "outcome_${name}" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/point-${name}.json")" "DISCOVERED"
-  done < "$CURRENT_CASE_DIR/compare_output.tsv"
+  lk_run_variants "$b" "$bid" lk_pending_prepare
 }
 
 case_LK10() {
-  local pending_tool="${PENDING_TOOL_BIN:-$(dirname "$DAEMON_BIN")/rgw-tier-index-pending-tool}"
-  if [ ! -x "$pending_tool" ]; then
+  if [ -z "${PENDING_TOOL_BIN:-}" ] || [ ! -x "$PENDING_TOOL_BIN" ]; then
     case_error "pending_tool_missing"
     return 1
   fi
   bucket_new none b bid
 
-  local cfg_point="$CURRENT_CASE_DIR/cfg-point.json"
-  local cfg_list="$CURRENT_CASE_DIR/cfg-list.json"
   local cfg_tool="$CURRENT_CASE_DIR/cfg-tool.json"
-  it_config "$cfg_point" log_discover=true
-  it_config "$cfg_list" index_lookup=list log_discover=true
-  jq --arg asok "$CURRENT_CASE_DIR/tool.asok" '.admin_socket_path = $asok' "$cfg_point" > "$cfg_tool"
+  it_config "$cfg_tool" admin_socket_path="$CURRENT_CASE_DIR/tool.asok"
 
   cat <<'EOF' > "$CURRENT_CASE_DIR/variants.tsv"
 new	lk10-new	""	FP	NF
 EOF
 
-  local tag="lk10-$RANDOM"
-  mkdir -p "$CURRENT_CASE_DIR/tool"
+  LK_PENDING_TOOL="$PENDING_TOOL_BIN"
+  LK_PENDING_CFG="$cfg_tool"
+  LK_PENDING_B="$b"
+  LK_PENDING_BID="$bid"
+  LK_PENDING_KEY="lk10-new"
+  LK_PENDING_TAG="lk10-$RANDOM"
 
-  daemon_start "$DAEMON_BIN" "$cfg_point"
-  local tool_rc=0
-  "$pending_tool" --config "$cfg_tool" --bucket "$b" --bucket-id "$bid" --object "lk10-new" --tag "$tag" prepare > "$CURRENT_CASE_DIR/tool/prepare.out" 2> "$CURRENT_CASE_DIR/tool/prepare.err" || tool_rc=$?
-  echo "$tool_rc" > "$CURRENT_CASE_DIR/tool/prepare.rc"
-  assert_eq "pending_prepare_rc" "$tool_rc" "0"
-
-  cli_discover "$b" "$bid" "lk10-new" "" "point-new" || true
-  daemon_stop
-
-  "$pending_tool" --config "$cfg_tool" --bucket "$b" --bucket-id "$bid" --object "lk10-new" --tag "$tag" cancel > "$CURRENT_CASE_DIR/tool/cancel.out" 2> "$CURRENT_CASE_DIR/tool/cancel.err" || true
-
-  daemon_start "$DAEMON_BIN" "$cfg_list"
-  cli_discover "$b" "$bid" "lk10-new" "" "list-new" || true
-  daemon_stop
-
-  python3 "$SCRIPT_DIR/lookup_compare.py" "$CURRENT_CASE_DIR" > "$CURRENT_CASE_DIR/compare_output.tsv"
-  while IFS=$'\t' read -r name equal point_path list_path || [ -n "$name" ]; do
-    [ -z "$name" ] && continue
-    assert_eq "equal_${name}" "$equal" "true"
-    assert_eq "path_point_${name}" "$point_path" "fallback_pending"
-    assert_eq "path_list_${name}" "$list_path" "list"
-    assert_eq "outcome_${name}" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/point-${name}.json")" "NOT_FOUND"
-  done < "$CURRENT_CASE_DIR/compare_output.tsv"
+  lk_run_variants "$b" "$bid" lk_pending_prepare
 }
 
 case_LK11() {
@@ -327,13 +457,17 @@ case_LK11() {
 
   local up_id2
   up_id2="$(s3 create-multipart-upload --bucket "$b" --key "lk11-a" --query UploadId --output text)"
-  defer "s3 abort-multipart-upload --bucket \"$b\" --key \"lk11-a\" --upload-id \"$up_id2\" >/dev/null 2>&1 || true"
+  if [ -z "$up_id2" ]; then
+    case_error "lk11_upload_id_missing"
+    return 1
+  fi
+  lk_cleanup_push lk_abort_upload "$b" lk11-a "$up_id2"
 
   cat <<'EOF' > "$CURRENT_CASE_DIR/variants.tsv"
 a	lk11-a	""	P	D
 EOF
   lk_run_variants "$b" "$bid"
-  assert_eq "size_a" "$(jq -r .size "$CURRENT_CASE_DIR/responses/point-a.json")" "10485760"
+  assert_eq "size_a" "$(lk_resp_field point-a size)" "10485760"
 }
 
 case_LK12() {
@@ -356,96 +490,101 @@ case_LK12() {
   it_config "$cfg_p" log_discover=true
   it_config "$cfg_l" index_lookup=list log_discover=true
 
-  # Invocations
-  daemon_start "$DAEMON_BIN" "$cfg_p"
+  # Invocations point
+  daemon_start --label point "$DAEMON_BIN" "$cfg_p"
   cli_transition "$bp" "$bpid" "lk12-a" "$COLD_CLASS" "$v_a_p" "" "point-t1" || true
   cli_transition "$bp" "$bpid" "lk12-a" "$COLD_CLASS" "$v_a_p" "" "point-t2" || true
   cli_transition "$bp" "$bpid" "lk12-v" "$COLD_CLASS" "$x1_p" "" "point-t3" || true
   cli_discover "$bp" "$bpid" "lk12-v" "$x2_p" "point-t4d" || true
-  local mtime_p
-  mtime_p="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/point-t4d.json")"
-  local bad_mtime_p=$((mtime_p + 1))
-  cli_transition "$bp" "$bpid" "lk12-v" "$COLD_CLASS" "$x2_p" "$bad_mtime_p" "point-t4" || true
+  assert_eq "outcome_point_t4d" "$(lk_resp_field point-t4d outcome)" "DISCOVERED"
+  local m_p
+  m_p="$(lk_resp_field point-t4d mtime_ns)"
+  if [[ "$m_p" =~ ^[1-9][0-9]*$ ]]; then
+    local bad_m_p=$((m_p + 1))
+    cli_transition "$bp" "$bpid" "lk12-v" "$COLD_CLASS" "$x2_p" "$bad_m_p" "point-t4" || true
+  fi
   cli_transition "$bp" "$bpid" "lk12-none" "$COLD_CLASS" "" "" "point-t5" || true
   daemon_stop
 
-  daemon_start "$DAEMON_BIN" "$cfg_l"
+  # Invocations list
+  daemon_start --label list "$DAEMON_BIN" "$cfg_l"
   cli_transition "$bl" "$blid" "lk12-a" "$COLD_CLASS" "$v_a_l" "" "list-t1" || true
   cli_transition "$bl" "$blid" "lk12-a" "$COLD_CLASS" "$v_a_l" "" "list-t2" || true
   cli_transition "$bl" "$blid" "lk12-v" "$COLD_CLASS" "$x1_l" "" "list-t3" || true
   cli_discover "$bl" "$blid" "lk12-v" "$x2_l" "list-t4d" || true
-  local mtime_l
-  mtime_l="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/list-t4d.json")"
-  local bad_mtime_l=$((mtime_l + 1))
-  cli_transition "$bl" "$blid" "lk12-v" "$COLD_CLASS" "$x2_l" "$bad_mtime_l" "list-t4" || true
+  assert_eq "outcome_list_t4d" "$(lk_resp_field list-t4d outcome)" "DISCOVERED"
+  local m_l
+  m_l="$(lk_resp_field list-t4d mtime_ns)"
+  if [[ "$m_l" =~ ^[1-9][0-9]*$ ]]; then
+    local bad_m_l=$((m_l + 1))
+    cli_transition "$bl" "$blid" "lk12-v" "$COLD_CLASS" "$x2_l" "$bad_m_l" "list-t4" || true
+  fi
   cli_transition "$bl" "$blid" "lk12-none" "$COLD_CLASS" "" "" "list-t5" || true
   daemon_stop
 
   # Assertions
-  assert_eq "outcome_point_t1" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/point-t1.json")" "COMPLETED"
-  assert_eq "outcome_list_t1" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/list-t1.json")" "COMPLETED"
-  assert_eq "outcome_point_t2" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/point-t2.json")" "ALREADY_IN_TARGET"
-  assert_eq "outcome_list_t2" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/list-t2.json")" "ALREADY_IN_TARGET"
-  assert_eq "outcome_point_t3" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/point-t3.json")" "COMPLETED"
-  assert_eq "outcome_list_t3" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/list-t3.json")" "COMPLETED"
-  assert_eq "outcome_point_t4" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/point-t4.json")" "STALE"
-  assert_eq "outcome_list_t4" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/list-t4.json")" "STALE"
-  assert_eq "outcome_point_t5" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/point-t5.json")" "NOT_FOUND"
-  assert_eq "outcome_list_t5" "$(jq -r .outcome "$CURRENT_CASE_DIR/responses/list-t5.json")" "NOT_FOUND"
+  assert_eq "outcome_point_t1" "$(lk_resp_field point-t1 outcome)" "COMPLETED"
+  assert_eq "outcome_list_t1" "$(lk_resp_field list-t1 outcome)" "COMPLETED"
+  assert_eq "outcome_point_t2" "$(lk_resp_field point-t2 outcome)" "ALREADY_IN_TARGET"
+  assert_eq "outcome_list_t2" "$(lk_resp_field list-t2 outcome)" "ALREADY_IN_TARGET"
+  assert_eq "outcome_point_t3" "$(lk_resp_field point-t3 outcome)" "COMPLETED"
+  assert_eq "outcome_list_t3" "$(lk_resp_field list-t3 outcome)" "COMPLETED"
+  assert_eq "outcome_point_t4" "$(lk_resp_field point-t4 outcome)" "STALE"
+  assert_eq "outcome_list_t4" "$(lk_resp_field list-t4 outcome)" "STALE"
+  assert_eq "outcome_point_t5" "$(lk_resp_field point-t5 outcome)" "NOT_FOUND"
+  assert_eq "outcome_list_t5" "$(lk_resp_field list-t5 outcome)" "NOT_FOUND"
 
   for step in t1 t2 t3 t4 t5; do
-    local jp jl dp dl lkp lkl
-    jp="$(jq -r .job_id "$CURRENT_CASE_DIR/responses/point-${step}.json")"
-    jl="$(jq -r .job_id "$CURRENT_CASE_DIR/responses/list-${step}.json")"
-    dp="$(lk_get_transition_field "$jp" "decision")"
-    dl="$(lk_get_transition_field "$jl" "decision")"
-    assert_eq "decision_equal_${step}" "$dp" "$dl"
-
-    lkp="$(lk_get_transition_field "$jp" "lookup")"
-    lkl="$(lk_get_transition_field "$jl" "lookup")"
-    if [ "$step" = "t5" ]; then
-      assert_eq "lookup_point_${step}" "$lkp" "fallback_absent"
+    local dp dl
+    dp="$(lk_log_field point-${step} transition decision)"
+    dl="$(lk_log_field list-${step} transition decision)"
+    if [ "$dp" != "not_evidenced" ] && [ "$dl" != "not_evidenced" ]; then
+      assert_eq "decision_equal_${step}" "$dp" "$dl"
     else
-      assert_eq "lookup_point_${step}" "$lkp" "point"
+      assert_eq "decision_equal_${step}" "point=$dp list=$dl" "both_evidenced"
     fi
+
+    local lkp lkl
+    lkp="$(lk_log_field point-${step} transition lookup)"
+    lkl="$(lk_log_field list-${step} transition lookup)"
+    local exp_lkp="point"
+    [ "$step" = "t5" ] && exp_lkp="fallback_absent"
+
+    if [ "$lkp" != "$exp_lkp" ] && [ "$lkp" != "not_evidenced" ] && [ "$dp" = "$dl" ] && [ "$dp" != "not_evidenced" ]; then
+      local key_dump="lk12-a"
+      if [ "$step" = "t3" ] || [ "$step" = "t4" ]; then
+        key_dump="lk12-v"
+      elif [ "$step" = "t5" ]; then
+        key_dump="lk12-none"
+      fi
+      lk_dump_index "$bp" "$key_dump" "lookup_point_${step}"
+    fi
+
+    assert_eq "lookup_point_${step}" "$lkp" "$exp_lkp"
     assert_eq "lookup_list_${step}" "$lkl" "list"
   done
 
-  local j_p_t1 j_l_t1
-  j_p_t1="$(jq -r .job_id "$CURRENT_CASE_DIR/responses/point-t1.json")"
-  j_l_t1="$(jq -r .job_id "$CURRENT_CASE_DIR/responses/list-t1.json")"
-  local pre_p copy_p post_p pre_l copy_l post_l
-  pre_p="$(lk_get_transition_field "$j_p_t1" "precheck_us")"
-  copy_p="$(lk_get_transition_field "$j_p_t1" "copy_us")"
-  post_p="$(lk_get_transition_field "$j_p_t1" "postcheck_us")"
-  pre_l="$(lk_get_transition_field "$j_l_t1" "precheck_us")"
-  copy_l="$(lk_get_transition_field "$j_l_t1" "copy_us")"
-  post_l="$(lk_get_transition_field "$j_l_t1" "postcheck_us")"
+  for m in point list; do
+    local pre copy post ok="false"
+    pre="$(lk_log_field ${m}-t1 transition precheck_us)"
+    copy="$(lk_log_field ${m}-t1 transition copy_us)"
+    post="$(lk_log_field ${m}-t1 transition postcheck_us)"
+    if lk_is_uint "$pre" && [ "$pre" -gt 0 ] && \
+       lk_is_uint "$copy" && [ "$copy" -gt 0 ] && \
+       lk_is_uint "$post" && [ "$post" -gt 0 ]; then
+      ok="true"
+    fi
+    assert_eq "phases_completed_${m}_t1" "$ok" "true" "precheck=$pre copy=$copy postcheck=$post"
 
-  local ph_p_ok="false"
-  [ "${pre_p:-0}" -gt 0 ] && [ "${copy_p:-0}" -gt 0 ] && [ "${post_p:-0}" -gt 0 ] && ph_p_ok="true"
-  assert_eq "phases_completed_point_t1" "$ph_p_ok" "true"
-
-  local ph_l_ok="false"
-  [ "${pre_l:-0}" -gt 0 ] && [ "${copy_l:-0}" -gt 0 ] && [ "${post_l:-0}" -gt 0 ] && ph_l_ok="true"
-  assert_eq "phases_completed_list_t1" "$ph_l_ok" "true"
-
-  local j_p_t4 j_l_t4
-  j_p_t4="$(jq -r .job_id "$CURRENT_CASE_DIR/responses/point-t4.json")"
-  j_l_t4="$(jq -r .job_id "$CURRENT_CASE_DIR/responses/list-t4.json")"
-  local c_p_t4 po_p_t4 c_l_t4 po_l_t4
-  c_p_t4="$(lk_get_transition_field "$j_p_t4" "copy_us")"
-  po_p_t4="$(lk_get_transition_field "$j_p_t4" "postcheck_us")"
-  c_l_t4="$(lk_get_transition_field "$j_l_t4" "copy_us")"
-  po_l_t4="$(lk_get_transition_field "$j_l_t4" "postcheck_us")"
-
-  local st_p_ok="false"
-  [ "${c_p_t4:-0}" -eq 0 ] && [ "${po_p_t4:-0}" -eq 0 ] && st_p_ok="true"
-  assert_eq "phases_stale_point_t4" "$st_p_ok" "true"
-
-  local st_l_ok="false"
-  [ "${c_l_t4:-0}" -eq 0 ] && [ "${po_l_t4:-0}" -eq 0 ] && st_l_ok="true"
-  assert_eq "phases_stale_list_t4" "$st_l_ok" "true"
+    local c_st po_st ok_st="false"
+    c_st="$(lk_log_field ${m}-t4 transition copy_us)"
+    po_st="$(lk_log_field ${m}-t4 transition postcheck_us)"
+    if lk_is_uint "$c_st" && [ "$c_st" -eq 0 ] && \
+       lk_is_uint "$po_st" && [ "$po_st" -eq 0 ]; then
+      ok_st="true"
+    fi
+    assert_eq "phases_stale_${m}_t4" "$ok_st" "true" "copy=$c_st postcheck=$po_st"
+  done
 
   assert_s3_object "$bp" "lk12-a" version="$v_a_p" class="$COLD_CLASS"
   assert_s3_object "$bl" "lk12-a" version="$v_a_l" class="$COLD_CLASS"
@@ -474,23 +613,29 @@ case_LK13() {
   it_config "$cfg_def"
   bucket_new none b bid
   echo "content-13" | s3 put-object --bucket "$b" --key "lk13-a" --body /dev/stdin >/dev/null
-  daemon_start "$DAEMON_BIN" "$cfg_def"
-  cli_discover "$b" "$bid" "lk13-a" "" "d1"
-  cli_discover "$b" "$bid" "lk13-a" "" "d2"
+  daemon_start --label main "$DAEMON_BIN" "$cfg_def"
+  cli_discover "$b" "$bid" "lk13-a" "" "d1" < /dev/null
+  cli_discover "$b" "$bid" "lk13-a" "" "d2" < /dev/null
   daemon_stop
 
-  local has_disc="false"
-  grep -q '"event":"discover"' "$CURRENT_CASE_DIR/daemon.stdout" 2>/dev/null && has_disc="true"
-  assert_eq "no_discover_log" "$has_disc" "false"
+  local main_dirs=()
+  for d in "$CURRENT_CASE_DIR/daemon/"*"-main"; do
+    [ -d "$d" ] && main_dirs+=("$d")
+  done
+  local disc_status="not_evidenced"
+  if [ ${#main_dirs[@]} -eq 1 ] && [ -f "${main_dirs[0]}/stdout" ]; then
+    if grep -q '"event":"discover"' "${main_dirs[0]}/stdout" 2>/dev/null; then
+      disc_status="has_discover"
+    else
+      disc_status="no_discover"
+    fi
+  fi
+  assert_eq "no_discover_log" "$disc_status" "no_discover"
 
-  local last_m
-  last_m="$(grep '"event":"metrics"' "$CURRENT_CASE_DIR/daemon.stdout" | tail -n1 || echo "")"
-  local p_count l_count
-  p_count="$(echo "$last_m" | jq -r '.lookup_point // 0')"
-  l_count="$(echo "$last_m" | jq -r '.lookup_list // 0')"
-  local m_ok="false"
-  [ "$p_count" -eq 2 ] && [ "$l_count" -eq 0 ] && m_ok="true"
-  assert_eq "metrics_lookup_point" "$m_ok" "true"
+  local p l
+  p="$(lk_metrics_field main lookup_point)"
+  l="$(lk_metrics_field main lookup_list)"
+  assert_eq "metrics_lookup_point" "lookup_point=$p lookup_list=$l" "lookup_point=2 lookup_list=0"
 }
 
 case_LK14() {
@@ -543,40 +688,37 @@ case_LK14() {
   assert_eq "all_completed_point" "$completed_p" "200"
   assert_eq "all_completed_list" "$completed_l" "200"
 
-  local p_out
-  p_out="$(cat "$CURRENT_CASE_DIR/daemon/"*-point/stdout 2>/dev/null || true)"
-  local last_m_p
-  last_m_p="$(grep '"event":"metrics"' <<< "$p_out" | tail -n1 || echo "")"
   local p_disc_att p_trans_att p_lk_point p_fb_abs p_fb_pend p_fb_mis p_fb_err
-  p_disc_att="$(jq -r '.discover_attempts // 0' "$CURRENT_CASE_DIR/ramp/point.summary.json")"
-  p_trans_att="$(jq -r '.transition_attempts // 0' "$CURRENT_CASE_DIR/ramp/point.summary.json")"
-  local p_total_att=$((p_disc_att + p_trans_att))
-  p_lk_point="$(echo "$last_m_p" | jq -r '.lookup_point // 0')"
-  p_fb_abs="$(echo "$last_m_p" | jq -r '.lookup_fallback_absent // 0')"
-  p_fb_pend="$(echo "$last_m_p" | jq -r '.lookup_fallback_pending // 0')"
-  p_fb_mis="$(echo "$last_m_p" | jq -r '.lookup_fallback_mismatch // 0')"
-  p_fb_err="$(echo "$last_m_p" | jq -r '.lookup_fallback_error // 0')"
+  p_disc_att="$(jq -r '.discover_attempts' "$CURRENT_CASE_DIR/ramp/point.summary.json")"
+  p_trans_att="$(jq -r '.transition_attempts' "$CURRENT_CASE_DIR/ramp/point.summary.json")"
+  p_lk_point="$(lk_metrics_field point lookup_point)"
+  p_fb_abs="$(lk_metrics_field point lookup_fallback_absent)"
+  p_fb_pend="$(lk_metrics_field point lookup_fallback_pending)"
+  p_fb_mis="$(lk_metrics_field point lookup_fallback_mismatch)"
+  p_fb_err="$(lk_metrics_field point lookup_fallback_error)"
 
   local p_metrics_ok="false"
-  if [ "$p_lk_point" -eq "$p_total_att" ] && [ "$p_fb_abs" -eq 0 ] && [ "$p_fb_pend" -eq 0 ] && [ "$p_fb_mis" -eq 0 ] && [ "$p_fb_err" -eq 0 ]; then
-    p_metrics_ok="true"
+  if lk_is_uint "$p_disc_att" && lk_is_uint "$p_trans_att" && lk_is_uint "$p_lk_point" && \
+     lk_is_uint "$p_fb_abs" && lk_is_uint "$p_fb_pend" && lk_is_uint "$p_fb_mis" && lk_is_uint "$p_fb_err"; then
+    local p_total=$((p_disc_att + p_trans_att))
+    if [ "$p_lk_point" -eq "$p_total" ] && [ "$p_fb_abs" -eq 0 ] && [ "$p_fb_pend" -eq 0 ] && [ "$p_fb_mis" -eq 0 ] && [ "$p_fb_err" -eq 0 ]; then
+      p_metrics_ok="true"
+    fi
   fi
-  assert_eq "metrics_paths_point" "$p_metrics_ok" "true"
+  assert_eq "metrics_paths_point" "$p_metrics_ok" "true" "disc=$p_disc_att trans=$p_trans_att lookup_point=$p_lk_point fb_abs=$p_fb_abs fb_pend=$p_fb_pend fb_mis=$p_fb_mis fb_err=$p_fb_err"
 
-  local l_out
-  l_out="$(cat "$CURRENT_CASE_DIR/daemon/"*-list/stdout 2>/dev/null || true)"
-  local last_m_l
-  last_m_l="$(grep '"event":"metrics"' <<< "$l_out" | tail -n1 || echo "")"
   local l_disc_att l_trans_att l_lk_list l_lk_point
-  l_disc_att="$(jq -r '.discover_attempts // 0' "$CURRENT_CASE_DIR/ramp/list.summary.json")"
-  l_trans_att="$(jq -r '.transition_attempts // 0' "$CURRENT_CASE_DIR/ramp/list.summary.json")"
-  local l_total_att=$((l_disc_att + l_trans_att))
-  l_lk_list="$(echo "$last_m_l" | jq -r '.lookup_list // 0')"
-  l_lk_point="$(echo "$last_m_l" | jq -r '.lookup_point // 0')"
+  l_disc_att="$(jq -r '.discover_attempts' "$CURRENT_CASE_DIR/ramp/list.summary.json")"
+  l_trans_att="$(jq -r '.transition_attempts' "$CURRENT_CASE_DIR/ramp/list.summary.json")"
+  l_lk_list="$(lk_metrics_field list lookup_list)"
+  l_lk_point="$(lk_metrics_field list lookup_point)"
 
   local l_metrics_ok="false"
-  if [ "$l_lk_list" -eq "$l_total_att" ] && [ "$l_lk_point" -eq 0 ]; then
-    l_metrics_ok="true"
+  if lk_is_uint "$l_disc_att" && lk_is_uint "$l_trans_att" && lk_is_uint "$l_lk_list" && lk_is_uint "$l_lk_point"; then
+    local l_total=$((l_disc_att + l_trans_att))
+    if [ "$l_lk_list" -eq "$l_total" ] && [ "$l_lk_point" -eq 0 ]; then
+      l_metrics_ok="true"
+    fi
   fi
-  assert_eq "metrics_paths_list" "$l_metrics_ok" "true"
+  assert_eq "metrics_paths_list" "$l_metrics_ok" "true" "disc=$l_disc_att trans=$l_trans_att lookup_list=$l_lk_list lookup_point=$l_lk_point"
 }
