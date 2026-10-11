@@ -1,12 +1,15 @@
-// Responsibility: Test-only CLI to prepare or cancel pending entries in bucket index.
-// Inputs/Outputs: CLI flags -> Ceph index shard CLS operation -> JSON line on stdout.
-// Intended only for use on disposable vstart test clusters.
+// Responsibility: Test-only CLI that prepares or cancels a pending entry in one bucket index shard.
+// Inputs/Outputs: CLI flags + daemon config -> one cls_rgw prepare/cancel op -> one JSON result line on stdout.
+// Ownership: Integration test tooling; run only on the disposable vstart test cluster.
+// What it does NOT do: Does not complete operations or write objects; not installed or packaged.
+// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §7, FIX_v1.md §3.1
 
 #if defined(__CEPH__)
 
 #include <iostream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/ceph_context.h"
@@ -23,6 +26,7 @@
 
 #include "daemon/config.h"
 #include "daemon/index_lookup.h"
+#include "daemon/json_line.h"
 #include "daemon/sal_backend.h"
 
 #define dout_subsys ceph_subsys_rgw
@@ -43,6 +47,15 @@ std::string to_hex(std::string_view s) {
     out.push_back(hex_chars[c & 0x0f]);
   }
   return out;
+}
+
+// Prints the single result line of §7 and returns the process exit code.
+int finish(std::string_view action, std::string_view shard_oid, std::string_view index_key_hex, int rc) {
+  std::cout << "{\"action\":\"" << action << "\",\"shard_oid\":\""
+            << rgw::tier::transition::escape_json_string(shard_oid)
+            << "\",\"index_key_hex\":\"" << index_key_hex
+            << "\",\"rc\":" << rc << "}\n";
+  return (rc == 0) ? 0 : 1;
 }
 
 }  // namespace
@@ -105,9 +118,16 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  rgw_obj_key okey(object_name, version_id);
+  const std::string index_name = okey.get_index_key_name();
+  IndexKeys ik = build_index_keys(index_name, version_id);
+  std::string target_key = version_id.empty() ? ik.plain_key : ik.instance_key;
+  std::string index_key_hex = to_hex(target_key);
+
   Config cfg;
   std::string err_msg;
-  if (!load_config_from_file(config_path, &cfg, &err_msg)) {
+  int lr = load_config_from_file(config_path, &cfg, &err_msg);
+  if (lr < 0) {
     std::cerr << "failed to load config: " << err_msg << "\n";
     return 2;
   }
@@ -116,7 +136,7 @@ int main(int argc, char** argv) {
   int r = init_sal(cfg, &ctx, &err_msg);
   if (r < 0) {
     std::cerr << "failed to init sal: " << err_msg << "\n";
-    return 1;
+    return finish(action, "", index_key_hex, r);
   }
 
   const std::string prefix_str = "rgw-tier-index-pending-tool: ";
@@ -128,38 +148,26 @@ int main(int argc, char** argv) {
   if (r < 0) {
     std::cerr << "get_bucket error: " << cpp_strerror(r) << "\n";
     shutdown_sal(&ctx);
-    return 1;
+    return finish(action, "", index_key_hex, r);
   }
-
-  RGWBucketInfo& info = bucket->get_info();
-  rgw_obj_key okey(object_name, version_id);
-  rgw_obj obj(bucket->get_key(), okey);
-  const std::string index_name = okey.get_index_key_name();
 
   auto* rados_store = dynamic_cast<rgw::sal::RadosStore*>(ctx.driver);
   if (!rados_store) {
     std::cerr << "driver is not RadosStore\n";
     shutdown_sal(&ctx);
-    return 1;
+    return finish(action, "", index_key_hex, -EOPNOTSUPP);
   }
+
+  RGWBucketInfo& info = bucket->get_info();
+  rgw_obj obj(bucket->get_key(), okey);
   RGWRados* rados = rados_store->getRados();
   RGWRados::BucketShard bs(rados);
   r = bs.init(&dpp, info, obj);
   if (r < 0) {
     std::cerr << "bs.init error: " << cpp_strerror(r) << "\n";
     shutdown_sal(&ctx);
-    return 1;
+    return finish(action, "", index_key_hex, r);
   }
-
-  std::string target_key;
-  if (version_id.empty()) {
-    IndexKeys ik = build_index_keys(index_name, "");
-    target_key = ik.plain_key;
-  } else {
-    IndexKeys ik = build_index_keys(index_name, version_id);
-    target_key = ik.instance_key;
-  }
-  std::string index_key_hex = to_hex(target_key);
 
   librados::ObjectWriteOperation op;
   if (action == "prepare") {
@@ -176,12 +184,12 @@ int main(int argc, char** argv) {
 
   r = bs.bucket_obj.operate(&dpp, &op, null_yield);
   std::string shard_oid = bs.bucket_obj.get_raw_obj().oid;
-
-  std::cout << "{\"action\":\"" << action << "\",\"shard_oid\":\"" << shard_oid
-            << "\",\"index_key_hex\":\"" << index_key_hex << "\",\"rc\":" << r << "}\n";
+  if (r < 0) {
+    std::cerr << "operate error: " << cpp_strerror(r) << "\n";
+  }
 
   shutdown_sal(&ctx);
-  return (r == 0) ? 0 : 1;
+  return finish(action, shard_oid, index_key_hex, r);
 }
 
 #else
