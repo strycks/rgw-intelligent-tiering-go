@@ -124,7 +124,22 @@ add_executable(rgw-tier-transitiond ${RGW_TRANSITIOND_SOURCES})
 add_executable(rgw-tier-transitiond-testhooks EXCLUDE_FROM_ALL ${RGW_TRANSITIOND_SOURCES})
 target_compile_definitions(rgw-tier-transitiond-testhooks PRIVATE TRANSITIOND_TEST_HOOKS=1)
 
-foreach(tgt rgw-tier-transitiond rgw-tier-transitiond-testhooks)
+set(RGW_INDEX_PENDING_TOOL_SOURCES
+  tests/tools/index_pending_tool.cc
+  daemon/sal_backend.cc
+  daemon/config.cc
+  daemon/protocol.cc
+  daemon/classify.cc
+  daemon/inflight.cc
+  daemon/test_hooks.cc
+  daemon/index_lookup.cc
+  daemon/metrics.cc
+  daemon/json_line.cc
+)
+
+add_executable(rgw-tier-index-pending-tool EXCLUDE_FROM_ALL ${RGW_INDEX_PENDING_TOOL_SOURCES})
+
+foreach(tgt rgw-tier-transitiond rgw-tier-transitiond-testhooks rgw-tier-index-pending-tool)
   target_compile_definitions(${tgt} PRIVATE "-DCLS_CLIENT_HIDE_IOCTX")
   target_include_directories(${tgt} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -133,7 +148,7 @@ foreach(tgt rgw-tier-transitiond rgw-tier-transitiond-testhooks)
 endforeach()
 
 function(rgw_transitiond_finalize)
-  foreach(tgt rgw-tier-transitiond rgw-tier-transitiond-testhooks)
+  foreach(tgt rgw-tier-transitiond rgw-tier-transitiond-testhooks rgw-tier-index-pending-tool)
     foreach(property COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECTORIES
                      SYSTEM_INCLUDE_DIRECTORIES)
       get_target_property(value radosgw-admin ${property})
