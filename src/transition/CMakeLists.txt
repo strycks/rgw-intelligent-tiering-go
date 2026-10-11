@@ -1,3 +1,4 @@
+# Spec: docs/PLANS/transition-lookup/PLAN_v1.md §3, §7
 cmake_minimum_required(VERSION 3.18)
 
 if(NOT RGW_TRANSITIOND_INSIDE_CEPH)

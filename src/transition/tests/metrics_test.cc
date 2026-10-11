@@ -2,6 +2,7 @@
 // Inputs/Outputs: Runs test cases and returns 0 if all pass.
 // Ownership: Test program.
 // What it does NOT do: Does not expose metrics over sockets.
+// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §5.3, §12.1
 
 #include "daemon/metrics.h"
 #include "tests/test_main.h"

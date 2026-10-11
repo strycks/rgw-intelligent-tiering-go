@@ -2,6 +2,7 @@
 // Inputs/Outputs: Requests -> SAL Driver calls -> Response with structured outcomes and snapshots.
 // Ownership: Manages Ceph Driver lifecycle and native RGW transition calls.
 // What it does NOT do: Does not bind Unix domain sockets, does not manage Worker queues.
+// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §6, FIX_v1.md §3.6
 
 #include "sal_backend.h"
 
@@ -215,8 +216,8 @@ int point_lookup(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver, rgw::s
   librados::ObjectReadOperation op;
   std::map<std::string, bufferlist> vals;
   int rval = 0;
+  // Invariant: TLI3: one read-only omap_get_vals_by_keys on the shard chosen by BucketShard::init from this request's bucket info; no writes, no cls calls.
   op.omap_get_vals_by_keys(keys_set, &vals, &rval);
-  // TLI3: shard read failure or rval < 0 triggers FallbackError
   r = bs.bucket_obj.operate(dpp, &op, nullptr, null_yield);
   if (r < 0 || rval < 0) {
     res->kind = Resolution::Kind::Fallback;
@@ -287,7 +288,7 @@ int find_entry(const DoutPrefixProvider* dpp, SalContext* ctx, rgw::sal::Bucket*
     return r;
   }
 
-  // TLI1: exactly once fallback listing, no retry, no sleep
+  // Invariant: TLI1: only Use/NotFound from the point read are returned directly; every other result falls back to find_exact_entry exactly once, without retry or sleep.
   r = find_exact_entry(dpp, bucket, split.object_name, split.instance, out);
   if (trace) {
     trace->path = res.path;
@@ -357,6 +358,7 @@ HeadLookup lookup_head(const DoutPrefixProvider* dpp,
   out.relisted = true;
 
   rgw_bucket_dir_entry entry2;
+  // Invariant: TLI4: the re-list after a head miss stays on find_exact_entry (ordered listing).
   int r2 = find_exact_entry(dpp, bucket, object_name, listed_instance, &entry2);
   if (r2 == -ENOENT) {
     out.status = HeadLookupStatus::EntryGone;
@@ -395,6 +397,7 @@ PostCheckResult run_post_check(const DoutPrefixProvider* dpp,
                                const std::string& listed_instance) {
   PostCheckResult post;
   rgw_bucket_dir_entry entry2;
+  // Invariant: TLI4: post-check stays on find_exact_entry (ordered listing).
   int r = find_exact_entry(dpp, bucket, object_name, listed_instance, &entry2);
   if (r < 0) {
     if (r == -ENOENT) {
@@ -640,7 +643,6 @@ DiscoverResult execute_discover(SalContext* ctx, const Request& req, int worker_
 
   test_hooks::discover_after_index_read();
 
-  // TLI4: lookup_head re-list retains find_exact_entry for authoritative verification
   HeadLookup hl = lookup_head(&dpp, bucket.get(), split.object_name, split.instance, entry);
 
   auto make_resp_from_entry = [&](const rgw_bucket_dir_entry& e) {
@@ -916,7 +918,6 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
   // Test hook pause point before head read (Section 5.3)
   test_hooks::precheck_after_index_read();
 
-  // TLI4: lookup_head re-list retains find_exact_entry for authoritative verification
   HeadLookup hl = lookup_head(&dpp, bucket.get(), split.object_name, split.instance, entry);
 
   // Invariant comment:
@@ -1022,6 +1023,8 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
                        "pre_missing_id_tag");
   }
 
+  // precheck_us ends before the before_native_transition test hook, so a paused hook is not
+  // counted (FIX_v1 F-D1). The hook is a no-op outside the testhooks binary.
   phases.precheck_us = std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now() - t0).count();
 
@@ -1036,7 +1039,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
   phases.copy_us = std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now() - t_copy_start).count();
 
-  // Always execute post-check regardless of transition return value (TLI4: run_post_check retains find_exact_entry)
+  // Always execute post-check regardless of transition return value
   const auto t_post_start = std::chrono::steady_clock::now();
   PostCheckResult post = run_post_check(&dpp, bucket.get(), split.object_name, split.instance);
   phases.postcheck_us = std::chrono::duration_cast<std::chrono::microseconds>(

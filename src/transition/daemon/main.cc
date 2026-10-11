@@ -3,6 +3,7 @@
 //                 and emits stdout JSON events.
 // Ownership: Process coordinator. Owns socket fd, worker threads, and graceful shutdown sequence.
 // What it does NOT do: Does not implement SAL operations directly.
+// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §6.3
 
 #include <fcntl.h>
 #include <poll.h>

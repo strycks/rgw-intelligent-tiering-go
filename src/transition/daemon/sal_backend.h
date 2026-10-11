@@ -2,6 +2,7 @@
 // Inputs/Outputs: Config -> SalContext; Request -> Response via Ceph SAL.
 // Ownership: Manages Driver lifecycle and invokes native RGW transitions.
 // What it does NOT do: Does not bind Unix sockets or manage worker concurrency queues.
+// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §6.3
 
 #ifndef RGW_TIER_TRANSITION_DAEMON_SAL_BACKEND_H_
 #define RGW_TIER_TRANSITION_DAEMON_SAL_BACKEND_H_

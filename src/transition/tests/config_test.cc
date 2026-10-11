@@ -2,6 +2,7 @@
 // Inputs/Outputs: Runs test cases and returns 0 if all pass, non-zero otherwise.
 // Ownership: Test program.
 // What it does NOT do: Does not test network communication or Ceph storage.
+// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §12.1
 
 #include "daemon/config.h"
 #include "tests/test_main.h"
