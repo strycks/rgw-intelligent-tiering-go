@@ -20,9 +20,14 @@
 #include "global/global_init.h"
 #include "rgw_common.h"
 #include "rgw_sal.h"
+#include "rgw_sal_rados.h"
+#include "rgw_rados.h"
+#include "cls/rgw/cls_rgw_types.h"
+#include "include/rados/librados.hpp"
 #include "rgw_zone.h"
 
 #include "classify.h"
+#include "index_lookup.h"
 #include "protocol.h"
 #include "test_hooks.h"
 
@@ -35,6 +40,11 @@ static_assert(kErrNoSuchBucket == ERR_NO_SUCH_BUCKET,
               "ERR_NO_SUCH_BUCKET constant mismatch between classify.h and rgw_common.h");
 static_assert(kErrBusyResharding == ERR_BUSY_RESHARDING,
               "ERR_BUSY_RESHARDING constant mismatch between classify.h and rgw_common.h");
+
+static_assert(kDirEntryFlagVer == rgw_bucket_dir_entry::FLAG_VER);
+static_assert(kDirEntryFlagCurrent == rgw_bucket_dir_entry::FLAG_CURRENT);
+static_assert(kDirEntryFlagDeleteMarker == rgw_bucket_dir_entry::FLAG_DELETE_MARKER);
+static_assert(kDirEntryFlagVerMarker == rgw_bucket_dir_entry::FLAG_VER_MARKER);
 
 namespace {
 
@@ -167,6 +177,124 @@ int find_exact_entry(const DoutPrefixProvider* dpp,
     return -ENOENT;
   }
   return 0;
+}
+
+// Reads the index shard of (bucket, split) once with omap_get_vals_by_keys and resolves the entry.
+// Returns 0 + *out (Use), -ENOENT (NotFound), or a Resolution of kind Fallback in *res.
+int point_lookup(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver, rgw::sal::Bucket* bucket,
+                 const SplitKey& split, rgw_bucket_dir_entry* out, Resolution* res) {
+  RGWBucketInfo& info = bucket->get_info();
+  if (info.layout.current_index.layout.type != rgw::BucketIndexType::Normal) {
+    res->kind = Resolution::Kind::Fallback;
+    res->path = LookupPath::FallbackError;
+    return 0;
+  }
+
+  rgw_obj_key okey(split.object_name, split.instance);
+  rgw_obj obj(bucket->get_key(), okey);
+  const std::string N = okey.get_index_key_name();
+  IndexKeys ik = build_index_keys(N, split.instance);
+  const std::vector<std::string> keys = ik.all();
+  const std::set<std::string> keys_set(keys.begin(), keys.end());
+
+  auto* rados_store = dynamic_cast<rgw::sal::RadosStore*>(driver);
+  if (!rados_store) {
+    res->kind = Resolution::Kind::Fallback;
+    res->path = LookupPath::FallbackError;
+    return 0;
+  }
+  RGWRados* rados = rados_store->getRados();
+  RGWRados::BucketShard bs(rados);
+  int r = bs.init(dpp, info, obj);
+  if (r < 0) {
+    res->kind = Resolution::Kind::Fallback;
+    res->path = LookupPath::FallbackError;
+    return 0;
+  }
+
+  librados::ObjectReadOperation op;
+  std::map<std::string, bufferlist> vals;
+  int rval = 0;
+  op.omap_get_vals_by_keys(keys_set, &vals, &rval);
+  // TLI3: shard read failure or rval < 0 triggers FallbackError
+  r = bs.bucket_obj.operate(dpp, &op, nullptr, null_yield);
+  if (r < 0 || rval < 0) {
+    res->kind = Resolution::Kind::Fallback;
+    res->path = LookupPath::FallbackError;
+    return 0;
+  }
+
+  std::map<std::string, EntryView> views;
+  std::map<std::string, rgw_bucket_dir_entry> decoded_entries;
+  for (const auto& [k, bl] : vals) {
+    EntryView view;
+    rgw_bucket_dir_entry e;
+    try {
+      auto it = bl.cbegin();
+      decode(e, it);
+      view.decoded = true;
+      view.key_name = e.key.name;
+      view.key_instance = e.key.instance;
+      view.flags = e.flags;
+      view.exists = e.exists;
+      view.pending = !e.pending_map.empty();
+      decoded_entries[k] = e;
+    } catch (const ceph::buffer::error&) {
+      view.decoded = false;
+    }
+    views[k] = std::move(view);
+  }
+
+  *res = resolve_index_entry(N, split.instance, views);
+  if (res->kind == Resolution::Kind::Use) {
+    auto it = decoded_entries.find(res->key);
+    if (it != decoded_entries.end()) {
+      *out = it->second;
+      return 0;
+    }
+    res->kind = Resolution::Kind::Fallback;
+    res->path = LookupPath::FallbackMismatch;
+    return 0;
+  }
+  if (res->kind == Resolution::Kind::NotFound) {
+    return -ENOENT;
+  }
+  return 0;
+}
+
+// Mode dispatch + fallback. Same return contract as find_exact_entry (0, -ENOENT, <0).
+int find_entry(const DoutPrefixProvider* dpp, SalContext* ctx, rgw::sal::Bucket* bucket,
+               const SplitKey& split, rgw_bucket_dir_entry* out, LookupTrace* trace) {
+  const auto t0 = std::chrono::steady_clock::now();
+  if (ctx->config->index_lookup == IndexLookupMode::List) {
+    int r = find_exact_entry(dpp, bucket, split.object_name, split.instance, out);
+    if (trace) {
+      trace->path = LookupPath::List;
+      trace->lookup_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - t0).count();
+    }
+    return r;
+  }
+
+  Resolution res;
+  int r = point_lookup(dpp, ctx->driver, bucket, split, out, &res);
+  if (res.kind == Resolution::Kind::Use || res.kind == Resolution::Kind::NotFound) {
+    if (trace) {
+      trace->path = res.path;
+      trace->lookup_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - t0).count();
+    }
+    return r;
+  }
+
+  // TLI1: exactly once fallback listing, no retry, no sleep
+  r = find_exact_entry(dpp, bucket, split.object_name, split.instance, out);
+  if (trace) {
+    trace->path = res.path;
+    trace->lookup_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+  }
+  return r;
 }
 
 enum class HeadLookupStatus {
@@ -425,6 +553,16 @@ int init_sal(const Config& cfg, SalContext* out_ctx, std::string* err_msg) {
     return -EIO;
   }
 
+  if (cfg.index_lookup == IndexLookupMode::Point) {
+    if (!dynamic_cast<rgw::sal::RadosStore*>(out_ctx->driver)) {
+      if (err_msg) *err_msg = "index_lookup \"point\" requires the RADOS store driver";
+      DriverManager::close_storage(out_ctx->driver);
+      out_ctx->driver = nullptr;
+      out_ctx->cct.reset();
+      return -EINVAL;
+    }
+  }
+
   // Precompute FLAG_LOG_OP per Section 8.3 and Section 16.1
   bool is_plain = compute_zonegroup_lc_plain(&dpp, out_ctx->driver);
   out_ctx->log_op_flags = is_plain ? 0 : rgw::sal::FLAG_LOG_OP;
@@ -442,9 +580,14 @@ void shutdown_sal(SalContext* ctx) {
   }
 }
 
-Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
+DiscoverResult execute_discover(SalContext* ctx, const Request& req, int worker_id) {
   const std::string prefix_str = "rgw-tier-transitiond[w" + std::to_string(worker_id) + "]: ";
   DoutPrefix dpp(ctx->cct.get(), dout_subsys, prefix_str.c_str());
+  LookupTrace trace;
+
+  auto make_result = [&](Response resp) -> DiscoverResult {
+    return {std::move(resp), trace};
+  };
 
   SplitKey split;
   KeyParseError kerr = split_storage_key(req.storage_key_K, &split);
@@ -453,7 +596,7 @@ Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
     resp.outcome = Outcome::InvalidRequest;
     resp.job_id = req.job_id;
     resp.message = key_parse_error_to_string(kerr);
-    return resp;
+    return make_result(std::move(resp));
   }
 
   const rgw_bucket bucket_key(req.tenant, req.bucket_name, req.bucket_instance_id);
@@ -465,7 +608,7 @@ Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
     resp.error_code = -kErrNoSuchBucket;
     resp.job_id = req.job_id;
     resp.message = "bucket not found";
-    return resp;
+    return make_result(std::move(resp));
   }
   if (r < 0) {
     Response resp;
@@ -473,18 +616,18 @@ Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
     resp.error_code = r;
     resp.job_id = req.job_id;
     resp.message = "get_bucket error: " + std::string(cpp_strerror(r));
-    return resp;
+    return make_result(std::move(resp));
   }
 
   rgw_bucket_dir_entry entry;
-  r = find_exact_entry(&dpp, bucket.get(), split.object_name, split.instance, &entry);
+  r = find_entry(&dpp, ctx, bucket.get(), split, &entry, &trace);
   if (r == -ENOENT) {
     Response resp;
     resp.outcome = Outcome::NotFound;
     resp.error_code = -ENOENT;
     resp.job_id = req.job_id;
     resp.message = "object or version not found";
-    return resp;
+    return make_result(std::move(resp));
   }
   if (r < 0) {
     Response resp;
@@ -492,11 +635,12 @@ Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
     resp.error_code = r;
     resp.job_id = req.job_id;
     resp.message = "list bucket error: " + std::string(cpp_strerror(r));
-    return resp;
+    return make_result(std::move(resp));
   }
 
   test_hooks::discover_after_index_read();
 
+  // TLI4: lookup_head re-list retains find_exact_entry for authoritative verification
   HeadLookup hl = lookup_head(&dpp, bucket.get(), split.object_name, split.instance, entry);
 
   auto make_resp_from_entry = [&](const rgw_bucket_dir_entry& e) {
@@ -522,7 +666,7 @@ Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
       resp.snapshot_flags = kSnapshotPresent;  // NOT ID_TAG_REAL, NOT IS_CURRENT
       resp.error_code = 0;
       resp.message = "non-current null version; head not verified; TRANSITION unsupported";
-      return resp;
+      return make_result(std::move(resp));
     }
     case HeadLookupStatus::EntryGone: {
       Response resp;
@@ -530,7 +674,7 @@ Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
       resp.error_code = -ENOENT;
       resp.job_id = req.job_id;
       resp.message = "object or version not found";
-      return resp;
+      return make_result(std::move(resp));
     }
     case HeadLookupStatus::HeadMissing: {
       Response resp = make_resp_from_entry(hl.entry);
@@ -541,7 +685,7 @@ Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
         resp.snapshot_flags |= kSnapshotIsCurrent;
       }
       resp.message = "head not found while index entry exists; revalidate";
-      return resp;
+      return make_result(std::move(resp));
     }
     case HeadLookupStatus::ReadError: {
       Response resp;
@@ -549,7 +693,7 @@ Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
       resp.error_code = hl.error;
       resp.job_id = req.job_id;
       resp.message = "get_obj_state error: " + std::string(cpp_strerror(hl.error));
-      return resp;
+      return make_result(std::move(resp));
     }
     case HeadLookupStatus::RelistError: {
       Response resp;
@@ -557,7 +701,7 @@ Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
       resp.error_code = hl.error;
       resp.job_id = req.job_id;
       resp.message = "list bucket error: " + std::string(cpp_strerror(hl.error));
-      return resp;
+      return make_result(std::move(resp));
     }
     case HeadLookupStatus::Ok: {
       uint64_t head_mtime_ns = to_ns(hl.state->mtime);
@@ -578,7 +722,7 @@ Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
       } else {
         resp.message = "";
       }
-      return resp;
+      return make_result(std::move(resp));
     }
   }
 
@@ -587,7 +731,7 @@ Response execute_discover(SalContext* ctx, const Request& req, int worker_id) {
   resp.error_code = -EIO;
   resp.job_id = req.job_id;
   resp.message = "unknown head lookup status";
-  return resp;
+  return make_result(std::move(resp));
 }
 
 TransitionResult execute_transition(SalContext* ctx, const Request& req, int worker_id,
@@ -596,6 +740,17 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
   const std::string prefix_str = "rgw-tier-transitiond[w" + std::to_string(worker_id) + "]: ";
   DoutPrefix dpp(ctx->cct.get(), dout_subsys, prefix_str.c_str());
 
+  LookupTrace trace;
+  TransitionPhases phases;
+
+  auto make_result = [&](Response r, std::string_view d) -> TransitionResult {
+    if (phases.precheck_us == 0) {
+      phases.precheck_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - t0).count();
+    }
+    return {std::move(r), d, trace, phases};
+  };
+
   SplitKey split;
   KeyParseError kerr = split_storage_key(req.storage_key_K, &split);
   if (kerr != KeyParseError::Ok) {
@@ -603,7 +758,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.outcome = Outcome::InvalidRequest;
     resp.job_id = req.job_id;
     resp.message = key_parse_error_to_string(kerr);
-    return {resp, "pre_invalid_key"};
+    return make_result(std::move(resp), "pre_invalid_key");
   }
 
   // Validate target storage class against configured allowlist
@@ -614,7 +769,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.outcome = Outcome::InvalidRequest;
     resp.job_id = req.job_id;
     resp.message = "target storage class not in allowed_storage_classes: " + req.target_storage_class;
-    return {resp, "pre_target_not_allowed"};
+    return make_result(std::move(resp), "pre_target_not_allowed");
   }
 
   // Try acquire in-flight guard
@@ -625,7 +780,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.error_code = -EBUSY;
     resp.job_id = req.job_id;
     resp.message = "identity is currently undergoing transition in this daemon";
-    return {resp, "pre_busy"};
+    return make_result(std::move(resp), "pre_busy");
   }
 
   if (shutting_down.load(std::memory_order_relaxed)) {
@@ -633,7 +788,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.outcome = Outcome::ShuttingDown;
     resp.job_id = req.job_id;
     resp.message = "daemon is shutting down";
-    return {resp, "pre_shutting_down"};
+    return make_result(std::move(resp), "pre_shutting_down");
   }
 
   const rgw_bucket bucket_key(req.tenant, req.bucket_name, req.bucket_instance_id);
@@ -645,7 +800,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.error_code = -kErrNoSuchBucket;
     resp.job_id = req.job_id;
     resp.message = "bucket not found";
-    return {resp, "pre_bucket_not_found"};
+    return make_result(std::move(resp), "pre_bucket_not_found");
   }
   if (r < 0) {
     Response resp;
@@ -653,7 +808,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.error_code = r;
     resp.job_id = req.job_id;
     resp.message = "get_bucket error: " + std::string(cpp_strerror(r));
-    return {resp, "pre_bucket_error"};
+    return make_result(std::move(resp), "pre_bucket_error");
   }
 
   const std::string placement_id = bucket->get_placement_rule().name;
@@ -664,7 +819,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.outcome = Outcome::InvalidRequest;
     resp.job_id = req.job_id;
     resp.message = "bucket placement rule not in allowed_placement_ids: " + placement_id;
-    return {resp, "pre_placement_not_allowed"};
+    return make_result(std::move(resp), "pre_placement_not_allowed");
   }
 
   rgw_placement_rule target;
@@ -676,7 +831,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.error_code = -EINVAL;
     resp.job_id = req.job_id;
     resp.message = "invalid placement target for storage class: " + req.target_storage_class;
-    return {resp, "pre_invalid_placement"};
+    return make_result(std::move(resp), "pre_invalid_placement");
   }
 
   std::unique_ptr<rgw::sal::PlacementTier> tier;
@@ -687,18 +842,18 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.error_code = -ENOTSUP;
     resp.job_id = req.job_id;
     resp.message = "cloud-s3 tier not supported";
-    return {resp, "pre_cloud_tier"};
+    return make_result(std::move(resp), "pre_cloud_tier");
   }
 
   rgw_bucket_dir_entry entry;
-  r = find_exact_entry(&dpp, bucket.get(), split.object_name, split.instance, &entry);
+  r = find_entry(&dpp, ctx, bucket.get(), split, &entry, &trace);
   if (r == -ENOENT) {
     Response resp;
     resp.outcome = Outcome::NotFound;
     resp.error_code = -ENOENT;
     resp.job_id = req.job_id;
     resp.message = "object or version not found";
-    return {resp, "pre_entry_not_found"};
+    return make_result(std::move(resp), "pre_entry_not_found");
   }
   if (r < 0) {
     Response resp;
@@ -706,7 +861,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.error_code = r;
     resp.job_id = req.job_id;
     resp.message = "list bucket error: " + std::string(cpp_strerror(r));
-    return {resp, "pre_list_error"};
+    return make_result(std::move(resp), "pre_list_error");
   }
 
   DiscoveredSnapshot discovered;
@@ -747,20 +902,21 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
 
   // Reject CloudTiered objects
   if (entry.meta.category == RGWObjCategory::CloudTiered) {
-    return {make_discovered_response(Outcome::Unsupported, -ENOTSUP, "object is cloud tiered", discovered),
-            "pre_cloud_tiered"};
+    return make_result(make_discovered_response(Outcome::Unsupported, -ENOTSUP, "object is cloud tiered", discovered),
+                       "pre_cloud_tiered");
   }
 
   // Check expected mtime fence
   if ((req.request_flags & kReqFlagHasExpectedMtime) &&
       discovered.mtime_ns != req.expected_mtime_ns) {
-    return {make_discovered_response(Outcome::Stale, -ECANCELED, "expected mtime mismatch", discovered),
-            "pre_expected_mtime_mismatch"};
+    return make_result(make_discovered_response(Outcome::Stale, -ECANCELED, "expected mtime mismatch", discovered),
+                       "pre_expected_mtime_mismatch");
   }
 
   // Test hook pause point before head read (Section 5.3)
   test_hooks::precheck_after_index_read();
 
+  // TLI4: lookup_head re-list retains find_exact_entry for authoritative verification
   HeadLookup hl = lookup_head(&dpp, bucket.get(), split.object_name, split.instance, entry);
 
   // Invariant comment:
@@ -772,10 +928,10 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
   if (hl.status == HeadLookupStatus::NullNoncurrent) {
     DiscoveredSnapshot snap = snapshot_from_entry(hl.entry);
     snap.is_current = false;
-    return {make_discovered_response(Outcome::Unsupported, -ENOTSUP,
+    return make_result(make_discovered_response(Outcome::Unsupported, -ENOTSUP,
                                     "non-current null version is not supported by Reef native transition",
                                     snap),
-            "pre_null_noncurrent"};
+                       "pre_null_noncurrent");
   }
 
   if (hl.status == HeadLookupStatus::EntryGone) {
@@ -786,15 +942,15 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.duration_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - t0).count();
     resp.message = "object or version not found";
-    return {resp, "pre_state_not_found"};
+    return make_result(std::move(resp), "pre_state_not_found");
   }
 
   if (hl.status == HeadLookupStatus::HeadMissing) {
     DiscoveredSnapshot snap = snapshot_from_entry(hl.entry);
-    return {make_discovered_response(Outcome::Unknown, -ENOENT,
+    return make_result(make_discovered_response(Outcome::Unknown, -ENOENT,
                                     "head not found while index entry exists; revalidate",
                                     snap),
-            "pre_head_missing"};
+                       "pre_head_missing");
   }
 
   if (hl.status == HeadLookupStatus::ReadError) {
@@ -805,7 +961,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.duration_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - t0).count();
     resp.message = "get_obj_state error: " + std::string(cpp_strerror(hl.error));
-    return {resp, "pre_state_error"};
+    return make_result(std::move(resp), "pre_state_error");
   }
 
   if (hl.status == HeadLookupStatus::RelistError) {
@@ -816,7 +972,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.duration_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - t0).count();
     resp.message = "list bucket error: " + std::string(cpp_strerror(hl.error));
-    return {resp, "pre_relist_error"};
+    return make_result(std::move(resp), "pre_relist_error");
   }
 
   // HeadLookupStatus::Ok:
@@ -828,10 +984,10 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
   // Post-check and pre-check head verification do not fence a PUT that occurs after the head read;
   // it provides safety within the daemon without distributed transactions.
   if (head_mtime_ns != discovered.mtime_ns) {
-    return {make_discovered_response(Outcome::Stale, -ECANCELED,
+    return make_result(make_discovered_response(Outcome::Stale, -ECANCELED,
                                     "head generation differs from index entry",
                                     discovered),
-            "pre_head_generation_mismatch"};
+                       "pre_head_generation_mismatch");
   }
 
   discovered.id_tag_real = head_id_tag_real(hl.state);
@@ -844,10 +1000,10 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
   // and the head state match the target storage class for this generation (D6).
   // A real ID tag is NOT required for ALREADY_IN_TARGET because no new publication occurs.
   if (discovered.storage_class == target_c && head_class == target_c) {
-    return {make_discovered_response(Outcome::AlreadyInTarget, 0,
+    return make_result(make_discovered_response(Outcome::AlreadyInTarget, 0,
                                     "already in target storage class",
                                     discovered),
-            "pre_already_in_target"};
+                       "pre_already_in_target");
   }
 
   // Invariant comment:
@@ -855,27 +1011,36 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
   // having identical generation mtimes (e.g. asynchronous index completion lagging behind a prior transition).
   // We return UNKNOWN so the caller revalidates, avoiding re-copying data that may already reside at target.
   if (discovered.storage_class != head_class) {
-    return {make_discovered_response(Outcome::Unknown, 0,
+    return make_result(make_discovered_response(Outcome::Unknown, 0,
                                     "index and head storage class disagree; revalidate",
                                     discovered),
-            "pre_index_head_class_mismatch"};
+                       "pre_index_head_class_mismatch");
   }
 
   if (!discovered.id_tag_real) {
-    return {make_discovered_response(Outcome::Unsupported, -ENOTSUP, "missing or fake ID tag fence", discovered),
-            "pre_missing_id_tag"};
+    return make_result(make_discovered_response(Outcome::Unsupported, -ENOTSUP, "missing or fake ID tag fence", discovered),
+                       "pre_missing_id_tag");
   }
+
+  phases.precheck_us = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - t0).count();
 
   // Test hook pause point immediately before native transition (FIX_v3 §5.7)
   test_hooks::before_native_transition();
 
   // Execute native transition using hl.obj (do not allocate a new object between head read and transition)
   uint32_t flags = ctx->log_op_flags;
+  const auto t_copy_start = std::chrono::steady_clock::now();
   r = hl.obj->transition(bucket.get(), target, entry.meta.mtime,
                          entry.versioned_epoch, &dpp, null_yield, flags);
+  phases.copy_us = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - t_copy_start).count();
 
-  // Always execute post-check regardless of transition return value
+  // Always execute post-check regardless of transition return value (TLI4: run_post_check retains find_exact_entry)
+  const auto t_post_start = std::chrono::steady_clock::now();
   PostCheckResult post = run_post_check(&dpp, bucket.get(), split.object_name, split.instance);
+  phases.postcheck_us = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - t_post_start).count();
 
   // Classify outcome using Section 9.3 decision table
   ClassificationResult cres = classify_transition(r, discovered, post, target.storage_class);
@@ -951,7 +1116,7 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     decision = "row10";
   }
 
-  return {resp, decision};
+  return make_result(std::move(resp), decision);
 }
 
 }  // namespace rgw::tier::transition

@@ -17,6 +17,8 @@
 #include "common/ceph_context.h"
 #include "config.h"
 #include "inflight.h"
+#include "index_lookup.h"
+#include "metrics.h"
 #include "protocol.h"
 
 namespace rgw::sal {
@@ -40,15 +42,22 @@ int init_sal(const Config& cfg, SalContext* out_ctx, std::string* err_msg);
 // Safely closes SAL Driver and releases CephContext.
 void shutdown_sal(SalContext* ctx);
 
+struct DiscoverResult {
+  Response response;
+  LookupTrace trace;
+};
+
 struct TransitionResult {
   Response response;
   std::string_view decision;  // static string literal from the list in Section 5.3.1/5.3.3
+  LookupTrace trace;
+  TransitionPhases phases;
 };
 
-// Executes DISCOVER operation and returns snapshot.
-Response execute_discover(SalContext* ctx, const Request& req, int worker_id);
+// Executes DISCOVER operation and returns snapshot and lookup trace.
+DiscoverResult execute_discover(SalContext* ctx, const Request& req, int worker_id);
 
-// Executes TRANSITION operation, runs post-check, and returns classified Outcome and decision.
+// Executes TRANSITION operation, runs post-check, and returns classified Outcome, decision, trace, and phases.
 TransitionResult execute_transition(SalContext* ctx, const Request& req, int worker_id,
                                     InflightSet& inflight, std::atomic<bool>& shutting_down);
 
