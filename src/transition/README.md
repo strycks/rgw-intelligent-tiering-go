@@ -16,7 +16,8 @@ The transition daemon decouples external scheduling policy from internal Ceph RG
 
 State management and fencing in the daemon:
 1. **Discovery**:
-   - Locates exact versioned bucket index entry.
+   - Locates exact versioned bucket index entry via point lookup (`omap_get_vals_by_keys` on candidate keys K1, K3, K2) or falls back to ordered list (`find_exact_entry`) if keys are absent, pending map is non-empty, or mismatch occurs (TLI1–TLI5).
+   - Resolves empty instance in order K1 (null) -> K3 (non-versioned marker) -> K2 (versioned). Only clean delete markers yield immediate NOT_FOUND. Any absent key falls back to ordered listing.
    - For non-current null versions, returns `DISCOVERED` with snapshot populated solely from the index entry without reading the object head, leaving `ID_TAG_REAL` and `IS_CURRENT` unset (`false`).
    - For all other entries, reads the head via `lookup_head()`. If head miss occurs while index entry exists, returns `UNKNOWN` to request revalidation (note: `pre_head_missing` is a TRANSITION pre-check decision; DISCOVER does not emit pre-check decisions). If index confirms entry gone, returns `NOT_FOUND`.
 2. **Pre-check**:

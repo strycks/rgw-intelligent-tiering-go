@@ -64,11 +64,14 @@ Copy `env.example` to an unversioned environment file (or source `/scratch/vstar
 | `DAEMON_BIN` | Path to `rgw-tier-transitiond` | `$CEPH_BUILD/rgw-tier-transitiond/rgw-tier-transitiond` |
 | `DAEMON_TESTHOOKS_BIN` | Path to `rgw-tier-transitiond-testhooks` | `$CEPH_BUILD/rgw-tier-transitiond/rgw-tier-transitiond-testhooks` |
 | `HELPER_BIN` | Path to `rgw-tier-helper-smoke` (required for H8b) | `$CEPH_BUILD/rgw-tier-helper-smoke/rgw-tier-helper-smoke` |
+| `PENDING_TOOL_BIN` | Path to `rgw-tier-index-pending-tool` (required for LK09, LK10) | `$CEPH_BUILD/rgw-tier-transitiond/rgw-tier-index-pending-tool` |
 | `CLI_BIN` | Path to `rgw-tier-transition-cli` | `/scratch/it/bin/rgw-tier-transition-cli` |
 | `RAMP_BIN` | Path to `rgw-tier-transition-ramp` | `/scratch/it/bin/rgw-tier-transition-ramp` |
 | `IT_CLEANUP` | S3 cleanup mode: `pass` (default), `always`, `never` | `pass` |
 | `IT_CLEANUP_CMD_TIMEOUT_S` | Timeout in seconds for cleanup commands | `120` |
 | `IT_CASE_TIMEOUT_S` | Per-case execution timeout in seconds | `3600` |
+| `LK_MAX_PARALLEL` | Maximum concurrency for lookup suite operations | `4` |
+| `LK_TIMEOUT_SECS` | Execution timeout in seconds for lookup cases | `300` |
 | `IT_SELFTEST` | Set to 1 to run harness standalone self-tests without Ceph | `0` |
 | `S3_ENDPOINT` | RGW endpoint URL | `http://127.0.0.1:8000` |
 | `AWS_ACCESS_KEY_ID` | S3 test user access key | Test user access key |
@@ -136,3 +139,72 @@ For each executed test case, output is recorded under `$IT_WS/evidence/$RUN_ID/<
 - `stat.json`, `md5.txt`: Object metadata and data integrity checksums.
 - `ramp/`: Input parameters, per-request records, and summary outcome metrics from `rgw-tier-transition-ramp`.
 - `timing.json`: Timestamps, monotonic clock durations, and overlap proof records for async operations.
+
+## Daemon Configuration Parameters
+
+The daemon supports the following JSON configuration fields:
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `socket_path` | string | required | Absolute filesystem path for domain socket (max 107 bytes, no NUL) |
+| `socket_mode` | string | `"0660"` | Octal file mode permissions for domain socket |
+| `lock_path` | string | required | Absolute filesystem path for advisory flock file |
+| `worker_threads` | integer | required | Number of worker execution threads |
+| `accept_queue_capacity` | integer | required | Maximum capacity of pending connection accept queue |
+| `osd_op_timeout_seconds` | integer | required | RADOS OSD operation timeout |
+| `mon_op_timeout_seconds` | integer | required | RADOS Monitor operation timeout |
+| `rados_osd_op_timeout_seconds`| integer | required | RADOS OSD timeout for client initialization |
+| `rados_mon_op_timeout_seconds`| integer | required | RADOS Monitor timeout for client initialization |
+| `ceph_conf` | string | required | Absolute path to `ceph.conf` |
+| `keyring` | string | required | Absolute path to CephX keyring |
+| `client_id` | string | required | CephX client identity name |
+| `rgw_realm` | string | required | RGW realm name |
+| `rgw_zonegroup` | string | required | RGW zonegroup name |
+| `rgw_zone` | string | required | RGW zone name |
+| `index_lookup` | string | `"point"` | Index lookup mode: `"point"` (point lookup with list fallback) or `"list"` (ordered list only) |
+| `log_discover` | boolean | `false` | When true, emits structured JSON event logs for `discover` operations to stdout |
+| `metrics_interval_ms` | integer | `0` | Periodic metrics dump interval in milliseconds (0 = disabled) |
+
+## Test Suites and Case Catalog
+
+### Index Point Lookup Test Suite (LK01–LK14)
+
+| Case ID | Description |
+|---|---|
+| `LK01` | Basic point lookup and fallback absent on non-versioned bucket |
+| `LK02` | Underline prefix handling for non-versioned objects (`_`, `__`) |
+| `LK03` | Versioned object lookup across multiple versions and empty instance fallback |
+| `LK04` | Delete marker direct NOT_FOUND and fallback on explicitly deleted versions |
+| `LK05` | Suspended bucket versioning with null version resolution |
+| `LK06` | Null delete marker direct NOT_FOUND in suspended bucket |
+| `LK07` | Transition from non-versioned to enabled versioning (null version shadowed) |
+| `LK08` | Dynamic bucket resharding and shard generation index layout resilience |
+| `LK09` | Inflight pending entry detection via external tool prepare and fallback |
+| `LK10` | Non-existent object with pending state fallback to ordered list |
+| `LK11` | Multipart upload pending state isolation and completed object point lookup |
+| `LK12` | Transition pre-check parity and execution phase metrics under point vs list modes |
+| `LK13` | Configuration validation (`index_lookup`, `log_discover`) and default behavior |
+| `LK14` | Micro-benchmark ramp comparison across point and list lookup modes |
+
+## Metrics
+
+The daemon exposes internal telemetry counters via periodic stdout events (`"event":"metrics"`):
+
+### Index Lookup Telemetry
+- `lookup_point`: Total number of requests resolved via bucket index point lookup.
+- `lookup_point_not_found`: Point lookups that directly returned NOT_FOUND on clean delete markers.
+- `lookup_fallback_absent`: Point lookups falling back to ordered list because target key was absent.
+- `lookup_fallback_pending`: Point lookups falling back because entry has non-empty pending map.
+- `lookup_fallback_mismatch`: Point lookups falling back due to key/instance mismatch.
+- `lookup_fallback_error`: Point lookups falling back due to OMAP read errors or corrupted buffers.
+- `lookup_list`: Total number of requests dispatched directly to ordered list (`index_lookup="list"`).
+- `index_lookup_us_sum`: Cumulative microsecond duration of index lookup operations.
+- `index_lookup_us_max`: Maximum microsecond duration of an index lookup operation.
+
+### Transition Phase Duration Telemetry
+- `transition_precheck_us_sum`: Cumulative duration of transition pre-checks in microseconds.
+- `transition_precheck_us_max`: Maximum duration of a transition pre-check in microseconds.
+- `transition_copy_us_sum`: Cumulative duration of native transition copy in microseconds.
+- `transition_copy_us_max`: Maximum duration of a native transition copy in microseconds.
+- `transition_postcheck_us_sum`: Cumulative duration of transition post-checks in microseconds.
+- `transition_postcheck_us_max`: Maximum duration of a transition post-check in microseconds.
