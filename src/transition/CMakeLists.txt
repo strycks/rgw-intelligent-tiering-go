@@ -33,6 +33,7 @@ if(NOT RGW_TRANSITIOND_INSIDE_CEPH)
     daemon/json_line.cc
     daemon/log_sink.cc
     daemon/signals.cc
+    daemon/index_lookup.cc
   )
 
   enable_testing()
@@ -64,6 +65,10 @@ if(NOT RGW_TRANSITIOND_INSIDE_CEPH)
   add_executable(metrics_test tests/metrics_test.cc)
   target_link_libraries(metrics_test PRIVATE transitiond_pure)
   add_test(NAME metrics_test COMMAND metrics_test)
+
+  add_executable(index_lookup_test tests/index_lookup_test.cc)
+  target_link_libraries(index_lookup_test PRIVATE transitiond_pure)
+  add_test(NAME index_lookup_test COMMAND index_lookup_test)
 
   add_executable(json_line_test tests/json_line_test.cc)
   target_link_libraries(json_line_test PRIVATE transitiond_pure)
@@ -112,6 +117,7 @@ set(RGW_TRANSITIOND_SOURCES
   daemon/log_sink.cc
   daemon/signals.cc
   daemon/test_hooks.cc
+  daemon/index_lookup.cc
 )
 
 add_executable(rgw-tier-transitiond ${RGW_TRANSITIOND_SOURCES})
