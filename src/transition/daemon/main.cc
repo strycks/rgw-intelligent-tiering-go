@@ -131,15 +131,28 @@ void handle_connection(int fd,
 
   Response resp;
   std::string decision;
+  LookupTrace trace;
+  TransitionPhases phases;
+  uint64_t discover_duration_us = 0;
   try {
     if (op == Op::Discover) {
-      resp = execute_discover(&sal_ctx, req, static_cast<int>(worker_id));
+      const auto d0 = std::chrono::steady_clock::now();
+      auto dres = execute_discover(&sal_ctx, req, static_cast<int>(worker_id));
+      resp = std::move(dres.response);
+      trace = dres.trace;
+      discover_duration_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - d0).count();
       record_outcome(metrics, Op::Discover, resp.outcome, resp.size, resp.duration_us);
+      record_lookup(metrics, trace);
     } else {
-      auto [tres_resp, tres_decision] = execute_transition(&sal_ctx, req, static_cast<int>(worker_id), inflight, shutting_down);
-      resp = std::move(tres_resp);
-      decision = std::move(tres_decision);
+      auto tres = execute_transition(&sal_ctx, req, static_cast<int>(worker_id), inflight, shutting_down);
+      resp = std::move(tres.response);
+      decision = std::string(tres.decision);
+      trace = tres.trace;
+      phases = tres.phases;
       record_outcome(metrics, Op::Transition, resp.outcome, resp.size, resp.duration_us);
+      record_lookup(metrics, trace);
+      record_transition_phases(metrics, phases);
     }
   } catch (const std::exception& e) {
     std::cerr << "rgw-tier-transitiond[w" << worker_id << "]: unhandled exception: "
@@ -181,7 +194,16 @@ void handle_connection(int fd,
     try {
       std::string log_line = format_transition_log_json(
           resp.job_id, resp.outcome, resp.error_code, resp.duration_us,
-          resp.size, req.target_storage_class, resp.storage_class, decision);
+          resp.size, req.target_storage_class, resp.storage_class, decision,
+          trace, phases);
+      (void)log_sink.try_emit(log_line);
+    } catch (...) {
+      log_sink.note_external_drop();
+    }
+  } else if (op == Op::Discover && cfg.log_discover) {
+    try {
+      std::string log_line = format_discover_log_json(
+          resp.job_id, resp.outcome, resp.error_code, discover_duration_us, trace);
       (void)log_sink.try_emit(log_line);
     } catch (...) {
       log_sink.note_external_drop();

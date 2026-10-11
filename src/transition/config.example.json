@@ -27,5 +27,7 @@
   "rgw_zonegroup": "",
   "rgw_zone": "",
   "rados_osd_op_timeout_seconds": 0,
-  "rados_mon_op_timeout_seconds": 5
+  "rados_mon_op_timeout_seconds": 5,
+  "index_lookup": "point",
+  "log_discover": false
 }

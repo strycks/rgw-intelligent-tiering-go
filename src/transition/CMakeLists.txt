@@ -33,6 +33,7 @@ if(NOT RGW_TRANSITIOND_INSIDE_CEPH)
     daemon/json_line.cc
     daemon/log_sink.cc
     daemon/signals.cc
+    daemon/index_lookup.cc
   )
 
   enable_testing()
@@ -64,6 +65,10 @@ if(NOT RGW_TRANSITIOND_INSIDE_CEPH)
   add_executable(metrics_test tests/metrics_test.cc)
   target_link_libraries(metrics_test PRIVATE transitiond_pure)
   add_test(NAME metrics_test COMMAND metrics_test)
+
+  add_executable(index_lookup_test tests/index_lookup_test.cc)
+  target_link_libraries(index_lookup_test PRIVATE transitiond_pure)
+  add_test(NAME index_lookup_test COMMAND index_lookup_test)
 
   add_executable(json_line_test tests/json_line_test.cc)
   target_link_libraries(json_line_test PRIVATE transitiond_pure)
@@ -112,13 +117,29 @@ set(RGW_TRANSITIOND_SOURCES
   daemon/log_sink.cc
   daemon/signals.cc
   daemon/test_hooks.cc
+  daemon/index_lookup.cc
 )
 
 add_executable(rgw-tier-transitiond ${RGW_TRANSITIOND_SOURCES})
 add_executable(rgw-tier-transitiond-testhooks EXCLUDE_FROM_ALL ${RGW_TRANSITIOND_SOURCES})
 target_compile_definitions(rgw-tier-transitiond-testhooks PRIVATE TRANSITIOND_TEST_HOOKS=1)
 
-foreach(tgt rgw-tier-transitiond rgw-tier-transitiond-testhooks)
+set(RGW_INDEX_PENDING_TOOL_SOURCES
+  tests/tools/index_pending_tool.cc
+  daemon/sal_backend.cc
+  daemon/config.cc
+  daemon/protocol.cc
+  daemon/classify.cc
+  daemon/inflight.cc
+  daemon/test_hooks.cc
+  daemon/index_lookup.cc
+  daemon/metrics.cc
+  daemon/json_line.cc
+)
+
+add_executable(rgw-tier-index-pending-tool EXCLUDE_FROM_ALL ${RGW_INDEX_PENDING_TOOL_SOURCES})
+
+foreach(tgt rgw-tier-transitiond rgw-tier-transitiond-testhooks rgw-tier-index-pending-tool)
   target_compile_definitions(${tgt} PRIVATE "-DCLS_CLIENT_HIDE_IOCTX")
   target_include_directories(${tgt} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -127,7 +148,7 @@ foreach(tgt rgw-tier-transitiond rgw-tier-transitiond-testhooks)
 endforeach()
 
 function(rgw_transitiond_finalize)
-  foreach(tgt rgw-tier-transitiond rgw-tier-transitiond-testhooks)
+  foreach(tgt rgw-tier-transitiond rgw-tier-transitiond-testhooks rgw-tier-index-pending-tool)
     foreach(property COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECTORIES
                      SYSTEM_INCLUDE_DIRECTORIES)
       get_target_property(value radosgw-admin ${property})

@@ -212,6 +212,83 @@ void test_load_example_and_vstart_configs() {
   ASSERT_EQ(r2, 0);
 }
 
+void test_U_LK_07() {
+  std::cout << "U-LK-07: index_lookup configuration options\n";
+  Config cfg;
+  std::string err;
+
+  // 1. index_lookup absent -> Point
+  int r = parse_and_validate_config(kValidConfigJson, &cfg, &err);
+  ASSERT_EQ(r, 0);
+  ASSERT_EQ(static_cast<int>(cfg.index_lookup), static_cast<int>(IndexLookupMode::Point));
+
+  // 2. index_lookup = "point" -> Point
+  std::string j1 = replace_field(kValidConfigJson, R"("ceph_cluster": "ceph",)",
+                                 R"("ceph_cluster": "ceph", "index_lookup": "point",)");
+  r = parse_and_validate_config(j1, &cfg, &err);
+  ASSERT_EQ(r, 0);
+  ASSERT_EQ(static_cast<int>(cfg.index_lookup), static_cast<int>(IndexLookupMode::Point));
+
+  // 3. index_lookup = "list" -> List
+  std::string j2 = replace_field(kValidConfigJson, R"("ceph_cluster": "ceph",)",
+                                 R"("ceph_cluster": "ceph", "index_lookup": "list",)");
+  r = parse_and_validate_config(j2, &cfg, &err);
+  ASSERT_EQ(r, 0);
+  ASSERT_EQ(static_cast<int>(cfg.index_lookup), static_cast<int>(IndexLookupMode::List));
+
+  // 4. index_lookup = "bogus" -> error
+  std::string j3 = replace_field(kValidConfigJson, R"("ceph_cluster": "ceph",)",
+                                 R"("ceph_cluster": "ceph", "index_lookup": "bogus",)");
+  r = parse_and_validate_config(j3, &cfg, &err);
+  ASSERT_EQ(r, -EINVAL);
+  ASSERT_EQ(err, "invalid index_lookup: must be \"point\" or \"list\"");
+
+  // 5. index_lookup = 1 -> error
+  std::string j4 = replace_field(kValidConfigJson, R"("ceph_cluster": "ceph",)",
+                                 R"("ceph_cluster": "ceph", "index_lookup": 1,)");
+  r = parse_and_validate_config(j4, &cfg, &err);
+  ASSERT_EQ(r, -EINVAL);
+  ASSERT_EQ(err, "key 'index_lookup' must be a string");
+
+  // 6. Old required keys still required
+  std::string j5 = replace_field(kValidConfigJson, R"("socket_path": "/run/rgw-tiering/transition.sock",)", "");
+  r = parse_and_validate_config(j5, &cfg, &err);
+  ASSERT_EQ(r, -EINVAL);
+  ASSERT_EQ(err, "missing required configuration key: socket_path");
+}
+
+void test_U_LK_08() {
+  std::cout << "U-LK-08: log_discover configuration option and example config\n";
+  Config cfg;
+  std::string err;
+
+  // 1. log_discover absent -> false
+  int r = parse_and_validate_config(kValidConfigJson, &cfg, &err);
+  ASSERT_EQ(r, 0);
+  ASSERT_FALSE(cfg.log_discover);
+
+  // 2. log_discover = true -> true
+  std::string j1 = replace_field(kValidConfigJson, R"("ceph_cluster": "ceph",)",
+                                 R"("ceph_cluster": "ceph", "log_discover": true,)");
+  r = parse_and_validate_config(j1, &cfg, &err);
+  ASSERT_EQ(r, 0);
+  ASSERT_TRUE(cfg.log_discover);
+
+  // 3. log_discover = "true" -> error
+  std::string j2 = replace_field(kValidConfigJson, R"("ceph_cluster": "ceph",)",
+                                 R"("ceph_cluster": "ceph", "log_discover": "true",)");
+  r = parse_and_validate_config(j2, &cfg, &err);
+  ASSERT_EQ(r, -EINVAL);
+  ASSERT_EQ(err, "key 'log_discover' must be a boolean");
+
+  // 4. config.example.json loads and has index_lookup = Point, log_discover = false
+  std::string example_path = std::string(TRANSITIOND_SOURCE_DIR) + "/config.example.json";
+  r = load_config_from_file(example_path, &cfg, &err);
+  ASSERT_EQ(r, 0);
+  ASSERT_EQ(static_cast<int>(cfg.index_lookup), static_cast<int>(IndexLookupMode::Point));
+  ASSERT_FALSE(cfg.log_discover);
+}
+
 }  // namespace rgw::tier::transition
 
 int main() {
@@ -230,6 +307,8 @@ int main() {
   rgw::tier::transition::test_socket_mode_validation();
   rgw::tier::transition::test_path_length_and_debug_rgw();
   rgw::tier::transition::test_load_example_and_vstart_configs();
+  rgw::tier::transition::test_U_LK_07();
+  rgw::tier::transition::test_U_LK_08();
 
   if (rgw::tier::transition::test::g_failures == 0) {
     std::cout << "[  PASSED  ] All config tests passed successfully.\n";

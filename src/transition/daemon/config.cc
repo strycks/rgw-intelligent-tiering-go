@@ -2,6 +2,7 @@
 // Inputs/Outputs: File path or JSON text -> validated Config struct.
 // Ownership: Configuration data model; pure POSIX/C++ without Ceph headers.
 // What it does NOT do: Does not initialize Ceph, does not open sockets or create directories.
+// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §4
 
 #include "config.h"
 
@@ -376,6 +377,8 @@ int parse_and_validate_config(std::string_view json_str, Config* out_cfg, std::s
       "rgw_zone",
       "rados_osd_op_timeout_seconds",
       "rados_mon_op_timeout_seconds",
+      "index_lookup",
+      "log_discover",
   };
 
   for (const auto& [k, v] : fields) {
@@ -386,6 +389,9 @@ int parse_and_validate_config(std::string_view json_str, Config* out_cfg, std::s
   }
 
   for (const auto& k : kAllowedKeys) {
+    if (k == "index_lookup" || k == "log_discover") {
+      continue;
+    }
     if (fields.find(k) == fields.end()) {
       if (err_msg) *err_msg = "missing required configuration key: " + k;
       return -EINVAL;
@@ -429,6 +435,16 @@ int parse_and_validate_config(std::string_view json_str, Config* out_cfg, std::s
     return true;
   };
 
+  auto get_bool = [&](const std::string& key, bool& out) -> bool {
+    const auto& v = fields[key];
+    if (v.type != JsonType::Boolean) {
+      if (err_msg) *err_msg = "key '" + key + "' must be a boolean";
+      return false;
+    }
+    out = std::get<bool>(v.data);
+    return true;
+  };
+
   if (!get_str("socket_path", cfg.socket_path) ||
       !get_str("socket_mode", cfg.socket_mode) ||
       !get_str("lock_path", cfg.lock_path) ||
@@ -452,6 +468,31 @@ int parse_and_validate_config(std::string_view json_str, Config* out_cfg, std::s
       !get_uint("rados_osd_op_timeout_seconds", cfg.rados_osd_op_timeout_seconds) ||
       !get_uint("rados_mon_op_timeout_seconds", cfg.rados_mon_op_timeout_seconds)) {
     return -EINVAL;
+  }
+
+  if (fields.find("index_lookup") != fields.end()) {
+    std::string val;
+    if (!get_str("index_lookup", val)) {
+      return -EINVAL;
+    }
+    if (val == "point") {
+      cfg.index_lookup = IndexLookupMode::Point;
+    } else if (val == "list") {
+      cfg.index_lookup = IndexLookupMode::List;
+    } else {
+      if (err_msg) *err_msg = "invalid index_lookup: must be \"point\" or \"list\"";
+      return -EINVAL;
+    }
+  } else {
+    cfg.index_lookup = IndexLookupMode::Point;
+  }
+
+  if (fields.find("log_discover") != fields.end()) {
+    if (!get_bool("log_discover", cfg.log_discover)) {
+      return -EINVAL;
+    }
+  } else {
+    cfg.log_discover = false;
   }
 
   // Field-specific validation per Section 12.2:
