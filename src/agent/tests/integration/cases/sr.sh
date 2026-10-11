@@ -284,8 +284,8 @@ I_SR_02() {
   C_hex=$(key_hex "$C")
 
   local ident_a ident_c
-  ident_a=$(python3 "$ITLIB_PY" identity "$NS" "$B_INST" "$A_hex")
-  ident_c=$(python3 "$ITLIB_PY" identity "$NS" "$B_INST" "$C_hex")
+  identity ident_a "$NS" "it-unver" "$A_hex"
+  identity ident_c "$NS" "it-unver" "$C_hex"
 
   local shard_a shard_ver_a shard_c shard_ver_c
   shard_a=$(jq -r '.shard' <<< "$ident_a")
