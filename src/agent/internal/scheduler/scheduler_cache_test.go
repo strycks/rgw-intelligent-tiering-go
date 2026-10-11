@@ -1,5 +1,5 @@
 // Purpose: Unit tests for scheduler due OID caching (U-SR-01..U-SR-09).
-// Spec reference: docs/PLANS/sched-recon/PLAN_v1.md §4, §8.1.
+// Spec reference: docs/PLANS/sched-recon/PLAN_v1.md §4, §8.1; docs/PLANS/sched-recon/FIX_v2.md §2.1.
 // Key Invariant: SRI1, SRI2.
 // Boundary: In-memory scheduler tests using FakeClock and FakeScheduleStore.
 
@@ -773,7 +773,7 @@ func TestU_SR_09(t *testing.T) {
 	}()
 
 	// Wait until passes >= 3
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for {
 		if metrics.Snapshot(0, 0).Passes >= 3 {
 			break

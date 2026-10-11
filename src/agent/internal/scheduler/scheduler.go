@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Scheduler service (time indexing, schedule scanning, and job dispatch).
-// Spec reference: PLAN_v1.md §5.3, §12.1, §12.2, §12.3; docs/PLANS/sched-recon/PLAN_v1.md §4; docs/PLANS/sched-recon/FIX_v1.md §3.2.
+// Spec reference: PLAN_v1.md §5.3, §12.1, §12.2, §12.3; docs/PLANS/sched-recon/PLAN_v1.md §4; docs/PLANS/sched-recon/FIX_v1.md §3.2; docs/PLANS/sched-recon/FIX_v2.md §2.3.
 // Key Invariant: Enqueues jobs in ascending day order; suppresses in-flight duplicates; removes only empty closed OIDs; SRI1, SRI2.
 // Boundary: Scans ScheduleStore and pushes to JobQueue; does not read StateStore or perform transitions.
 
@@ -191,12 +191,13 @@ func (s *Scheduler) listDue(ctx context.Context, sel Selection, maxDay int64) ([
 	return oids, nil
 }
 
-// scanOID pages one OID, pushes jobs (in-flight dedup unchanged) and removes it when empty and closed.
-// removed is true only when RemoveOID succeeded. err is non-nil only for ctx errors and Push errors.
+// isCtxErr reports whether err is a context cancellation or deadline error.
 func isCtxErr(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// scanOID pages one OID, pushes jobs (in-flight dedup unchanged) and removes it when empty and closed.
+// removed is true only when RemoveOID succeeded. err is non-nil only for ctx errors and Push errors.
 func (s *Scheduler) scanOID(ctx context.Context, info *ScheduleOIDInfo) (removed bool, err error) {
 	pageSize := s.cfg.SchedulePageSize
 	if pageSize <= 0 {
