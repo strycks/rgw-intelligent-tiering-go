@@ -8,6 +8,7 @@ package reconcile
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,7 +26,7 @@ import (
 )
 
 // U-SR-13: splitCounterOID and splitStateOID: .b.0.1.3; .a.b.c.0.1.3 (B=a.b.c); t.b.0.1.3;
-// error on too few tokens, V=01, I=0, I=4294967296, B empty (..0.1.3); state .b.0.3 and t.b.c.0.3
+// error on too few tokens, V=01, I=0, I=4294967296, empty B (..0.1.3); state .b.0.3 and t.b.c.0.3
 func TestU_SR_13(t *testing.T) {
 	// splitCounterOID: .b.0.1.3; .a.b.c.0.1.3 (B=a.b.c); t.b.0.1.3
 	tenant, b, v, i, s, ok := splitCounterOID(".b.0.1.3")
@@ -49,7 +50,7 @@ func TestU_SR_13(t *testing.T) {
 		".b.01.1.3",         // V=01 non-canonical
 		".b.0.0.3",          // I=0 out of range
 		".b.0.4294967296.3", // I=4294967296 out of range
-		"..0.1.3",           // B empty
+		"..0.1.3",           // empty B
 	}
 	for _, tc := range errorCases {
 		if _, _, _, _, _, ok := splitCounterOID(tc); ok {
@@ -71,7 +72,7 @@ func TestU_SR_13(t *testing.T) {
 	// Error cases for state
 	stateErrorCases := []string{
 		"b.0.3",   // too few tokens
-		"..0.3",   // B empty
+		"..0.3",   // empty B
 		".b.01.3", // V=01 non-canonical
 		".b.0.03", // S=03 non-canonical
 	}
@@ -82,9 +83,9 @@ func TestU_SR_13(t *testing.T) {
 	}
 }
 
-// U-SR-14: Control b, b.0 and x are all ACTIVE, shard_version 0, num_shards 1, ingress file {1}, state absent;
-// counter .b.0.1.0 belongs to b, .b.0.0.1.0 belongs to b.0, .x.1.1.0 has the wrong shard version for x: counter_oids=2;
-// hints have the right keys of b and b.0 with the right bucket_instance; no hint for x
+// U-SR-14: Control b, b.0, and x all ACTIVE, shard_version 0, num_shards 1, ingress file {1}, state absent;
+// counter .b.0.1.0 belongs to b, .b.0.0.1.0 belongs to b.0, .x.1.1.0 has invalid shard version for x: counter_oids=2;
+// hint correct keys for b and b.0 with correct bucket_instance; no hint for x
 func TestU_SR_14(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -180,8 +181,10 @@ func TestU_SR_14(t *testing.T) {
 
 // U-SR-15: Merge 3 ingresses (ingress 3 has no OID), page size 2:
 // ing1 {a:1,c:1,d:1,f:1}, ing2 {a:2,b:2,f:2}, state {a:last 3, b:last 1, d:last 1, e:last 9, f:last 2}
-// -> hints are exactly {b,c,f} in key order; keys=5; counter_pages=4; state_pages=3; 0 Read/ReadRaw counter; 0 Read state;
-// total tokens = tokens for listing and control reads (same formula as U-RC-03) + 7 ReadPage + 3 Insert
+// -> correct hints {b,c,f} in key order; keys=5; counter_pages=4; state_pages=3;
+// 0 Read/ReadRaw counter; 0 Read state;
+// total tokens = listing and control reads + 7 ReadPage + 3 Insert;
+// subtest: 3 buckets z_bucket, a_bucket, m_bucket -> reconcile_hint lines in ascending state OID order
 func TestU_SR_15(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -316,10 +319,67 @@ func TestU_SR_15(t *testing.T) {
 	if lim.tokens != expectedTokens {
 		t.Fatalf("expected %d tokens, got %d", expectedTokens, lim.tokens)
 	}
+
+	t.Run("group_order_by_state_oid", func(t *testing.T) {
+		ctx := context.Background()
+		nowSec := int64(100 * 60)
+		clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+		cfg := &config.ResolvedConfig{
+			SchedulePageSize:   10,
+			ReconcileOpsPerSec: 100000,
+		}
+
+		stateStore := store.NewFakeStateStore()
+		counterStore := store.NewFakeCounterStore()
+		schedStore := store.NewFakeScheduleStore()
+		ctlStore := store.NewFakeControlStore()
+
+		// Insert 3 buckets: z_bucket, a_bucket, m_bucket
+		for _, b := range []string{"z_bucket", "a_bucket", "m_bucket"} {
+			ctlStore.Set("", b, &protocol.BucketControl{
+				BucketName:    b,
+				NumShards:     1,
+				ShardVersion:  0,
+				ReshardStatus: protocol.ControlStatusActive,
+			})
+			counterStore.Set(fmt.Sprintf(".%s.0.1.0", b), "k1", 5)
+		}
+
+		rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+		var out bytes.Buffer
+		summary, err := rec.Run(ctx, false, &out)
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+
+		if summary.Hints != 3 {
+			t.Fatalf("expected 3 hints, got %d", summary.Hints)
+		}
+
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		var hintedBuckets []string
+		for _, l := range lines {
+			var h ReconcileHintLog
+			if err := json.Unmarshal([]byte(l), &h); err == nil && h.Event == "reconcile_hint" {
+				hintedBuckets = append(hintedBuckets, h.BucketInstance)
+			}
+		}
+
+		expectedOrder := []string{"a_bucket", "m_bucket", "z_bucket"}
+		if len(hintedBuckets) != 3 {
+			t.Fatalf("expected 3 hinted buckets, got %d", len(hintedBuckets))
+		}
+		for i := range expectedOrder {
+			if hintedBuckets[i] != expectedOrder[i] {
+				t.Fatalf("order mismatch at %d: expected %s, got %s", i, expectedOrder[i], hintedBuckets[i])
+			}
+		}
+	})
 }
 
-// U-SR-16: Page boundary alignment: page size 2, ing1 {a:1,c:4} (ends after 1 page), ing2 {a:1,b:1,c:1},
-// state c last_cnt=4 -> hint c (tot=5 summed over both ingresses); a, b have no state -> hint; hints=3
+// U-SR-16: Page boundary alignment: page size 2, ing1 {a:1,c:4} (exhausted after 1 page), ing2 {a:1,b:1,c:1},
+// state c last_cnt=4 -> hint c (tot=5 summing both ingresses); a, b have no state -> hint; hints=3
 func TestU_SR_16(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -369,14 +429,53 @@ func TestU_SR_16(t *testing.T) {
 		t.Fatalf("Run failed: %v", err)
 	}
 
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	var hints []ReconcileHintLog
+	for _, l := range lines {
+		var h ReconcileHintLog
+		if err := json.Unmarshal([]byte(l), &h); err == nil && h.Event == "reconcile_hint" {
+			hints = append(hints, h)
+		}
+	}
+	if len(hints) != 3 {
+		t.Fatalf("expected 3 hint logs, got %d", len(hints))
+	}
+	expectedKeys := []string{"a", "b", "c"}
+	for i, k := range expectedKeys {
+		expectedHex := hex.EncodeToString([]byte(k))
+		if hints[i].KeyHex != expectedHex {
+			t.Fatalf("hint[%d]: expected KeyHex=%s, got %s", i, expectedHex, hints[i].KeyHex)
+		}
+		if !hints[i].Inserted {
+			t.Fatalf("hint[%d]: expected inserted=true, got false", i)
+		}
+		if hints[i].BucketInstance != "b1" {
+			t.Fatalf("hint[%d]: expected bucket_instance=b1, got %s", i, hints[i].BucketInstance)
+		}
+		oid, err := protocol.ScheduleOID(hints[i].Day, "", "b1", 0, 0)
+		if err != nil {
+			t.Fatalf("ScheduleOID failed: %v", err)
+		}
+		has, err := schedStore.HasKey(ctx, oid, k)
+		if err != nil || !has {
+			t.Fatalf("expected HasKey(%s, %s)=true, got has=%v err=%v", oid, k, has, err)
+		}
+	}
+
+	if summary.Errors != 0 {
+		t.Fatalf("expected Errors=0, got %d", summary.Errors)
+	}
+	if summary.Keys != 3 {
+		t.Fatalf("expected Keys=3, got %d", summary.Keys)
+	}
 	if summary.Hints != 3 {
 		t.Fatalf("expected 3 hints, got %d", summary.Hints)
 	}
 }
 
-// U-SR-17: Errors are isolated per group: counter ReadPage has a transient error on page 2 of group G1 -> errors=1,
-// page 1 keys of G1 are already processed, the rest of G1 is skipped; state ReadPage error at G2 -> errors +1, G2 is skipped;
-// G3 is fully processed, hints are inserted
+// U-SR-17: Group-isolated errors: transient ReadPage counter error on page 2 of group G1 -> errors=1,
+// page 1 keys of G1 processed, remainder of G1 skipped; ReadPage state error on G2 -> errors +1, G2 skipped;
+// G3 processed completely, hint inserted; subtest: ErrCounterInvalid on ReadPage counter -> errors=1, hints=0, Run returns no fatal error
 func TestU_SR_17(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -440,19 +539,112 @@ func TestU_SR_17(t *testing.T) {
 		t.Fatalf("unexpected fatal error: %v", err)
 	}
 
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	var hints []ReconcileHintLog
+	for _, l := range lines {
+		var h ReconcileHintLog
+		if err := json.Unmarshal([]byte(l), &h); err == nil && h.Event == "reconcile_hint" {
+			hints = append(hints, h)
+		}
+	}
+	if len(hints) != 2 {
+		t.Fatalf("expected 2 hint logs, got %d", len(hints))
+	}
+	hexK1 := hex.EncodeToString([]byte("k1"))
+	hexK2 := hex.EncodeToString([]byte("k2"))
+	if hints[0].BucketInstance != "b1" || hints[0].KeyHex != hexK1 || !hints[0].Inserted {
+		t.Fatalf("hint[0]: expected b1, %s, inserted=true, got %+v", hexK1, hints[0])
+	}
+	if hints[1].BucketInstance != "b3" || hints[1].KeyHex != hexK1 || !hints[1].Inserted {
+		t.Fatalf("hint[1]: expected b3, %s, inserted=true, got %+v", hexK1, hints[1])
+	}
+	for _, h := range hints {
+		if h.BucketInstance == "b2" {
+			t.Fatalf("unexpected hint for b2: %+v", h)
+		}
+		if h.KeyHex == hexK2 {
+			t.Fatalf("unexpected hint for key k2: %+v", h)
+		}
+	}
+	oidB1, err := protocol.ScheduleOID(hints[0].Day, "", "b1", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID b1: %v", err)
+	}
+	hasB1K1, err := schedStore.HasKey(ctx, oidB1, "k1")
+	if err != nil || !hasB1K1 {
+		t.Fatalf("expected HasKey(%s, k1)=true, got has=%v err=%v", oidB1, hasB1K1, err)
+	}
+	oidB3, err := protocol.ScheduleOID(hints[1].Day, "", "b3", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID b3: %v", err)
+	}
+	hasB3K1, err := schedStore.HasKey(ctx, oidB3, "k1")
+	if err != nil || !hasB3K1 {
+		t.Fatalf("expected HasKey(%s, k1)=true, got has=%v err=%v", oidB3, hasB3K1, err)
+	}
+	hasB1K2, err := schedStore.HasKey(ctx, oidB1, "k2")
+	if err != nil || hasB1K2 {
+		t.Fatalf("expected HasKey(%s, k2)=false, got has=%v err=%v", oidB1, hasB1K2, err)
+	}
+	oidB2, err := protocol.ScheduleOID(hints[0].Day, "", "b2", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID b2: %v", err)
+	}
+	hasB2K1, err := schedStore.HasKey(ctx, oidB2, "k1")
+	if err != nil || hasB2K1 {
+		t.Fatalf("expected HasKey(%s, k1)=false, got has=%v err=%v", oidB2, hasB2K1, err)
+	}
+
 	if summary.Errors != 2 {
 		t.Fatalf("expected 2 errors (1 from G1, 1 from G2), got %d", summary.Errors)
 	}
-
-	// G1 key 1 had no state -> hinted (1 hint). G3 key 1 had no state -> hinted (1 hint).
-	// Total hints = 2
 	if summary.Hints != 2 {
 		t.Fatalf("expected 2 hints, got %d", summary.Hints)
 	}
+
+	t.Run("err_counter_invalid", func(t *testing.T) {
+		ctx := context.Background()
+		nowSec := int64(100 * 60)
+		clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+
+		cfg := &config.ResolvedConfig{
+			SchedulePageSize:   10,
+			ReconcileOpsPerSec: 100000,
+		}
+
+		stateStore := store.NewFakeStateStore()
+		counterStore := store.NewFakeCounterStore()
+		schedStore := store.NewFakeScheduleStore()
+		ctlStore := store.NewFakeControlStore()
+
+		ctlStore.Set("", "b_inv", &protocol.BucketControl{
+			BucketName:    "b_inv",
+			NumShards:     1,
+			ShardVersion:  0,
+			ReshardStatus: protocol.ControlStatusActive,
+		})
+
+		counterStore.Set(".b_inv.0.1.0", "k1", 5)
+		counterStore.NextReadPageError = store.ErrCounterInvalid
+
+		rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
+		var out bytes.Buffer
+		summary, err := rec.Run(ctx, false, &out)
+		if err != nil {
+			t.Fatalf("Run should not return fatal error on ErrCounterInvalid: %v", err)
+		}
+
+		if summary.Errors != 1 {
+			t.Fatalf("expected errors=1, got %d", summary.Errors)
+		}
+		if summary.Hints != 0 {
+			t.Fatalf("expected hints=0, got %d", summary.Hints)
+		}
+	})
 }
 
-// U-SR-18: A group with only tot=0 keys does not read state (state_pages=0, 0 hint);
-// key overflows int64 across 2 ingresses -> errors +1, no hint, other keys of the group are still processed
+// U-SR-18: Group with only tot=0 keys does not read state (state_pages=0, 0 hints);
+// key overflowing int64 across 2 ingresses -> errors +1, no hint, other keys of group still processed
 func TestU_SR_18(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -515,16 +707,53 @@ func TestU_SR_18(t *testing.T) {
 		t.Fatalf("Run b_ovf failed: %v", err)
 	}
 
+	lines2 := strings.Split(strings.TrimSpace(out2.String()), "\n")
+	var hints2 []ReconcileHintLog
+	for _, l := range lines2 {
+		var h ReconcileHintLog
+		if err := json.Unmarshal([]byte(l), &h); err == nil && h.Event == "reconcile_hint" {
+			hints2 = append(hints2, h)
+		}
+	}
+	if len(hints2) != 1 {
+		t.Fatalf("expected 1 hint log, got %d", len(hints2))
+	}
+	hexValid := hex.EncodeToString([]byte("k_valid"))
+	hexOvf := hex.EncodeToString([]byte("k_ovf"))
+	if hints2[0].KeyHex != hexValid || !hints2[0].Inserted {
+		t.Fatalf("expected hint for %s inserted=true, got %+v", hexValid, hints2[0])
+	}
+	for _, h := range hints2 {
+		if h.KeyHex == hexOvf {
+			t.Fatalf("unexpected hint for overflow key: %+v", h)
+		}
+	}
+	oidOvf, err := protocol.ScheduleOID(hints2[0].Day, "", "b_ovf", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID b_ovf: %v", err)
+	}
+	hasValid, err := schedStore2.HasKey(ctx, oidOvf, "k_valid")
+	if err != nil || !hasValid {
+		t.Fatalf("expected HasKey(%s, k_valid)=true, got has=%v err=%v", oidOvf, hasValid, err)
+	}
+	hasOvf, err := schedStore2.HasKey(ctx, oidOvf, "k_ovf")
+	if err != nil || hasOvf {
+		t.Fatalf("expected HasKey(%s, k_ovf)=false, got has=%v err=%v", oidOvf, hasOvf, err)
+	}
+
 	if summary2.Errors != 1 {
 		t.Fatalf("expected 1 error for overflow, got %d", summary2.Errors)
 	}
 	if summary2.Hints != 1 {
 		t.Fatalf("expected 1 hint for k_valid, got %d", summary2.Hints)
 	}
+	if summary2.Keys != 2 {
+		t.Fatalf("expected Keys=2 for b_ovf, got %d", summary2.Keys)
+	}
 }
 
-// U-SR-19: Dry run on the U-SR-15 data: 0 Insert; same set of hint key_hex as the non-dry run;
-// every line has inserted=false; summary counter_pages/state_pages as in the non-dry run
+// U-SR-19: Dry-run on U-SR-15 data: 0 Insert; same set of hinted key_hex as non-dry-run;
+// all lines inserted=false; summary counter_pages/state_pages match non-dry-run
 func TestU_SR_19(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -629,7 +858,7 @@ func TestU_SR_19(t *testing.T) {
 	}
 }
 
-// U-SR-20: Cancel ctx during the first state ReadPage: returns context.Canceled, 0 Insert, no store call after the cancel
+// U-SR-20: Cancel ctx during first state ReadPage: returns context.Canceled, 0 Insert, no store calls after cancel
 func TestU_SR_20(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -690,7 +919,7 @@ func TestU_SR_20(t *testing.T) {
 	}
 }
 
-// U-SR-21: the reconcile_summary JSON line has counter_pages and state_pages equal to Summary; old fields keep their names
+// U-SR-21: JSON reconcile_summary line has counter_pages and state_pages matching Summary values; existing fields keep names
 func TestU_SR_21(t *testing.T) {
 	ctx := context.Background()
 	nowSec := int64(100 * 60)
@@ -745,104 +974,5 @@ func TestU_SR_21(t *testing.T) {
 	}
 	if int(rawMap["state_pages"].(float64)) != summary.StatePages {
 		t.Fatalf("state_pages in JSON (%v) != summary (%d)", rawMap["state_pages"], summary.StatePages)
-	}
-}
-
-// U-SR-23: Regression coverage: Group skips cleanly on ErrCounterInvalid during ReadPage without corrupted summary
-func TestU_SR_23(t *testing.T) {
-	ctx := context.Background()
-	nowSec := int64(100 * 60)
-	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
-
-	cfg := &config.ResolvedConfig{
-		SchedulePageSize:   10,
-		ReconcileOpsPerSec: 100000,
-	}
-
-	stateStore := store.NewFakeStateStore()
-	counterStore := store.NewFakeCounterStore()
-	schedStore := store.NewFakeScheduleStore()
-	ctlStore := store.NewFakeControlStore()
-
-	ctlStore.Set("", "b_inv", &protocol.BucketControl{
-		BucketName:    "b_inv",
-		NumShards:     1,
-		ShardVersion:  0,
-		ReshardStatus: protocol.ControlStatusActive,
-	})
-
-	counterStore.Set(".b_inv.0.1.0", "k1", 5)
-	counterStore.NextReadPageError = store.ErrCounterInvalid
-
-	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
-	var out bytes.Buffer
-	summary, err := rec.Run(ctx, false, &out)
-	if err != nil {
-		t.Fatalf("Run should not return fatal error on ErrCounterInvalid: %v", err)
-	}
-
-	if summary.Errors != 1 {
-		t.Fatalf("expected errors=1, got %d", summary.Errors)
-	}
-	if summary.Hints != 0 {
-		t.Fatalf("expected hints=0, got %d", summary.Hints)
-	}
-}
-
-// U-SR-24: Regression coverage: Groups processed strictly in increasing stateOID order regardless of ListOIDs iteration order
-func TestU_SR_24(t *testing.T) {
-	ctx := context.Background()
-	nowSec := int64(100 * 60)
-	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
-
-	cfg := &config.ResolvedConfig{
-		SchedulePageSize:   10,
-		ReconcileOpsPerSec: 100000,
-	}
-
-	stateStore := store.NewFakeStateStore()
-	counterStore := store.NewFakeCounterStore()
-	schedStore := store.NewFakeScheduleStore()
-	ctlStore := store.NewFakeControlStore()
-
-	// Insert 3 buckets: z_bucket, a_bucket, m_bucket
-	for _, b := range []string{"z_bucket", "a_bucket", "m_bucket"} {
-		ctlStore.Set("", b, &protocol.BucketControl{
-			BucketName:    b,
-			NumShards:     1,
-			ShardVersion:  0,
-			ReshardStatus: protocol.ControlStatusActive,
-		})
-		counterStore.Set(fmt.Sprintf(".%s.0.1.0", b), "k1", 5)
-	}
-
-	rec := NewReconciler(cfg, 60, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlStore)
-	var out bytes.Buffer
-	summary, err := rec.Run(ctx, false, &out)
-	if err != nil {
-		t.Fatalf("Run failed: %v", err)
-	}
-
-	if summary.Hints != 3 {
-		t.Fatalf("expected 3 hints, got %d", summary.Hints)
-	}
-
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	var hintedBuckets []string
-	for _, l := range lines {
-		var h ReconcileHintLog
-		if err := json.Unmarshal([]byte(l), &h); err == nil && h.Event == "reconcile_hint" {
-			hintedBuckets = append(hintedBuckets, h.BucketInstance)
-		}
-	}
-
-	expectedOrder := []string{"a_bucket", "m_bucket", "z_bucket"}
-	if len(hintedBuckets) != 3 {
-		t.Fatalf("expected 3 hinted buckets, got %d", len(hintedBuckets))
-	}
-	for i := range expectedOrder {
-		if hintedBuckets[i] != expectedOrder[i] {
-			t.Fatalf("order mismatch at %d: expected %s, got %s", i, expectedOrder[i], hintedBuckets[i])
-		}
 	}
 }

@@ -225,7 +225,8 @@ func (r *Reconciler) repairGroup(ctx context.Context, g *counterGroup, today int
 			return nil
 		}
 
-		// Invariant: SRI3: bounded := some c has more ; hi := min(c.after over c.more)
+		// Invariant: SRI3: a key K is processed only when every counter stream of the group is exhausted or has read up
+		// to a key >= K; hi is the smallest last-read key among streams that still have more pages.
 		bounded := false
 		var hi string
 		for _, c := range counters {
@@ -259,7 +260,8 @@ func (r *Reconciler) repairGroup(ctx context.Context, g *counterGroup, today int
 				break
 			}
 
-			// Invariant: SRI4: vals follow stream order
+			// Invariant: SRI4: tot is the overflow-checked sum, in ingress-file order, of K's value in every counter stream of
+			// the group; K's state is taken from the state stream only after it has read up to a key >= K or is exhausted.
 			type streamVal struct {
 				val []byte
 			}

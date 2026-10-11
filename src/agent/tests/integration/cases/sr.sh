@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Purpose: Integration test cases for scheduler due OID cache and reconcile page merge (I-SR-01, I-SR-02).
-# Spec reference: docs/PLANS/sched-recon/PLAN_v1.md §9.1.
+# Spec reference: docs/PLANS/sched-recon/PLAN_v1.md §9.1; docs/PLANS/sched-recon/FIX_v1.md §3.1
 # Key Invariant: Scheduler caches due OIDs between listings (SRI1); Reconciler multi-way merges counter/state pages (SRI3).
 # Boundary: Exercises scheduler run mode caching and reconciler multi-page streaming against live Ceph cluster.
 
@@ -33,7 +33,7 @@ I_SR_01() {
   run_cmd get_a -- aws --endpoint-url "$endpoint" s3api get-object --bucket it-unver --key "$A" "${CURRENT_CASE_DIR}/get_a.tmp"
   wait_flush
 
-  # 2. Secondary config: copy of agent.json with scheduler_tick_ms = 2000, metrics_interval_ms = 2000
+  # 2. Auxiliary config: copy of agent.json with scheduler_tick_ms = 2000, metrics_interval_ms = 2000
   local cfg_sr01="${CURRENT_CASE_DIR}/agent_sr01.json"
   jq '.scheduler_tick_ms = 2000 | .metrics_interval_ms = 2000' "${WS}/agent.json" > "$cfg_sr01"
 
@@ -44,7 +44,7 @@ I_SR_01() {
   start_bg agent_run agent_pid -- "${WS}/bin/rgw-tiering-agent" run --config "$cfg_sr01"
   local run_stdout="${CURRENT_CASE_DIR}/agent_run.out"
 
-  # (1) Poll <= 150 s until stdout has a job log for A with day = D
+  # (1) Poll <= 150 s until stdout contains job log for A with day = D
   local log1=""
   local deadline1=$(( $(date +%s) + 150 ))
   while [[ $(date +%s) -lt $deadline1 ]]; do
@@ -60,13 +60,13 @@ with open(sys.argv[3]) as f:
         if not line: continue
         try:
             doc = json.loads(line)
-            if doc.get("event") == "job" and doc.get("key") == target_k and doc.get("day") == target_d:
+            if doc.get("event") == "job" and doc.get("key_hex") == target_k and doc.get("day") == target_d:
                 found = doc
                 break
         except: pass
 if found:
     print(json.dumps(found))
-' "$A" "$D" "$run_stdout")
+' "$A_hex" "$D" "$run_stdout")
       if [[ -n "$log1" ]]; then
         break
       fi
@@ -81,9 +81,9 @@ if found:
   local ok_res1=$([[ "$res1" == "committed" ]] && echo "true" || echo "false")
   record_assertion "a_first_job_committed" "committed" "$res1" "$ok_res1"
 
-  # (2) Poll <= 60 s (every 2 s) until the day D schedule OID of A's shard is gone from the pool
+  # (2) Poll <= 60 s (every 2 s) until schedule OID for day D of shard A is no longer in the pool
   local ident
-  ident=$(python3 "$ITLIB_PY" identity "$NS" "$B" "$A_hex")
+  identity ident "$NS" it-unver "$A_hex"
   local shard shard_ver
   shard=$(jq -r '.shard' <<< "$ident")
   shard_ver=$(jq -r '.shard_version' <<< "$ident")
@@ -106,7 +106,7 @@ if found:
   local ok_oid_rem=$([[ "$oid_removed" == "true" ]] && echo "true" || echo "false")
   record_assertion "oid_removed_before_insert" "true" "$oid_removed" "$ok_oid_rem"
 
-  # (3) Write t_ins_ms; rados setomapval key A into the day D schedule OID (value 1; cleanup rados_rmomapkey_absent_ok)
+  # (3) Record t_ins_ms; rados setomapval key A into schedule OID for day D (value 1; cleanup rados_rmomapkey_absent_ok)
   local t_ins_ms
   t_ins_ms=$(python3 -c 'import time; print(int(time.time() * 1000))')
   run_cmd set_late_sched -- "$rados_bin" -c "$conf" -p tiering-schedule -N "$NS" setomapval "$sched_oid" "$A" "1"
@@ -117,7 +117,7 @@ if found:
   local ok_ins_before=$([[ $t_ins_ms -lt $b_d2 ]] && echo "true" || echo "false")
   record_assertion "insert_before_relist" "<${b_d2}" "$t_ins_ms" "$ok_ins_before"
 
-  # (4) Poll <= 180 s until there is a second job log for A with day = D
+  # (4) Poll <= 180 s until second job log for A with day = D appears
   local log2=""
   local deadline2=$(( $(date +%s) + 180 ))
   while [[ $(date +%s) -lt $deadline2 ]]; do
@@ -133,12 +133,12 @@ with open(sys.argv[3]) as f:
         if not line: continue
         try:
             doc = json.loads(line)
-            if doc.get("event") == "job" and doc.get("key") == target_k and doc.get("day") == target_d:
+            if doc.get("event") == "job" and doc.get("key_hex") == target_k and doc.get("day") == target_d:
                 matches.append(doc)
         except: pass
 if len(matches) >= 2:
     print(json.dumps(matches[1]))
-' "$A" "$D" "$run_stdout")
+' "$A_hex" "$D" "$run_stdout")
       if [[ -n "$log2" ]]; then
         break
       fi
@@ -151,25 +151,16 @@ if len(matches) >= 2:
   if [[ -n "$log2" ]]; then
     res2=$(jq -r '.result // ""' <<< "$log2")
     ts2_ms=$(python3 -c '
-import sys, json
+import json, re, sys
 from datetime import datetime
-
-raw = sys.argv[1]
-doc = json.loads(raw)
-s = doc["ts"].replace("Z", "+00:00")
-if "." in s:
-    main_part, rest = s.split(".", 1)
-    idx = max(rest.find("+"), rest.find("-"))
-    if idx != -1:
-        frac = rest[:idx][:6]
-        tz = rest[idx:]
-    else:
-        frac = rest[:6]
-        tz = ""
-    s = f"{main_part}.{frac.ljust(6, \"0\")}{tz}"
-dt = datetime.fromisoformat(s)
+s = json.loads(sys.argv[1])["ts"].replace("Z", "+00:00")
+m = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?([+-]\d{2}:\d{2})", s)
+if m is None:
+    sys.exit(1)
+frac = (m.group(2) or "")[:6].ljust(6, "0")
+dt = datetime.fromisoformat(m.group(1) + "." + frac + m.group(3))
 print(int(dt.timestamp() * 1000))
-' "$log2")
+' "$log2") || ts2_ms=0
   fi
 
   local ok_after_relist=$([[ $ts2_ms -ge $b_d2 ]] && echo "true" || echo "false")
@@ -178,7 +169,7 @@ print(int(dt.timestamp() * 1000))
   local ok_res2=$([[ "$res2" == "committed" ]] && echo "true" || echo "false")
   record_assertion "late_job_committed" "committed" "$res2" "$ok_res2"
 
-  # (5) kill -TERM, wait_bg within shutdown_grace_ms/1000 + 30 s; write t_end_ms
+  # (5) kill -TERM, wait_bg within shutdown_grace_ms/1000 + 30 s; record t_end_ms
   run_cmd sigterm -- kill -TERM "$agent_pid"
   local wait_timeout=$(( shutdown_grace_ms / 1000 + 30 ))
   local run_rc=0
@@ -239,7 +230,20 @@ else:
   local ok_passes=$([[ $passes -gt $listings ]] && echo "true" || echo "false")
   record_assertion "passes_exceed_listings" ">${listings}" "$passes" "$ok_passes"
 
-  write_result "$CURRENT_CASE_ID" "$CURRENT_STATUS"
+  local final_status="$CURRENT_STATUS" final_reason=""
+  if [[ "$ok_ins_before" != "true" ]]; then
+    local n_other_false
+    n_other_false=$(printf '%s\n' "${CURRENT_ASSERTIONS[@]}" | python3 -c '
+import json, sys
+items = [json.loads(l) for l in sys.stdin if l.strip()]
+print(sum(1 for a in items if a["name"] != "insert_before_relist" and a["ok"] is not True))
+')
+    if [[ "$n_other_false" == "0" ]]; then
+      final_status="OBSERVED"
+      final_reason="insert_before_relist=false: late insert happened after the relist boundary (timing precondition not met); downgraded per FIX_v1 3.1.5"
+    fi
+  fi
+  write_result "$CURRENT_CASE_ID" "$final_status" "$final_reason"
 }
 
 I_SR_02() {
@@ -274,14 +278,14 @@ I_SR_02() {
   wait_day_closed "$D"
   agent_json once_d -- once
 
-  # 2. Write ingress 2 counter of key A = 5 and ingress 3 counter of key C = 3
+  # 2. Set ingress 2 counter for key A = 5 and ingress 3 counter for key C = 3
   local C="case-I-SR-02-c-${RANDOM}"
   local C_hex
   C_hex=$(key_hex "$C")
 
   local ident_a ident_c
-  ident_a=$(python3 "$ITLIB_PY" identity "$NS" "$B_INST" "$A_hex")
-  ident_c=$(python3 "$ITLIB_PY" identity "$NS" "$B_INST" "$C_hex")
+  identity ident_a "$NS" "it-unver" "$A_hex"
+  identity ident_c "$NS" "it-unver" "$C_hex"
 
   local shard_a shard_ver_a shard_c shard_ver_c
   shard_a=$(jq -r '.shard' <<< "$ident_a")
@@ -298,7 +302,7 @@ I_SR_02() {
   run_cmd set_cnt_c -- "$rados_bin" -c "$conf" -p tiering-cnt -N "$NS" setomapval "$cnt_oid_c" "$C" "3"
   register_cleanup rm_cnt_c -- python3 "$ITLIB_PY" rados_rmomapkey_absent_ok "$rados_bin" "$conf" tiering-cnt "$NS" "$cnt_oid_c" "$C"
 
-  # 3. Secondary config: ingress_ids_file = real ID + 2 + 3, schedule_page_size = 1
+  # 3. Auxiliary config: ingress_ids_file = real IDs + 2 + 3, schedule_page_size = 1
   local real_ids_file
   real_ids_file=$(jq -r '.ingress_ids_file' "${WS}/agent.json")
   local extra_ids_file="${CURRENT_CASE_DIR}/ingress_ids.txt"
@@ -314,7 +318,7 @@ I_SR_02() {
   register_cleanup rm_sched_a -- python3 "$ITLIB_PY" rados_rmomapkey_absent_ok "$rados_bin" "$conf" tiering-schedule "$NS" "$sched_oid_a" "$A"
   register_cleanup rm_sched_c -- python3 "$ITLIB_PY" rados_rmomapkey_absent_ok "$rados_bin" "$conf" tiering-schedule "$NS" "$sched_oid_c" "$C"
 
-  # 4. reconcile with the secondary config
+  # 4. reconcile using auxiliary config
   agent_json recon -- reconcile --config "$cfg_sr02"
   local rec_rc=$?
   local rec_file="${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-recon.out"
@@ -356,7 +360,7 @@ I_SR_02() {
   record_assertion "a_in_today_oid" "true" "$pres_a" "$ok_pres_a"
   record_assertion "c_in_today_oid" "true" "$pres_c" "$ok_pres_c"
 
-  # pages_read (the reconcile_summary line has counter_pages >= 2 and state_pages >= 1)
+  # pages_read (reconcile_summary line has counter_pages >= 2 and state_pages >= 1)
   local summary_line
   summary_line=$(jobs_where "$rec_file" '.event == "reconcile_summary"')
   local cp=0 sp=0
