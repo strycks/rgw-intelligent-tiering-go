@@ -16,10 +16,15 @@ import (
 
 func setupEvidenceFixture(t *testing.T, baseDir string) {
 	t.Helper()
+	// 0. manifest.json
+	_ = os.WriteFile(filepath.Join(baseDir, "manifest.json"), []byte(
+		`{"run_id":"20261008T120000Z","system":"agent","n_observed":100}`+"\n",
+	), 0o644)
+
 	// 1. config/bench.json
 	_ = os.MkdirAll(filepath.Join(baseDir, "config"), 0o755)
 	_ = os.WriteFile(filepath.Join(baseDir, "config", "bench.json"), []byte(
-		`{"storage_classes":["STANDARD","COLD","GLACIER"]}`+"\n",
+		`{"system":"agent","storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER","list_interval_s":1}`+"\n",
 	), 0o644)
 
 	// 2. phases.jsonl with put start at 12:00:00Z

@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/strycks/rgw-tiering-bench/config"
 	"github.com/strycks/rgw-tiering-bench/logparse"
 	"github.com/strycks/rgw-tiering-bench/phases"
 	"github.com/strycks/rgw-tiering-bench/prom"
@@ -59,7 +58,11 @@ func ExportRun(evidenceDir string, outDir string) error {
 	if err != nil {
 		return fmt.Errorf("failed to read %s: %w", cfgPath, err)
 	}
-	var benchCfg config.Config
+	var benchCfg struct {
+		StorageClasses     []string `json:"storage_classes"`
+		TargetStorageClass string   `json:"target_storage_class"`
+		ListIntervalS      int      `json:"list_interval_s"`
+	}
 	if err := json.Unmarshal(cfgBytes, &benchCfg); err != nil {
 		return fmt.Errorf("failed to parse %s: %w", cfgPath, err)
 	}
@@ -129,6 +132,11 @@ func ExportRun(evidenceDir string, outDir string) error {
 	// 6. Export components/<component>__<host>__<event>.csv and unparsable.csv into tmpDir
 	if err := exportComponents(evidenceDir, tmpDir, calcTs); err != nil {
 		return cleanTmp(fmt.Errorf("failed to export component logs: %w", err))
+	}
+
+	// 6b. Export settle_summary.csv into tmpDir (PLAN_v1 §7.1)
+	if _, err := ExportSettleSummary(evidenceDir, tmpDir, phaseRecords, benchCfg.StorageClasses, benchCfg.ListIntervalS); err != nil {
+		return cleanTmp(fmt.Errorf("failed to export settle_summary.csv: %w", err))
 	}
 
 	// 7. Generate SCHEMA.md into tmpDir
@@ -806,8 +814,19 @@ This document describes all CSV files exported under ` + "`graphs/`" + ` accordi
 | ` + "`prom/<query_id>.csv`" + ` | ` + "`ts,t_s,series,value`" + ` | ` + "`prometheus/<query_id>.json`" + ` |
 | ` + "`prom/_status.csv`" + ` | ` + "`query_id,status,reason`" + ` | ` + "`prometheus/status.json`" + ` |
 | ` + "`components/<component>__<host>__<event>.csv`" + ` | ` + "`ts,t_s,<flattened_keys...>`" + ` | ` + "`logs/*/*.stdout.log`" + ` |
+| ` + "`settle_summary.csv`" + ` | ` + "`run_id,system,n_observed,list_interval_s,storage_class,first_lo_s,first_hi_s,all_lo_s,all_hi_s,ramp_min_s,ramp_max_s,rate_min_obj_s,rate_max_obj_s,settle_status`" + ` | ` + "`wait/settle/listing.jsonl`, `manifest.json`, `config/bench.json`, `phases.jsonl`" + ` |
 | ` + "`unparsable.csv`" + ` | ` + "`file,line_no`" + ` | Unparsable lines from stdout logs |
 | ` + "`SCHEMA.md`" + ` | Self-describing schema documentation | Auto-generated |
+` + `
+### settle_summary.csv Definitions (PLAN_v1 §7.1)
+- ` + "`t0`" + `: ts of the last end event of the put phase with status OK (all times are in seconds from t0, 3 decimal places, rounded half-away-from-zero).
+- ` + "`reached_k(s)`" + `: for class C with index k ≥ 1 in storage_classes, reached_k(s) = Σ count(s, c) over all c with index ≥ k.
+- ` + "`first`" + `: the first sample with reached_k > 0.
+- ` + "`all`" + `: the first sample with reached_k = n_observed.
+- With event sample s_i: ` + "`hi = ts_end(s_i) - t0`" + `; ` + "`lo = ts_start(s_{i-1}) - t0`" + ` if i > 1, otherwise ` + "`lo = 0`" + `.
+- ` + "`ramp_min = max(0, all_lo - first_hi)`" + `, ` + "`ramp_max = all_hi - first_lo`" + `.
+- ` + "`rate_min = n_observed / ramp_max`" + `; ` + "`rate_max = n_observed / ramp_min`" + ` (left empty if ramp_min = 0). Unit objects/s, 3 decimal places.
+- ` + "`settle_status`" + `: status of the last end event of the settle phase (SETTLED, TIMEOUT, ..., or NO_END).
 `)
 
 	if missingWarpPut {
