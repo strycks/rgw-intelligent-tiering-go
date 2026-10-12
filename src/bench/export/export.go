@@ -575,9 +575,6 @@ func exportProm(evidenceDir, outDir string, calcTs func(time.Time) (string, stri
 func exportComponents(evidenceDir, outDir string, calcTs func(time.Time) (string, string)) error {
 	logsDir := filepath.Join(evidenceDir, "logs")
 	compOutDir := filepath.Join(outDir, "components")
-	if err := os.MkdirAll(compOutDir, 0o755); err != nil {
-		return err
-	}
 
 	type compEventKey struct {
 		component string
@@ -699,6 +696,11 @@ func exportComponents(evidenceDir, outDir string, calcTs func(time.Time) (string
 	var sortedKeys []compEventKey
 	for k := range eventGroups {
 		sortedKeys = append(sortedKeys, k)
+	}
+	if len(sortedKeys) > 0 {
+		if err := os.MkdirAll(compOutDir, 0o755); err != nil {
+			return err
+		}
 	}
 	sort.Slice(sortedKeys, func(i, j int) bool {
 		if sortedKeys[i].component != sortedKeys[j].component {

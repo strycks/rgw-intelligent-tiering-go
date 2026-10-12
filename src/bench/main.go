@@ -172,6 +172,27 @@ func runWarpPutCmd(ctx context.Context, args []string) int {
 	return config.ExitOK
 }
 
+func resolveSystem(cfg *config.Config, runDir string) string {
+	if cfg == nil {
+		return "agent"
+	}
+	sys := cfg.System
+	if runDir != "" {
+		if mData, err := os.ReadFile(filepath.Join(runDir, "manifest.json")); err == nil {
+			var m struct {
+				System string `json:"system"`
+			}
+			if json.Unmarshal(mData, &m) == nil && m.System != "" {
+				sys = m.System
+			}
+		}
+	}
+	if sys == "" {
+		sys = "agent"
+	}
+	return sys
+}
+
 func runWarpGetCmd(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("warp get", flag.ContinueOnError)
 	cfgPath, runID, err := parseCommonFlags(fs, args, true)
@@ -192,6 +213,10 @@ func runWarpGetCmd(ctx context.Context, args []string) int {
 	}
 
 	runDir := filepath.Join(cfg.EvidenceRoot, runID)
+	if resolveSystem(cfg, runDir) == "lifecycle" {
+		fmt.Fprintln(os.Stderr, "warp get is not supported for system lifecycle (settle-only)")
+		return config.ExitUsage
+	}
 	r := runner.NewRunner(runDir)
 	rec := phases.NewRecorder(runDir)
 
@@ -234,6 +259,10 @@ func runWaitCmd(ctx context.Context, args []string) int {
 	}
 
 	runDir := filepath.Join(cfg.EvidenceRoot, runID)
+	if phase == "resettle" && resolveSystem(cfg, runDir) == "lifecycle" {
+		fmt.Fprintln(os.Stderr, "wait --phase resettle is not supported for system lifecycle (settle-only)")
+		return config.ExitUsage
+	}
 	r := runner.NewRunner(runDir)
 	rec := phases.NewRecorder(runDir)
 
@@ -266,6 +295,7 @@ func runCollectCmd(ctx context.Context, args []string) int {
 	}
 
 	runDir := filepath.Join(cfg.EvidenceRoot, runID)
+	cfg.System = resolveSystem(cfg, runDir)
 	r := runner.NewRunner(runDir)
 
 	if err := collect.RunCollect(ctx, cfg, runDir, r); err != nil {
@@ -276,7 +306,7 @@ func runCollectCmd(ctx context.Context, args []string) int {
 }
 
 
-func runPackCmd(ctx context.Context, args []string) int {
+func runPackCmd(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("pack", flag.ContinueOnError)
 	var evidenceDir string
 	fs.StringVar(&evidenceDir, "evidence", "", "Evidence directory")
@@ -304,7 +334,7 @@ func runPackCmd(ctx context.Context, args []string) int {
 }
 
 
-func runExportCmd(ctx context.Context, args []string) int {
+func runExportCmd(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	var evidenceDir, outDir string
 	fs.StringVar(&evidenceDir, "evidence", "", "Evidence directory")
@@ -328,7 +358,7 @@ func runExportCmd(ctx context.Context, args []string) int {
 	return config.ExitOK
 }
 
-func runMarkCmd(ctx context.Context, args []string) int {
+func runMarkCmd(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("mark", flag.ContinueOnError)
 	var name string
 	fs.StringVar(&name, "name", "", "Mark event description")

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"go/ast"
@@ -546,6 +547,152 @@ func TestU04_CredentialsThroughCLI(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// U-L-08: warp get and wait --phase resettle with lifecycle run:
+// exit 2, stderr matches "<subcommand> is not supported for system lifecycle (settle-only)",
+// phases.jsonl sha256 unchanged.
+func TestUL08_LifecycleRejectsGetAndResettle(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "dummy_ak")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "dummy_sk")
+
+	lcRulesPath := filepath.Join(tmpDir, "lc_rules.json")
+	lcRulesContent := `{
+  "Rules": [
+    {
+      "ID": "rule1",
+      "Status": "Enabled",
+      "Filter": {"Prefix": ""},
+      "Transitions": [
+        {"Days": 1, "StorageClass": "COLD"}
+      ]
+    }
+  ]
+}`
+	if err := os.WriteFile(lcRulesPath, []byte(lcRulesContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(tmpDir, "lifecycle.json")
+	lcCfg := map[string]any{
+		"system":                "lifecycle",
+		"evidence_root":         tmpDir,
+		"bucket":                "bench-lc",
+		"target_storage_class":  "COLD",
+		"storage_classes":       []string{"STANDARD", "COLD"},
+		"s3_endpoints":          []string{"http://127.0.0.1:8000"},
+		"s3_region":             "us-east-1",
+		"warp_cmd":              []string{"warp"},
+		"warp_version":          "v1.6.1",
+		"object_size":           "4KiB",
+		"object_count":          10,
+		"put_concurrent":        1,
+		"put_tail_duration":     "1s",
+		"get_duration":          "1s",
+		"get_concurrent":        1,
+		"list_interval_s":       1,
+		"settle_timeout_s":      10,
+		"stall_window_s":        5,
+		"resettle_timeout_s":    10,
+		"max_container_age_s":   3600,
+		"ceph_cmd":              []string{"ceph"},
+		"docker_cmd":            []string{"docker"},
+		"ssh": map[string]any{
+			"user": "ceph",
+		},
+		"hosts": []map[string]any{
+			{"name": "host1", "address": "127.0.0.1", "components": []string{}},
+		},
+		"rgw_daemons":           []string{"client.rgw.rgw-1"},
+		"provenance_file":       filepath.Join(tmpDir, "prov.json"),
+		"prometheus_step_s":     10,
+		"lifecycle_config_file": lcRulesPath,
+	}
+	cfgBytes, err := json.MarshalIndent(lcCfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "RUN_LC_08"
+	runDir := filepath.Join(tmpDir, runID)
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create initial phases.jsonl
+	pPath := filepath.Join(runDir, "phases.jsonl")
+	initialContent := []byte(`{"phase":"init","event":"start","ts":"2026-10-08T12:00:00Z"}` + "\n")
+	if err := os.WriteFile(pPath, initialContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hBefore := sha256.Sum256(initialContent)
+
+	cases := []struct {
+		name        string
+		args        []string
+		expectedErr string
+	}{
+		{
+			name:        "warp_get",
+			args:        []string{"warp", "get", "--config", cfgPath, "--run", runID},
+			expectedErr: "warp get is not supported for system lifecycle (settle-only)",
+		},
+		{
+			name:        "wait_resettle",
+			args:        []string{"wait", "--config", cfgPath, "--run", runID, "--phase", "resettle"},
+			expectedErr: "wait --phase resettle is not supported for system lifecycle (settle-only)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origStderr := os.Stderr
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Stderr = w
+
+			code := runCLI(ctx, tc.args)
+
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			os.Stderr = origStderr
+
+			var stderrBuf bytes.Buffer
+			if _, err := io.Copy(&stderrBuf, r); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			if code != config.ExitUsage {
+				t.Errorf("expected exit code %d (ExitUsage), got %d", config.ExitUsage, code)
+			}
+
+			stderrStr := strings.TrimSpace(stderrBuf.String())
+			if !strings.Contains(stderrStr, tc.expectedErr) {
+				t.Errorf("expected stderr to contain %q, got: %q", tc.expectedErr, stderrStr)
+			}
+
+			afterContent, err := os.ReadFile(pPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hAfter := sha256.Sum256(afterContent)
+			if hBefore != hAfter {
+				t.Errorf("phases.jsonl sha256 changed: before=%x after=%x", hBefore, hAfter)
+			}
+		})
 	}
 }
 

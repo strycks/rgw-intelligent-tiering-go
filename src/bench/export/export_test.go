@@ -834,3 +834,42 @@ func TestU18_ExportValidationAndErrors(t *testing.T) {
 		}
 	})
 }
+
+// U-L-13: export with empty logs/ directory: exit 0, no components/*.csv, unparsable.csv has only header.
+func TestUL13_ExportEmptyLogs(t *testing.T) {
+	tmpDir := t.TempDir()
+	setupEvidenceFixture(t, tmpDir)
+
+	// Clean out logs directory so it is completely empty
+	logsDir := filepath.Join(tmpDir, "logs")
+	if err := os.RemoveAll(logsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(tmpDir, "graphs")
+	if err := ExportRun(tmpDir, outDir); err != nil {
+		t.Fatalf("expected ExportRun to succeed with empty logs, got: %v", err)
+	}
+
+	// 1. Verify no components/*.csv files exist
+	compMatches, err := filepath.Glob(filepath.Join(outDir, "components", "*.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compMatches) != 0 {
+		t.Errorf("expected 0 components/*.csv files, found: %v", compMatches)
+	}
+
+	// 2. Verify unparsable.csv exists and has only header
+	unpData, err := os.ReadFile(filepath.Join(outDir, "unparsable.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(unpData)), "\n")
+	if len(lines) != 1 || lines[0] != "file,line_no" {
+		t.Errorf("expected unparsable.csv to have only header 'file,line_no', got: %s", string(unpData))
+	}
+}

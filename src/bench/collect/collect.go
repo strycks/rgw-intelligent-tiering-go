@@ -127,7 +127,13 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 
 	// 1. Containers inspect and logs for each host
 	var containerChecks []ContainerCheckResult
+	if cfg.System == "lifecycle" {
+		CollectLifecycleCommands(ctx, cfg, runDir, r, addError)
+	}
 	for _, h := range cfg.Hosts {
+		if cfg.System == "lifecycle" {
+			continue
+		}
 		hostLogsDir := filepath.Join(logsDir, h.Name)
 		hostPostDir := filepath.Join(containersPostDir, h.Name)
 		if err := os.MkdirAll(hostLogsDir, 0o755); err != nil {
@@ -239,6 +245,9 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 	// Write post/containers_check.json
 	ccPath := filepath.Join(postDir, "containers_check.json")
 	removeTarget("containers_check", ccPath)
+	if containerChecks == nil {
+		containerChecks = []ContainerCheckResult{}
+	}
 	ccBytes, ccMarshalErr := json.MarshalIndent(containerChecks, "", "  ")
 	if ccMarshalErr != nil {
 		addError("containers_check", "", "", fmt.Sprintf("failed to marshal containers_check: %v", ccMarshalErr))
