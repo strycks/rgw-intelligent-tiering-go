@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/strycks/rgw-tiering-bench/config"
+	"github.com/strycks/rgw-tiering-bench/logparse"
 	"github.com/strycks/rgw-tiering-bench/phases"
 	"github.com/strycks/rgw-tiering-bench/preflight"
 	"github.com/strycks/rgw-tiering-bench/prom"
@@ -201,6 +203,11 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 				} else {
 					if err := os.WriteFile(stdoutFile, resLogs.Stdout, 0o644); err != nil {
 						addError("logs", h.Name, containerName, fmt.Sprintf("failed to write stdout log: %v", err))
+					} else if comp == "agent" {
+						parsed, _ := logparse.ParseReader(bytes.NewReader(resLogs.Stdout), "agent")
+						if parsed == nil || len(parsed.Entries) == 0 || parsed.Entries[0].Event != "startup" {
+							addError("logs", h.Name, containerName, "agent log head lost (startup event missing; log rotated or truncated)")
+						}
 					}
 				}
 				if len(resLogs.Stderr) > 0 {

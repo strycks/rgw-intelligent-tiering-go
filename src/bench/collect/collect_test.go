@@ -3,6 +3,7 @@ package collect
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,7 +40,7 @@ func TestU16_CollectErrorsAndChecks(t *testing.T) {
 	setupBasicRun := func(t *testing.T, tmpDir string, logAgentFail bool) *config.Config {
 		t.Helper()
 		scriptPath := filepath.Join(tmpDir, "docker_mock.sh")
-		agentLogsBlock := `  echo '2026-10-08T12:00:00Z {"event":"heartbeat"}'
+		agentLogsBlock := `  echo '2026-10-08T12:00:00Z {"event":"startup"}'
   exit 0`
 		if logAgentFail {
 			agentLogsBlock = `  echo 'logs failed' >&2
@@ -611,6 +612,96 @@ exit 0
 		for _, qs := range qStatuses {
 			if qs.Status != "ERROR" || !strings.Contains(qs.Reason, "500") {
 				t.Errorf("expected query status ERROR with reason containing '500', got %+v", qs)
+			}
+		}
+	})
+}
+
+// B-AB-03: Collect reports error if agent log head is lost (first entry Event != "startup")
+func TestAB_B03_CollectAgentLogHead(t *testing.T) {
+	ctx := context.Background()
+
+	runCollectWithLogs := func(t *testing.T, comp, logContent string) []CollectError {
+		t.Helper()
+		tmpDir := t.TempDir()
+		scriptPath := filepath.Join(tmpDir, "docker_mock.sh")
+		cName := "rgw-tiering-" + comp
+		scriptContent := fmt.Sprintf(`#!/bin/sh
+if echo "$@" | grep -q "inspect %s"; then
+  echo '[{"Id":"c_test_1","RestartCount":0,"State":{"Running":true}}]'
+  exit 0
+fi
+if echo "$@" | grep -q "logs --timestamps %s"; then
+  echo '%s'
+  exit 0
+fi
+exit 0
+`, cName, cName, logContent)
+		if err := os.WriteFile(scriptPath, []byte(scriptContent), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		manifest := map[string]any{
+			"images": []map[string]any{
+				{"host": "h1", "component": comp, "container_id": "c_test_1"},
+			},
+		}
+		mData, _ := json.Marshal(manifest)
+		_ = os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mData, 0o644)
+
+		phasesContent := `{"phase":"put","event":"start","ts":"2026-10-08T10:00:00Z"}
+{"phase":"put","event":"end","ts":"2026-10-08T10:10:00Z","status":"OK"}
+{"phase":"settle","event":"start","ts":"2026-10-08T10:10:00Z"}
+{"phase":"settle","event":"end","ts":"2026-10-08T10:20:00Z","status":"SETTLED"}
+`
+		_ = os.WriteFile(filepath.Join(tmpDir, "phases.jsonl"), []byte(phasesContent), 0o644)
+
+		cfg := &config.Config{
+			DockerCmd:     []string{scriptPath},
+			PrometheusURL: "",
+			Hosts: []config.HostConfig{
+				{Name: "h1", Address: "local", Components: []string{comp}},
+			},
+		}
+		r := runner.NewRunner(tmpDir)
+		_ = RunCollect(ctx, cfg, tmpDir, r)
+
+		errFile := filepath.Join(tmpDir, "post", "collect_errors.json")
+		var errs []CollectError
+		if data, err := os.ReadFile(errFile); err == nil {
+			_ = json.Unmarshal(data, &errs)
+		}
+		return errs
+	}
+
+	t.Run("agent_starts_with_job", func(t *testing.T) {
+		errs := runCollectWithLogs(t, "agent", `2026-10-08T12:00:00Z {"event":"job","job_id":"j1"}`)
+		found := false
+		for _, e := range errs {
+			if strings.Contains(e.Error, "agent log head lost") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected 'agent log head lost' error, got errors: %+v", errs)
+		}
+	})
+
+	t.Run("agent_starts_with_startup", func(t *testing.T) {
+		errs := runCollectWithLogs(t, "agent", `2026-10-08T12:00:00Z {"event":"startup"}`)
+		for _, e := range errs {
+			if strings.Contains(e.Error, "agent log head lost") {
+				t.Fatalf("unexpected 'agent log head lost' error: %+v", e)
+			}
+		}
+	})
+
+	t.Run("transitiond_without_startup", func(t *testing.T) {
+		errs := runCollectWithLogs(t, "transitiond", `2026-10-08T12:00:00Z {"event":"ready"}`)
+		for _, e := range errs {
+			if strings.Contains(e.Error, "agent log head lost") {
+				t.Fatalf("unexpected 'agent log head lost' error for transitiond: %+v", e)
 			}
 		}
 	})

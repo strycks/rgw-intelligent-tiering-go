@@ -133,7 +133,7 @@ if echo "$@" | grep -q "date"; then
     exit 0
 fi
 if echo "$@" | grep -q "inspect"; then
-    echo '[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-size":"256m","max-file":"4"}}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "mode get"; then
@@ -367,7 +367,7 @@ if echo "$@" | grep -q "date"; then
     exit 0
 fi
 if echo "$@" | grep -q "inspect"; then
-    echo '[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-size":"256m","max-file":"4"}}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "mode get"; then
@@ -461,7 +461,7 @@ if echo "$@" | grep -q "date"; then
     exit 0
 fi
 if echo "$@" | grep -q "inspect"; then
-    echo '[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-size":"256m","max-file":"4"}}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "mode get"; then
@@ -496,4 +496,122 @@ exit 0
 			t.Errorf("expected error to mention 'availability.json', got: %v", err)
 		}
 	})
+}
+
+// B-AB-02: Preflight rejects json-file log driver without max-size or max-file
+func TestAB_B02_PreflightRejectsUnboundedLog(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("AWS_ACCESS_KEY_ID", "dummy_ak")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "dummy_sk")
+
+	testCases := []struct {
+		name          string
+		inspectJSON   string
+		expectErrPart string
+	}{
+		{
+			name:          "missing_max_size",
+			inspectJSON:   `[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-file":"4"}}}}]`,
+			expectErrPart: "unbounded log",
+		},
+		{
+			name:          "missing_max_file",
+			inspectJSON:   `[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-size":"256m"}}}}]`,
+			expectErrPart: "unbounded log",
+		},
+		{
+			name:          "both_present",
+			inspectJSON:   `[{"Id":"c1","Image":"img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"2026-10-08T10:00:00Z"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-size":"256m","max-file":"4"}}}}]`,
+			expectErrPart: "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			testDir := t.TempDir()
+			script := filepath.Join(testDir, "mock.sh")
+			code := fmt.Sprintf(`#!/bin/sh
+if echo "$@" | grep -q "versions"; then
+    echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'
+    exit 0
+fi
+if echo "$@" | grep -q "ceph -s"; then
+    echo '{"health":{"status":"HEALTH_OK"}}'
+    exit 0
+fi
+if echo "$@" | grep -q "ceph health"; then
+    echo '{"status":"HEALTH_OK"}'
+    exit 0
+fi
+if echo "$@" | grep -q "ceph df"; then
+    echo '{"pools":[]}'
+    exit 0
+fi
+if echo "$@" | grep -q "osd df"; then
+    echo '{"nodes":[]}'
+    exit 0
+fi
+if echo "$@" | grep -q "osd perf"; then
+    echo '{"osd_perf_infos":[]}'
+    exit 0
+fi
+if echo "$@" | grep -q "date"; then
+    echo '1791460800.123'
+    exit 0
+fi
+if echo "$@" | grep -q "inspect"; then
+    echo '%s'
+    exit 0
+fi
+if echo "$@" | grep -q "mode get"; then
+    echo '{"day_seconds":60}'
+    exit 0
+fi
+if echo "$@" | grep -q "cat"; then
+    echo '{"valid":"cfg"}'
+    exit 0
+fi
+if echo "$@" | grep -q "bucket stats"; then
+    echo '{"placement_rule":"intelligent-tiering"}'
+    exit 0
+fi
+if echo "$@" | grep -q "warp-version"; then
+    echo 'warp version v1.6.1 - commit123'
+    exit 0
+fi
+exit 0
+`, tc.inspectJSON)
+			_ = os.WriteFile(script, []byte(code), 0o755)
+
+			provFile := filepath.Join(testDir, "prov.json")
+			_ = os.WriteFile(provFile, []byte(`{"images":{"agent":{"image_id":"img-agent"}}}`), 0o644)
+			cfg := &config.Config{
+				EvidenceRoot:           testDir,
+				S3Endpoints:            []string{"http://127.0.0.1:8080"},
+				S3Region:               "default",
+				Bucket:                 "bench-it",
+				CephCmd:                []string{script},
+				DockerCmd:              []string{script},
+				WarpCmd:                []string{script, "warp-version"},
+				WarpVersion:            "v1.6.1",
+				ProvenanceFile:         provFile,
+				AgentConfigInContainer: "/etc/rgw-tiering/agent.json",
+				Hosts: []config.HostConfig{
+					{Name: "host-1", Address: "local", Components: []string{"agent"}},
+				},
+			}
+			r := runner.NewRunner(testDir)
+			checker := &mockBucketChecker{empty: true, err: nil}
+			err := ExecutePreflight(ctx, cfg, r, "run-test", checker)
+			if tc.expectErrPart != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.expectErrPart) {
+					t.Fatalf("expected error containing %q, got: %v", tc.expectErrPart, err)
+				}
+			} else {
+				if err != nil && strings.Contains(err.Error(), "unbounded log") {
+					t.Fatalf("unexpected unbounded log error: %v", err)
+				}
+			}
+		})
+	}
 }
