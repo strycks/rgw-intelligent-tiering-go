@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Purpose: Integration test cases for dispatch guard, breaker, holdoff and drop logging (I-AB-01, I-AB-02).
-# Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §9.2
+# Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §9.2; docs/PLANS/agent-backoff/FIX_v1.md §3.7
+# Key Invariant: I-AB-01 is OBSERVED only when recovery_bounded is its sole false assertion; I-AB-02 has no OBSERVED path.
 # Boundary: Exercises agent run mode dispatch guards against live cluster and transitiond.
 
 set -euo pipefail
@@ -230,15 +231,16 @@ print(json.dumps(out))
 
   local final_status="$CURRENT_STATUS" final_reason=""
   if [[ "$ok_rec_bound" != "true" ]]; then
-    local n_other_false
+    local n_other_false rec_delay
     n_other_false=$(printf '%s\n' "${CURRENT_ASSERTIONS[@]}" | python3 -c '
 import json, sys
 items = [json.loads(l) for l in sys.stdin if l.strip()]
 print(sum(1 for a in items if a["name"] != "recovery_bounded" and a["ok"] is not True))
 ')
+    rec_delay=$(jq -r '.rec_delay' <<< "$eval_res")
     if [[ "$n_other_false" == "0" ]]; then
       final_status="OBSERVED"
-      final_reason="recovery_bounded=false: slow host caused recovery delay to exceed bound; downgraded per PLAN_v1 §9.2"
+      final_reason="recovery_bounded=false (rec_delay=${rec_delay}ms, bound 35000ms) is the only false assertion; downgraded per agent-backoff FIX_v1 3.7"
     fi
   fi
   write_result "$CURRENT_CASE_ID" "$final_status" "$final_reason"

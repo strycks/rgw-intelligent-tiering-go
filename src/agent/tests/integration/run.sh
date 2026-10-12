@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Purpose: Test runner and dispatcher for rgw-tiering-agent integration tests.
-# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.2, section 8.4; docs/PLANS/sched-recon/PLAN_v1.md §9.1; docs/PLANS/sched-recon/FIX_v1.md §3.1.5
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 8.2, section 8.4; docs/PLANS/sched-recon/PLAN_v1.md §9.1; docs/PLANS/sched-recon/FIX_v1.md §3.1.5; docs/PLANS/agent-backoff/PLAN_v1.md §9.2; docs/PLANS/agent-backoff/FIX_v1.md §3.7
 # Key Invariant: Enforces strict registry validation, subshell isolation, timeout, and result validation.
 # Boundary: Test harness runner; exits 0 on PASS, 1 on FAIL, 2 on harness error.
 
@@ -208,8 +208,8 @@ elif status == "NOT_RUN":
         write_error("NOT_RUN status requires non-empty reason", data)
 
 elif status == "OBSERVED":
-    if cid not in ("O-01", "I-SR-01", "I-AB-01", "I-AB-02"):
-        write_error(f"OBSERVED status is only valid for O-01, I-SR-01, I-AB-01, I-AB-02, got {cid}", data)
+    if cid not in ("O-01", "I-SR-01", "I-AB-01"):
+        write_error(f"OBSERVED status is only valid for O-01, I-SR-01 and I-AB-01, got {cid}", data)
 
 elif status == "ERROR":
     err_reason = data.get("error_reason") or data.get("reason")
