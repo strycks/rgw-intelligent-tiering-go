@@ -162,6 +162,7 @@ exit 0
 
 	evidenceRoot := filepath.Join(testDir, "evidence")
 	cfg := config.Config{
+		System:                 "agent",
 		EvidenceRoot:           evidenceRoot,
 		S3Endpoints:            []string{s3Srv.URL},
 		S3Region:               "default",
@@ -407,6 +408,7 @@ func TestU04_CredentialsThroughCLI(t *testing.T) {
 
 	cfgPath := filepath.Join(evidenceRoot, "bench.json")
 	benchCfg := map[string]any{
+		"system":                    "agent",
 		"run_id_prefix":             "bench",
 		"evidence_root":             evidenceRoot,
 		"bucket":                    "test-bucket",
