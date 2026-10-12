@@ -16,8 +16,7 @@ The transition daemon decouples external scheduling policy from internal Ceph RG
 
 State management and fencing in the daemon:
 1. **Discovery**:
-   - Locates exact versioned bucket index entry via point lookup (`omap_get_vals_by_keys` on candidate keys K1, K3, K2) or falls back to ordered list (`find_exact_entry`) if keys are absent, pending map is non-empty, or mismatch occurs (TLI1–TLI5).
-   - Resolves empty instance in order K1 (null) -> K3 (non-versioned marker) -> K2 (versioned). Only clean delete markers yield immediate NOT_FOUND. Any absent key falls back to ordered listing.
+   - Locates exact versioned bucket index entry.
    - For non-current null versions, returns `DISCOVERED` with snapshot populated solely from the index entry without reading the object head, leaving `ID_TAG_REAL` and `IS_CURRENT` unset (`false`).
    - For all other entries, reads the head via `lookup_head()`. If head miss occurs while index entry exists, returns `UNKNOWN` to request revalidation (note: `pre_head_missing` is a TRANSITION pre-check decision; DISCOVER does not emit pre-check decisions). If index confirms entry gone, returns `NOT_FOUND`.
 2. **Pre-check**:
@@ -95,7 +94,7 @@ src/transition/
 
 The daemon accepts a single argument: `--config <path>`. All configuration parameters are loaded strictly from the JSON configuration file. Refer to [`config.example.json`](config.example.json) for a production-like reference and [`config.vstart.json`](config.vstart.json) for local vstart clusters.
 
-All 22 keys listed below are required. Unexpected, duplicate, or missing keys trigger immediate validation failure:
+The 22 keys listed below are required; the keys under *Optional keys* may be omitted. Unexpected or duplicate keys, or a missing required key, trigger immediate validation failure:
 1. `socket_path`: Absolute path to `AF_UNIX` domain socket (max 107 bytes).
 2. `socket_mode`: Octal permission string (4 digits, e.g. `"0660"`; world-writable modes are rejected).
 3. `lock_path`: Absolute path to instance lock file (flock acquired at startup).
@@ -119,6 +118,36 @@ All 22 keys listed below are required. Unexpected, duplicate, or missing keys tr
 21. `rados_osd_op_timeout_seconds`: Timeout for RADOS OSD operations in seconds (`0` disables timeout and explicitly overrides any value from `ceph.conf` or monitor configuration; logs `effective ceph config` to stderr).
 22. `rados_mon_op_timeout_seconds`: Timeout for RADOS MON operations in seconds (`0` disables timeout and explicitly overrides any value from `ceph.conf` or monitor configuration; logs `effective ceph config` to stderr).
 
+Optional keys (the default applies when the key is absent):
+
+- `index_lookup` (string, default `"point"`): `"point"` resolves the DISCOVER and TRANSITION pre-check index entry with one OMAP point read and falls back to ordered listing when the result is not conclusive; `"list"` uses ordered listing only (previous behaviour, kill switch). Errors: `key 'index_lookup' must be a string`; `invalid index_lookup: must be "point" or "list"`. Mode `"point"` requires the RADOS store driver; otherwise startup fails with `index_lookup "point" requires the RADOS store driver`.
+- `log_discover` (boolean, default `false`): emit one `discover` log line per DISCOVER request. Error: `key 'log_discover' must be a boolean`.
+
+---
+
+## Index Point Lookup
+
+DISCOVER and the TRANSITION pre-check locate the bucket index entry with `find_entry`:
+
+1. `index_lookup: list`: ordered listing (`find_exact_entry`) only.
+2. `index_lookup: point`: if the bucket index layout is not `Normal`, fall back without reading. Otherwise build the OMAP keys of the object (one key for a non-empty instance; the plain, null-data and null-delete-marker keys for an empty instance), select the shard with `RGWRados::BucketShard::init` using the bucket info read by the same request, and read the keys with one `omap_get_vals_by_keys`.
+3. A clean entry (matching name and instance, no pending operation, `exists` or a delete marker) is used directly, and a clean delete marker returns `NOT_FOUND`. Every other result falls back to ordered listing exactly once, without retry or sleep. An absent key never returns `NOT_FOUND` directly.
+
+Post-check and the re-list after a head miss still use ordered listing.
+
+| `lookup` value | Meaning |
+|---|---|
+| `none` | Request ended before the index lookup |
+| `point` | Clean entry from the point read was used |
+| `point_not_found` | Clean delete marker from the point read, `NOT_FOUND` |
+| `fallback_absent` | Required key absent, then listing |
+| `fallback_pending` | Pending operation, or `!exists` without delete marker, then listing |
+| `fallback_mismatch` | Decode failure or key/instance mismatch, then listing |
+| `fallback_error` | Shard read error or non-`Normal` index layout, then listing |
+| `list` | `index_lookup: list`, listing only |
+
+The point read depends on the internal cls_rgw OMAP key encoding of Ceph Reef v18.2.5 (`cls_rgw.cc`), which is not a stable contract. Any other Ceph version must be re-validated with the LK cases before use. `index_lookup: list` restores the previous listing-only behaviour.
+
 ---
 
 ## Observability & Logging
@@ -134,8 +163,13 @@ All 22 keys listed below are required. Unexpected, duplicate, or missing keys tr
   - `log_records_dropped` (JSON log records discarded due to a full sink queue or allocation limits)
   - `log_write_errors` (write failures encountered when writing to stdout fd)
   - `requests_timed_out` (incoming requests where the client exceeded `request_read_timeout_ms`)
+  - `lookup_point`, `lookup_point_not_found`, `lookup_fallback_absent`, `lookup_fallback_pending`, `lookup_fallback_mismatch`, `lookup_fallback_error`, `lookup_list` (index lookups of DISCOVER and TRANSITION pre-check, by path)
+  - `index_lookup_us_sum`, `index_lookup_us_max` (duration of the whole index lookup, including any fallback listing)
+  - `transition_precheck_us_sum`, `transition_precheck_us_max`, `transition_copy_us_sum`, `transition_copy_us_max`, `transition_postcheck_us_sum`, `transition_postcheck_us_max` (TRANSITION phase durations; a phase that was not reached is not added)
   *(Note: The Ceph admin socket exposes only standard Ceph/RGW internal counters, not daemon-level operational metrics).*
 - **Response Ordering**: For every TRANSITION request, the binary response frame is fully transmitted over the socket *before* emitting the transition log record to the log sink.
+- **Transition Log Fields**: each `transition` log line ends with `lookup`, `lookup_us`, `precheck_us`, `copy_us`, `postcheck_us`. `precheck_us` runs from request start until just before the test-only `before_native_transition` hook (a no-op outside the testhooks binary), or until an early return; `copy_us` covers the native transition call; `postcheck_us` covers post-check; phases that were not reached are `0`.
+- **Discover Log**: with `log_discover: true`, each DISCOVER request emits `{"event":"discover","job_id":"..","outcome":"..","error_code":N,"duration_us":N,"lookup":"..","lookup_us":N}` after the response is written. Disabled by default.
 - **Shutdown Watchdog**: On SIGTERM/SIGINT, an unblockable watchdog thread terminates the process via `_Exit(3)` after `shutdown_grace_ms + 10s` if worker draining or Ceph SAL teardown hangs.
 
 ---
@@ -420,3 +454,7 @@ Key observations:
 11. **Stdout Log is Best Effort**: JSON event logging to stdout is asynchronous and best-effort. Under heavy load or when the downstream consumer pauses, log records are discarded and counted in `log_records_dropped`.
 12. **Index-Head Storage Class Mismatch**: `pre_index_head_class_mismatch` returns `UNKNOWN` when index and head disagree on storage class, but cannot be deterministically reproduced on vstart without code injection or artificial delays.
 13. **Row 8 Classification (ENOENT from Missing Tail Object)**: When a native transition fails with `-ENOENT` during tail read (e.g. damaged or prematurely deleted tail chunk) while the logical index entry and head persist at the discovered generation, the daemon classifies this as `UNKNOWN` (Row 8, error code `-2`) rather than `NOT_FOUND`, signaling that the logical identity remains valid and must be revalidated. Deterministic validation results from H8a/H8b are referenced from `VALIDATION_v4.md` / `report.md`.
+14. **Post-Check Still Lists**: Post-check and the re-list after a head miss still use ordered listing across all index shards.
+15. **NOT_FOUND Costs Two Reads**: A request for an absent key pays one point read plus one ordered listing before `NOT_FOUND`.
+16. **Bucket Info Read Per Request**: `get_bucket` still reads the bucket instance from RADOS on every request because `rgw_cache_enabled = false`.
+17. **Reshard Window**: A reshard commit between `get_bucket` and the index read can return `NOT_FOUND` for a live object, as on the previous listing path (known bug, `docs/notes/2026-10-11_transition-shard-enoent.md`).

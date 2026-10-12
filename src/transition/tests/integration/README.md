@@ -70,8 +70,6 @@ Copy `env.example` to an unversioned environment file (or source `/scratch/vstar
 | `IT_CLEANUP` | S3 cleanup mode: `pass` (default), `always`, `never` | `pass` |
 | `IT_CLEANUP_CMD_TIMEOUT_S` | Timeout in seconds for cleanup commands | `120` |
 | `IT_CASE_TIMEOUT_S` | Per-case execution timeout in seconds | `3600` |
-| `LK_MAX_PARALLEL` | Maximum concurrency for lookup suite operations | `4` |
-| `LK_TIMEOUT_SECS` | Execution timeout in seconds for lookup cases | `300` |
 | `IT_SELFTEST` | Set to 1 to run harness standalone self-tests without Ceph | `0` |
 | `S3_ENDPOINT` | RGW endpoint URL | `http://127.0.0.1:8000` |
 | `AWS_ACCESS_KEY_ID` | S3 test user access key | Test user access key |
@@ -92,7 +90,7 @@ Run specific test cases:
 ./run.sh C1 C2 G1 H8a H8b L1 T1
 ```
 
-Run full integration suite (61 cases from `registry.txt`):
+Run full integration suite (75 cases from `registry.txt`):
 ```bash
 # on the host, from the repository root
 export IT_SOURCE_REV="$(git rev-parse HEAD) dirty=$(test -n "$(git status --porcelain -- src/transition)" && echo 1 || echo 0) diff_sha256=$(git diff -- src/transition | sha256sum | cut -d' ' -f1)"
@@ -102,6 +100,11 @@ export IT_SOURCE_REV="$(git rev-parse HEAD) dirty=$(test -n "$(git status --porc
 Generate markdown summary report from run evidence:
 ```bash
 ./report.sh "$IT_WS/evidence/$RUN_ID" > report.md
+```
+
+Generate the index point lookup report (LK01–LK14) from run evidence:
+```bash
+python3 lookup_report.py "$IT_WS/evidence/$RUN_ID" > lookup_report.md
 ```
 
 Package run evidence into a standalone, sanitized archive:
@@ -121,6 +124,22 @@ Run harness self-test (33 verification assertions without Ceph/S3):
 - **L1 / L2 LogSink Non-Blocking & Backpressure**: Cases `L1` and `L2` connect daemon stdout to a FIFO drained by a registered background reader. Baseline p95 is measured across transition calls on already-COLD objects. The buffer and pipe are filled via `rgw-tier-transition-ramp` after sending `SIGSTOP` to the reader. Requires proof that the writer is blocked (`wchan` or `FIONREAD`), checks that p95 remains bounded, and after `SIGCONT` and stop requires `log_records_dropped > 0`.
 - **L3 Execution Order & In-Progress Copy Proof**: Case `L3` launches the daemon with FIFO stdout and an active reader, dispatches a transition for a large object, polls daemon metrics from the same invocation until `busy_workers >= 1` and `inflight >= 1` (proving the copy is actively running), then sends `SIGSTOP` to the reader to build backpressure during the large copy, verifying the daemon completes without crash or deadlock.
 - **Large Objects**: Large object size calibration is measured in a dedicated invocation `measure` before the case's `main` invocation (starting at 256 MiB and doubling up to `IT_LARGE_MAX_MIB`, default 2048, until one copy takes at least 5 s) and cached for remaining cases (`F16`, `F18`, `F19`, `F20`, `T1`, `L3`). Each sample requires 3× free space on both `VSTART_DEST` and `IT_WS` filesystems.
+- **Index Point Lookup Cases (LK01–LK14)**: comparison cases run the same requests against two daemon invocations, `point` (default `index_lookup`) first and then `list` (`index_lookup: list`), both with `log_discover: true`, and compare responses and lookup paths with `lookup_compare.py`. Point runs first because listing may clean pending entries.
+  - `LK01`: unversioned object and absent key
+  - `LK02`: keys starting with `_`
+  - `LK03`: three versions of one key and the empty instance
+  - `LK04`: delete marker, removed version and live versions
+  - `LK05`: suspended versioning, null version and older version
+  - `LK06`: null delete marker in a suspended bucket
+  - `LK07`: objects written before versioning was enabled
+  - `LK08`: 20 objects after a bucket reshard
+  - `LK09`: pending index entry on an existing object
+  - `LK10`: pending index entry for an object that was never written
+  - `LK11`: multipart object with a second, uncompleted upload of the same key
+  - `LK12`: TRANSITION pre-check in both modes (completed, already in target, noncurrent version, stale mtime, missing object)
+  - `LK13`: invalid `index_lookup` rejected at startup; default config uses point lookup without discover logs
+  - `LK14`: 200-object ramp per mode on vstart; descriptive numbers only, no performance conclusion
+- **Pending Tool Warning**: `rgw-tier-index-pending-tool` writes pending entries into a bucket index shard. Run it only on the disposable vstart test cluster.
 
 ## Evidence Layout
 
@@ -139,72 +158,3 @@ For each executed test case, output is recorded under `$IT_WS/evidence/$RUN_ID/<
 - `stat.json`, `md5.txt`: Object metadata and data integrity checksums.
 - `ramp/`: Input parameters, per-request records, and summary outcome metrics from `rgw-tier-transition-ramp`.
 - `timing.json`: Timestamps, monotonic clock durations, and overlap proof records for async operations.
-
-## Daemon Configuration Parameters
-
-The daemon supports the following JSON configuration fields:
-
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `socket_path` | string | required | Absolute filesystem path for domain socket (max 107 bytes, no NUL) |
-| `socket_mode` | string | `"0660"` | Octal file mode permissions for domain socket |
-| `lock_path` | string | required | Absolute filesystem path for advisory flock file |
-| `worker_threads` | integer | required | Number of worker execution threads |
-| `accept_queue_capacity` | integer | required | Maximum capacity of pending connection accept queue |
-| `osd_op_timeout_seconds` | integer | required | RADOS OSD operation timeout |
-| `mon_op_timeout_seconds` | integer | required | RADOS Monitor operation timeout |
-| `rados_osd_op_timeout_seconds`| integer | required | RADOS OSD timeout for client initialization |
-| `rados_mon_op_timeout_seconds`| integer | required | RADOS Monitor timeout for client initialization |
-| `ceph_conf` | string | required | Absolute path to `ceph.conf` |
-| `keyring` | string | required | Absolute path to CephX keyring |
-| `client_id` | string | required | CephX client identity name |
-| `rgw_realm` | string | required | RGW realm name |
-| `rgw_zonegroup` | string | required | RGW zonegroup name |
-| `rgw_zone` | string | required | RGW zone name |
-| `index_lookup` | string | `"point"` | Index lookup mode: `"point"` (point lookup with list fallback) or `"list"` (ordered list only) |
-| `log_discover` | boolean | `false` | When true, emits structured JSON event logs for `discover` operations to stdout |
-| `metrics_interval_ms` | integer | `0` | Periodic metrics dump interval in milliseconds (0 = disabled) |
-
-## Test Suites and Case Catalog
-
-### Index Point Lookup Test Suite (LK01–LK14)
-
-| Case ID | Description |
-|---|---|
-| `LK01` | Basic point lookup and fallback absent on non-versioned bucket |
-| `LK02` | Underline prefix handling for non-versioned objects (`_`, `__`) |
-| `LK03` | Versioned object lookup across multiple versions and empty instance fallback |
-| `LK04` | Delete marker direct NOT_FOUND and fallback on explicitly deleted versions |
-| `LK05` | Suspended bucket versioning with null version resolution |
-| `LK06` | Null delete marker direct NOT_FOUND in suspended bucket |
-| `LK07` | Transition from non-versioned to enabled versioning (null version shadowed) |
-| `LK08` | Dynamic bucket resharding and shard generation index layout resilience |
-| `LK09` | Inflight pending entry detection via external tool prepare and fallback |
-| `LK10` | Non-existent object with pending state fallback to ordered list |
-| `LK11` | Multipart upload pending state isolation and completed object point lookup |
-| `LK12` | Transition pre-check parity and execution phase metrics under point vs list modes |
-| `LK13` | Configuration validation (`index_lookup`, `log_discover`) and default behavior |
-| `LK14` | Micro-benchmark ramp comparison across point and list lookup modes |
-
-## Metrics
-
-The daemon exposes internal telemetry counters via periodic stdout events (`"event":"metrics"`):
-
-### Index Lookup Telemetry
-- `lookup_point`: Total number of requests resolved via bucket index point lookup.
-- `lookup_point_not_found`: Point lookups that directly returned NOT_FOUND on clean delete markers.
-- `lookup_fallback_absent`: Point lookups falling back to ordered list because target key was absent.
-- `lookup_fallback_pending`: Point lookups falling back because entry has non-empty pending map.
-- `lookup_fallback_mismatch`: Point lookups falling back due to key/instance mismatch.
-- `lookup_fallback_error`: Point lookups falling back due to OMAP read errors or corrupted buffers.
-- `lookup_list`: Total number of requests dispatched directly to ordered list (`index_lookup="list"`).
-- `index_lookup_us_sum`: Cumulative microsecond duration of index lookup operations.
-- `index_lookup_us_max`: Maximum microsecond duration of an index lookup operation.
-
-### Transition Phase Duration Telemetry
-- `transition_precheck_us_sum`: Cumulative duration of transition pre-checks in microseconds.
-- `transition_precheck_us_max`: Maximum duration of a transition pre-check in microseconds.
-- `transition_copy_us_sum`: Cumulative duration of native transition copy in microseconds.
-- `transition_copy_us_max`: Maximum duration of a native transition copy in microseconds.
-- `transition_postcheck_us_sum`: Cumulative duration of transition post-checks in microseconds.
-- `transition_postcheck_us_max`: Maximum duration of a transition post-check in microseconds.
