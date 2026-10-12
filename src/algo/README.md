@@ -97,6 +97,20 @@ For $T \ge 4$, coordinate descent optimizes threshold indices without repeatedly
 
 ---
 
+## 5a. Candidate Ordering
+
+Candidates are ordered by `Better` (sweep) and `candBetter` (propose), which must stay identical:
+
+1. feasible before infeasible;
+2. both feasible: smaller train `total_cost`; both infeasible: smaller `violation`, then smaller train `total_cost`;
+3. ties: smaller `alpha`, then lexicographically smaller `theta` (`theta_0`, `theta_1`, ...), then smaller `m`.
+
+Floats are compared exactly. Step 3 is conservative on purpose: a tie on train cost means the train window holds no
+evidence for demoting more objects, so the candidate that demotes least is preferred. Selection uses the train window
+only; test metrics are reported, never used to choose.
+
+---
+
 ## 6. Typed Artifacts and Fail-Closed Validation
 
 All artifacts enforce fail-closed presence checking (`ReadJSON` checks raw JSON tree presence and rejects null on non-nullable fields and unknown keys) and call semantic `Validate()`:
