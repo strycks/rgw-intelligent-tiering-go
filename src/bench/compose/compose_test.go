@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/strycks/rgw-tiering-bench/config"
 )
 
 // U-21: compose | Cross constraints of PLAN_v1 U-B-24 (content unchanged);
@@ -259,4 +261,29 @@ func TestU21_ComposeConfigsAndMounts(t *testing.T) {
 		t.Errorf("README.md must not contain 'parsed during export'")
 	}
 }
+
+// U-L-15: compose | compose/config/lifecycle.json through the §4.3 validator with storage_classes of the README sample config | valid
+func TestUL15_LifecycleConfigValidation(t *testing.T) {
+	lifecyclePath := filepath.Join(".", "config", "lifecycle.json")
+	data, err := os.ReadFile(lifecyclePath)
+	if err != nil {
+		t.Fatalf("failed to read %s: %v", lifecyclePath, err)
+	}
+
+	storageClasses := []string{"STANDARD", "COLD", "GLACIER"}
+	targetStorageClass := "GLACIER"
+
+	normalized, err := config.ParseLifecycleConfig(data, storageClasses, targetStorageClass)
+	if err != nil {
+		t.Fatalf("ParseLifecycleConfig failed on %s: %v", lifecyclePath, err)
+	}
+
+	if normalized.ID == "" {
+		t.Errorf("normalized ID is empty")
+	}
+	if len(normalized.Transitions) != 2 {
+		t.Errorf("expected 2 transitions, got %d", len(normalized.Transitions))
+	}
+}
+
 

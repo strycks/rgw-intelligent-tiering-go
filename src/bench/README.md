@@ -147,15 +147,53 @@ Copy `<RUN_ID>.tar.gz` to development workstation and extract to `docs/PLANS/ben
 rgw-tiering-bench export --evidence docs/PLANS/benchmark/evidence/<RUN_ID>
 ```
 
+### 1.6. Dual-System Comparison Runbook (Agent vs. Native Lifecycle)
+Execute two benchmark runs on the same cluster with matching parameters (`object_count = 10000`, `object_size = 4KiB`, `put_concurrent`, `list_interval_s = 10`, `day_seconds = 60`), each using a new, empty bucket with placement `intelligent-tiering`. Allow the cluster to rest at least `stall_window_s` between runs and confirm `ceph -s` HEALTH matches before starting.
+
+**Prerequisites:** Build images via `build-on-vm.sh --baseline <merge-commit>` ensuring `component_diff_empty = true`.
+
+**Run A — Agent:**
+1. Bucket without lifecycle configuration. Lua sender installed, docker compose started as documented in §1.3 (down -> `mode set --day-seconds 60` -> up).
+2. Execute pipeline: `preflight` -> `warp put` -> `wait --phase settle` -> `collect` -> capture Grafana dashboards per `grafana/links.txt` -> `pack`.
+
+**Run B — Native Lifecycle:**
+1. On all hosts: `docker compose --profile agent down`, `docker compose --profile ingress down`.
+2. Remove postrequest script: `radosgw-admin script rm --context=postrequest`.
+3. Set debug interval and restart RGW:
+   ```bash
+   ceph config set client.rgw rgw_lc_debug_interval 60
+   ceph orch restart rgw.<service>
+   ```
+   Wait for RGW to be available.
+4. Create new bucket and apply lifecycle configuration:
+   ```bash
+   aws s3api put-bucket-lifecycle-configuration --bucket <bucket> --lifecycle-configuration file://lifecycle.json
+   ```
+   Configure RGW daemon names in `rgw_daemons` (from `ceph orch ps --daemon_type rgw`) as probed.
+5. Execute pipeline: `preflight` -> `warp put` -> `wait --phase settle` -> `collect` -> capture Grafana dashboards -> `pack`.
+6. Restore cluster settings: `ceph config rm client.rgw rgw_lc_debug_interval`, restart RGW, reinstall Lua script if needed for subsequent runs.
+
+**Analysis on Development Machine:**
+Extract both archives into `docs/PLANS/bench-lifecycle/evidence/<RUN_ID>/`, run `export` for each:
+```bash
+rgw-tiering-bench export --evidence docs/PLANS/bench-lifecycle/evidence/<RUN_A>
+rgw-tiering-bench export --evidence docs/PLANS/bench-lifecycle/evidence/<RUN_B>
+```
+Then run compare:
+```bash
+rgw-tiering-bench compare --evidence docs/PLANS/bench-lifecycle/evidence/<RUN_A> --evidence docs/PLANS/bench-lifecycle/evidence/<RUN_B> --out docs/PLANS/bench-lifecycle/evidence/compare-<RUN_A>-<RUN_B>
+```
+
 ---
 
 ## 2. Configuration Reference (`bench.json`) (§7)
 
 The configuration file is strictly validated. Unknown fields, null values, and trailing tokens cause immediate rejection.
 
-### 2.1. Example Schema
+### 2.1. Example Schema (system = agent)
 ```json
 {
+  "system": "agent",
   "evidence_root": "/var/tmp/rgw-tiering-bench",
   "s3_endpoints": ["http://rgw-1:8080", "http://rgw-2:8080", "http://rgw-3:8080"],
   "s3_region": "us-east-1",
@@ -165,13 +203,13 @@ The configuration file is strictly validated. Unknown fields, null values, and t
   "warp_cmd": ["warp"],
   "warp_version": "v1.6.1",
   "object_size": "4KiB",
-  "object_count": 100000,
+  "object_count": 10000,
   "put_concurrent": 64,
   "put_tail_duration": "1s",
   "get_duration": "5m",
   "get_concurrent": 64,
-  "list_interval_s": 300,
-  "settle_timeout_s": 21600,
+  "list_interval_s": 10,
+  "settle_timeout_s": 3600,
   "stall_window_s": 900,
   "resettle_timeout_s": 7200,
   "max_container_age_s": 3600,
@@ -195,7 +233,52 @@ The configuration file is strictly validated. Unknown fields, null values, and t
 }
 ```
 
-### 2.2. Credentials Handling
+### 2.2. Example Schema (system = lifecycle)
+```json
+{
+  "system": "lifecycle",
+  "evidence_root": "/var/tmp/rgw-tiering-bench",
+  "s3_endpoints": ["http://rgw-1:8080", "http://rgw-2:8080", "http://rgw-3:8080"],
+  "s3_region": "us-east-1",
+  "bucket": "bench-lc",
+  "target_storage_class": "GLACIER",
+  "storage_classes": ["STANDARD", "COLD", "GLACIER"],
+  "lifecycle_config_file": "compose/config/lifecycle.json",
+  "rgw_daemons": ["client.rgw.rgw-1.zone1"],
+  "warp_cmd": ["warp"],
+  "warp_version": "v1.6.1",
+  "object_size": "4KiB",
+  "object_count": 10000,
+  "put_concurrent": 64,
+  "put_tail_duration": "1s",
+  "get_duration": "5m",
+  "get_concurrent": 64,
+  "list_interval_s": 10,
+  "settle_timeout_s": 3600,
+  "stall_window_s": 900,
+  "resettle_timeout_s": 7200,
+  "max_container_age_s": 3600,
+  "ceph_cmd": ["cephadm", "shell", "--"],
+  "docker_cmd": ["docker"],
+  "ssh": {
+    "user": "root",
+    "options": ["-o", "BatchMode=yes"]
+  },
+  "hosts": [
+    {"name": "rgw-1", "address": "rgw-1", "components": []},
+    {"name": "rgw-2", "address": "rgw-2", "components": []},
+    {"name": "rgw-3", "address": "rgw-3", "components": []}
+  ],
+  "prometheus_url": "http://prom-host:9095",
+  "prometheus_step_s": 15,
+  "grafana_url": "http://grafana-host:3000",
+  "provenance_file": "/root/rgw-tiering/provenance.json"
+}
+```
+
+With the sample policy (`ewma_alpha = 0.5`, `min_score` 1.0/0.25/0.0), the pilot timeline in `docs/PLANS/benchmark/evidence/plan_v1/20261008T014222Z/wait/settle/listing.jsonl` showed the agent transitioning objects to COLD after ~1 logical day and to GLACIER after ~3-4 logical days; the lifecycle thresholds (Days 1 and 3 in `compose/config/lifecycle.json`) ensure both systems traverse COLD without attempting to artificially match timings.
+
+### 2.3. Credentials Handling
 - S3 access credentials (`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`) are read exclusively from environment variables.
 - Subprocesses invoking `warp` receive credentials via `WARP_ACCESS_KEY` and `WARP_SECRET_KEY` environment variables to prevent leaking keys into command-line arguments, process tables (`ps`), or command transcripts.
 
@@ -209,12 +292,17 @@ All commands accept `--config bench.json`. Commands operating on a run accept `-
 - `warp put`: Uploads exactly `object_count` objects via Warp prepare phase with fixed flags (`--objects`, `--noclear`, `--full`). Records listing and tail GET metrics.
 - `wait`: Polls bucket object distribution every `list_interval_s`.
   - `--phase settle`: Blocks until all observed objects reach `target_storage_class`.
-  - `--phase resettle`: Blocks until access-induced promotions settle back into `target_storage_class`.
-- `warp get`: Generates S3 GET access workload using `warp get --list-existing --full`.
-- `collect`: Gathers stdout/stderr container logs, Docker inspect state, post-run container check, and queries Prometheus metric time ranges.
+  - `--phase resettle`: Blocks until access-induced promotions settle back into `target_storage_class`. When `system == "lifecycle"`, `wait --phase resettle` is rejected with exit code 2.
+- `warp get`: Generates S3 GET access workload using `warp get --list-existing --full`. When `system == "lifecycle"`, `warp get` is rejected with exit code 2 (settle-only execution).
+- `collect`: Gathers stdout/stderr container logs, Docker inspect state, post-run container check, and queries Prometheus metric time ranges. Under `system == "lifecycle"`, container inspection is omitted and native RGW LC commands are executed.
 - `pack`: Scans the run evidence directory for sensitive tokens (CephX keys, AWS secrets, private keys). Warp benchdata files (`warp/put/warp-put.csv.zst` and `warp/get/warp-get.csv.zst`) are exempted from secret scanning because Warp does not record credentials into benchdata; all other files in the run directory are scanned. Upon passing, compresses evidence into `<RUN_ID>.tar.gz` and calculates SHA256 checksums. Re-running pack for the same run replaces its tar archive and checksum entry; a failed run preserves the previous tar archive and SHA256SUMS.
-- `export`: Reads evidence locally and generates deterministic, sorted CSV series into `graphs/` for plotting. Output is replaced atomically as a whole set; if only cleaning up the old backup fails after the new output has been published, the command still exits 0 and prints a warning with the path that needs manual removal.
+- `export`: Reads evidence locally and generates deterministic, sorted CSV series into `graphs/` for plotting. Also produces `settle_summary.csv` summarizing transition timing bounds (`first_lo_s`, `first_hi_s`, `all_lo_s`, `all_hi_s`, `ramp_min_s`, `ramp_max_s`, `rate_min_obj_s`, `rate_max_obj_s`) from `t0` (last successful PUT end). Output is replaced atomically as a whole set; if only cleaning up the old backup fails after the new output has been published, the command still exits 0 and prints a warning with the path that needs manual removal.
+- `compare`: Compares two exported evidence directories (`--evidence <dir_A> --evidence <dir_B> --out <dir>`), checking consistency across `object_count`, `object_size`, `storage_classes`, `target_storage_class`, `list_interval_s`, and `day_seconds`. Produces concatenated `compare.csv` and metadata `compare.json`.
 - `mark`: Appends manual operational events (e.g. restarts or configuration changes) into `phases.jsonl`.
+
+### 3.1. RGW Lifecycle Probes (Reef v18.2.5)
+- Probe P-01 (daemon who format): TBD after probe.
+- Probe P-02 (script absent exit code and stdout): TBD after probe.
 
 ---
 

@@ -1,0 +1,21 @@
+{
+  "Rules": [
+    {
+      "ID": "intelligent-tiering-lifecycle",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": ""
+      },
+      "Transitions": [
+        {
+          "Days": 1,
+          "StorageClass": "COLD"
+        },
+        {
+          "Days": 3,
+          "StorageClass": "GLACIER"
+        }
+      ]
+    }
+  ]
+}
