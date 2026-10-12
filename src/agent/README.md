@@ -122,6 +122,15 @@ Example configuration (`config.example.json`):
   "shutdown_grace_ms": 30000,
   "gc_after_days": 1,
   "gc_spread_days": 7,
+  "dispatch_rate_per_sec": 200,
+  "transitiond_breaker_failures": 5,
+  "transitiond_breaker_open_base_ms": 1000,
+  "transitiond_breaker_open_max_ms": 60000,
+  "holdoff_base_ms": 10000,
+  "holdoff_max_ms": 600000,
+  "holdoff_max_entries": 100000,
+  "drop_log_interval_ms": 60000,
+  "drop_log_full_per_interval": 20,
   "policy": {
     "ewma_alpha": 0.5,
     "tiers": [
@@ -152,6 +161,20 @@ Set `transition_lane_size` to at most the transitiond `worker_threads` minus one
 |---|---:|---|---|
 | `scheduler_relist_interval_ms` | 0 | 0, 1000..86400000 | Minimum interval in milliseconds between full listings of the schedule pool in `run` mode. With the default `0`, `run` lists the schedule pool only at start-up and whenever the closed day changes; other ticks re-read only the cached due OIDs. A non-zero value also re-lists after that many milliseconds. |
 
+### 4.3. Dispatch Guard and Drop Log Parameters
+
+| Field | Default | Valid range | Meaning |
+|---|---:|---|---|
+| `dispatch_rate_per_sec` | 200 | 0..100000 | Maximum rate in tokens per second for pushing due jobs into the worker queue; setting `0` disables dispatch rate limiting |
+| `transitiond_breaker_failures` | 5 | 0..1000 | Consecutive transitiond failures required to trip the circuit breaker open; setting `0` disables the circuit breaker |
+| `transitiond_breaker_open_base_ms` | 1000 | 100..600000 | Base duration in milliseconds for the circuit breaker open state before jitter and exponential backoff |
+| `transitiond_breaker_open_max_ms` | 60000 | `open_base_ms`..3600000 | Maximum duration cap in milliseconds for the circuit breaker open state |
+| `holdoff_base_ms` | 10000 | 1000..3600000 | Base holdoff backoff duration in milliseconds for repeatedly dropped object keys |
+| `holdoff_max_ms` | 600000 | `holdoff_base_ms`..86400000 | Maximum holdoff backoff duration cap in milliseconds for repeatedly dropped keys |
+| `holdoff_max_entries` | 100000 | 0..10000000 | Maximum entry capacity of the in-memory holdoff table; setting `0` disables key holdoff |
+| `drop_log_interval_ms` | 60000 | 1000..3600000 | Periodic interval in milliseconds between dropped-job log summary flushes |
+| `drop_log_full_per_interval` | 20 | 0..1000000 | Maximum full dropped job log lines allowed per drop reason per interval before suppressing duplicates; setting `0` suppresses all dropped logs immediately until summary flush |
+
 ## 5. Operation Modes and Subcommands
 
 The CLI follows the format:
@@ -169,6 +192,19 @@ Exit codes:
 Runs the scheduler, worker pool, and periodic metrics logger. Handles graceful shutdown on `SIGINT` or `SIGTERM` in strict order (scheduler stops -> workers drain -> metrics logger flushes -> stores close).
 
 In `run` mode, the scheduler maintains a cached due OID set (`Day <= closed_day`). It lists the schedule pool at start-up, whenever `closed_day` changes, and, when `scheduler_relist_interval_ms` is non-zero, once that many milliseconds have elapsed since the last successful listing. Intermediate ticks re-read only the cached due OIDs without listing the pool; an OID leaves the cached set only after its `RemoveOID` succeeds, so an empty OID whose removal fails stays cached and is retried on the next tick. In contrast, `once` mode always performs a full listing of the schedule pool on every pass.
+
+#### Dispatch Guard
+
+In `run` mode, job dispatching and worker execution are protected by three guard mechanisms:
+- **Limiter (A)**: A token-bucket rate limiter (`dispatch_rate_per_sec`) throttles job pushes from the scheduler into the worker queue. If the token bucket is exhausted, the scheduler sleeps until a token becomes available.
+- **Circuit Breaker (B)**: Monitors `rgw-tier-transitiond` RPC calls across all workers using a 3-state machine (`closed`, `open`, `probing`). When `transitiond_breaker_failures` consecutive RPC failures occur, the breaker transitions to `open` for an exponentially backed-off duration with jitter (`open_until = now + min(open_max, open_base * 2^(opens-1)) * (0.5 + 0.5 * jitter)`). The breaker guards execution at three critical choke points:
+  1. Scheduler dispatch: sleeps until the breaker is closed before pushing due jobs into the worker queue.
+  2. Worker start of `handle`: immediately drops jobs with `discover_breaker_open` without RADOS I/O.
+  3. Worker lane transition: tasks queued in the transition lane verify breaker state before calling transition RPCs and drop with `transition_breaker_open` if open.
+  A single successful RPC while in `probing` or `open` resets the breaker to `closed`.
+- **Holdoff (C)**: Prevents tight retry loops for problematic keys. When a job drops (e.g. `state_corrupt`, `discover_rpc`), the object key is registered in an in-memory holdoff table with exponential backoff (`not_before = now + min(max_ms, base_ms * 2^(fails-1)) * (0.5 + 0.5 * jitter)`). The scheduler skips held-off keys on subsequent ticks (`holdoff_skipped`). When a key successfully commits, its holdoff entry is cleared.
+
+`once`, `eval`, `inspect` and `reconcile` do not use the dispatch guard or the dropped-log summary.
 
 ```bash
 rgw-tiering-agent run --config /path/to/agent.json
@@ -306,10 +342,19 @@ Structured JSON logs are emitted on stdout:
   - `schedule_insert`, `rados_permanent`
   - `gc_counter_delete`, `gc_counter_unknown`, `control_write`, `bucket_mark_conflict`, `bucket_mark_unknown`
   - `transition_lane_canceled`, `transition_day_changed`
+  - `discover_breaker_open`, `transition_breaker_open`
 
 - Job log keys:
   - `lease_requeued` (bool): true when the PENDING lease was shortened after a terminal transient error.
   - `lane_wait_ms` (int or null): time spent waiting in milliseconds for a slot in the transition lane.
+  - `drop_detail` (string): raw error message or RPC mismatch reason for dropped jobs (e.g. `discover_rpc`), truncated to at most 200 bytes valid UTF-8.
+
+- Drop log summary (`drop_summary` event):
+  Periodic summary emitted every `drop_log_interval_ms` and at daemon shutdown for each drop reason that occurred during the interval:
+  ```json
+  {"ts":"...","event":"drop_summary","level":"warn","drop_reason":"discover_rpc","interval_ms":60000,"logged":20,"suppressed":100}
+  ```
+  Every dropped job in run mode is either logged once individually or counted once in `suppressed` (ABI4); non-dropped jobs are always logged in full (ABI5).
 
 - Metrics snapshot keys:
   - `schedule_oid_listings`: cumulative count of schedule pool listings performed by the scheduler.
@@ -318,6 +363,18 @@ Structured JSON logs are emitted on stdout:
   - `transition_lane_active`: number of tasks currently executing in the transition lane.
   - `transition_requeued`: cumulative count of leases shortened on terminal transient errors.
   - `pending_cache_hits`: cumulative count of jobs deferred early via the in-process pending negative cache.
+  - `discover_rpc_calls`: cumulative count of RPC calls made to `transitiond` for DISCOVER.
+  - `breaker_open`: gauge (0 or 1) indicating if the circuit breaker is currently open.
+  - `breaker_opens`: cumulative count of times the circuit breaker tripped open.
+  - `breaker_rejected`: cumulative count of jobs rejected immediately due to open circuit breaker.
+  - `holdoff_skipped`: cumulative count of scheduler candidate jobs skipped due to active holdoff.
+  - `holdoff_entries`: current number of entries stored in the holdoff table.
+  - `holdoff_full`: cumulative count of times holdoff table capacity was exceeded.
+  - `dispatch_throttled`: cumulative count of times scheduler dispatch was throttled by the rate limiter.
+  - `job_log_suppressed`: cumulative count of dropped job log lines suppressed by the log limiter.
+
+- Daemon startup log:
+  The `startup` log event includes the resolved dispatch guard configuration parameters: `dispatch_rate_per_sec`, `transitiond_breaker_failures`, `holdoff_max_entries`, and `drop_log_full_per_interval`.
 
 ## 8. Known Limitations
 
@@ -353,3 +410,8 @@ Per design specifications (PLAN_v1 §23 and GC PLAN_v1 §20 and ingress PLAN_v4 
 28. **Late Schedule OID Re-creation**: In `run` mode, if an empty schedule OID of an already closed day is removed and later re-created (e.g. by a late ingress hint or manual write), it will only be observed on the next schedule pool listing (typically when `closed_day` advances, or after `scheduler_relist_interval_ms` when it is non-zero).
 29. **Reconcile Paged Values and Partial Group Skip**: Counter and state values in `reconcile` are read from paged chunks. If a counter changes or is deleted by GC after its page is fetched, it is not re-read, potentially generating a redundant hint (harmless) or deferring an un-hinted key to a later run. Furthermore, any `ReadPage` error other than a context error, including a transient error and an invalid counter value, increments `errors` and skips the remainder of that group for the current run; the skipped keys are handled by a later run.
 30. **OID Splitting Token Convention**: Splitting counter and state OIDs relies on counting fixed numeric tokens from the right, assuming bucket tenants do not contain `.` characters.
+31. **Circuit Breaker Tracks Transitiond Only**: The circuit breaker monitors failures from `rgw-tier-transitiond` RPC calls. It does not monitor or trip on RADOS errors (e.g. OSD or monitor timeouts).
+32. **Breaker Disables All Paths While Open**: When the circuit breaker is open, all jobs dispatched or handled by workers are dropped early (`discover_breaker_open`), including paths that would not make transitiond RPC calls (such as `k0` same-day re-evaluation, `no_data`, and tombstone GC when counters match).
+33. **In-Memory Guard State**: Circuit breaker and holdoff backoff states are maintained in-memory only and reset if the daemon restarts.
+34. **Lazy Breaker Gauge Clearance**: The `breaker_open` metric gauge returns to `0` only on the subsequent inspection after the expiration time has elapsed.
+35. **Repeated Logging of Defer Pending**: Jobs in `defer_pending` status (such as active leases awaiting expiration) are re-evaluated on subsequent scheduler ticks and logged each time rather than being suppressed by the dropped-log limiter.
