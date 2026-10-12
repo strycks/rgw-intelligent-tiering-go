@@ -71,8 +71,8 @@ def report_lk01_lk11_table(evidence_dir):
         try:
             with open(fpath, encoding="utf-8") as f:
                 data = json.load(f)
-            variants = data.get("variants", [])
-            if not variants:
+            variants = data.get("variants") if isinstance(data, dict) else None
+            if not isinstance(variants, list) or not variants:
                 rows.append({
                     "case": case_name,
                     "variant": "not evidenced",
@@ -85,17 +85,41 @@ def report_lk01_lk11_table(evidence_dir):
                 })
             else:
                 for v in variants:
+                    if not isinstance(v, dict):
+                        rows.append({
+                            "case": case_name,
+                            "variant": "not evidenced",
+                            "expected_path": "not evidenced",
+                            "point_path": "not evidenced",
+                            "list_path": "not evidenced",
+                            "point_outcome": "not evidenced",
+                            "list_outcome": "not evidenced",
+                            "equal": "not evidenced",
+                        })
+                        continue
+
+                    def _str_col(val):
+                        return val if isinstance(val, str) and val else "not evidenced"
+
+                    eq_val = v.get("equal")
+                    if eq_val is True:
+                        equal_str = "true"
+                    elif eq_val is False:
+                        equal_str = "false"
+                    else:
+                        equal_str = "not evidenced"
+
                     rows.append({
                         "case": case_name,
-                        "variant": v.get("name", "not evidenced"),
-                        "expected_path": v.get("expected_path", "not evidenced"),
-                        "point_path": v.get("point_path", "not evidenced"),
-                        "list_path": v.get("list_path", "not evidenced"),
-                        "point_outcome": v.get("point_outcome", "not evidenced"),
-                        "list_outcome": v.get("list_outcome", "not evidenced"),
-                        "equal": "true" if v.get("equal") else "false",
+                        "variant": _str_col(v.get("name")),
+                        "expected_path": _str_col(v.get("expected_path")),
+                        "point_path": _str_col(v.get("point_path")),
+                        "list_path": _str_col(v.get("list_path")),
+                        "point_outcome": _str_col(v.get("point_outcome")),
+                        "list_outcome": _str_col(v.get("list_outcome")),
+                        "equal": equal_str,
                     })
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             rows.append({
                 "case": case_name,
                 "variant": "not evidenced",
@@ -148,7 +172,7 @@ def report_lk12_table(evidence_dir):
                         jid = resp_data.get("job_id")
                         if isinstance(jid, str) and jid:
                             job_id = jid
-                except (OSError, json.JSONDecodeError):
+                except (OSError, ValueError):
                     pass
 
             log_rec = None
@@ -175,7 +199,7 @@ def report_lk12_table(evidence_dir):
                                             continue
                                 if len(matching) == 1:
                                     log_rec = matching[0]
-                except (OSError, json.JSONDecodeError):
+                except (OSError, ValueError):
                     pass
 
             if log_rec is not None:
@@ -251,7 +275,7 @@ def report_lk14_summary_table(evidence_dir):
                     stats = json.load(f)
                 if isinstance(stats, dict) and "num_shards" in stats and isinstance(stats["num_shards"], int):
                     num_shards = str(stats["num_shards"])
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError):
                 pass
 
         if not os.path.isfile(summary_file):
@@ -286,7 +310,7 @@ def report_lk14_summary_table(evidence_dir):
                 format_field_val(sdata, "item_latency_p99_us"),
             ]
             print("| " + " | ".join(cells) + " |")
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             row_cells = [mode] + ["not evidenced"] * (len(ramp_summary_cols) - 1)
             print("| " + " | ".join(row_cells) + " |")
 

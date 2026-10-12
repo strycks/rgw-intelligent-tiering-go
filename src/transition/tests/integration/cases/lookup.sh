@@ -155,6 +155,38 @@ lk_dump_index() {
   echo "$rc" > "$CURRENT_CASE_DIR/bi_dump/${label}.rc"
 }
 
+# variants.tsv record rule (shared by lookup.sh and lookup_compare.py):
+# - a record is one line without its trailing "\n"; nothing else is stripped;
+# - skip the line when it is empty or starts with "#";
+# - split on every TAB; there must be exactly 5 fields; empty fields are kept;
+# - field 3 (version) equal to "" (two double quotes) or empty means no version.
+lk_variant_split() {
+  local line="$1"
+  local fields=()
+  local rest="$line"
+  while [[ "$rest" == *$'\t'* ]]; do
+    fields+=("${rest%%$'\t'*}")
+    rest="${rest#*$'\t'}"
+  done
+  fields+=("$rest")
+
+  if [ "${#fields[@]}" -ne 5 ]; then
+    return 1
+  fi
+
+  LK_V_NAME="${fields[0]}"
+  LK_V_KEY="${fields[1]}"
+  local ver="${fields[2]}"
+  if [ "$ver" = '""' ] || [ -z "$ver" ]; then
+    LK_V_VER=""
+  else
+    LK_V_VER="$ver"
+  fi
+  LK_V_PATH="${fields[3]}"
+  LK_V_OUTCOME="${fields[4]}"
+  return 0
+}
+
 lk_invoke() {
   local mode="$1" b="$2" bid="$3" pre_fn="${4:-}"
   local cfg="$CURRENT_CASE_DIR/cfg-${mode}.json"
@@ -167,14 +199,11 @@ lk_invoke() {
   if [ -n "$pre_fn" ]; then
     "$pre_fn"
   fi
-  while IFS=$'\t' read -r name key ver raw_exp_path raw_exp_outcome || [ -n "$name" ]; do
-    [[ "$name" =~ ^#.* ]] && continue
-    [ -z "$name" ] && continue
-    local actual_ver=""
-    if [ "$ver" != '""' ] && [ -n "$ver" ]; then
-      actual_ver="$ver"
-    fi
-    cli_discover "$b" "$bid" "$key" "$actual_ver" "${mode}-${name}" < /dev/null || true
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -z "$line" ] && continue
+    [[ "$line" =~ ^#.* ]] && continue
+    lk_variant_split "$line" || { case_error "variants_tsv_invalid"; return 1; }
+    cli_discover "$b" "$bid" "$LK_V_KEY" "$LK_V_VER" "${mode}-${LK_V_NAME}" < /dev/null || true
   done < "$CURRENT_CASE_DIR/variants.tsv"
   daemon_stop
 }
@@ -189,9 +218,9 @@ lk_assert_variants() {
   fi
 
   local var_count=0
-  while IFS=$'\t' read -r name key ver raw_exp_path raw_exp_outcome || [ -n "$name" ]; do
-    [[ "$name" =~ ^#.* ]] && continue
-    [ -z "$name" ] && continue
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -z "$line" ] && continue
+    [[ "$line" =~ ^#.* ]] && continue
     var_count=$((var_count + 1))
   done < "$CURRENT_CASE_DIR/variants.tsv"
 

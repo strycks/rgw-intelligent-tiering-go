@@ -50,18 +50,32 @@ def parse_variants(tsv_path):
     if not os.path.isfile(tsv_path):
         fail_usage(f"variants.tsv not found or not a regular file: {tsv_path}")
 
-    lines = []
+    raw_data = b""
     try:
-        with open(tsv_path, encoding="utf-8") as f:
-            lines = f.readlines()
+        with open(tsv_path, "rb") as f:
+            raw_data = f.read()
     except OSError as e:
         fail_usage(f"failed to read {tsv_path}: {e}")
 
+    text_data = ""
+    try:
+        text_data = raw_data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        fail_usage(f"failed to decode {tsv_path} as utf-8: {e}")
+
+    lines = text_data.splitlines(keepends=True)
     variants = []
     seen_names = set()
 
+    # variants.tsv record rule (shared by lookup.sh and lookup_compare.py):
+    # - a record is one line without its trailing "\n"; nothing else is stripped;
+    # - skip the line when it is empty or starts with "#";
+    # - split on every TAB; there must be exactly 5 fields; empty fields are kept;
+    # - field 3 (version) equal to "" (two double quotes) or empty means no version.
+
     for line_num, line in enumerate(lines, 1):
-        line = line.strip("\r\n")
+        if line.endswith("\n"):
+            line = line[:-1]
         if not line or line.startswith("#"):
             continue
         parts = line.split("\t")
@@ -69,11 +83,6 @@ def parse_variants(tsv_path):
             fail_usage(f"line {line_num} does not have exactly 5 tab-separated fields: {line!r}")
 
         name, key, version, path_code, outcome_code = parts
-        name = name.strip()
-        key = key.strip()
-        version = version.strip()
-        path_code = path_code.strip()
-        outcome_code = outcome_code.strip()
 
         if not name:
             fail_usage(f"line {line_num} has empty name")
@@ -129,7 +138,7 @@ def inspect_mode(base_dir, mode, name, mismatches):
                 if not isinstance(job_id, str) or not job_id:
                     mismatches.append(f"{mode}: field job_id missing")
                     resp_valid = False
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             mismatches.append(f"{mode}: response invalid json")
             resp_valid = False
 
@@ -172,44 +181,41 @@ def inspect_mode(base_dir, mode, name, mismatches):
                     meta_valid = False
                 else:
                     meta_inv = inv_id
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             mismatches.append(f"{mode}: meta invalid")
             meta_valid = False
 
     path = "not_evidenced"
     if resp_valid and meta_valid and meta_inv and resp_obj is not None:
         stdout_path = os.path.join(base_dir, "daemon", meta_inv, "stdout")
-        if not os.path.isfile(stdout_path):
+        job_id = resp_obj.get("job_id")
+        matching_records = []
+        try:
+            with open(stdout_path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        rec = json.loads(line)
+                        if isinstance(rec, dict) and rec.get("event") == "discover" and rec.get("job_id") == job_id:
+                            matching_records.append(rec)
+                    except json.JSONDecodeError:
+                        continue
+        except OSError:
+            pass
+
+        if len(matching_records) != 1:
+            mismatches.append(f"{mode}: discover log count={len(matching_records)}")
             path = "not_evidenced"
         else:
-            job_id = resp_obj.get("job_id")
-            matching_records = []
-            try:
-                with open(stdout_path, encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line.startswith("{"):
-                            continue
-                        try:
-                            rec = json.loads(line)
-                            if isinstance(rec, dict) and rec.get("event") == "discover" and rec.get("job_id") == job_id:
-                                matching_records.append(rec)
-                        except json.JSONDecodeError:
-                            continue
-            except OSError:
-                pass
-
-            if len(matching_records) != 1:
-                mismatches.append(f"{mode}: discover log count={len(matching_records)}")
-                path = "not_evidenced"
+            rec = matching_records[0]
+            lookup_val = rec.get("lookup")
+            if isinstance(lookup_val, str) and lookup_val:
+                path = lookup_val
             else:
-                rec = matching_records[0]
-                lookup_val = rec.get("lookup")
-                if isinstance(lookup_val, str) and lookup_val:
-                    path = lookup_val
-                else:
-                    mismatches.append(f"{mode}: discover log without lookup")
-                    path = "not_evidenced"
+                mismatches.append(f"{mode}: discover log without lookup")
+                path = "not_evidenced"
 
     outcome_val = resp_obj.get("outcome") if (resp_valid and resp_obj is not None) else None
     outcome = outcome_val if isinstance(outcome_val, str) else "not_evidenced"
