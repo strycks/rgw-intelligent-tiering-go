@@ -238,7 +238,7 @@ To allow unprivileged container operation without compromising host isolation:
   chmod 0640 /etc/ceph/ceph.client.rgw-tier*.keyring
   ```
 - **Docker Logging:**
-  Containers must use `driver: json-file` with no log rotation (`max-size` unset) during benchmark runs to avoid log rate-limiting or message dropping.
+  Containers use `driver: json-file` with `max-size: "256m"` and `max-file: "4"` (at most 1 GiB per container). Preflight rejects a container whose json-file log has no `max-size` or `max-file`. `docker logs` reads all rotated files; if the agent log still lost its head (no `startup` event as the first line), `collect` records a `logs` error. Operators may also set `log-opts` in `/etc/docker/daemon.json` on each host as a second bound.
 
 ---
 
