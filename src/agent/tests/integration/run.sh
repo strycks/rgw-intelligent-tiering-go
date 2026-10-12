@@ -57,6 +57,8 @@ DEFAULT_REGISTRY=(
   "I-WO-03"
   "I-SR-01"
   "I-SR-02"
+  "I-AB-01"
+  "I-AB-02"
 )
 
 # 1. Validate requested CLI arguments against static registry
@@ -206,8 +208,8 @@ elif status == "NOT_RUN":
         write_error("NOT_RUN status requires non-empty reason", data)
 
 elif status == "OBSERVED":
-    if cid not in ("O-01", "I-SR-01"):
-        write_error(f"OBSERVED status is only valid for O-01 and I-SR-01, got {cid}", data)
+    if cid not in ("O-01", "I-SR-01", "I-AB-01", "I-AB-02"):
+        write_error(f"OBSERVED status is only valid for O-01, I-SR-01, I-AB-01, I-AB-02, got {cid}", data)
 
 elif status == "ERROR":
     err_reason = data.get("error_reason") or data.get("reason")

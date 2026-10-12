@@ -53,6 +53,8 @@ INTEGRATION_REGISTRY = [
     "I-WO-03",
     "I-SR-01",
     "I-SR-02",
+    "I-AB-01",
+    "I-AB-02",
 ]
 
 def read_file_safe(path):
