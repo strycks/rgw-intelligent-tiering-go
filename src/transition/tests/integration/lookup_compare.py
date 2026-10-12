@@ -63,7 +63,7 @@ def parse_variants(tsv_path):
     except UnicodeDecodeError as e:
         fail_usage(f"failed to decode {tsv_path} as utf-8: {e}")
 
-    lines = text_data.splitlines(keepends=True)
+    lines = text_data.split("\n")
     variants = []
     seen_names = set()
 
@@ -74,8 +74,6 @@ def parse_variants(tsv_path):
     # - field 3 (version) equal to "" (two double quotes) or empty means no version.
 
     for line_num, line in enumerate(lines, 1):
-        if line.endswith("\n"):
-            line = line[:-1]
         if not line or line.startswith("#"):
             continue
         parts = line.split("\t")
