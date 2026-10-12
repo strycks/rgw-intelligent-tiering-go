@@ -61,6 +61,11 @@ func TestCLI_UsageAndValidation(t *testing.T) {
 	if code := runCLI(ctx, []string{"mark", "--config", "bench.json", "--run", "RUN_1"}); code != config.ExitUsage {
 		t.Errorf("mark missing --name expected %d, got %d", config.ExitUsage, code)
 	}
+
+	// 8. Compare missing args -> ExitUsage (2)
+	if code := runCLI(ctx, []string{"compare"}); code != config.ExitUsage {
+		t.Errorf("compare missing args expected %d, got %d", config.ExitUsage, code)
+	}
 }
 
 // U-15: Call runCLI preflight with a fake clock returning in turn …T120000.999Z, …T120001.001Z, … (across a second boundary):

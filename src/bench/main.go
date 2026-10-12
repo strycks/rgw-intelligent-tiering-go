@@ -9,9 +9,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/strycks/rgw-tiering-bench/collect"
+	"github.com/strycks/rgw-tiering-bench/compare"
 	"github.com/strycks/rgw-tiering-bench/config"
 	"github.com/strycks/rgw-tiering-bench/export"
 	"github.com/strycks/rgw-tiering-bench/pack"
@@ -60,6 +62,8 @@ func runCLI(ctx context.Context, args []string) int {
 		return runPackCmd(ctx, rest)
 	case "export":
 		return runExportCmd(ctx, rest)
+	case "compare":
+		return runCompareCmd(ctx, rest)
 	case "mark":
 		return runMarkCmd(ctx, rest)
 	default:
@@ -80,6 +84,7 @@ Subcommands:
   collect      Collect container logs, inspect details, and Prometheus data
   pack         Perform secret scan and package evidence archive
   export       Export evidence to graphs CSV files
+  compare      Compare two exported evidence directories
   mark         Record a manual mark event in phases.jsonl
 `)
 }
@@ -108,6 +113,8 @@ func readDaySeconds(runDir string) int64 {
 	}
 	return 86400
 }
+
+var _ = readDaySeconds
 
 func runPreflightCmd(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("preflight", flag.ContinueOnError)
@@ -356,6 +363,34 @@ func runExportCmd(_ context.Context, args []string) int {
 		return config.ExitRuntime
 	}
 	return config.ExitOK
+}
+
+func runCompareCmd(_ context.Context, args []string) int {
+	fs := flag.NewFlagSet("compare", flag.ContinueOnError)
+	var evidenceDirs stringSliceFlag
+	var outDir string
+	fs.Var(&evidenceDirs, "evidence", "Evidence directory (must be specified exactly twice)")
+	fs.StringVar(&outDir, "out", "", "Output directory")
+	if err := fs.Parse(args); err != nil {
+		return config.ExitUsage
+	}
+
+	code, err := compare.RunCompare(evidenceDirs, outDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "compare error: %v\n", err)
+	}
+	return code
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
 }
 
 func runMarkCmd(_ context.Context, args []string) int {
