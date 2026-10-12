@@ -1,5 +1,5 @@
 // Purpose: Structured JSON logging and cumulative atomic metrics for agent observability.
-// Spec reference: PLAN_v1.md section 15.1, section 15.2; docs/PLANS/worker-v1/PLAN_v1.md §8.8; docs/PLANS/sched-recon/PLAN_v1.md §4.4.
+// Spec reference: PLAN_v1.md section 15.1, section 15.2; docs/PLANS/worker-v1/PLAN_v1.md §8.8; docs/PLANS/sched-recon/PLAN_v1.md §4.4; docs/PLANS/agent-backoff/PLAN_v1.md §5.2.
 // Key Invariant: JSON log keys follow exact specification order; metrics use thread-safe atomics.
 // Boundary: Stdout JSON formatting and metrics aggregation.
 
@@ -112,6 +112,15 @@ type MetricsSnapshot struct {
 	TransitionLaneActive   int    `json:"transition_lane_active"`
 	ScheduleOidListings    uint64 `json:"schedule_oid_listings"`
 	ScheduleDueOids        int    `json:"schedule_due_oids"`
+	DiscoverRpcCalls       uint64 `json:"discover_rpc_calls"`
+	BreakerOpen            int    `json:"breaker_open"`
+	BreakerOpens           uint64 `json:"breaker_opens"`
+	BreakerRejected        uint64 `json:"breaker_rejected"`
+	HoldoffSkipped         uint64 `json:"holdoff_skipped"`
+	HoldoffEntries         int    `json:"holdoff_entries"`
+	HoldoffFull            uint64 `json:"holdoff_full"`
+	DispatchThrottled      uint64 `json:"dispatch_throttled"`
+	JobLogSuppressed       uint64 `json:"job_log_suppressed"`
 }
 
 type Metrics struct {
@@ -160,6 +169,15 @@ type Metrics struct {
 	transitionLaneActive   int64
 	scheduleOidListings    uint64
 	scheduleDueOids        int64
+	discoverRpcCalls       uint64
+	breakerOpen            int64
+	breakerOpens           uint64
+	breakerRejected        uint64
+	holdoffSkipped         uint64
+	holdoffEntries         int64
+	holdoffFull            uint64
+	dispatchThrottled      uint64
+	jobLogSuppressed       uint64
 }
 
 func NewMetrics() *Metrics {
@@ -215,6 +233,56 @@ func (m *Metrics) IncTransitionLaneActive() { atomic.AddInt64(&m.transitionLaneA
 func (m *Metrics) DecTransitionLaneActive() { atomic.AddInt64(&m.transitionLaneActive, -1) }
 func (m *Metrics) IncScheduleOidListings()  { atomic.AddUint64(&m.scheduleOidListings, 1) }
 func (m *Metrics) SetScheduleDueOids(n int) { atomic.StoreInt64(&m.scheduleDueOids, int64(n)) }
+
+func (m *Metrics) IncDiscoverRpcCalls() {
+	if m != nil {
+		atomic.AddUint64(&m.discoverRpcCalls, 1)
+	}
+}
+func (m *Metrics) SetBreakerOpen(open bool) {
+	if m != nil {
+		var val int64
+		if open {
+			val = 1
+		}
+		atomic.StoreInt64(&m.breakerOpen, val)
+	}
+}
+func (m *Metrics) IncBreakerOpens() {
+	if m != nil {
+		atomic.AddUint64(&m.breakerOpens, 1)
+	}
+}
+func (m *Metrics) IncBreakerRejected() {
+	if m != nil {
+		atomic.AddUint64(&m.breakerRejected, 1)
+	}
+}
+func (m *Metrics) IncHoldoffSkipped() {
+	if m != nil {
+		atomic.AddUint64(&m.holdoffSkipped, 1)
+	}
+}
+func (m *Metrics) SetHoldoffEntries(n int) {
+	if m != nil {
+		atomic.StoreInt64(&m.holdoffEntries, int64(n))
+	}
+}
+func (m *Metrics) IncHoldoffFull() {
+	if m != nil {
+		atomic.AddUint64(&m.holdoffFull, 1)
+	}
+}
+func (m *Metrics) IncDispatchThrottled() {
+	if m != nil {
+		atomic.AddUint64(&m.dispatchThrottled, 1)
+	}
+}
+func (m *Metrics) IncJobLogSuppressed() {
+	if m != nil {
+		atomic.AddUint64(&m.jobLogSuppressed, 1)
+	}
+}
 
 func (m *Metrics) IncResult(res string) {
 	switch res {
@@ -309,6 +377,15 @@ func (m *Metrics) Snapshot(queueLen, inflight int) MetricsSnapshot {
 		TransitionLaneActive:   int(atomic.LoadInt64(&m.transitionLaneActive)),
 		ScheduleOidListings:    atomic.LoadUint64(&m.scheduleOidListings),
 		ScheduleDueOids:        int(atomic.LoadInt64(&m.scheduleDueOids)),
+		DiscoverRpcCalls:       atomic.LoadUint64(&m.discoverRpcCalls),
+		BreakerOpen:            int(atomic.LoadInt64(&m.breakerOpen)),
+		BreakerOpens:           atomic.LoadUint64(&m.breakerOpens),
+		BreakerRejected:        atomic.LoadUint64(&m.breakerRejected),
+		HoldoffSkipped:         atomic.LoadUint64(&m.holdoffSkipped),
+		HoldoffEntries:         int(atomic.LoadInt64(&m.holdoffEntries)),
+		HoldoffFull:            atomic.LoadUint64(&m.holdoffFull),
+		DispatchThrottled:      atomic.LoadUint64(&m.dispatchThrottled),
+		JobLogSuppressed:       atomic.LoadUint64(&m.jobLogSuppressed),
 	}
 }
 

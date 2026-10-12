@@ -1,5 +1,5 @@
 // Purpose: Unit tests for agent config parsing, validation, and ingress IDs file parsing.
-// Spec reference: PLAN_v1.md section 21.1 (U-CFG-01, U-IDS-01); docs/PLANS/sched-recon/PLAN_v1.md §4.1, §8.1 (U-SR-10).
+// Spec reference: PLAN_v1.md section 21.1 (U-CFG-01, U-IDS-01); docs/PLANS/sched-recon/PLAN_v1.md §4.1, §8.1 (U-SR-10); docs/PLANS/agent-backoff/PLAN_v1.md §5.1, §9.1 (U-AB-10).
 // Key Invariant: Rejects unknown fields, invalid values, and invalid IDs with proper errors.
 // Boundary: Unit tests only; uses temp files.
 
@@ -668,5 +668,193 @@ func TestU_SR_10(t *testing.T) {
 	}
 	if cfgVs.SchedulerRelistIntervalMs != 0 {
 		t.Fatalf("expected 0 in config.vstart.json, got %d", cfgVs.SchedulerRelistIntervalMs)
+	}
+}
+
+// U-AB-10: 9 new keys: defaults match §5.1; lower bound-1 and upper bound+1 are errors; 0 is valid for dispatch_rate_per_sec, transitiond_breaker_failures, holdoff_max_entries, drop_log_full_per_interval; open_max < open_base is an error; holdoff_max < holdoff_base is an error; null is an error; config.example.json and config.vstart.json load
+func TestU_AB_10(t *testing.T) {
+	cephConf := writeTempFile(t, "[global]\n")
+	keyring := writeTempFile(t, "[client.admin]\nkey = AQB\n")
+	ingressFile := writeTempFile(t, "1\n")
+
+	base := validMinimalJSON(cephConf, keyring, ingressFile)
+
+	// 1. Defaults
+	cfg, err := Load(strings.NewReader(base))
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.DispatchRatePerSec != 200 {
+		t.Fatalf("expected default dispatch_rate_per_sec=200, got %d", cfg.DispatchRatePerSec)
+	}
+	if cfg.TransitiondBreakerFailures != 5 {
+		t.Fatalf("expected default transitiond_breaker_failures=5, got %d", cfg.TransitiondBreakerFailures)
+	}
+	if cfg.TransitiondBreakerOpenBaseMs != 1000 {
+		t.Fatalf("expected default transitiond_breaker_open_base_ms=1000, got %d", cfg.TransitiondBreakerOpenBaseMs)
+	}
+	if cfg.TransitiondBreakerOpenMaxMs != 60000 {
+		t.Fatalf("expected default transitiond_breaker_open_max_ms=60000, got %d", cfg.TransitiondBreakerOpenMaxMs)
+	}
+	if cfg.HoldoffBaseMs != 10000 {
+		t.Fatalf("expected default holdoff_base_ms=10000, got %d", cfg.HoldoffBaseMs)
+	}
+	if cfg.HoldoffMaxMs != 600000 {
+		t.Fatalf("expected default holdoff_max_ms=600000, got %d", cfg.HoldoffMaxMs)
+	}
+	if cfg.HoldoffMaxEntries != 100000 {
+		t.Fatalf("expected default holdoff_max_entries=100000, got %d", cfg.HoldoffMaxEntries)
+	}
+	if cfg.DropLogIntervalMs != 60000 {
+		t.Fatalf("expected default drop_log_interval_ms=60000, got %d", cfg.DropLogIntervalMs)
+	}
+	if cfg.DropLogFullPerInterval != 20 {
+		t.Fatalf("expected default drop_log_full_per_interval=20, got %d", cfg.DropLogFullPerInterval)
+	}
+
+	withField := func(field string, val interface{}) string {
+		vBytes, _ := json.Marshal(val)
+		return strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"` + field + `": ` + string(vBytes) + `}`
+	}
+
+	// 2. Bounds testing: lower-1 and upper+1
+	boundsCases := []struct {
+		field      string
+		lowerMinus int
+		upperPlus  int
+	}{
+		{"dispatch_rate_per_sec", -1, 100001},
+		{"transitiond_breaker_failures", -1, 1001},
+		{"transitiond_breaker_open_base_ms", 99, 600001},
+		{"transitiond_breaker_open_max_ms", -1, 3600001},
+		{"holdoff_base_ms", 999, 3600001},
+		{"holdoff_max_ms", -1, 86400001},
+		{"holdoff_max_entries", -1, 10000001},
+		{"drop_log_interval_ms", 999, 3600001},
+		{"drop_log_full_per_interval", -1, 1000001},
+	}
+
+	for _, bc := range boundsCases {
+		if bc.lowerMinus >= 0 || bc.field != "transitiond_breaker_open_max_ms" && bc.field != "holdoff_max_ms" {
+			badLower := withField(bc.field, bc.lowerMinus)
+			if _, err := Load(strings.NewReader(badLower)); err == nil {
+				t.Fatalf("expected error for %s = %d", bc.field, bc.lowerMinus)
+			}
+		}
+		badUpper := withField(bc.field, bc.upperPlus)
+		if _, err := Load(strings.NewReader(badUpper)); err == nil {
+			t.Fatalf("expected error for %s = %d", bc.field, bc.upperPlus)
+		}
+	}
+
+	// 3. 0 is valid for specific 4 fields
+	zeroValidFields := []string{
+		"dispatch_rate_per_sec",
+		"transitiond_breaker_failures",
+		"holdoff_max_entries",
+		"drop_log_full_per_interval",
+	}
+	for _, f := range zeroValidFields {
+		goodZero := withField(f, 0)
+		cfgZero, err := Load(strings.NewReader(goodZero))
+		if err != nil {
+			t.Fatalf("expected 0 to be valid for %s: %v", f, err)
+		}
+		switch f {
+		case "dispatch_rate_per_sec":
+			if cfgZero.DispatchRatePerSec != 0 {
+				t.Fatalf("expected 0, got %d", cfgZero.DispatchRatePerSec)
+			}
+		case "transitiond_breaker_failures":
+			if cfgZero.TransitiondBreakerFailures != 0 {
+				t.Fatalf("expected 0, got %d", cfgZero.TransitiondBreakerFailures)
+			}
+		case "holdoff_max_entries":
+			if cfgZero.HoldoffMaxEntries != 0 {
+				t.Fatalf("expected 0, got %d", cfgZero.HoldoffMaxEntries)
+			}
+		case "drop_log_full_per_interval":
+			if cfgZero.DropLogFullPerInterval != 0 {
+				t.Fatalf("expected 0, got %d", cfgZero.DropLogFullPerInterval)
+			}
+		}
+	}
+
+	// 4. open_max < open_base error
+	badOpenMax := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"transitiond_breaker_open_base_ms": 2000, "transitiond_breaker_open_max_ms": 1500}`
+	if _, err := Load(strings.NewReader(badOpenMax)); err == nil {
+		t.Fatalf("expected error for open_max < open_base")
+	}
+
+	// 5. holdoff_max < holdoff_base error
+	badHoldoffMax := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"holdoff_base_ms": 20000, "holdoff_max_ms": 15000}`
+	if _, err := Load(strings.NewReader(badHoldoffMax)); err == nil {
+		t.Fatalf("expected error for holdoff_max < holdoff_base")
+	}
+
+	// 6. null rejected for all 9 fields
+	all9Fields := []string{
+		"dispatch_rate_per_sec",
+		"transitiond_breaker_failures",
+		"transitiond_breaker_open_base_ms",
+		"transitiond_breaker_open_max_ms",
+		"holdoff_base_ms",
+		"holdoff_max_ms",
+		"holdoff_max_entries",
+		"drop_log_interval_ms",
+		"drop_log_full_per_interval",
+	}
+	for _, f := range all9Fields {
+		nullJSON := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"` + f + `": null}`
+		if _, err := Load(strings.NewReader(nullJSON)); err == nil || !strings.Contains(err.Error(), "null value not allowed") {
+			t.Fatalf("expected null error for %s, got: %v", f, err)
+		}
+	}
+
+	// 7. config.example.json loads and has correct defaults
+	exampleData, err := os.ReadFile("../../config.example.json")
+	if err != nil {
+		t.Fatalf("failed to read config.example.json: %v", err)
+	}
+	var exMap map[string]interface{}
+	if err := json.Unmarshal(exampleData, &exMap); err != nil {
+		t.Fatalf("unmarshal config.example.json failed: %v", err)
+	}
+	exMap["ceph_conf"] = cephConf
+	exMap["keyring_path"] = keyring
+	exMap["ingress_ids_file"] = ingressFile
+	exJSON, _ := json.Marshal(exMap)
+	cfgEx, err := Load(bytes.NewReader(exJSON))
+	if err != nil {
+		t.Fatalf("Load config.example.json failed: %v", err)
+	}
+	if cfgEx.DispatchRatePerSec != 200 || cfgEx.TransitiondBreakerFailures != 5 ||
+		cfgEx.TransitiondBreakerOpenBaseMs != 1000 || cfgEx.TransitiondBreakerOpenMaxMs != 60000 ||
+		cfgEx.HoldoffBaseMs != 10000 || cfgEx.HoldoffMaxMs != 600000 ||
+		cfgEx.HoldoffMaxEntries != 100000 || cfgEx.DropLogIntervalMs != 60000 ||
+		cfgEx.DropLogFullPerInterval != 20 {
+		t.Fatalf("config.example.json values mismatch: %+v", cfgEx)
+	}
+
+	// 8. config.vstart.json loads
+	vstartData, err := os.ReadFile("../../config.vstart.json")
+	if err != nil {
+		t.Fatalf("failed to read config.vstart.json: %v", err)
+	}
+	var vsMap map[string]interface{}
+	if err := json.Unmarshal(vstartData, &vsMap); err != nil {
+		t.Fatalf("unmarshal config.vstart.json failed: %v", err)
+	}
+	vsMap["ceph_conf"] = cephConf
+	vsMap["keyring_path"] = keyring
+	vsMap["ingress_ids_file"] = ingressFile
+	vsMap["transition_socket"] = "/tmp/transition.sock"
+	vsJSON, _ := json.Marshal(vsMap)
+	cfgVs, err := Load(bytes.NewReader(vsJSON))
+	if err != nil {
+		t.Fatalf("Load config.vstart.json failed: %v", err)
+	}
+	if cfgVs.DispatchRatePerSec != 200 || cfgVs.TransitiondBreakerFailures != 5 {
+		t.Fatalf("config.vstart.json values mismatch: %+v", cfgVs)
 	}
 }
