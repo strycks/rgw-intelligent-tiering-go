@@ -195,14 +195,27 @@ In `run` mode, the scheduler maintains a cached due OID set (`Day <= closed_day`
 
 #### Dispatch Guard
 
-In `run` mode, job dispatching and worker execution are protected by three guard mechanisms:
-- **Limiter (A)**: A token-bucket rate limiter (`dispatch_rate_per_sec`) throttles job pushes from the scheduler into the worker queue. If the token bucket is exhausted, the scheduler sleeps until a token becomes available.
-- **Circuit Breaker (B)**: Monitors `rgw-tier-transitiond` RPC calls across all workers using a 3-state machine (`closed`, `open`, `probing`). When `transitiond_breaker_failures` consecutive RPC failures occur, the breaker transitions to `open` for an exponentially backed-off duration with jitter (`open_until = now + min(open_max, open_base * 2^(opens-1)) * (0.5 + 0.5 * jitter)`). The breaker guards execution at three critical choke points:
-  1. Scheduler dispatch: sleeps until the breaker is closed before pushing due jobs into the worker queue.
-  2. Worker start of `handle`: immediately drops jobs with `discover_breaker_open` without RADOS I/O.
-  3. Worker lane transition: tasks queued in the transition lane verify breaker state before calling transition RPCs and drop with `transition_breaker_open` if open.
-  A single successful RPC while in `probing` or `open` resets the breaker to `closed`.
-- **Holdoff (C)**: Prevents tight retry loops for problematic keys. When a job drops (e.g. `state_corrupt`, `discover_rpc`), the object key is registered in an in-memory holdoff table with exponential backoff (`not_before = now + min(max_ms, base_ms * 2^(fails-1)) * (0.5 + 0.5 * jitter)`). The scheduler skips held-off keys on subsequent ticks (`holdoff_skipped`). When a key successfully commits, its holdoff entry is cleared.
+In `run` mode, three in-memory guards limit how fast jobs are dispatched and retried. Their state is lost when the agent restarts, and the agent never writes the State or Schedule Store for them.
+
+- **Rate limiter (A).** A token bucket with capacity `dispatch_rate_per_sec`, initially full and refilled continuously, admits each job the scheduler pushes into the worker queue. When the bucket is empty the scheduler waits for the next token and increments `dispatch_throttled`. `0` disables the limiter.
+- **Transitiond breaker (B).** Every RPC actually sent to `rgw-tier-transitiond` (Discover and each Transition attempt) is recorded exactly once:
+  - failure: an RPC error (dial, EOF, timeout, decode), a response that does not match the request, or the outcome `OVERLOADED` or `SHUTTING_DOWN`;
+  - success: any other accepted response, including `BUSY`, `NOT_FOUND`, `RETRYABLE` and `UNKNOWN`.
+
+  | State | Failure | Success | `open_until` reached |
+  |---|---|---|---|
+  | `closed` | count it; after `transitiond_breaker_failures` consecutive failures → `open` with `opens = 1` | reset the count | — |
+  | `open` | ignored | → `closed` | → `probing` at the next admission check |
+  | `probing` | → `open` with `opens + 1` | → `closed`, counts reset | — |
+
+  Entering `open` sets `open_until = now + min(open_max_ms, open_base_ms × 2^(opens−1)) × (0.5 + 0.5 × jitter)` with `jitter` in [0, 1]. `probing` does not limit admission. The breaker is checked at three points:
+  1. the scheduler waits until the breaker is no longer open before pushing a job (it blocks; it does not drop);
+  2. a worker checks at the start of a job, before any RADOS read, and again just before the Discover RPC; an open breaker drops the job with `discover_breaker_open`;
+  3. the transition lane checks before the first state CAS (CAS1); an open breaker drops the job with `transition_breaker_open`.
+
+  A rejected job does not read or write RADOS, does not call transitiond, and does not update the breaker or the holdoff table. `0` disables the breaker.
+- **Holdoff (C).** A job whose result is `dropped` puts its key on hold: the scheduler skips the key (`holdoff_skipped`) until `not_before = now + min(holdoff_max_ms, holdoff_base_ms × 2^(fails−1)) × (0.5 + 0.5 × jitter)`, where `fails` counts consecutive drops of that key. Drops with `discover_breaker_open`, `transition_breaker_open` or `transition_lane_canceled` do not update the holdoff table. Any result other than `dropped` clears the key's entry. Holdoff only delays dispatch; it never changes schedule entries, state or counters. When the table already holds `holdoff_max_entries` keys and a new key drops, entries with `now ≥ not_before + holdoff_max_ms` are pruned first; if the table is still full, the new key is not recorded and `holdoff_full` is incremented (the rate limiter still applies). `0` disables holdoff.
+
 
 `once`, `eval`, `inspect` and `reconcile` do not use the dispatch guard or the dropped-log summary.
 
