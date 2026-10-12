@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Scheduler service (time indexing, schedule scanning, and job dispatch).
-// Spec reference: PLAN_v1.md §5.3, §12.1, §12.2, §12.3; docs/PLANS/sched-recon/PLAN_v1.md §4; docs/PLANS/sched-recon/FIX_v1.md §3.2; docs/PLANS/sched-recon/FIX_v2.md §2.3.
+// Spec reference: PLAN_v1.md §5.3, §12.1, §12.2, §12.3; docs/PLANS/sched-recon/PLAN_v1.md §4; docs/PLANS/sched-recon/FIX_v1.md §3.2; docs/PLANS/sched-recon/FIX_v2.md §2.3; docs/PLANS/agent-backoff/PLAN_v1.md §6.1.
 // Key Invariant: Enqueues jobs in ascending day order; suppresses in-flight duplicates; removes only empty closed OIDs; SRI1, SRI2.
 // Boundary: Scans ScheduleStore and pushes to JobQueue; does not read StateStore or perform transitions.
 
@@ -16,6 +16,7 @@ import (
 
 	"github.com/strycks/rgw-tiering-agent/internal/clock"
 	"github.com/strycks/rgw-tiering-agent/internal/config"
+	"github.com/strycks/rgw-tiering-agent/internal/dispatch"
 	"github.com/strycks/rgw-tiering-agent/internal/inflight"
 	"github.com/strycks/rgw-tiering-agent/internal/job"
 	"github.com/strycks/rgw-tiering-agent/internal/observability"
@@ -104,6 +105,13 @@ type dueSet struct {
 	oids       []*ScheduleOIDInfo // sorted by (Day, Raw)
 }
 
+// Guard holds in-memory rate limiting, breaker, and holdoff guards for job dispatching.
+type Guard struct {
+	Limiter *dispatch.Limiter
+	Breaker *dispatch.Breaker
+	Holdoff *dispatch.Holdoff
+}
+
 type Scheduler struct {
 	cfg      *config.ResolvedConfig
 	ds       int64
@@ -115,6 +123,7 @@ type Scheduler struct {
 	logger   *observability.Logger
 	passMu   sync.Mutex
 	due      dueSet
+	guard    Guard
 }
 
 func NewScheduler(
@@ -137,6 +146,11 @@ func NewScheduler(
 		metrics:  m,
 		logger:   l,
 	}
+}
+
+// SetGuard configures the dispatch guards for the scheduler.
+func (s *Scheduler) SetGuard(g Guard) {
+	s.guard = g
 }
 
 // listDue lists the schedule pool and returns OIDs with Day <= maxDay (and == FilterDay when set),
@@ -261,6 +275,7 @@ func (s *Scheduler) scanOID(ctx context.Context, info *ScheduleOIDInfo) (removed
 		}
 		firstPage = false
 
+		nowMs := uint64(s.clk.Now().UnixNano() / int64(time.Millisecond))
 		for _, k := range keys {
 			j := job.Job{
 				Day:            info.Day,
@@ -271,8 +286,30 @@ func (s *Scheduler) scanOID(ctx context.Context, info *ScheduleOIDInfo) (removed
 				Key:            k,
 			}
 
+			// Invariant: ABI3: Holdoff only delays dispatch: does not delete, modify schedule entry, state or counter.
+			if s.guard.Holdoff.Blocked(j.InflightKey(), nowMs) {
+				if s.metrics != nil {
+					s.metrics.IncHoldoffSkipped()
+				}
+				continue
+			}
+
 			if !s.inflight.TryAdd(j.InflightKey()) {
 				continue
+			}
+
+			if err := s.guard.Breaker.WaitClosed(ctx); err != nil {
+				s.inflight.Remove(j.InflightKey())
+				return false, err
+			}
+
+			slept, err := s.guard.Limiter.Wait(ctx)
+			if err != nil {
+				s.inflight.Remove(j.InflightKey())
+				return false, err
+			}
+			if slept && s.metrics != nil {
+				s.metrics.IncDispatchThrottled()
 			}
 
 			if err := s.queue.Push(ctx, j); err != nil {

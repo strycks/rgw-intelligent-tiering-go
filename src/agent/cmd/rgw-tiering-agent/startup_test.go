@@ -1,16 +1,22 @@
 // Purpose: Unit test for daemon startup log serialization.
-// Spec reference: docs/PLANS/worker-v1/PLAN_v1.md §8.1; docs/PLANS/worker-v1/FIX_v1.md §2.3, §3.2.
-// Key Invariant: JSON startup log contains transition_lane_size and transition_lane_capacity matching resolved config.
+// Spec reference: docs/PLANS/worker-v1/PLAN_v1.md §8.1; docs/PLANS/worker-v1/FIX_v1.md §2.3, §3.2; docs/PLANS/agent-backoff/PLAN_v1.md §5.3, §6.3, §9.1.
+// Key Invariant: JSON startup log contains transition_lane_size and transition_lane_capacity matching resolved config; dispatch guard fields serialized at end.
 // Boundary: Unit tests for cmd/rgw-tiering-agent.
 
 package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/strycks/rgw-tiering-agent/internal/clock"
 	"github.com/strycks/rgw-tiering-agent/internal/config"
+	"github.com/strycks/rgw-tiering-agent/internal/observability"
 	"github.com/strycks/rgw-tiering-agent/internal/policy"
 )
 
@@ -112,5 +118,146 @@ func TestU_WO_30(t *testing.T) {
 	}
 	if int(m2["transition_lane_capacity"].(float64)) != 8 {
 		t.Fatalf("expected transition_lane_capacity=8, got %v", m2["transition_lane_capacity"])
+	}
+}
+
+// U-AB-29: newStartupLog contains dispatch_rate_per_sec, transitiond_breaker_failures,
+// holdoff_max_entries, drop_log_full_per_interval at end with resolved config values.
+func TestU_AB_29(t *testing.T) {
+	ds := int64(86400)
+	ns := "tiering"
+	ingressIDs := []uint32{1}
+
+	cfg := &config.ResolvedConfig{
+		WorkerCount:                2,
+		TransitionSocket:           "/run/t.sock",
+		TransitionLaneSize:         1,
+		TransitionLaneCapacity:     10,
+		DispatchRatePerSec:         50,
+		TransitiondBreakerFailures: 7,
+		HoldoffMaxEntries:          500,
+		DropLogFullPerInterval:     3,
+	}
+
+	sLog := newStartupLog(cfg, ds, ns, ingressIDs)
+	data, err := json.Marshal(sLog)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+
+	if int(m["dispatch_rate_per_sec"].(float64)) != 50 {
+		t.Fatalf("expected dispatch_rate_per_sec=50, got %v", m["dispatch_rate_per_sec"])
+	}
+	if int(m["transitiond_breaker_failures"].(float64)) != 7 {
+		t.Fatalf("expected transitiond_breaker_failures=7, got %v", m["transitiond_breaker_failures"])
+	}
+	if int(m["holdoff_max_entries"].(float64)) != 500 {
+		t.Fatalf("expected holdoff_max_entries=500, got %v", m["holdoff_max_entries"])
+	}
+	if int(m["drop_log_full_per_interval"].(float64)) != 3 {
+		t.Fatalf("expected drop_log_full_per_interval=3, got %v", m["drop_log_full_per_interval"])
+	}
+
+	// Verify the 4 fields appear at the end of the JSON object
+	str := string(data)
+	idx1 := strings.Index(str, `"dispatch_rate_per_sec":`)
+	idx2 := strings.Index(str, `"transitiond_breaker_failures":`)
+	idx3 := strings.Index(str, `"holdoff_max_entries":`)
+	idx4 := strings.Index(str, `"drop_log_full_per_interval":`)
+
+	if !(idx1 < idx2 && idx2 < idx3 && idx3 < idx4) {
+		t.Fatalf("expected 4 dispatch fields at end in order, got indices: %d, %d, %d, %d in %s", idx1, idx2, idx3, idx4, str)
+	}
+}
+
+// U-AB-30: buildDispatchGuard: defaults -> Limiter, Breaker, Holdoff, DropLog non-nil;
+// dispatch_rate_per_sec 0 -> Limiter nil; transitiond_breaker_failures 0 -> Breaker nil;
+// holdoff_max_entries 0 -> Holdoff nil.
+func TestU_AB_30(t *testing.T) {
+	tmpDir := t.TempDir()
+	confPath := filepath.Join(tmpDir, "ceph.conf")
+	keyPath := filepath.Join(tmpDir, "keyring")
+	ingPath := filepath.Join(tmpDir, "ingress")
+	_ = os.WriteFile(confPath, []byte("#"), 0600)
+	_ = os.WriteFile(keyPath, []byte("#"), 0600)
+	_ = os.WriteFile(ingPath, []byte("1\n"), 0600)
+	jsonStr := fmt.Sprintf(`{
+		"ceph_conf": %q,
+		"ceph_identity": "client.admin",
+		"keyring_path": %q,
+		"state_pool": "sp",
+		"control_pool": "cp",
+		"counter_pool": "cntp",
+		"schedule_pool": "schp",
+		"ingress_ids_file": %q,
+		"transition_socket": "/tmp/t.sock",
+		"policy": {
+			"ewma_alpha": 0.5,
+			"tiers": [{"storage_class": "STANDARD", "also_matches": [], "min_score": 0}],
+			"min_object_size_bytes": 0,
+			"defer_days": 1,
+			"max_eval_horizon_days": 365
+		}
+	}`, confPath, keyPath, ingPath)
+
+	resolved, err := config.Load(strings.NewReader(jsonStr))
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+
+	clk := clock.NewRealClock()
+	m := observability.NewMetrics()
+
+	// 1. Defaults: all non-nil
+	g, dl := buildDispatchGuard(resolved, clk, m)
+	if g.Limiter == nil {
+		t.Fatal("expected Limiter non-nil by default")
+	}
+	if g.Breaker == nil {
+		t.Fatal("expected Breaker non-nil by default")
+	}
+	if g.Holdoff == nil {
+		t.Fatal("expected Holdoff non-nil by default")
+	}
+	if dl == nil {
+		t.Fatal("expected DropLog non-nil by default")
+	}
+
+	// 2. dispatch_rate_per_sec = 0 -> Limiter nil
+	cfgNoLimiter := *resolved
+	cfgNoLimiter.DispatchRatePerSec = 0
+	g2, dl2 := buildDispatchGuard(&cfgNoLimiter, clk, m)
+	if g2.Limiter != nil {
+		t.Fatal("expected Limiter nil when dispatch_rate_per_sec=0")
+	}
+	if g2.Breaker == nil || g2.Holdoff == nil || dl2 == nil {
+		t.Fatal("expected other components non-nil")
+	}
+
+	// 3. transitiond_breaker_failures = 0 -> Breaker nil
+	cfgNoBreaker := *resolved
+	cfgNoBreaker.TransitiondBreakerFailures = 0
+	g3, dl3 := buildDispatchGuard(&cfgNoBreaker, clk, m)
+	if g3.Breaker != nil {
+		t.Fatal("expected Breaker nil when transitiond_breaker_failures=0")
+	}
+	if g3.Limiter == nil || g3.Holdoff == nil || dl3 == nil {
+		t.Fatal("expected other components non-nil")
+	}
+
+	// 4. holdoff_max_entries = 0 -> Holdoff nil
+	cfgNoHoldoff := *resolved
+	cfgNoHoldoff.HoldoffMaxEntries = 0
+	g4, dl4 := buildDispatchGuard(&cfgNoHoldoff, clk, m)
+	if g4.Holdoff != nil {
+		t.Fatal("expected Holdoff nil when holdoff_max_entries=0")
+	}
+	if g4.Limiter == nil || g4.Breaker == nil || dl4 == nil {
+		t.Fatal("expected other components non-nil")
 	}
 }

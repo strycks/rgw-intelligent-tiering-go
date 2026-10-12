@@ -45,6 +45,7 @@ var expectedJobLogKeys = []string{
 	"duration_ms",
 	"lease_requeued",
 	"lane_wait_ms",
+	"drop_detail",
 }
 
 var expectedMetricsSnapshotKeys = []string{

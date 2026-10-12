@@ -1,5 +1,5 @@
 // Purpose: Tiering agent Worker execution engine (evaluation, transitions, CAS, and retry).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4, §5, §6, §7, §8; docs/PLANS/worker-v1/FIX_v1.md §2.1, §2.5.
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.3-5.7, section 5.9, PLAN_v1.md section 11, section 8.4, section 15.1; docs/PLANS/agent/FIX_v2.md §5.2; docs/PLANS/worker-v1/PLAN_v1.md §4, §5, §6, §7, §8; docs/PLANS/worker-v1/FIX_v1.md §2.1, §2.5; docs/PLANS/agent-backoff/PLAN_v1.md §6.2.
 // Key Invariant: All state mutations execute via CAS; transitions are fenced with leased PENDING state; clock read post-I/O.
 // Boundary: Consumes jobs from JobQueue or direct eval; interacts with stores, Transitioner, and Logger.
 
@@ -9,14 +9,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math/rand"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/strycks/rgw-tiering-agent/internal/clock"
 	"github.com/strycks/rgw-tiering-agent/internal/config"
 	"github.com/strycks/rgw-tiering-agent/internal/controlcache"
 	"github.com/strycks/rgw-tiering-agent/internal/countersum"
+	"github.com/strycks/rgw-tiering-agent/internal/dispatch"
 	"github.com/strycks/rgw-tiering-agent/internal/ewma"
 	"github.com/strycks/rgw-tiering-agent/internal/gc"
 	"github.com/strycks/rgw-tiering-agent/internal/inflight"
@@ -49,6 +52,8 @@ type Worker struct {
 	rng          *rand.Rand
 	pendingCache *PendingCache
 	lane         *TransitionLane
+	breaker      *dispatch.Breaker
+	holdoff      *dispatch.Holdoff
 }
 
 func (w *Worker) SetPendingCache(c *PendingCache) {
@@ -57,6 +62,26 @@ func (w *Worker) SetPendingCache(c *PendingCache) {
 
 func (w *Worker) SetTransitionLane(l *TransitionLane) {
 	w.lane = l
+}
+
+func (w *Worker) SetBreaker(b *dispatch.Breaker) {
+	w.breaker = b
+}
+
+func (w *Worker) SetHoldoff(h *dispatch.Holdoff) {
+	w.holdoff = h
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	for i := maxBytes; i >= 0; i-- {
+		if utf8.ValidString(s[:i]) {
+			return s[:i]
+		}
+	}
+	return ""
 }
 
 func NewWorker(
@@ -138,6 +163,20 @@ func (w *Worker) finish(j job.Job, jlog observability.JobLog, start time.Time, d
 		w.metrics.IncResult(jlog.Result)
 	}
 
+	// Invariant: ABI3: Holdoff only delays dispatch; key's holdoff is updated before key's inflight is removed.
+	if w.holdoff != nil {
+		if jlog.Result == "dropped" {
+			if jlog.DropReason != "discover_breaker_open" &&
+				jlog.DropReason != "transition_breaker_open" &&
+				jlog.DropReason != "transition_lane_canceled" {
+				nowMs := uint64(w.clk.Now().UnixNano() / int64(time.Millisecond))
+				w.holdoff.Fail(j.InflightKey(), nowMs)
+			}
+		} else {
+			w.holdoff.Clear(j.InflightKey())
+		}
+	}
+
 	// Invariant: WI5: Inflight removed immediately before emitting the job log; exactly one emit per job.
 	if w.inflight != nil {
 		w.inflight.Remove(j.InflightKey())
@@ -160,6 +199,16 @@ func (w *Worker) execTask(ctx context.Context, task *transitionTask, rng *rand.R
 	if err != nil || todayNow != task.today {
 		task.jlog.DropReason = "transition_day_changed"
 		task.jlog.Result = "dropped"
+		return w.finish(task.j, task.jlog, task.start, task.deleteKeyErr, laneWaitMs, task.emit)
+	}
+
+	// Invariant: ABI1: Job rejected by breaker does not read/write RADOS, call transitiond, or record breaker/holdoff.
+	if w.breaker.IsOpen() {
+		task.jlog.DropReason = "transition_breaker_open"
+		task.jlog.Result = "dropped"
+		if w.metrics != nil {
+			w.metrics.IncBreakerRejected()
+		}
 		return w.finish(task.j, task.jlog, task.start, task.deleteKeyErr, laneWaitMs, task.emit)
 	}
 
@@ -232,6 +281,15 @@ func (w *Worker) handle(ctx context.Context, j job.Job, allowLane bool, emit fun
 	}
 
 	deleteKeyErr := false
+
+	// Invariant: ABI1: Job rejected by breaker does not read/write RADOS, call transitiond, or record breaker/holdoff.
+	if w.breaker.IsOpen() {
+		jlog.DropReason = "discover_breaker_open"
+		if w.metrics != nil {
+			w.metrics.IncBreakerRejected()
+		}
+		return w.finish(j, jlog, start, deleteKeyErr, nil, emit)
+	}
 
 	// 1. Bucket Control & shard validation (no clock read)
 	ctl, err := w.ctlCache.Get(ctx, j.Tenant, j.BucketInstance)
@@ -834,6 +892,16 @@ func (w *Worker) discover(
 	ctl *protocol.BucketControl,
 	jlog *observability.JobLog,
 ) (tp.Response, bool) {
+	// Invariant: ABI1: Job rejected by breaker does not read/write RADOS, call transitiond, or record breaker/holdoff.
+	if w.breaker.IsOpen() {
+		jlog.DropReason = "discover_breaker_open"
+		jlog.Result = "dropped"
+		if w.metrics != nil {
+			w.metrics.IncBreakerRejected()
+		}
+		return tp.Response{}, false
+	}
+
 	req := tp.Request{
 		JobID:            job.NewJobID(),
 		Tenant:           j.Tenant,
@@ -842,14 +910,43 @@ func (w *Worker) discover(
 		Key:              []byte(j.Key),
 	}
 
+	if w.metrics != nil {
+		w.metrics.IncDiscoverRpcCalls()
+	}
+
+	// Invariant: ABI2: Breaker records exactly one result for each transitiond RPC actually sent; records nothing for unsent RPCs.
 	discCtx, cancel := context.WithTimeout(ctx, time.Duration(w.cfg.DiscoverRpcTimeoutMs)*time.Millisecond)
 	resp, err := w.transitioner.Discover(discCtx, req)
 	cancel()
 
-	if err != nil || !acceptResponse(req, resp) {
+	if err != nil {
+		if w.breaker != nil {
+			w.breaker.RecordFailure()
+		}
 		jlog.DropReason = "discover_rpc"
 		jlog.Result = "dropped"
+		jlog.DropDetail = truncateUTF8(err.Error(), 200)
 		return resp, false
+	}
+
+	if !acceptResponse(req, resp) {
+		if w.breaker != nil {
+			w.breaker.RecordFailure()
+		}
+		jlog.DropReason = "discover_rpc"
+		jlog.Result = "dropped"
+		jlog.DropDetail = fmt.Sprintf("response_mismatch outcome=%s job_id_empty=%t", resp.Outcome, resp.JobID == "")
+		return resp, false
+	}
+
+	if resp.Outcome == tp.OutcomeOverloaded || resp.Outcome == tp.OutcomeShuttingDown {
+		if w.breaker != nil {
+			w.breaker.RecordFailure()
+		}
+	} else {
+		if w.breaker != nil {
+			w.breaker.RecordSuccess()
+		}
 	}
 
 	jlog.DiscoverOutcome = resp.Outcome.String()
@@ -1114,6 +1211,17 @@ func (w *Worker) transitionWithRetry(
 		tCtx, cancel := context.WithTimeout(ctx, time.Duration(w.cfg.TransitionRpcTimeoutMs)*time.Millisecond)
 		resp, err := w.transitioner.Transition(tCtx, req)
 		cancel()
+
+		// Invariant: ABI2: Breaker records exactly one result for each transitiond RPC actually sent; records nothing for unsent RPCs.
+		if err != nil || !acceptResponse(req, resp) || resp.Outcome == tp.OutcomeOverloaded || resp.Outcome == tp.OutcomeShuttingDown {
+			if w.breaker != nil {
+				w.breaker.RecordFailure()
+			}
+		} else {
+			if w.breaker != nil {
+				w.breaker.RecordSuccess()
+			}
+		}
 
 		var out tp.Outcome
 		if err != nil || !acceptResponse(req, resp) {

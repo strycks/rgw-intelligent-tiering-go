@@ -1,5 +1,5 @@
 // Purpose: Lifecycle coordination for daemon run and once subcommand.
-// Spec reference: docs/PLANS/agent/FIX_v1.md §5.1, §5.2, PLAN_v1.md §13, §14.2; docs/PLANS/worker-v1/PLAN_v1.md §8.2.
+// Spec reference: docs/PLANS/agent/FIX_v1.md §5.1, §5.2, PLAN_v1.md §13, §14.2; docs/PLANS/worker-v1/PLAN_v1.md §8.2; docs/PLANS/agent-backoff/PLAN_v1.md §7.3.
 // Key Invariant: Strict shutdown ordering: stop scheduler, close queue, drain workers under grace, stop metrics.
 // Boundary: Coordinates goroutines; does not open or close stores/connections.
 
@@ -27,6 +27,7 @@ type Deps struct {
 	Inflight  *inflight.Set
 	Metrics   *observability.Metrics
 	Log       *observability.Logger
+	DropLog   *observability.DropLogLimiter
 }
 
 type OnceSummary struct {
@@ -64,6 +65,11 @@ func Run(sigCtx context.Context, d Deps) error {
 					return
 				}
 				wrk.Handle(workerCtx, j, func(l observability.JobLog) {
+					// Invariant: ABI4: Each dropped job in run mode is logged once or counted once in suppressed.
+					// Invariant: ABI5: Non-dropped jobs are always logged in full.
+					if d.DropLog != nil && l.Result == "dropped" && !d.DropLog.Allow(l.DropReason) {
+						return
+					}
 					if d.Log != nil {
 						_ = d.Log.Job(l)
 					}
@@ -77,6 +83,32 @@ func Run(sigCtx context.Context, d Deps) error {
 	go func() {
 		schedDone <- d.Scheduler.Run(schedCtx)
 	}()
+
+	// Start drop log flush ticker with its own context
+	dropLogCtx, cancelDropLog := context.WithCancel(context.Background())
+	defer cancelDropLog()
+	dropLogDone := make(chan struct{})
+	if d.DropLog != nil && d.DropLog.IntervalMs() > 0 {
+		go func() {
+			defer close(dropLogDone)
+			ticker := time.NewTicker(time.Duration(d.DropLog.IntervalMs()) * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-dropLogCtx.Done():
+					return
+				case <-ticker.C:
+					if d.Log != nil {
+						for _, s := range d.DropLog.Flush() {
+							_ = d.Log.DropSummary(s)
+						}
+					}
+				}
+			}
+		}()
+	} else {
+		close(dropLogDone)
+	}
 
 	// Start metrics ticker with its OWN context per FIX_v1 §5.2 step 4
 	metricsCtx, cancelMetrics := context.WithCancel(context.Background())
@@ -130,6 +162,15 @@ func Run(sigCtx context.Context, d Deps) error {
 	case <-time.After(graceDuration):
 		cancelWorker()
 		<-workerDone
+	}
+
+	// Stop drop log flush goroutine, then flush remaining summaries before metrics shutdown
+	cancelDropLog()
+	<-dropLogDone
+	if d.DropLog != nil && d.Log != nil {
+		for _, s := range d.DropLog.Flush() {
+			_ = d.Log.DropSummary(s)
+		}
 	}
 
 	// 4. Cancel metrics context; wait for metrics goroutine to exit

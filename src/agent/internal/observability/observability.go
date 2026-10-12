@@ -49,6 +49,7 @@ type JobLog struct {
 	DurationMs        int64    `json:"duration_ms"`
 	LeaseRequeued     bool     `json:"lease_requeued"`
 	LaneWaitMs        *int64   `json:"lane_wait_ms"`
+	DropDetail        string   `json:"drop_detail"`
 }
 
 type DiagLog struct {

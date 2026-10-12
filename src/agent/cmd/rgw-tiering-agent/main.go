@@ -1,5 +1,5 @@
 // Purpose: CLI entrypoint and subcommand dispatch for rgw-tiering-agent.
-// Spec reference: PLAN_v1.md §5.1, §13, §14.1, §14.2, §15, §16; docs/PLANS/worker-v1/PLAN_v1.md §8.1; docs/PLANS/worker-v1/FIX_v1.md §2.3.
+// Spec reference: PLAN_v1.md §5.1, §13, §14.1, §14.2, §15, §16; docs/PLANS/worker-v1/PLAN_v1.md §8.1; docs/PLANS/worker-v1/FIX_v1.md §2.3; docs/PLANS/agent-backoff/PLAN_v1.md §6.3.
 // Key Invariant: Strict adherence to exit codes (0=success, 1=runtime, 2=usage/config/mode); structured JSON outputs.
 // Boundary: Exposes CLI commands (run, once, eval, inspect, reconcile, mode) to external callers.
 
@@ -12,10 +12,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math/rand"
 	"os"
 	"os/signal"
 	"sort"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/strycks/rgw-tiering-agent/internal/config"
 	"github.com/strycks/rgw-tiering-agent/internal/controlcache"
 	"github.com/strycks/rgw-tiering-agent/internal/countersum"
+	"github.com/strycks/rgw-tiering-agent/internal/dispatch"
 	"github.com/strycks/rgw-tiering-agent/internal/inflight"
 	"github.com/strycks/rgw-tiering-agent/internal/job"
 	"github.com/strycks/rgw-tiering-agent/internal/lifecycle"
@@ -164,29 +167,75 @@ func initCommon(configPath string, forMode bool) (*commonConfig, int) {
 }
 
 type startupLog struct {
-	Event                  string        `json:"event"`
-	DaySeconds             int64         `json:"day_seconds"`
-	Namespace              string        `json:"namespace"`
-	WorkerCount            int           `json:"worker_count"`
-	IngressIDs             []uint32      `json:"ingress_ids"`
-	TransitionSocket       string        `json:"transition_socket"`
-	TransitionLaneSize     int           `json:"transition_lane_size"`
-	TransitionLaneCapacity int           `json:"transition_lane_capacity"`
-	Policy                 policy.Policy `json:"policy"`
+	Event                      string        `json:"event"`
+	DaySeconds                 int64         `json:"day_seconds"`
+	Namespace                  string        `json:"namespace"`
+	WorkerCount                int           `json:"worker_count"`
+	IngressIDs                 []uint32      `json:"ingress_ids"`
+	TransitionSocket           string        `json:"transition_socket"`
+	TransitionLaneSize         int           `json:"transition_lane_size"`
+	TransitionLaneCapacity     int           `json:"transition_lane_capacity"`
+	Policy                     policy.Policy `json:"policy"`
+	DispatchRatePerSec         int           `json:"dispatch_rate_per_sec"`
+	TransitiondBreakerFailures int           `json:"transitiond_breaker_failures"`
+	HoldoffMaxEntries          int           `json:"holdoff_max_entries"`
+	DropLogFullPerInterval     int           `json:"drop_log_full_per_interval"`
 }
 
 func newStartupLog(cfg *config.ResolvedConfig, ds int64, ns string, ingressIDs []uint32) startupLog {
 	return startupLog{
-		Event:                  "startup",
-		DaySeconds:             ds,
-		Namespace:              ns,
-		WorkerCount:            cfg.WorkerCount,
-		IngressIDs:             ingressIDs,
-		TransitionSocket:       cfg.TransitionSocket,
-		TransitionLaneSize:     cfg.TransitionLaneSize,
-		TransitionLaneCapacity: cfg.TransitionLaneCapacity,
-		Policy:                 cfg.Policy,
+		Event:                      "startup",
+		DaySeconds:                 ds,
+		Namespace:                  ns,
+		WorkerCount:                cfg.WorkerCount,
+		IngressIDs:                 ingressIDs,
+		TransitionSocket:           cfg.TransitionSocket,
+		TransitionLaneSize:         cfg.TransitionLaneSize,
+		TransitionLaneCapacity:     cfg.TransitionLaneCapacity,
+		Policy:                     cfg.Policy,
+		DispatchRatePerSec:         cfg.DispatchRatePerSec,
+		TransitiondBreakerFailures: cfg.TransitiondBreakerFailures,
+		HoldoffMaxEntries:          cfg.HoldoffMaxEntries,
+		DropLogFullPerInterval:     cfg.DropLogFullPerInterval,
 	}
+}
+
+func newJitter() dispatch.JitterFunc {
+	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+	var mu sync.Mutex
+	return func() float64 {
+		mu.Lock()
+		defer mu.Unlock()
+		return r.Float64()
+	}
+}
+
+func buildDispatchGuard(cfg *config.ResolvedConfig, clk clock.Clock, m *observability.Metrics) (scheduler.Guard, *observability.DropLogLimiter) {
+	var g scheduler.Guard
+
+	if cfg.DispatchRatePerSec > 0 {
+		g.Limiter = dispatch.NewLimiter(cfg.DispatchRatePerSec, clk, dispatch.RealSleep)
+	}
+
+	if cfg.TransitiondBreakerFailures > 0 {
+		g.Breaker = dispatch.NewBreaker(dispatch.BreakerConfig{
+			Failures:   cfg.TransitiondBreakerFailures,
+			OpenBaseMs: cfg.TransitiondBreakerOpenBaseMs,
+			OpenMaxMs:  cfg.TransitiondBreakerOpenMaxMs,
+		}, clk, dispatch.RealSleep, newJitter(), m)
+	}
+
+	if cfg.HoldoffMaxEntries > 0 {
+		g.Holdoff = dispatch.NewHoldoff(dispatch.HoldoffConfig{
+			BaseMs:     cfg.HoldoffBaseMs,
+			MaxMs:      cfg.HoldoffMaxMs,
+			MaxEntries: cfg.HoldoffMaxEntries,
+		}, newJitter(), m)
+	}
+
+	dl := observability.NewDropLogLimiter(cfg.DropLogIntervalMs, cfg.DropLogFullPerInterval, m)
+
+	return g, dl
 }
 
 func runDaemon(args []string) {
@@ -236,6 +285,8 @@ func runDaemon(args []string) {
 	trans := transition.NewClient(cfg.TransitionSocket, time.Duration(cfg.TransitionDialTimeoutMs)*time.Millisecond)
 
 	sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics, logger)
+	guard, dropLog := buildDispatchGuard(cfg, clk, metrics)
+	sched.SetGuard(guard)
 
 	sigCtx, stopSignal := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignal()
@@ -251,6 +302,8 @@ func runDaemon(args []string) {
 		)
 		workers[i].SetPendingCache(pendingCache)
 		workers[i].SetTransitionLane(lane)
+		workers[i].SetBreaker(guard.Breaker)
+		workers[i].SetHoldoff(guard.Holdoff)
 	}
 
 	deps := lifecycle.Deps{
@@ -262,6 +315,7 @@ func runDaemon(args []string) {
 		Inflight:  inf,
 		Metrics:   metrics,
 		Log:       logger,
+		DropLog:   dropLog,
 	}
 
 	_ = lifecycle.Run(sigCtx, deps)
