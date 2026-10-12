@@ -1,5 +1,5 @@
-// Purpose: Unit tests for lifecycle coordination (U-LC-01..U-LC-04).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.1, section 5.2, section 6.4; docs/PLANS/agent/FIX_v3.md §7.1; docs/PLANS/worker-v1/FIX_v2.md §2.2.
+// Purpose: Unit tests for lifecycle coordination (U-LC-01..U-LC-04) and the dropped-log summary (U-AB-26..U-AB-28).
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.1, section 5.2, section 6.4; docs/PLANS/agent/FIX_v3.md §7.1; docs/PLANS/worker-v1/FIX_v2.md §2.2; docs/PLANS/agent-backoff/PLAN_v1.md §7.3, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.4
 // Key Invariant: Verifies graceful shutdown, queue draining under grace, and Once single-pass execution.
 // Boundary: In-memory tests using fake stores, transitioner, and clock.
 
@@ -11,6 +11,8 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1046,5 +1048,477 @@ func TestU_WO_24(t *testing.T) {
 	}
 	if transitionCallsJ2.Load() != 0 {
 		t.Fatalf("expected 0 TRANSITION calls for j2, got %d", transitionCallsJ2.Load())
+	}
+}
+
+// U-AB-26: Run with DropLog full 1, interval 1 hour, fake transitioner: 5 jobs dropped for same reason and 2 jobs committed -> stdout has exactly 1 job dropped line, 2 job committed lines, 1 drop_summary line {logged 1, suppressed 4} after all job lines; job_log_suppressed=4.
+func TestU_AB_26(t *testing.T) {
+	clk := clock.NewFakeClock(time.Unix(300, 0))
+	ds := int64(60)
+
+	cfg := &config.ResolvedConfig{
+		ShutdownGraceMs:        1000,
+		SchedulerTickMs:        3600000,
+		CloseGraceMs:           0,
+		SchedulePageSize:       100,
+		DiscoverRpcTimeoutMs:   10000,
+		TransitionRpcTimeoutMs: 10000,
+		TransitionMaxAttempts:  3,
+		RetryBaseMs:            1,
+		RetryMaxMs:             5,
+		TransitionLaneSize:     0,
+		TransitionLaneCapacity: 0,
+		Policy: policy.Policy{
+			EWMAAlpha: 0.5,
+			Tiers: []policy.Tier{
+				{StorageClass: "STANDARD", MinScore: 1.0},
+				{StorageClass: "COLD", MinScore: 0.25},
+				{StorageClass: "GLACIER", MinScore: 0.0},
+			},
+			MaxEvalHorizonDays: 365,
+		},
+	}
+
+	schedStore := store.NewFakeScheduleStore()
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	ctlStore := store.NewFakeControlStore()
+	ctlStore.Set("", "b1", &protocol.BucketControl{BucketName: "b1", ShardVersion: 0, NumShards: 1, ReshardStatus: "ACTIVE"})
+	ctlCache := controlcache.New(ctlStore)
+	trans := transition.NewFakeTransitioner()
+	metrics := observability.NewMetrics()
+	q := queue.NewChannelQueue(50)
+	inf := inflight.NewSet()
+
+	schedOID, err := protocol.ScheduleOID(3, "", "b1", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID failed: %v", err)
+	}
+	oidState := protocol.StateOID("", "b1", 0, 0)
+
+	// Two committed keys r1, r2: same "recalc" fixture as TestU_WO_23
+	for _, key := range []string{"r1", "r2"} {
+		st := state.State{Generation: 1, Score: 2.0, LastEvalDay: 2, NextEvalDay: 3, LastCnt: 2}
+		raw, err := state.Encode(st)
+		if err != nil {
+			t.Fatalf("state.Encode failed: %v", err)
+		}
+		if err := stateStore.CAS(context.Background(), oidState, key, nil, raw); err != nil {
+			t.Fatalf("stateStore.CAS failed: %v", err)
+		}
+		if err := schedStore.Insert(context.Background(), schedOID, key); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+		cntOID := protocol.CounterOID("", "b1", 0, 1, 0)
+		counterStore.Set(cntOID, key, 4)
+	}
+
+	// Five dropped keys d1..d5: decode error -> state_corrupt
+	for _, key := range []string{"d1", "d2", "d3", "d4", "d5"} {
+		stateStore.Set(oidState, key, []byte("x"))
+		if err := schedStore.Insert(context.Background(), schedOID, key); err != nil {
+			t.Fatalf("schedStore.Insert failed: %v", err)
+		}
+	}
+
+	w := worker.NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
+	sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics, nil)
+
+	var out safeBuffer
+	logger := observability.NewLogger(&out)
+	dropLog := observability.NewDropLogLimiter(3600000, 1, metrics)
+
+	d := Deps{
+		Cfg:       cfg,
+		Scheduler: sched,
+		Workers:   []*worker.Worker{w},
+		Lane:      nil,
+		Queue:     q,
+		Inflight:  inf,
+		Metrics:   metrics,
+		Log:       logger,
+		DropLog:   dropLog,
+	}
+
+	sigCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- Run(sigCtx, d)
+	}()
+
+	// Poll (real time, every 10 ms, at most 5 s) until metrics.Snapshot(0, 0) has ResultCommitted == 2 and ResultDropped == 5; expired → t.Fatalf.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap := metrics.Snapshot(0, 0)
+		if snap.ResultCommitted == 2 && snap.ResultDropped == 5 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for committed=2, dropped=5 (snap: committed=%d, dropped=%d)", snap.ResultCommitted, snap.ResultDropped)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+
+	select {
+	case err := <-runErrCh:
+		if err != nil {
+			t.Fatalf("Run returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run timed out after cancel")
+	}
+
+	// Assertion (every stdout line parses as JSON, keep line indexes):
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	type indexedLog struct {
+		lineIdx int
+		data    map[string]any
+	}
+	var jobLogs []indexedLog
+	var summaryLogs []indexedLog
+
+	for i, l := range lines {
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" {
+			continue
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+			t.Fatalf("line %d unmarshal failed: %v, text: %s", i, err, trimmed)
+		}
+		ev, _ := parsed["event"].(string)
+		if ev == "job" {
+			jobLogs = append(jobLogs, indexedLog{lineIdx: i, data: parsed})
+		} else if ev == "drop_summary" {
+			summaryLogs = append(summaryLogs, indexedLog{lineIdx: i, data: parsed})
+		}
+	}
+
+	// 1. Lines with event = job: exactly 3.
+	if len(jobLogs) != 3 {
+		t.Fatalf("expected exactly 3 job log lines, got %d", len(jobLogs))
+	}
+	var droppedCount int
+	var committedKeys []string
+	maxJobLineIdx := -1
+	for _, jl := range jobLogs {
+		if jl.lineIdx > maxJobLineIdx {
+			maxJobLineIdx = jl.lineIdx
+		}
+		res, _ := jl.data["result"].(string)
+		if res == "dropped" {
+			droppedCount++
+			if dr, _ := jl.data["drop_reason"].(string); dr != "state_corrupt" {
+				t.Fatalf("expected dropped job drop_reason=state_corrupt, got %s", dr)
+			}
+		} else if res == "committed" {
+			kHex, _ := jl.data["key_hex"].(string)
+			committedKeys = append(committedKeys, kHex)
+		}
+	}
+	if droppedCount != 1 {
+		t.Fatalf("expected exactly 1 dropped job log line, got %d", droppedCount)
+	}
+	expectedHexR1 := hex.EncodeToString([]byte("r1"))
+	expectedHexR2 := hex.EncodeToString([]byte("r2"))
+	if len(committedKeys) != 2 {
+		t.Fatalf("expected 2 committed job log lines, got %d", len(committedKeys))
+	}
+	if !((committedKeys[0] == expectedHexR1 && committedKeys[1] == expectedHexR2) ||
+		(committedKeys[0] == expectedHexR2 && committedKeys[1] == expectedHexR1)) {
+		t.Fatalf("expected committed key_hex [%s, %s], got %v", expectedHexR1, expectedHexR2, committedKeys)
+	}
+
+	// 2. Lines with event = drop_summary: exactly 1, drop_reason = state_corrupt, interval_ms = 3600000, logged = 1, suppressed = 4;
+	// its line index is greater than that of every job line.
+	if len(summaryLogs) != 1 {
+		t.Fatalf("expected exactly 1 drop_summary line, got %d", len(summaryLogs))
+	}
+	sumData := summaryLogs[0].data
+	if dr, _ := sumData["drop_reason"].(string); dr != "state_corrupt" {
+		t.Fatalf("expected summary drop_reason=state_corrupt, got %s", dr)
+	}
+	if intMs, _ := sumData["interval_ms"].(float64); int64(intMs) != 3600000 {
+		t.Fatalf("expected summary interval_ms=3600000, got %v", sumData["interval_ms"])
+	}
+	if logged, _ := sumData["logged"].(float64); uint64(logged) != 1 {
+		t.Fatalf("expected summary logged=1, got %v", sumData["logged"])
+	}
+	if suppressed, _ := sumData["suppressed"].(float64); uint64(suppressed) != 4 {
+		t.Fatalf("expected summary suppressed=4, got %v", sumData["suppressed"])
+	}
+	if summaryLogs[0].lineIdx <= maxJobLineIdx {
+		t.Fatalf("expected drop_summary line index (%d) > max job line index (%d)", summaryLogs[0].lineIdx, maxJobLineIdx)
+	}
+
+	// 3. metrics.Snapshot(0, 0).JobLogSuppressed == 4
+	if snap := metrics.Snapshot(0, 0); snap.JobLogSuppressed != 4 {
+		t.Fatalf("expected JobLogSuppressed=4, got %d", snap.JobLogSuppressed)
+	}
+}
+
+// U-AB-27: Run with DropLog full 1, interval 100 ms (real time), 50 dropped jobs spread over ~500 ms:
+// total logged+suppressed across all drop_summary = 50; total logged = number of job dropped lines on stdout;
+// all drop_summary have logged <= 1; before stopping Run there are >= 2 drop_summary lines (periodic flush).
+func TestU_AB_27(t *testing.T) {
+	clk := clock.NewFakeClock(time.Unix(200, 0))
+	ds := int64(60)
+
+	cfg := &config.ResolvedConfig{
+		ShutdownGraceMs: 1000,
+		SchedulerTickMs: 3600000,
+		CloseGraceMs:    0,
+		Policy: policy.Policy{
+			EWMAAlpha:          0.5,
+			MaxEvalHorizonDays: 365,
+		},
+	}
+
+	schedStore := store.NewFakeScheduleStore()
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	ctlStore := store.NewFakeControlStore() // empty -> drops control_missing
+	ctlCache := controlcache.New(ctlStore)
+	trans := transition.NewFakeTransitioner()
+	metrics := observability.NewMetrics()
+	q := queue.NewChannelQueue(64)
+	inf := inflight.NewSet()
+	sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics, nil)
+
+	w := worker.NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
+
+	var out safeBuffer
+	logger := observability.NewLogger(&out)
+	dropLog := observability.NewDropLogLimiter(100, 1, metrics)
+
+	d := Deps{
+		Cfg:       cfg,
+		Scheduler: sched,
+		Workers:   []*worker.Worker{w},
+		Queue:     q,
+		Inflight:  inf,
+		Metrics:   metrics,
+		Log:       logger,
+		DropLog:   dropLog,
+	}
+
+	sigCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- Run(sigCtx, d)
+	}()
+
+	for i := 0; i < 50; i++ {
+		j := job.Job{
+			Day:            1,
+			Tenant:         "",
+			BucketInstance: "b_missing",
+			ShardVersion:   0,
+			Shard:          0,
+			Key:            fmt.Sprintf("d%02d", i),
+		}
+		if err := q.Push(context.Background(), j); err != nil {
+			t.Fatalf("push job %d failed: %v", i, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap := metrics.Snapshot(0, 0)
+		if snap.ResultDropped == 50 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for 50 dropped jobs (got %d)", snap.ResultDropped)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	time.Sleep(250 * time.Millisecond)
+	pre := out.String()
+
+	cancel()
+
+	select {
+	case err := <-runErrCh:
+		if err != nil {
+			t.Fatalf("Run returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run timed out after cancel")
+	}
+
+	// Assertion 4: In pre (before cancel): number of drop_summary lines >= 2
+	preSummaryCount := 0
+	for _, l := range strings.Split(strings.TrimSpace(pre), "\n") {
+		var m map[string]any
+		if json.Unmarshal([]byte(l), &m) == nil && m["event"] == "drop_summary" {
+			preSummaryCount++
+		}
+	}
+	if preSummaryCount < 2 {
+		t.Fatalf("expected at least 2 drop_summary lines in pre (periodic flush), got %d", preSummaryCount)
+	}
+
+	// Parse the whole stdout
+	allLines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	jobDropControlMissingCount := 0
+	var sumLogged uint64
+	var sumSuppressed uint64
+
+	for _, l := range allLines {
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+			t.Fatalf("unmarshal failed: %v", err)
+		}
+		ev, _ := m["event"].(string)
+		if ev == "job" {
+			dr, _ := m["drop_reason"].(string)
+			if dr == "control_missing" {
+				jobDropControlMissingCount++
+			}
+		} else if ev == "drop_summary" {
+			dr, _ := m["drop_reason"].(string)
+			if dr == "control_missing" {
+				logged := uint64(m["logged"].(float64))
+				suppressed := uint64(m["suppressed"].(float64))
+				intMs := int64(m["interval_ms"].(float64))
+
+				// Assertion 3: Each of those drop_summary lines has logged <= 1 and interval_ms = 100
+				if logged > 1 {
+					t.Fatalf("expected logged <= 1, got %d", logged)
+				}
+				if intMs != 100 {
+					t.Fatalf("expected interval_ms == 100, got %d", intMs)
+				}
+
+				sumLogged += logged
+				sumSuppressed += suppressed
+			}
+		}
+	}
+
+	// Assertion 1: Over the whole stdout: Σ(logged + suppressed) over all drop_summary lines with drop_reason = control_missing = 50.
+	if sumLogged+sumSuppressed != 50 {
+		t.Fatalf("expected sum(logged + suppressed) == 50, got %d", sumLogged+sumSuppressed)
+	}
+
+	// Assertion 2: Σ logged of those lines = number of event = job lines with drop_reason = control_missing.
+	if int(sumLogged) != jobDropControlMissingCount {
+		t.Fatalf("expected sumLogged (%d) == jobDropControlMissingCount (%d)", sumLogged, jobDropControlMissingCount)
+	}
+
+	// Assertion 5: JobLogSuppressed = Σ suppressed.
+	if snap := metrics.Snapshot(0, 0); snap.JobLogSuppressed != sumSuppressed {
+		t.Fatalf("expected JobLogSuppressed == %d, got %d", sumSuppressed, snap.JobLogSuppressed)
+	}
+}
+
+// U-AB-28: Once with non-nil Deps.DropLog: all dropped jobs have job log lines, no drop_summary line.
+func TestU_AB_28(t *testing.T) {
+	nowSec := int64(150)
+	clk := clock.NewFakeClock(time.Unix(nowSec, 0))
+	ds := int64(60)
+
+	cfg := &config.ResolvedConfig{
+		ShutdownGraceMs: 50,
+		CloseGraceMs:    0,
+		Policy: policy.Policy{
+			EWMAAlpha:          0.5,
+			MaxEvalHorizonDays: 365,
+		},
+	}
+
+	schedStore := store.NewFakeScheduleStore()
+	stateStore := store.NewFakeStateStore()
+	counterStore := store.NewFakeCounterStore()
+	ctlStore := store.NewFakeControlStore() // empty -> drops control_missing
+	ctlCache := controlcache.New(ctlStore)
+	trans := transition.NewFakeTransitioner()
+	metrics := observability.NewMetrics()
+	q := queue.NewChannelQueue(20)
+	inf := inflight.NewSet()
+
+	// Insert 10 schedule entries
+	oid, err := protocol.ScheduleOID(1, "", "b_missing", 0, 0)
+	if err != nil {
+		t.Fatalf("ScheduleOID failed: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		if err := schedStore.Insert(context.Background(), oid, fmt.Sprintf("k%d", i)); err != nil {
+			t.Fatalf("Insert failed: %v", err)
+		}
+	}
+
+	w := worker.NewWorker(0, cfg, ds, []uint32{1}, clk, stateStore, counterStore, schedStore, ctlCache, trans, metrics, inf, nil)
+	sched := scheduler.NewScheduler(cfg, ds, clk, schedStore, q, inf, metrics, nil)
+
+	dropLog := observability.NewDropLogLimiter(60000, 2, metrics)
+	var out safeBuffer
+	logger := observability.NewLogger(&out)
+
+	d := Deps{
+		Cfg:       cfg,
+		Scheduler: sched,
+		Workers:   []*worker.Worker{w},
+		Queue:     q,
+		Inflight:  inf,
+		Metrics:   metrics,
+		Log:       logger,
+		DropLog:   dropLog,
+	}
+
+	sigCtx := context.Background()
+	sel := scheduler.Selection{
+		ClosedDay: 1,
+	}
+
+	summary, err := Once(sigCtx, d, sel)
+	if err != nil {
+		t.Fatalf("Once failed: %v", err)
+	}
+
+	if summary.Dropped != 10 {
+		t.Fatalf("expected 10 dropped in summary, got %d", summary.Dropped)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	jobLogCount := 0
+	summaryCount := 0
+
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(l), &parsed); err != nil {
+			t.Fatalf("unmarshal line failed: %v", err)
+		}
+		if parsed["event"] == "job" {
+			jobLogCount++
+		} else if parsed["event"] == "drop_summary" {
+			summaryCount++
+		}
+	}
+
+	if jobLogCount != 10 {
+		t.Fatalf("expected 10 job log lines, got %d", jobLogCount)
+	}
+	if summaryCount != 0 {
+		t.Fatalf("expected 0 drop_summary lines in Once, got %d", summaryCount)
+	}
+	if snap := metrics.Snapshot(0, 0); snap.JobLogSuppressed != 0 {
+		t.Fatalf("expected job_log_suppressed=0 in Once, got %d", snap.JobLogSuppressed)
 	}
 }
