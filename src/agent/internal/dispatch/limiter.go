@@ -1,5 +1,5 @@
 // Purpose: Token bucket rate limiter for scheduler job dispatch.
-// Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §4, §4.1
+// Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §4, §4.1; docs/PLANS/agent-backoff/FIX_v1.md §3.1
 // Key Invariant: ABI6: in-memory dispatch guards only; agent does not write State or Schedule Store for backoff.
 // Boundary: In-memory dispatch guards; no RADOS or transitiond I/O.
 
@@ -65,12 +65,17 @@ func NewLimiter(ratePerSec int, clk clock.Clock, sleep SleepFunc) *Limiter {
 	}
 }
 
-// Wait waits for a token. Returns slept = true if sleep was called at least once.
+// Wait waits for a token. Context error before taking a token returns ctx.Err()
+// and leaves the bucket unchanged; slept is true once sleep has been called.
 func (l *Limiter) Wait(ctx context.Context) (slept bool, err error) {
 	if l == nil {
 		return false, nil
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return slept, err
+		}
+
 		l.mu.Lock()
 		now := l.clk.Now()
 		elapsed := now.Sub(l.lastRefill)
@@ -95,12 +100,9 @@ func (l *Limiter) Wait(ctx context.Context) (slept bool, err error) {
 		}
 		l.mu.Unlock()
 
-		if err := ctx.Err(); err != nil {
-			return slept, err
-		}
+		slept = true
 		if err := l.sleep(ctx, dur); err != nil {
 			return slept, err
 		}
-		slept = true
 	}
 }

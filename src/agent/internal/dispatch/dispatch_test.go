@@ -1,5 +1,5 @@
-// Purpose: Unit tests for dispatch limiter, breaker, and holdoff (U-AB-01..09).
-// Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §4, §9.1
+// Purpose: Unit tests for dispatch limiter, breaker, and holdoff (U-AB-01..09, U-AB-31..32).
+// Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §4, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.1–§3.3
 // Key Invariant: ABI6: in-memory dispatch guards only; agent does not write State or Schedule Store for backoff.
 // Boundary: In-memory unit tests; uses fake clock and deterministic jitter.
 
@@ -488,11 +488,19 @@ func TestU_AB_08(t *testing.T) {
 
 // U-AB-09: Run 8 goroutines in parallel calling Limiter.Wait, Breaker Record*/IsOpen, Holdoff Fail/Blocked/Clear under -race: no data race, no panic
 func TestU_AB_09(t *testing.T) {
-	clk := clock.NewRealClock()
+	clk := clock.NewFakeClock(time.Unix(1_000_000, 0))
+	sleep := func(ctx context.Context, d time.Duration) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		clk.Advance(d)
+		return nil
+	}
+	jitter := func() float64 { return 0.5 }
 	m := observability.NewMetrics()
-	l := NewLimiter(10000, clk, RealSleep)
-	b := NewBreaker(BreakerConfig{Failures: 3, OpenBaseMs: 10, OpenMaxMs: 100}, clk, RealSleep, nil, m)
-	h := NewHoldoff(HoldoffConfig{BaseMs: 10, MaxMs: 100, MaxEntries: 1000}, nil, m)
+	l := NewLimiter(10000, clk, sleep)
+	b := NewBreaker(BreakerConfig{Failures: 3, OpenBaseMs: 10, OpenMaxMs: 100}, clk, sleep, jitter, m)
+	h := NewHoldoff(HoldoffConfig{BaseMs: 10, MaxMs: 100, MaxEntries: 1000}, jitter, m)
 
 	var wg sync.WaitGroup
 	ctx := context.Background()
@@ -503,16 +511,20 @@ func TestU_AB_09(t *testing.T) {
 			defer wg.Done()
 			key := fmt.Sprintf("key-%d", id)
 			for j := 0; j < 50; j++ {
-				_, _ = l.Wait(ctx)
+				if _, err := l.Wait(ctx); err != nil {
+					t.Errorf("goroutine %d iter %d: Limiter.Wait failed: %v", id, j, err)
+				}
 				if j%2 == 0 {
 					b.RecordFailure()
 				} else {
 					b.RecordSuccess()
 				}
 				_ = b.IsOpen()
-				_ = b.WaitClosed(ctx)
+				if err := b.WaitClosed(ctx); err != nil {
+					t.Errorf("goroutine %d iter %d: Breaker.WaitClosed failed: %v", id, j, err)
+				}
 
-				nowMs := uint64(time.Now().UnixNano() / int64(time.Millisecond))
+				nowMs := uint64(clk.Now().UnixMilli())
 				h.Fail(key, nowMs)
 				_ = h.Blocked(key, nowMs)
 				if j%10 == 0 {
@@ -524,4 +536,172 @@ func TestU_AB_09(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+// U-AB-31: Limiter rate 10, fake clock: ctx already canceled while the bucket is full → (false, context.Canceled), 0 sleeps, the next 10 Waits do not sleep; out of tokens, fake sleep cancels ctx, advances the clock 100 ms and returns nil → (true, context.Canceled), the next Wait does not sleep; fake sleep returns context.Canceled → (true, context.Canceled)
+func TestU_AB_31(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clk := clock.NewFakeClock(t0)
+
+	var sleepCount int
+	var lastDur time.Duration
+	var cancelFn context.CancelFunc
+	mode := ""
+
+	sleepFn := func(ctx context.Context, d time.Duration) error {
+		sleepCount++
+		lastDur = d
+		switch mode {
+		case "cancelThenNil":
+			if cancelFn != nil {
+				cancelFn()
+			}
+			clk.Advance(d)
+			return nil
+		case "returnCanceled":
+			return context.Canceled
+		default:
+			return nil
+		}
+	}
+
+	l := NewLimiter(10, clk, sleepFn)
+
+	// Step 1: Bucket full. ctx already cancel()ed before the call -> (false, context.Canceled), 0 sleeps
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	cancel1()
+	slept, err := l.Wait(ctx1)
+	if slept {
+		t.Fatalf("step 1: expected slept=false, got true")
+	}
+	if !errorsIs(err, context.Canceled) {
+		t.Fatalf("step 1: expected context.Canceled, got %v", err)
+	}
+	if sleepCount != 0 {
+		t.Fatalf("step 1: expected 0 sleeps, got %d", sleepCount)
+	}
+
+	// Step 2: 10 calls to Wait(context.Background()), clock stopped -> each time (false, nil), 0 sleeps
+	for i := 0; i < 10; i++ {
+		slept, err := l.Wait(context.Background())
+		if slept {
+			t.Fatalf("step 2 call %d: expected slept=false, got true", i)
+		}
+		if err != nil {
+			t.Fatalf("step 2 call %d: unexpected error %v", i, err)
+		}
+	}
+	if sleepCount != 0 {
+		t.Fatalf("step 2: expected sleepCount=0, got %d", sleepCount)
+	}
+
+	// Step 3: mode = cancelThenNil: sleep calls cancel() of the new ctx, clk.Advance(d), returns nil.
+	// Call Wait(ctx) -> returns (true, context.Canceled); sleep count = 1; d = 100 ms (±1 ms)
+	mode = "cancelThenNil"
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	cancelFn = cancel3
+	slept, err = l.Wait(ctx3)
+	if !slept {
+		t.Fatalf("step 3: expected slept=true, got false")
+	}
+	if !errorsIs(err, context.Canceled) {
+		t.Fatalf("step 3: expected context.Canceled, got %v", err)
+	}
+	if sleepCount != 1 {
+		t.Fatalf("step 3: expected sleepCount=1, got %d", sleepCount)
+	}
+	diff := math.Abs(float64(lastDur - 100*time.Millisecond))
+	if diff > float64(time.Millisecond) {
+		t.Fatalf("step 3: expected sleep ~100ms, got %v", lastDur)
+	}
+
+	// Step 4: Wait(context.Background()), clock stopped -> (false, nil); sleep count still = 1
+	slept, err = l.Wait(context.Background())
+	if slept {
+		t.Fatalf("step 4: expected slept=false, got true")
+	}
+	if err != nil {
+		t.Fatalf("step 4: unexpected error %v", err)
+	}
+	if sleepCount != 1 {
+		t.Fatalf("step 4: expected sleepCount=1, got %d", sleepCount)
+	}
+
+	// Step 5: mode = returnCanceled: sleep returns context.Canceled, clock does not advance.
+	// Call Wait with a new, uncanceled ctx -> returns (true, context.Canceled); sleep count = 2
+	mode = "returnCanceled"
+	ctx5 := context.Background()
+	slept, err = l.Wait(ctx5)
+	if !slept {
+		t.Fatalf("step 5: expected slept=true, got false")
+	}
+	if !errorsIs(err, context.Canceled) {
+		t.Fatalf("step 5: expected context.Canceled, got %v", err)
+	}
+	if sleepCount != 2 {
+		t.Fatalf("step 5: expected sleepCount=2, got %d", sleepCount)
+	}
+}
+
+// U-AB-32: Breaker failures 1, base 1000, max 4000, jitter 1: open at t0; clock reaches t0+1000, RecordFailure before any IsOpen/WaitClosed is ignored (breaker_opens=1, breaker_open=1); IsOpen=false (probing, breaker_open=0); RecordFailure → open for 2000 ms (IsOpen=true at t0+2999, false at t0+3000), breaker_opens=2
+func TestU_AB_32(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clk := clock.NewFakeClock(t0)
+	m := observability.NewMetrics()
+	b := NewBreaker(BreakerConfig{Failures: 1, OpenBaseMs: 1000, OpenMaxMs: 4000}, clk, nil, func() float64 { return 1.0 }, m)
+
+	// Step 1: RecordFailure() -> IsOpen() = true; breaker_opens = 1, breaker_open = 1
+	b.RecordFailure()
+	if !b.IsOpen() {
+		t.Fatalf("step 1: expected IsOpen()=true")
+	}
+	snap := m.Snapshot(0, 0)
+	if snap.BreakerOpens != 1 {
+		t.Fatalf("step 1: expected BreakerOpens=1, got %d", snap.BreakerOpens)
+	}
+	if snap.BreakerOpen != 1 {
+		t.Fatalf("step 1: expected BreakerOpen=1, got %d", snap.BreakerOpen)
+	}
+
+	// Step 2: clk.Advance(1000 ms); RecordFailure() (without calling IsOpen/WaitClosed first) -> breaker_opens = 1, breaker_open = 1
+	clk.Advance(1000 * time.Millisecond)
+	b.RecordFailure()
+	snap = m.Snapshot(0, 0)
+	if snap.BreakerOpens != 1 {
+		t.Fatalf("step 2: expected BreakerOpens=1, got %d", snap.BreakerOpens)
+	}
+	if snap.BreakerOpen != 1 {
+		t.Fatalf("step 2: expected BreakerOpen=1, got %d", snap.BreakerOpen)
+	}
+
+	// Step 3: IsOpen() -> false; breaker_open = 0
+	if b.IsOpen() {
+		t.Fatalf("step 3: expected IsOpen()=false")
+	}
+	snap = m.Snapshot(0, 0)
+	if snap.BreakerOpen != 0 {
+		t.Fatalf("step 3: expected BreakerOpen=0, got %d", snap.BreakerOpen)
+	}
+
+	// Step 4: RecordFailure() -> IsOpen() = true; breaker_opens = 2
+	b.RecordFailure()
+	if !b.IsOpen() {
+		t.Fatalf("step 4: expected IsOpen()=true")
+	}
+	snap = m.Snapshot(0, 0)
+	if snap.BreakerOpens != 2 {
+		t.Fatalf("step 4: expected BreakerOpens=2, got %d", snap.BreakerOpens)
+	}
+
+	// Step 5: clk.Advance(1999 ms) -> IsOpen() = true
+	clk.Advance(1999 * time.Millisecond)
+	if !b.IsOpen() {
+		t.Fatalf("step 5: expected IsOpen()=true at t0+2999ms")
+	}
+
+	// Step 6: clk.Advance(1 ms) -> IsOpen() = false
+	clk.Advance(1 * time.Millisecond)
+	if b.IsOpen() {
+		t.Fatalf("step 6: expected IsOpen()=false at t0+3000ms")
+	}
 }
