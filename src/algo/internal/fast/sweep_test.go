@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -575,7 +576,7 @@ func TestU_SW_06(t *testing.T) {
 					t.Fatalf("expected 1 candidate from single restart CD, got %d", len(singleRes))
 				}
 				res := singleRes[0]
-				if fast.Better(initCand, res) {
+				if res.ID != initCand.ID && fast.Better(initCand, res) {
 					t.Errorf("restart %d: CD result is worse than initial point according to Better", r)
 				}
 			}
@@ -1686,5 +1687,259 @@ func TestU_SW_22(t *testing.T) {
 
 	if !hasPositiveOracleT23 {
 		t.Fatal("expected at least one combination with T in {2, 3} to have oracle pair count > 0")
+	}
+}
+
+// TestU_SW_23 tests Better tie-break order per PLAN_v1 §3.4.
+func TestU_SW_23(t *testing.T) {
+	cases := []struct {
+		name         string
+		a, b         artifact.CandidateA
+		wantBetterAB bool
+		wantBetterBA bool
+	}{
+		{
+			name:         "row 1",
+			a:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.5},
+			b:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 11}, Alpha: 0.1},
+			wantBetterAB: true,
+			wantBetterBA: false,
+		},
+		{
+			name:         "row 2",
+			a:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.1, Theta: []float64{0.5, 0.2}},
+			b:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.5, Theta: []float64{0.5, 0.2}},
+			wantBetterAB: true,
+			wantBetterBA: false,
+		},
+		{
+			name:         "row 3",
+			a:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.1, Theta: []float64{0.4, 0.3}},
+			b:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.1, Theta: []float64{0.5, 0.1}},
+			wantBetterAB: true,
+			wantBetterBA: false,
+		},
+		{
+			name:         "row 4",
+			a:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.1, Theta: []float64{0.5, 0.1}},
+			b:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.1, Theta: []float64{0.5, 0.2}},
+			wantBetterAB: true,
+			wantBetterBA: false,
+		},
+		{
+			name:         "row 5",
+			a:            artifact.CandidateA{Feasible: false, Violation: 1, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.1},
+			b:            artifact.CandidateA{Feasible: false, Violation: 1, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.5},
+			wantBetterAB: true,
+			wantBetterBA: false,
+		},
+		{
+			name:         "row 6",
+			a:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.1, Theta: []float64{0.5, 0.2}, MinObjectSizeBytes: 0},
+			b:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.1, Theta: []float64{0.5, 0.2}, MinObjectSizeBytes: 4096},
+			wantBetterAB: true,
+			wantBetterBA: false,
+		},
+		{
+			name:         "row 7",
+			a:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 20}, Alpha: 0.9},
+			b:            artifact.CandidateA{Feasible: false, Violation: 0.1, Train: artifact.WindowMetrics{Total: 1}, Alpha: 0.01},
+			wantBetterAB: true,
+			wantBetterBA: false,
+		},
+		{
+			name:         "row 8",
+			a:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.1, Theta: []float64{0.5, 0.2}, MinObjectSizeBytes: 0},
+			b:            artifact.CandidateA{Feasible: true, Train: artifact.WindowMetrics{Total: 10}, Alpha: 0.1, Theta: []float64{0.5, 0.2}, MinObjectSizeBytes: 0},
+			wantBetterAB: false,
+			wantBetterBA: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotAB := fast.Better(tc.a, tc.b)
+			if gotAB != tc.wantBetterAB {
+				t.Errorf("Better(a, b) = %v, want %v", gotAB, tc.wantBetterAB)
+			}
+			gotBA := fast.Better(tc.b, tc.a)
+			if gotBA != tc.wantBetterBA {
+				t.Errorf("Better(b, a) = %v, want %v", gotBA, tc.wantBetterBA)
+			}
+		})
+	}
+}
+
+// TestU_SW_24 verifies that sweep keeps the most conservative candidate on a train-cost plateau per PLAN_v1 §3.4.
+func TestU_SW_24(t *testing.T) {
+	root := findAlgoRoot(t)
+	cm, err := cost.Load(filepath.Join(root, "examples", "cost.aws-us-east-1.json"))
+	if err != nil {
+		t.Fatalf("load cost: %v", err)
+	}
+
+	tiers := []string{"STANDARD", "COLD", "GLACIER"}
+	nObjects := 5
+	nDays := 10
+	rows := make([]trace.Row, nObjects)
+	for i := 0; i < nObjects; i++ {
+		counts := make([]uint32, nDays)
+		counts[0] = 1 // PUT on day 0, y_0 >= 1 per spec; no other accesses
+		rows[i] = trace.Row{
+			ID:     fmt.Sprintf("obj_%07d", i),
+			Class:  "decay",
+			Counts: counts,
+		}
+	}
+	tr := &trace.CountTrace{
+		Meta: trace.Meta{
+			Schema:   "rgw-tiering-algo/trace/v2",
+			Source:   "test",
+			NDays:    int64(nDays),
+			NObjects: int64(nObjects),
+		},
+		Rows: rows,
+	}
+	ds, err := aggregate.Build(tr, 4096)
+	if err != nil {
+		t.Fatalf("aggregate.Build: %v", err)
+	}
+
+	thetaGrid := []float64{0.0001, 0.0005, 0.001, 0.005, 0.05}
+	alphaGrid := []float64{0.01, 0.05}
+
+	basePol := policy.Policy{
+		EWMAAlpha: 0.01,
+		Tiers: []policy.Tier{
+			{StorageClass: "STANDARD", MinScore: 0.05},
+			{StorageClass: "COLD", MinScore: 0.01},
+			{StorageClass: "GLACIER", MinScore: 0.0},
+		},
+		MinObjectSizeBytes: 0,
+		DeferDays:          1,
+		MaxEvalHorizonDays: 10,
+	}
+
+	windows := config.Windows{
+		Start:      0,
+		TrainStart: 0,
+		Split:      2,
+		End:        10,
+	}
+
+	exp := &config.Experiment{
+		Objective:    config.ObjectiveConfig{Minimize: "total_cost"},
+		AlphaGrid:    alphaGrid,
+		RefineRounds: 0,
+		KPerAlpha:    10,
+		TopK:         10,
+		Workers:      1,
+		MaxRecords:   100000,
+	}
+
+	sweep, err := fast.Sweep(ds, cm, basePol, 0, windows, thetaGrid, exp, nil)
+	if err != nil {
+		t.Fatalf("fast.Sweep: %v", err)
+	}
+
+	// (c) Positive control: dataset has at least two alphas that tie on minimum train cost,
+	// and for each alpha there are at least two candidates tied on that train cost with 0 moves in train.
+	if len(sweep.Alphas) < 2 {
+		t.Fatalf("expected >= 2 alphas, got %d", len(sweep.Alphas))
+	}
+	if sweep.Alphas[0].BestUnconstrained.Train.Total != sweep.Alphas[1].BestUnconstrained.Train.Total {
+		t.Fatalf("positive control failed: alpha 0 train %g != alpha 1 train %g",
+			sweep.Alphas[0].BestUnconstrained.Train.Total, sweep.Alphas[1].BestUnconstrained.Train.Total)
+	}
+
+	sumMoves := func(m artifact.WindowMetrics) int64 {
+		var s int64
+		for _, count := range m.Transitions {
+			s += count
+		}
+		return s
+	}
+
+	for _, aArt := range sweep.Alphas {
+		minT := aArt.BestUnconstrained.Train.Total
+		tiedZeroMoveCount := 0
+		for _, cand := range aArt.Kept {
+			if cand.Train.Total == minT && sumMoves(cand.Train) == 0 {
+				tiedZeroMoveCount++
+			}
+		}
+		if tiedZeroMoveCount < 2 {
+			t.Fatalf("positive control failed: alpha %g has %d candidates tied on min train with 0 moves, want >= 2",
+				aArt.Alpha, tiedZeroMoveCount)
+		}
+	}
+
+	// (a) For each alpha: kept[0] and best_unconstrained have the lexicographically smallest theta
+	// among candidates with the minimum train.total of that alpha.
+	// Expected value computed by independent brute-force Evaluate on the grid without calling Better.
+	for _, aArt := range sweep.Alphas {
+		var bestTheta []float64
+		var minTrainVal float64
+		first := true
+
+		for i := 0; i < len(thetaGrid); i++ {
+			for j := 0; j < len(thetaGrid); j++ {
+				if i <= j {
+					continue
+				}
+				candTheta := []float64{thetaGrid[i], thetaGrid[j]}
+				mTrain, _, err := fast.Evaluate(ds, cm, tiers, 0, aArt.Alpha, candTheta, 0, windows)
+				if err != nil {
+					t.Fatalf("Evaluate error: %v", err)
+				}
+				if first || mTrain.Total < minTrainVal {
+					minTrainVal = mTrain.Total
+					bestTheta = candTheta
+					first = false
+				} else if mTrain.Total == minTrainVal {
+					isSmaller := false
+					for idx := 0; idx < len(candTheta) && idx < len(bestTheta); idx++ {
+						if candTheta[idx] < bestTheta[idx] {
+							isSmaller = true
+							break
+						} else if candTheta[idx] > bestTheta[idx] {
+							break
+						}
+					}
+					if isSmaller {
+						bestTheta = candTheta
+					}
+				}
+			}
+		}
+
+		if !reflect.DeepEqual(aArt.Kept[0].Theta, bestTheta) {
+			t.Errorf("alpha %g: kept[0].Theta = %v, want lexicographically smallest %v",
+				aArt.Alpha, aArt.Kept[0].Theta, bestTheta)
+		}
+		if !reflect.DeepEqual(aArt.BestUnconstrained.Theta, bestTheta) {
+			t.Errorf("alpha %g: best_unconstrained.Theta = %v, want lexicographically smallest %v",
+				aArt.Alpha, aArt.BestUnconstrained.Theta, bestTheta)
+		}
+	}
+
+	// (b) The first element of top_k has the smallest alpha among alphas with the smallest train cost.
+	minTrainOverall := sweep.Alphas[0].BestUnconstrained.Train.Total
+	var minAlphaForMinTrain float64
+	firstAlpha := true
+	for _, aArt := range sweep.Alphas {
+		if aArt.BestUnconstrained.Train.Total == minTrainOverall {
+			if firstAlpha || aArt.Alpha < minAlphaForMinTrain {
+				minAlphaForMinTrain = aArt.Alpha
+				firstAlpha = false
+			}
+		}
+	}
+
+	if len(sweep.TopK) == 0 {
+		t.Fatal("expected non-empty TopK")
+	}
+	if sweep.TopK[0].Alpha != minAlphaForMinTrain {
+		t.Errorf("top_k[0].Alpha = %g, want %g", sweep.TopK[0].Alpha, minAlphaForMinTrain)
 	}
 }

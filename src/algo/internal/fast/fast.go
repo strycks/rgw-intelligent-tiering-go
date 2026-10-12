@@ -130,7 +130,8 @@ func FormatCandidateID(alpha float64, theta []float64, m int64) string {
 	return artifact.FormatCandidateID(alpha, theta, m)
 }
 
-// Better determines whether candidate a is preferred over candidate b per §6.8.
+// Better determines whether candidate a is preferred over candidate b per §6.8;
+// ties on train cost prefer the more conservative candidate: smaller alpha, then lexicographically smaller theta, then smaller min object size.
 func Better(a, b artifact.CandidateA) bool {
 	if a.Feasible != b.Feasible {
 		return a.Feasible
@@ -148,11 +149,11 @@ func Better(a, b artifact.CandidateA) bool {
 		}
 	}
 	if a.Alpha != b.Alpha {
-		return a.Alpha > b.Alpha
+		return a.Alpha < b.Alpha
 	}
 	for i := 0; i < len(a.Theta) && i < len(b.Theta); i++ {
 		if a.Theta[i] != b.Theta[i] {
-			return a.Theta[i] > b.Theta[i]
+			return a.Theta[i] < b.Theta[i]
 		}
 	}
 	return a.MinObjectSizeBytes < b.MinObjectSizeBytes

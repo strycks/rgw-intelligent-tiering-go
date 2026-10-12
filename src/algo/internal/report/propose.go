@@ -19,6 +19,7 @@ import (
 	"github.com/strycks/rgw-tiering-algo/internal/config"
 )
 
+// must stay identical to fast.Better
 func candBetter(a, b artifact.CandidateB) bool {
 	if a.Feasible != b.Feasible {
 		return a.Feasible
@@ -36,11 +37,11 @@ func candBetter(a, b artifact.CandidateB) bool {
 		}
 	}
 	if a.Alpha != b.Alpha {
-		return a.Alpha > b.Alpha
+		return a.Alpha < b.Alpha
 	}
 	for i := 0; i < len(a.Theta) && i < len(b.Theta); i++ {
 		if a.Theta[i] != b.Theta[i] {
-			return a.Theta[i] > b.Theta[i]
+			return a.Theta[i] < b.Theta[i]
 		}
 	}
 	return a.MinObjectSizeBytes < b.MinObjectSizeBytes

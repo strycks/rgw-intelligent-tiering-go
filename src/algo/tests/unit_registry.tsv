@@ -103,3 +103,6 @@ U-PROP-04	internal/report	TestU_PROP_04	Proposal and report treat non-ENOENT sta
 U-SUM-01	internal/report	TestU_SUM_01	Trace summary manual metrics calculation and invariant verification	active
 U-MAN-01	cmd/rgw-tiering-sim	TestU_MAN_01	Manifest absolute input paths and fail-closed handling on unreadable inputs	active
 U-LOG-01	cmd/rgw-tiering-sim	TestU_LOG_01	Run logs report the full window from train start and real pair counts	active
+U-SW-23	internal/fast	TestU_SW_23	Better orders train-cost ties by smaller alpha then smaller theta	active
+U-SW-24	internal/fast	TestU_SW_24	Sweep keeps the most conservative candidate first on a train-cost plateau	active
+U-PROP-05	internal/report	TestU_PROP_05	Propose breaks train-cost ties toward smaller alpha and theta	active

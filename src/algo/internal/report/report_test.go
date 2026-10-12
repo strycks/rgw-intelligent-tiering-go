@@ -294,7 +294,7 @@ func TestU_PROP_01(t *testing.T) {
 	}
 	cFeasible2 := artifact.CandidateB{
 		ID:        "feas_2",
-		Alpha:     0.5, // tie-breaker higher alpha
+		Alpha:     0.5, // loses the tie: larger alpha
 		Theta:     []float64{0.8, 0.2},
 		Feasible:  true,
 		Violation: 0.0,
@@ -321,19 +321,19 @@ func TestU_PROP_01(t *testing.T) {
 		t.Fatalf("Propose: %v", err)
 	}
 
-	// 1. Feasible candidate chosen over infeasible; tie-break prefers higher alpha cFeasible2
+	// 1. Feasible candidate chosen over infeasible; tie-break prefers smaller alpha cFeasible1
 	if prop.Status != "FEASIBLE" {
 		t.Fatalf("expected status FEASIBLE, got %s", prop.Status)
 	}
-	if prop.ChosenID == nil || *prop.ChosenID != "feas_2" {
-		t.Fatalf("expected chosen_id feas_2, got %v", prop.ChosenID)
+	if prop.ChosenID == nil || *prop.ChosenID != "feas_1" {
+		t.Fatalf("expected chosen_id feas_1, got %v", prop.ChosenID)
 	}
 	if propPol == nil {
 		t.Fatal("expected non-nil propPol")
 	}
 
 	// 2. Chosen gap
-	if prop.ChosenGap == nil || prop.ChosenGap.TrainTotal != 100.0 || prop.ChosenGap.TestTotal != 105.0 {
+	if prop.ChosenGap == nil || prop.ChosenGap.TrainTotal != 100.0 || prop.ChosenGap.TestTotal != 110.0 {
 		t.Errorf("chosen_gap mismatch: %+v", prop.ChosenGap)
 	}
 
@@ -1752,5 +1752,82 @@ func TestU_PROP_04(t *testing.T) {
 	}
 	if _, statErr := os.Stat(outReport); statErr == nil {
 		t.Fatalf("report.md should not be created on error")
+	}
+}
+
+// TestU_PROP_05 verifies that propose breaks train-cost ties toward smaller alpha and theta.
+func TestU_PROP_05(t *testing.T) {
+	basePol := defaultTestPolicy()
+
+	makeCand := func(alpha float64, theta []float64, trainCost float64, isBaseline bool) artifact.CandidateB {
+		id := artifact.FormatCandidateID(alpha, theta, 0)
+		return artifact.CandidateB{
+			ID:                 id,
+			Alpha:              alpha,
+			Theta:              theta,
+			MinObjectSizeBytes: 0,
+			Feasible:           true,
+			Violation:          0.0,
+			IsBaseline:         isBaseline,
+			Train: artifact.WindowMetrics{
+				Total:           trainCost,
+				ColdAccessRatio: []float64{0.01, 0.01},
+			},
+			Test: artifact.WindowMetrics{
+				Total:           trainCost + 10.0,
+				ColdAccessRatio: []float64{0.01, 0.01},
+			},
+			LayerA: artifact.LayerAMetrics{
+				Train: artifact.WindowMetrics{
+					Total:           trainCost,
+					ColdAccessRatio: []float64{0.01, 0.01},
+					TierFraction:    []float64{0.6, 0.3, 0.1},
+				},
+				Test: artifact.WindowMetrics{
+					Total:           trainCost + 10.0,
+					ColdAccessRatio: []float64{0.01, 0.01},
+					TierFraction:    []float64{0.6, 0.3, 0.1},
+				},
+			},
+			JobsByPath: map[string]int64{"recalc": 1},
+			ByClass:    map[string]artifact.ClassWindowMetrics{},
+		}
+	}
+
+	c1 := makeCand(0.2, []float64{0.3, 0.1}, 50.0, false)
+	c2 := makeCand(0.2, []float64{0.3, 0.05}, 50.0, false)
+	c3 := makeCand(0.4, []float64{0.1, 0.01}, 50.0, false)
+	baseCand := makeCand(basePol.EWMAAlpha, []float64{basePol.Tiers[0].MinScore, basePol.Tiers[1].MinScore}, 60.0, true)
+
+	fullData := artifact.FullData{
+		Schema:      artifact.SchemaFullV3,
+		Category:    artifact.Category{Name: "4KiB", SizeBytes: 4096},
+		Tiers:       []string{"STANDARD", "COLD", "GLACIER"},
+		InitialTier: "STANDARD",
+		Windows: artifact.OPTWindows{
+			TrainStart: 0,
+			Split:      50,
+			End:        100,
+		},
+		Candidates: []artifact.CandidateB{c1, c2, c3, baseCand},
+	}
+
+	if err := fullData.Validate(); err != nil {
+		t.Fatalf("fullData.Validate: %v", err)
+	}
+
+	prop, _, err := report.Propose(nil, &fullData, basePol)
+	if err != nil {
+		t.Fatalf("Propose: %v", err)
+	}
+
+	if prop.Status != "FEASIBLE" {
+		t.Fatalf("expected status FEASIBLE, got %s", prop.Status)
+	}
+	if prop.ChosenID == nil || *prop.ChosenID != c2.ID {
+		t.Fatalf("expected chosen_id %s, got %v", c2.ID, prop.ChosenID)
+	}
+	if prop.TrainTiesWithChosen == nil || *prop.TrainTiesWithChosen != 2 {
+		t.Fatalf("expected train_ties_with_chosen 2, got %v", prop.TrainTiesWithChosen)
 	}
 }

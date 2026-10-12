@@ -707,20 +707,20 @@ func Sweep(
 						return Better(cands[i], cands[j])
 					})
 
-					// Find best_unconstrained: minimum Train.Total, tie-break by §6.8 without step 1
+					// Find best_unconstrained: minimum Train.Total, ties broken toward smaller alpha then smaller theta (Better without step 1)
 					bestUnc := cands[0]
 					for _, c := range cands[1:] {
 						if c.Train.Total < bestUnc.Train.Total {
 							bestUnc = c
 						} else if c.Train.Total == bestUnc.Train.Total {
-							if c.Alpha > bestUnc.Alpha {
+							if c.Alpha < bestUnc.Alpha {
 								bestUnc = c
 							} else if c.Alpha == bestUnc.Alpha {
 								for tIdx := 0; tIdx < len(c.Theta) && tIdx < len(bestUnc.Theta); tIdx++ {
-									if c.Theta[tIdx] > bestUnc.Theta[tIdx] {
+									if c.Theta[tIdx] < bestUnc.Theta[tIdx] {
 										bestUnc = c
 										break
-									} else if c.Theta[tIdx] < bestUnc.Theta[tIdx] {
+									} else if c.Theta[tIdx] > bestUnc.Theta[tIdx] {
 										break
 									}
 								}
