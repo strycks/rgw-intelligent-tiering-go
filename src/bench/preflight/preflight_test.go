@@ -10,18 +10,32 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/strycks/rgw-tiering-bench/config"
 	"github.com/strycks/rgw-tiering-bench/runner"
 )
 
 type mockBucketChecker struct {
-	empty bool
-	err   error
+	empty            bool
+	err              error
+	lifecyclePresent bool
+	lifecycleConfig  *config.LifecycleConfig
+	lifecycleErr     error
 }
 
 func (m *mockBucketChecker) IsBucketEmpty(ctx context.Context, bucket string) (bool, error) {
 	return m.empty, m.err
+}
+
+func (m *mockBucketChecker) GetBucketLifecycle(ctx context.Context, bucket string) (*config.LifecycleConfig, bool, error) {
+	if m.lifecycleErr != nil {
+		return nil, false, m.lifecycleErr
+	}
+	if m.lifecyclePresent {
+		return m.lifecycleConfig, true, nil
+	}
+	return nil, false, nil
 }
 
 // U-14: Fake commands through ExecutePreflight:
@@ -43,6 +57,7 @@ func TestU14_PreflightFailClosed(t *testing.T) {
 		provFile := filepath.Join(testDir, "prov.json")
 		_ = os.WriteFile(provFile, []byte(`{"images":{"agent":{"image_id":"img-agent"}}}`), 0o644)
 		return &config.Config{
+			System:                 "agent",
 			EvidenceRoot:           testDir,
 			S3Endpoints:            []string{"http://127.0.0.1:8080"},
 			S3Region:               "default",
@@ -494,6 +509,232 @@ exit 0
 		}
 		if !strings.Contains(err.Error(), "availability.json") {
 			t.Errorf("expected error to mention 'availability.json', got: %v", err)
+		}
+	})
+}
+
+// U-L-07: agent: bucket has a lifecycle → exit 1, no manifest; NoSuchLifecycleConfiguration → continues and the manifest has system = "agent", day_seconds_source = "agent_mode_get"; other S3 error → exit 1 and bucket_lifecycle.json has present = null
+func TestUL07_AgentBucketLifecyclePreflight(t *testing.T) {
+	ctx := context.Background()
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "dummy_ak")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "dummy_sk")
+
+	makeValidScript := func(testDir string) string {
+		scriptPath := filepath.Join(testDir, "script.sh")
+		validStartedAt := time.Now().UTC().Add(-60 * time.Second).Format(time.RFC3339)
+		code := fmt.Sprintf(`#!/bin/sh
+if echo "$@" | grep -q "ceph versions"; then
+    echo '{"overall":{"ceph version 18.2.5":1}}'
+    exit 0
+fi
+if echo "$@" | grep -q "ceph -s"; then
+    echo '{"health":{"status":"HEALTH_OK"}}'
+    exit 0
+fi
+if echo "$@" | grep -q "ceph health detail"; then
+    echo '{"status":"HEALTH_OK"}'
+    exit 0
+fi
+if echo "$@" | grep -q "ceph df"; then
+    echo '{"pools":[]}'
+    exit 0
+fi
+if echo "$@" | grep -q "osd pool ls detail"; then
+    echo '[]'
+    exit 0
+fi
+if echo "$@" | grep -q "zonegroup placement list"; then
+    echo '[]'
+    exit 0
+fi
+if echo "$@" | grep -q "date"; then
+    date +%%s.%%N
+    exit 0
+fi
+if echo "$@" | grep -q "inspect"; then
+    echo '[{"Id":"sha256:img-agent","Image":"sha256:img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    exit 0
+fi
+if echo "$@" | grep -q "mode get"; then
+    echo '{"day_seconds":60}'
+    exit 0
+fi
+if echo "$@" | grep -q "cat"; then
+    echo '{"valid":"cfg"}'
+    exit 0
+fi
+if echo "$@" | grep -q "bucket stats"; then
+    echo '{"placement_rule":"intelligent-tiering"}'
+    exit 0
+fi
+if echo "$@" | grep -q "warp-version"; then
+    echo 'warp version v1.6.1'
+    exit 0
+fi
+exit 0
+`, validStartedAt)
+		_ = os.WriteFile(scriptPath, []byte(code), 0o755)
+		return scriptPath
+	}
+
+	makeCfg := func(testDir, scriptPath string) *config.Config {
+		provFile := filepath.Join(testDir, "prov.json")
+		_ = os.WriteFile(provFile, []byte(`{"images":{"agent":{"image_id":"sha256:img-agent"}}}`), 0o644)
+		return &config.Config{
+			System:                 "agent",
+			EvidenceRoot:           testDir,
+			S3Endpoints:            []string{"http://127.0.0.1:8080"},
+			S3Region:               "default",
+			Bucket:                 "bench-it",
+			CephCmd:                []string{scriptPath},
+			DockerCmd:              []string{scriptPath},
+			WarpCmd:                []string{scriptPath, "warp-version"},
+			WarpVersion:            "v1.6.1",
+			ProvenanceFile:         provFile,
+			AgentConfigInContainer: "/etc/rgw-tiering/agent.json",
+			Hosts: []config.HostConfig{
+				{Name: "host-1", Address: "local", Components: []string{"agent"}},
+			},
+		}
+	}
+
+	// 1. Bucket has a lifecycle → exit 1, no manifest, bucket_lifecycle.json has present = true
+	t.Run("bucket_has_lifecycle", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := makeValidScript(testDir)
+		cfg := makeCfg(testDir, script)
+		runID := "RUN_LC_PRESENT"
+		r := runner.NewRunner(filepath.Join(testDir, runID))
+		checker := &mockBucketChecker{
+			empty:            true,
+			lifecyclePresent: true,
+			lifecycleConfig: &config.LifecycleConfig{
+				ID:     "rule1",
+				Status: "Enabled",
+				Prefix: "",
+				Transitions: []config.LifecycleTransition{
+					{Days: 1, StorageClass: "COLD"},
+				},
+			},
+		}
+
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err == nil {
+			t.Fatalf("expected error when bucket has lifecycle, got nil")
+		}
+
+		// manifest.json must NOT exist
+		mPath := filepath.Join(testDir, runID, "manifest.json")
+		if _, err := os.Stat(mPath); err == nil {
+			t.Errorf("manifest.json should not exist on failure")
+		}
+
+		// bucket_lifecycle.json must exist with present = true
+		blPath := filepath.Join(testDir, runID, "preflight", "bucket_lifecycle.json")
+		blData, err := os.ReadFile(blPath)
+		if err != nil {
+			t.Fatalf("failed to read bucket_lifecycle.json: %v", err)
+		}
+		var blOut BucketLifecycleOutput
+		if err := json.Unmarshal(blData, &blOut); err != nil {
+			t.Fatalf("failed to parse bucket_lifecycle.json: %v", err)
+		}
+		if blOut.Present == nil || *blOut.Present != true {
+			t.Errorf("expected present=true, got %v", blOut.Present)
+		}
+		if blOut.Configuration == nil || blOut.Configuration.ID != "rule1" {
+			t.Errorf("expected configuration ID='rule1', got %+v", blOut.Configuration)
+		}
+	})
+
+	// 2. NoSuchLifecycleConfiguration → continues, manifest has system="agent", day_seconds_source="agent_mode_get"
+	t.Run("no_lifecycle_configuration", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := makeValidScript(testDir)
+		cfg := makeCfg(testDir, script)
+		runID := "RUN_LC_ABSENT"
+		r := runner.NewRunner(filepath.Join(testDir, runID))
+		checker := &mockBucketChecker{
+			empty:            true,
+			lifecyclePresent: false,
+		}
+
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err != nil {
+			t.Fatalf("expected success when bucket has no lifecycle, got: %v", err)
+		}
+
+		// manifest.json must exist
+		mPath := filepath.Join(testDir, runID, "manifest.json")
+		mData, err := os.ReadFile(mPath)
+		if err != nil {
+			t.Fatalf("failed to read manifest.json: %v", err)
+		}
+		var manifest map[string]any
+		if err := json.Unmarshal(mData, &manifest); err != nil {
+			t.Fatalf("failed to parse manifest.json: %v", err)
+		}
+		if manifest["system"] != "agent" {
+			t.Errorf("expected system='agent', got %v", manifest["system"])
+		}
+		if manifest["day_seconds_source"] != "agent_mode_get" {
+			t.Errorf("expected day_seconds_source='agent_mode_get', got %v", manifest["day_seconds_source"])
+		}
+
+		// bucket_lifecycle.json must exist with present = false
+		blPath := filepath.Join(testDir, runID, "preflight", "bucket_lifecycle.json")
+		blData, err := os.ReadFile(blPath)
+		if err != nil {
+			t.Fatalf("failed to read bucket_lifecycle.json: %v", err)
+		}
+		var blOut BucketLifecycleOutput
+		if err := json.Unmarshal(blData, &blOut); err != nil {
+			t.Fatalf("failed to parse bucket_lifecycle.json: %v", err)
+		}
+		if blOut.Present == nil || *blOut.Present != false {
+			t.Errorf("expected present=false, got %v", blOut.Present)
+		}
+	})
+
+	// 3. Other S3 error → exit 1 and bucket_lifecycle.json has present = null
+	t.Run("other_s3_error", func(t *testing.T) {
+		testDir := t.TempDir()
+		script := makeValidScript(testDir)
+		cfg := makeCfg(testDir, script)
+		runID := "RUN_LC_ERROR"
+		r := runner.NewRunner(filepath.Join(testDir, runID))
+		checker := &mockBucketChecker{
+			empty:        true,
+			lifecycleErr: fmt.Errorf("network connection error to S3 endpoint"),
+		}
+
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err == nil {
+			t.Fatalf("expected error on S3 lifecycle error, got nil")
+		}
+
+		// manifest.json must NOT exist
+		mPath := filepath.Join(testDir, runID, "manifest.json")
+		if _, err := os.Stat(mPath); err == nil {
+			t.Errorf("manifest.json should not exist on failure")
+		}
+
+		// bucket_lifecycle.json must exist with present = null
+		blPath := filepath.Join(testDir, runID, "preflight", "bucket_lifecycle.json")
+		blData, err := os.ReadFile(blPath)
+		if err != nil {
+			t.Fatalf("failed to read bucket_lifecycle.json: %v", err)
+		}
+		var blOut BucketLifecycleOutput
+		if err := json.Unmarshal(blData, &blOut); err != nil {
+			t.Fatalf("failed to parse bucket_lifecycle.json: %v", err)
+		}
+		if blOut.Present != nil {
+			t.Errorf("expected present=null, got %v", *blOut.Present)
+		}
+		if !strings.Contains(blOut.Error, "network connection error") {
+			t.Errorf("expected error to contain 'network connection error', got %q", blOut.Error)
 		}
 	})
 }

@@ -88,6 +88,16 @@ func TestU15_PreflightValidRun(t *testing.T) {
 	// 2. Fake S3 server for bucket check
 	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
+		if strings.Contains(r.URL.RawQuery, "lifecycle") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<Error>
+    <Code>NoSuchLifecycleConfiguration</Code>
+    <Message>The lifecycle configuration does not exist</Message>
+    <BucketName>bench-it</BucketName>
+</Error>`))
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
