@@ -738,3 +738,246 @@ exit 0
 		}
 	})
 }
+
+// U-L-19: DefaultS3BucketChecker with a real S3 client pointed at httptest.Server:
+// (a) 404 XML Code=NoSuchLifecycleConfiguration;
+// (b) 403 XML Code=AccessDenied, Message contains NoSuchLifecycleConfiguration;
+// (c) server already closed (transport error).
+// Run through agent preflight with a fake runner:
+// (a) continues, bucket_lifecycle.json present = false;
+// (b), (c) exit 1, file has present = null and a non-empty error, no manifest.json.
+func TestUL19_S3BucketCheckerErrorCodes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "dummy_ak")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "dummy_sk")
+
+	makeValidScript := func(testDir string) string {
+		scriptPath := filepath.Join(testDir, "script.sh")
+		validStartedAt := time.Now().UTC().Add(-60 * time.Second).Format(time.RFC3339)
+		code := fmt.Sprintf(`#!/bin/sh
+if echo "$@" | grep -q "ceph versions"; then echo '{"overall":{"ceph version 18.2.5":1}}'; exit 0; fi
+if echo "$@" | grep -q "ceph -s"; then echo '{"health":{"status":"HEALTH_OK"}}'; exit 0; fi
+if echo "$@" | grep -q "ceph health detail"; then echo '{"status":"HEALTH_OK"}'; exit 0; fi
+if echo "$@" | grep -q "ceph df"; then echo '{"pools":[]}'; exit 0; fi
+if echo "$@" | grep -q "osd pool ls detail"; then echo '[]'; exit 0; fi
+if echo "$@" | grep -q "zonegroup placement list"; then echo '[]'; exit 0; fi
+if echo "$@" | grep -q "date"; then date +%%%%s.%%%%N; exit 0; fi
+if echo "$@" | grep -q "inspect"; then
+    echo '[{"Id":"sha256:img-agent","Image":"sha256:img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    exit 0
+fi
+if echo "$@" | grep -q "mode get"; then echo '{"day_seconds":60}'; exit 0; fi
+if echo "$@" | grep -q "cat"; then echo '{"valid":"cfg"}'; exit 0; fi
+if echo "$@" | grep -q "bucket stats"; then echo '{"placement_rule":"intelligent-tiering"}'; exit 0; fi
+if echo "$@" | grep -q "warp-version"; then echo 'warp version v1.6.1'; exit 0; fi
+exit 0
+`, validStartedAt)
+		_ = os.WriteFile(scriptPath, []byte(code), 0o755)
+		return scriptPath
+	}
+
+	makeCfg := func(testDir, scriptPath, endpoint string) *config.Config {
+		provFile := filepath.Join(testDir, "prov.json")
+		_ = os.WriteFile(provFile, []byte(`{"images":{"agent":{"image_id":"sha256:img-agent"}}}`), 0o644)
+		return &config.Config{
+			System:                 "agent",
+			EvidenceRoot:           testDir,
+			S3Endpoints:            []string{endpoint},
+			S3Region:               "default",
+			Bucket:                 "bench-it",
+			CephCmd:                []string{scriptPath},
+			DockerCmd:              []string{scriptPath},
+			WarpCmd:                []string{scriptPath, "warp-version"},
+			WarpVersion:            "v1.6.1",
+			ProvenanceFile:         provFile,
+			AgentConfigInContainer: "/etc/rgw-tiering/agent.json",
+			Hosts: []config.HostConfig{
+				{Name: "host-1", Address: "local", Components: []string{"agent"}},
+			},
+		}
+	}
+
+	const emptyBucketXML = `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+    <Name>bench-it</Name>
+    <MaxKeys>1</MaxKeys>
+    <IsTruncated>false</IsTruncated>
+</ListBucketResult>`
+
+	// (a) 404 XML Code=NoSuchLifecycleConfiguration
+	t.Run("404_NoSuchLifecycleConfiguration", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("lifecycle") {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<Error>
+    <Code>NoSuchLifecycleConfiguration</Code>
+    <Message>The lifecycle configuration does not exist</Message>
+    <BucketName>bench-it</BucketName>
+    <RequestId>req-1</RequestId>
+    <HostId>host-1</HostId>
+</Error>`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(emptyBucketXML))
+		}))
+		defer ts.Close()
+
+		testDir := t.TempDir()
+		script := makeValidScript(testDir)
+		cfg := makeCfg(testDir, script, ts.URL)
+		runID := "RUN_U19_A"
+		r := runner.NewRunner(filepath.Join(testDir, runID))
+
+		s3Client := DefaultS3Client(ts.URL, "default", "dummy_ak", "dummy_sk")
+		checker := NewDefaultS3BucketChecker(s3Client)
+
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err != nil {
+			t.Fatalf("expected preflight to continue (exit 0), got err: %v", err)
+		}
+
+		// bucket_lifecycle.json present = false
+		blPath := filepath.Join(testDir, runID, "preflight", "bucket_lifecycle.json")
+		blData, err := os.ReadFile(blPath)
+		if err != nil {
+			t.Fatalf("failed to read bucket_lifecycle.json: %v", err)
+		}
+		var blOut BucketLifecycleOutput
+		if err := json.Unmarshal(blData, &blOut); err != nil {
+			t.Fatalf("failed to parse bucket_lifecycle.json: %v", err)
+		}
+		if blOut.Present == nil || *blOut.Present != false {
+			t.Errorf("expected present=false, got %v", blOut.Present)
+		}
+		if blOut.Error != "" {
+			t.Errorf("expected empty error, got %q", blOut.Error)
+		}
+
+		// manifest.json must exist
+		mPath := filepath.Join(testDir, runID, "manifest.json")
+		if _, err := os.Stat(mPath); err != nil {
+			t.Errorf("manifest.json must exist for successful preflight")
+		}
+	})
+
+	// (b) 403 XML Code=AccessDenied, Message contains NoSuchLifecycleConfiguration
+	t.Run("403_AccessDenied_With_NoSuchLifecycleConfiguration_Message", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("lifecycle") {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<Error>
+    <Code>AccessDenied</Code>
+    <Message>Access Denied NoSuchLifecycleConfiguration</Message>
+    <BucketName>bench-it</BucketName>
+    <RequestId>req-2</RequestId>
+    <HostId>host-2</HostId>
+</Error>`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(emptyBucketXML))
+		}))
+		defer ts.Close()
+
+		testDir := t.TempDir()
+		script := makeValidScript(testDir)
+		cfg := makeCfg(testDir, script, ts.URL)
+		runID := "RUN_U19_B"
+		r := runner.NewRunner(filepath.Join(testDir, runID))
+
+		s3Client := DefaultS3Client(ts.URL, "default", "dummy_ak", "dummy_sk")
+		checker := NewDefaultS3BucketChecker(s3Client)
+
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err == nil {
+			t.Fatalf("expected preflight to fail (exit 1), got nil")
+		}
+
+		// bucket_lifecycle.json present = null, error not empty
+		blPath := filepath.Join(testDir, runID, "preflight", "bucket_lifecycle.json")
+		blData, err := os.ReadFile(blPath)
+		if err != nil {
+			t.Fatalf("failed to read bucket_lifecycle.json: %v", err)
+		}
+		var blOut BucketLifecycleOutput
+		if err := json.Unmarshal(blData, &blOut); err != nil {
+			t.Fatalf("failed to parse bucket_lifecycle.json: %v", err)
+		}
+		if blOut.Present != nil {
+			t.Errorf("expected present=null, got %v", *blOut.Present)
+		}
+		if blOut.Error == "" {
+			t.Errorf("expected error not empty in bucket_lifecycle.json")
+		}
+
+		// manifest.json must NOT exist
+		mPath := filepath.Join(testDir, runID, "manifest.json")
+		if _, err := os.Stat(mPath); err == nil {
+			t.Errorf("manifest.json must NOT exist on failure")
+		}
+	})
+
+	// (c) server already closed (transport error)
+	t.Run("transport_error_server_closed", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("lifecycle") {
+				hj, ok := w.(http.Hijacker)
+				if ok {
+					conn, _, _ := hj.Hijack()
+					_ = conn.Close()
+					return
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(emptyBucketXML))
+		}))
+		defer ts.Close()
+
+		testDir := t.TempDir()
+		script := makeValidScript(testDir)
+		cfg := makeCfg(testDir, script, ts.URL)
+		runID := "RUN_U19_C"
+		r := runner.NewRunner(filepath.Join(testDir, runID))
+
+		s3Client := DefaultS3Client(ts.URL, "default", "dummy_ak", "dummy_sk")
+		checker := NewDefaultS3BucketChecker(s3Client)
+
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err == nil {
+			t.Fatalf("expected preflight to fail (exit 1), got nil")
+		}
+
+		// bucket_lifecycle.json present = null, error not empty
+		blPath := filepath.Join(testDir, runID, "preflight", "bucket_lifecycle.json")
+		blData, err := os.ReadFile(blPath)
+		if err != nil {
+			t.Fatalf("failed to read bucket_lifecycle.json: %v", err)
+		}
+		var blOut BucketLifecycleOutput
+		if err := json.Unmarshal(blData, &blOut); err != nil {
+			t.Fatalf("failed to parse bucket_lifecycle.json: %v", err)
+		}
+		if blOut.Present != nil {
+			t.Errorf("expected present=null, got %v", *blOut.Present)
+		}
+		if blOut.Error == "" {
+			t.Errorf("expected error not empty in bucket_lifecycle.json")
+		}
+
+		// manifest.json must NOT exist
+		mPath := filepath.Join(testDir, runID, "manifest.json")
+		if _, err := os.Stat(mPath); err == nil {
+			t.Errorf("manifest.json must NOT exist on failure")
+		}
+	})
+}

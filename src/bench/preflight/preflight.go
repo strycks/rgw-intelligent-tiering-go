@@ -73,9 +73,6 @@ func (c *DefaultS3BucketChecker) GetBucketLifecycle(ctx context.Context, bucket 
 		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchLifecycleConfiguration" {
 			return nil, false, nil
 		}
-		if strings.Contains(err.Error(), "NoSuchLifecycleConfiguration") {
-			return nil, false, nil
-		}
 		return nil, false, err
 	}
 
