@@ -1,5 +1,5 @@
 // Purpose: Background removal of empty closed schedule OIDs with version guard.
-// Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §6.2.
+// Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §6.2; docs/PLANS/sched-scale/FIX_v1.md §3.1.
 // Key Invariant: SSI1, SSI4, SSI5: Safe background deletion with version check, bounded queue, per-worker store.
 // Boundary: Background removal of empty closed schedule OIDs; no job dispatch.
 
@@ -40,6 +40,10 @@ type Reaper struct {
 	pending map[string]struct{}
 	wg      sync.WaitGroup
 	started bool
+
+	// onItemDone, when non-nil, is called after an item is fully processed (removal attempted, metrics updated and
+	// the OID removed from pending). Test seam only; nil in production; set before Start.
+	onItemDone func(oid string)
 }
 
 // NewReaper creates a new Reaper instance.
@@ -76,12 +80,11 @@ func (r *Reaper) Enqueue(oid string, ver uint64) EnqueueResult {
 	select {
 	case r.ch <- reapItem{oid: oid, ver: ver}:
 		r.pending[oid] = struct{}{}
-		n := len(r.pending)
-		r.mu.Unlock()
 		if r.metrics != nil {
 			r.metrics.IncScheduleReapEnqueued()
-			r.metrics.SetScheduleReapPending(n)
+			r.metrics.SetScheduleReapPending(len(r.pending))
 		}
+		r.mu.Unlock()
 		return ReapAccepted
 	default:
 		r.mu.Unlock()
@@ -118,11 +121,10 @@ func (r *Reaper) PendingLen() int {
 func (r *Reaper) removePending(oid string) {
 	r.mu.Lock()
 	delete(r.pending, oid)
-	n := len(r.pending)
-	r.mu.Unlock()
 	if r.metrics != nil {
-		r.metrics.SetScheduleReapPending(n)
+		r.metrics.SetScheduleReapPending(len(r.pending))
 	}
+	r.mu.Unlock()
 }
 
 // Start starts len(stores) worker goroutines. Call once.
@@ -212,6 +214,9 @@ func (r *Reaper) worker(ctx context.Context, storeIdx int) {
 				}
 			}
 			r.removePending(it.oid)
+			if r.onItemDone != nil {
+				r.onItemDone(it.oid)
+			}
 		}
 	}
 }

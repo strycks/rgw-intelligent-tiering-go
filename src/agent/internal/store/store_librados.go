@@ -1,5 +1,5 @@
 // Purpose: librados backed store implementations for State, Schedule, Counter, Control, and Mode.
-// Spec reference: PLAN_v1.md section 5.1, section 8.1, section 8.3; docs/PLANS/agent/FIX_v3.md §5.5; docs/PLANS/sched-recon/PLAN_v1.md §6.1; docs/PLANS/sched-scale/PLAN_v1.md §4.2.
+// Spec reference: PLAN_v1.md section 5.1, section 8.1, section 8.3; docs/PLANS/agent/FIX_v3.md §5.5; docs/PLANS/sched-recon/PLAN_v1.md §6.1; docs/PLANS/sched-scale/PLAN_v1.md §4.2; docs/PLANS/sched-scale/FIX_v1.md §3.3.
 // Key Invariant: Dedicated ioctx per worker/scheduler/reconciler; strict error mapping and CAS semantics.
 // Boundary: Interacts with Ceph cluster through go-ceph and radosop; requires librados build tag.
 
@@ -449,43 +449,10 @@ func (s *libradosScheduleStore) RemoveOIDIfVersion(ctx context.Context, oid stri
 	op.AssertVersion(ver)
 	op.Remove()
 	err := op.Operate(s.ioctx, oid, rados.OperationNoFlag)
-	if err != nil {
-		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
-			return nil
-		}
-		if errno, ok := radosop.Errno(err); ok {
-			if errno == syscall.ERANGE {
-				return ErrVersionMismatch
-			}
-			if errno == syscall.EOVERFLOW {
-				if _, statErr := s.ioctx.Stat(oid); statErr != nil {
-					if errors.Is(statErr, rados.ErrNotFound) || errors.Is(statErr, syscall.ENOENT) {
-						return nil
-					}
-					if se, sok := radosop.Errno(statErr); sok && se == syscall.ENOENT {
-						return nil
-					}
-				}
-				return ErrVersionMismatch
-			}
-		}
-		if errors.Is(err, syscall.ERANGE) {
-			return ErrVersionMismatch
-		}
-		if errors.Is(err, syscall.EOVERFLOW) {
-			if _, statErr := s.ioctx.Stat(oid); statErr != nil {
-				if errors.Is(statErr, rados.ErrNotFound) || errors.Is(statErr, syscall.ENOENT) {
-					return nil
-				}
-				if se, sok := radosop.Errno(statErr); sok && se == syscall.ENOENT {
-					return nil
-				}
-			}
-			return ErrVersionMismatch
-		}
-		return mapWriteError("remove_schedule_oid", oid, err)
-	}
-	return nil
+	return classifyRemoveIfVersion(oid, err, func() error {
+		_, statErr := s.ioctx.Stat(oid)
+		return statErr
+	})
 }
 
 // libradosCounterStore

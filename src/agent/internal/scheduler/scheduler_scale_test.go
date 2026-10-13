@@ -1,5 +1,5 @@
 // Purpose: Unit tests for scheduler scaling covering U-SS-05, U-SS-06, U-SS-11..U-SS-16.
-// Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §6.1, §6.3, §6.4, §8.
+// Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §6.1, §6.3, §6.4, §8; docs/PLANS/sched-scale/FIX_v1.md §3.4, §3.5.
 // Key Invariant: SSI2, SSI3, SSI5, SSI6: Pipelined ordered dispatch, sharded filtering, bounded window, crash recovery.
 // Boundary: In-memory scheduler tests using fake stores, queues, and inflight sets.
 
@@ -615,5 +615,71 @@ func TestU_SS_16(t *testing.T) {
 
 	if inf.Len() != 0 {
 		t.Fatalf("expected inflight.Len()=0, got %d", inf.Len())
+	}
+}
+
+// U-SS-22: schedule_due_oids drops to 0 when relist returns empty.
+func TestU_SS_22(t *testing.T) {
+	ctx := context.Background()
+	ds := int64(86400)
+	clk := clock.NewFakeClock(time.Unix(3*86400+100, 0))
+	cfg := &config.ResolvedConfig{
+		SchedulerTickMs:          1000,
+		CloseGraceMs:             0,
+		SchedulePageSize:         10,
+		AgentShardCount:          1,
+		AgentShardIndex:          0,
+		SchedulerScanConcurrency: 1,
+	}
+
+	// Part 1: relist becomes empty
+	st := store.NewFakeScheduleStore()
+	_ = st.Insert(ctx, "1..b.0.0", "k1")
+	m := observability.NewMetrics()
+	q := queue.NewChannelQueue(10)
+	inf := inflight.NewSet()
+	sched := NewScheduler(cfg, ds, clk, st, q, inf, m, nil)
+
+	err := sched.Tick(ctx, 1)
+	if err != nil {
+		t.Fatalf("first Tick failed: %v", err)
+	}
+	snap := m.Snapshot(0, 0)
+	if snap.ScheduleDueOids != 1 {
+		t.Fatalf("expected ScheduleDueOids=1 after first tick, got %d", snap.ScheduleDueOids)
+	}
+
+	// Remove key and OID from store
+	_ = st.DeleteKey(ctx, "1..b.0.0", "k1")
+	_ = st.RemoveOID(ctx, "1..b.0.0")
+
+	prevListCalls := st.ListCalls()
+	err = sched.Tick(ctx, 2)
+	if err != nil {
+		t.Fatalf("second Tick failed: %v", err)
+	}
+	if st.ListCalls() != prevListCalls+1 {
+		t.Fatalf("expected ListCalls to increment by 1, prev=%d, curr=%d", prevListCalls, st.ListCalls())
+	}
+	snap2 := m.Snapshot(0, 0)
+	if snap2.ScheduleDueOids != 0 {
+		t.Fatalf("expected ScheduleDueOids=0 after relist empty, got %d", snap2.ScheduleDueOids)
+	}
+
+	// Part 2: new scheduler with empty store and preset metric 5
+	m2 := observability.NewMetrics()
+	m2.SetScheduleDueOids(5)
+	st2 := store.NewFakeScheduleStore()
+	q2 := queue.NewChannelQueue(10)
+	inf2 := inflight.NewSet()
+	sched2 := NewScheduler(cfg, ds, clk, st2, q2, inf2, m2, nil)
+
+	err = sched2.Tick(ctx, 1)
+	if err != nil {
+		t.Fatalf("initial Tick on empty store failed: %v", err)
+	}
+	snap3 := m2.Snapshot(0, 0)
+	if snap3.ScheduleDueOids != 0 {
+		t.Fatalf("expected ScheduleDueOids=0 on initial tick with empty store, got %d", snap3.ScheduleDueOids)
 	}
 }

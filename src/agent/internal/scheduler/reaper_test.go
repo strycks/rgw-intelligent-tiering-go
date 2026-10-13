@@ -1,5 +1,5 @@
 // Purpose: Unit tests for background Reaper covering U-SS-07..U-SS-10.
-// Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §6.2, §8.
+// Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §6.2, §8; docs/PLANS/sched-scale/FIX_v1.md §3.4, §3.5.
 // Key Invariant: SSI1, SSI4, SSI5: Safe background deletion with version check, bounded queue, per-worker store.
 // Boundary: In-memory scheduler tests using fake stores, fake clock, and dispatch limiter.
 
@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -323,5 +324,82 @@ func TestU_SS_10(t *testing.T) {
 	totalRemoves := st0.RemoveOIDCalls() + st1.RemoveOIDCalls()
 	if totalRemoves != 2 {
 		t.Fatalf("expected RemoveOIDCalls=2, got %d", totalRemoves)
+	}
+}
+
+func recvWithin[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+	var zero T
+	return zero
+}
+
+// U-SS-21: Pending gauge consistency under concurrency (50 rounds).
+func TestU_SS_21(t *testing.T) {
+	for round := 0; round < 50; round++ {
+		m := observability.NewMetrics()
+		stores := make([]store.ScheduleStore, 4)
+		for i := 0; i < 4; i++ {
+			stores[i] = store.NewFakeScheduleStore()
+		}
+		r := NewReaper(stores, 1000, nil, m, nil)
+		if r == nil {
+			t.Fatal("expected non-nil reaper")
+		}
+
+		doneCh := make(chan string, 800)
+		r.onItemDone = func(oid string) {
+			doneCh <- oid
+		}
+
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(gid int) {
+				defer wg.Done()
+				for i := 0; i < 100; i++ {
+					oid := fmt.Sprintf("1..g%d.0.%d", gid, i)
+					res := r.Enqueue(oid, 0)
+					if res != ReapAccepted {
+						t.Errorf("expected ReapAccepted for %s, got %v", oid, res)
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+
+		snap := m.Snapshot(0, 0)
+		if snap.ScheduleReapPending != 800 {
+			t.Fatalf("round %d: expected ScheduleReapPending=800, got %d", round, snap.ScheduleReapPending)
+		}
+		if r.PendingLen() != 800 {
+			t.Fatalf("round %d: expected PendingLen=800, got %d", round, r.PendingLen())
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		r.Start(ctx)
+
+		for i := 0; i < 800; i++ {
+			recvWithin(t, doneCh, fmt.Sprintf("item %d done", i))
+		}
+
+		cancel()
+		r.Wait()
+
+		snapEnd := m.Snapshot(0, 0)
+		if snapEnd.ScheduleReapPending != 0 {
+			t.Fatalf("round %d: expected ScheduleReapPending=0, got %d", round, snapEnd.ScheduleReapPending)
+		}
+		if r.PendingLen() != 0 {
+			t.Fatalf("round %d: expected PendingLen=0, got %d", round, r.PendingLen())
+		}
+		if snapEnd.ScheduleOidRemoved != 800 {
+			t.Fatalf("round %d: expected ScheduleOidRemoved=800, got %d", round, snapEnd.ScheduleOidRemoved)
+		}
 	}
 }
