@@ -58,15 +58,15 @@ if echo "$@" | grep -q "date"; then
     exit 0
 fi
 if echo "$@" | grep -q "inspect rgw-tiering-agent"; then
-    echo '[{"Id":"c_agent","Image":"sha256:agent_image","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"c_agent","Image":"sha256:agent_image","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-size":"256m","max-file":"4"}}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "inspect rgw-tiering-transitiond"; then
-    echo '[{"Id":"c_trans","Image":"sha256:trans_image","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"c_trans","Image":"sha256:trans_image","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-size":"256m","max-file":"4"}}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "inspect rgw-tiering-ingress"; then
-    echo '[{"Id":"c_ing","Image":"sha256:ing_image","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"c_ing","Image":"sha256:ing_image","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-size":"256m","max-file":"4"}}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "mode get"; then
