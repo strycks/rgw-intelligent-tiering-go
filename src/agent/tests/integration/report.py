@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Purpose: Generate Markdown validation report from JSON artifacts (FIX_v1 section 9.2).
-# Spec reference: docs/PLANS/agent/FIX_v1.md section 9.2; docs/PLANS/ingress/PLAN_v4.md §5.5; docs/PLANS/sched-recon/PLAN_v1.md §9.1.
+# Spec reference: docs/PLANS/agent/FIX_v1.md section 9.2; docs/PLANS/ingress/PLAN_v4.md §5.5; docs/PLANS/sched-recon/PLAN_v1.md §9.1; docs/PLANS/agent-backoff/PLAN_v1.md §9.2
 # Key Invariant: All outputs derived strictly from files; zero canned conclusions or hardcoded PASS.
 # Boundary: Reads manifest.json, build rc files, unit test JSON logs, and integration results.
 
@@ -53,6 +53,8 @@ INTEGRATION_REGISTRY = [
     "I-WO-03",
     "I-SR-01",
     "I-SR-02",
+    "I-AB-01",
+    "I-AB-02",
 ]
 
 def read_file_safe(path):

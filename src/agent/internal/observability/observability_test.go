@@ -1,5 +1,5 @@
 // Purpose: Unit tests for observability log format and metrics (U-OBS-01).
-// Spec reference: PLAN_v1.md section 15.1, section 15.2, section 21.1 (U-OBS-01); docs/PLANS/sched-recon/PLAN_v1.md §4.4, §8.1 (U-SR-11).
+// Spec reference: PLAN_v1.md section 15.1, section 15.2, section 21.1 (U-OBS-01); docs/PLANS/sched-recon/PLAN_v1.md §4.4, §8.1 (U-SR-11); docs/PLANS/agent-backoff/PLAN_v1.md §5.2, §8.
 // Key Invariant: JSON keys match exact specified ordering; key_hex correctly encodes raw bytes including 0xFF.
 // Boundary: In-memory serialization tests.
 
@@ -45,6 +45,7 @@ var expectedJobLogKeys = []string{
 	"duration_ms",
 	"lease_requeued",
 	"lane_wait_ms",
+	"drop_detail",
 }
 
 var expectedMetricsSnapshotKeys = []string{
@@ -97,6 +98,15 @@ var expectedMetricsSnapshotKeys = []string{
 	"transition_lane_active",
 	"schedule_oid_listings",
 	"schedule_due_oids",
+	"discover_rpc_calls",
+	"breaker_open",
+	"breaker_opens",
+	"breaker_rejected",
+	"holdoff_skipped",
+	"holdoff_entries",
+	"holdoff_full",
+	"dispatch_throttled",
+	"job_log_suppressed",
 }
 
 func extractJSONKeysInOrder(t *testing.T, data []byte) []string {
@@ -538,5 +548,60 @@ func TestU_SR_11(t *testing.T) {
 	}
 	if raw["schedule_due_oids"] != float64(5) {
 		t.Fatalf("expected schedule_due_oids=5, got %v", raw["schedule_due_oids"])
+	}
+}
+
+// U-AB-25: New metrics: Inc*/Set* show up in Snapshot; SetBreakerOpen(false) and SetHoldoffEntries overwrite the old value
+func TestU_AB_25(t *testing.T) {
+	m := NewMetrics()
+	m.IncDiscoverRpcCalls()
+	m.IncDiscoverRpcCalls()
+	m.SetBreakerOpen(true)
+	m.SetBreakerOpen(false)
+	m.IncBreakerOpens()
+	m.IncBreakerRejected()
+	m.IncHoldoffSkipped()
+	m.SetHoldoffEntries(10)
+	m.SetHoldoffEntries(4)
+	m.IncHoldoffFull()
+	m.IncDispatchThrottled()
+	m.IncJobLogSuppressed()
+
+	snap := m.Snapshot(0, 0)
+	if snap.DiscoverRpcCalls != 2 {
+		t.Fatalf("expected DiscoverRpcCalls=2, got %d", snap.DiscoverRpcCalls)
+	}
+	if snap.BreakerOpen != 0 {
+		t.Fatalf("expected BreakerOpen=0, got %d", snap.BreakerOpen)
+	}
+	if snap.BreakerOpens != 1 {
+		t.Fatalf("expected BreakerOpens=1, got %d", snap.BreakerOpens)
+	}
+	if snap.BreakerRejected != 1 {
+		t.Fatalf("expected BreakerRejected=1, got %d", snap.BreakerRejected)
+	}
+	if snap.HoldoffSkipped != 1 {
+		t.Fatalf("expected HoldoffSkipped=1, got %d", snap.HoldoffSkipped)
+	}
+	if snap.HoldoffEntries != 4 {
+		t.Fatalf("expected HoldoffEntries=4, got %d", snap.HoldoffEntries)
+	}
+	if snap.HoldoffFull != 1 {
+		t.Fatalf("expected HoldoffFull=1, got %d", snap.HoldoffFull)
+	}
+	if snap.DispatchThrottled != 1 {
+		t.Fatalf("expected DispatchThrottled=1, got %d", snap.DispatchThrottled)
+	}
+	if snap.JobLogSuppressed != 1 {
+		t.Fatalf("expected JobLogSuppressed=1, got %d", snap.JobLogSuppressed)
+	}
+
+	data, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	keys := extractJSONKeysInOrder(t, data)
+	if !reflect.DeepEqual(keys, expectedMetricsSnapshotKeys) {
+		t.Fatalf("metrics keys mismatch:\nexpected: %v\ngot:      %v", expectedMetricsSnapshotKeys, keys)
 	}
 }

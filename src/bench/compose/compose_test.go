@@ -260,3 +260,85 @@ func TestU21_ComposeConfigsAndMounts(t *testing.T) {
 	}
 }
 
+// B-AB-01: compose.yaml must configure json-file log limits (max-size 256m, max-file 4) for transitiond, agent, ingress
+func TestAB_B01_ComposeLogLimits(t *testing.T) {
+	data, err := os.ReadFile("compose.yaml")
+	if err != nil {
+		t.Fatalf("failed to read compose.yaml: %v", err)
+	}
+	lines := strings.Split(string(data), "\n")
+	type svcLog struct {
+		driver  string
+		maxSize string
+		maxFile string
+	}
+	services := make(map[string]*svcLog)
+	var currentSvc string
+	inLogging := false
+	inOptions := false
+
+	for _, line := range lines {
+		// Detect service at 2 spaces indentation under services
+		if len(line) > 2 && line[0] == ' ' && line[1] == ' ' && line[2] != ' ' && strings.HasSuffix(line, ":") {
+			svc := strings.TrimSpace(strings.TrimSuffix(line, ":"))
+			if svc != "services" {
+				currentSvc = svc
+				services[currentSvc] = &svcLog{}
+				inLogging = false
+				inOptions = false
+			}
+			continue
+		}
+		if currentSvc == "" {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "logging:" {
+			inLogging = true
+			inOptions = false
+			continue
+		}
+		if inLogging {
+			if strings.HasPrefix(trimmed, "driver:") {
+				parts := strings.SplitN(trimmed, ":", 2)
+				services[currentSvc].driver = strings.TrimSpace(parts[1])
+			} else if trimmed == "options:" {
+				inOptions = true
+			} else if inOptions {
+				if strings.HasPrefix(trimmed, "max-size:") {
+					parts := strings.SplitN(trimmed, ":", 2)
+					services[currentSvc].maxSize = strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+				} else if strings.HasPrefix(trimmed, "max-file:") {
+					parts := strings.SplitN(trimmed, ":", 2)
+					services[currentSvc].maxFile = strings.Trim(strings.TrimSpace(parts[1]), `"'`)
+				} else if !strings.HasPrefix(line, "        ") && !strings.HasPrefix(line, "\t") {
+					inOptions = false
+					if !strings.HasPrefix(line, "    ") {
+						inLogging = false
+					}
+				}
+			} else if !strings.HasPrefix(line, "    ") {
+				inLogging = false
+			}
+		}
+	}
+
+	expectedServices := []string{"transitiond", "agent", "ingress"}
+	for _, name := range expectedServices {
+		sl, ok := services[name]
+		if !ok {
+			t.Errorf("service %q not found in compose.yaml", name)
+			continue
+		}
+		if sl.driver != "json-file" {
+			t.Errorf("service %q logging.driver = %q, want %q", name, sl.driver, "json-file")
+		}
+		if sl.maxSize != "256m" {
+			t.Errorf("service %q options.max-size = %q, want %q", name, sl.maxSize, "256m")
+		}
+		if sl.maxFile != "4" {
+			t.Errorf("service %q options.max-file = %q, want %q", name, sl.maxFile, "4")
+		}
+	}
+}
+

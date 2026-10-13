@@ -11,6 +11,9 @@ services:
     stop_grace_period: 2m
     logging:
       driver: json-file
+      options:
+        max-size: "256m"
+        max-file: "4"
     volumes:
       - ./config/transitiond.json:/opt/rgw-tiering/transition/config.json:ro
       - ${CEPH_CONF}:/etc/ceph/ceph.conf:ro
@@ -29,6 +32,9 @@ services:
       - transitiond
     logging:
       driver: json-file
+      options:
+        max-size: "256m"
+        max-file: "4"
     volumes:
       - ./config/agent.json:/etc/rgw-tiering/agent.json:ro
       - ./config/ingress-ids:/etc/rgw-tiering/ingress-ids:ro
@@ -46,6 +52,9 @@ services:
     stop_grace_period: 1m
     logging:
       driver: json-file
+      options:
+        max-size: "256m"
+        max-file: "4"
     volumes:
       - ./config/ingress.json:/etc/rgw-tiering/ingress.json:ro
       - ${INGRESS_ID_FILE}:/etc/rgw-tiering/ingress-id:ro

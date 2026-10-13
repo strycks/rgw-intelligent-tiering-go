@@ -182,7 +182,8 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 		State        InspectState `json:"State"`
 		HostConfig   struct {
 			LogConfig struct {
-				Type string `json:"Type"`
+				Type   string            `json:"Type"`
+				Config map[string]string `json:"Config"`
 			} `json:"LogConfig"`
 		} `json:"HostConfig"`
 	}
@@ -225,6 +226,10 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 			}
 			if cData.HostConfig.LogConfig.Type != "json-file" {
 				return fmt.Errorf("container %s on %s does not use json-file log driver (uses %s)", cName, h.Name, cData.HostConfig.LogConfig.Type)
+			}
+			logCfg := cData.HostConfig.LogConfig.Config
+			if logCfg["max-size"] == "" || logCfg["max-file"] == "" {
+				return fmt.Errorf("container %s on %s uses json-file without max-size/max-file (unbounded log)", cName, h.Name)
 			}
 			if cfg.MaxContainerAgeS > 0 && !cData.State.StartedAt.IsZero() {
 				age := nowUTC.Sub(cData.State.StartedAt)

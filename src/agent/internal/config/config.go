@@ -1,5 +1,5 @@
 // Purpose: Agent configuration parsing, validation, and ingress IDs file parsing.
-// Spec reference: PLAN_v1.md section 5.4, section 7.2, section 14.1; docs/PLANS/agent/FIX_v3.md §5.4; docs/PLANS/worker-v1/PLAN_v1.md §7.1; docs/PLANS/sched-recon/PLAN_v1.md §4.1.
+// Spec reference: PLAN_v1.md section 5.4, section 7.2, section 14.1; docs/PLANS/agent/FIX_v3.md §5.4; docs/PLANS/worker-v1/PLAN_v1.md §7.1; docs/PLANS/sched-recon/PLAN_v1.md §4.1; docs/PLANS/agent-backoff/PLAN_v1.md §5.1.
 // Key Invariant: Unknown fields, invalid bounds, non-canonical numbers, or missing files are rejected.
 // Boundary: Pure configuration logic; does not establish RADOS or transition RPC connections.
 
@@ -26,81 +26,99 @@ var (
 )
 
 type Config struct {
-	CephCluster               *string       `json:"ceph_cluster,omitempty"`
-	CephConf                  string        `json:"ceph_conf"`
-	CephIdentity              string        `json:"ceph_identity"`
-	KeyringPath               string        `json:"keyring_path"`
-	RadosOsdOpTimeoutSeconds  *int          `json:"rados_osd_op_timeout_seconds,omitempty"`
-	RadosMonOpTimeoutSeconds  *int          `json:"rados_mon_op_timeout_seconds,omitempty"`
-	StatePool                 string        `json:"state_pool"`
-	ControlPool               string        `json:"control_pool"`
-	CounterPool               string        `json:"counter_pool"`
-	SchedulePool              string        `json:"schedule_pool"`
-	BaseNamespace             *string       `json:"base_namespace,omitempty"`
-	IngressIDsFile            string        `json:"ingress_ids_file"`
-	TransitionSocket          string        `json:"transition_socket"`
-	TransitionDialTimeoutMs   *int          `json:"transition_dial_timeout_ms,omitempty"`
-	DiscoverRpcTimeoutMs      *int          `json:"discover_rpc_timeout_ms,omitempty"`
-	TransitionRpcTimeoutMs    *int          `json:"transition_rpc_timeout_ms,omitempty"`
-	LeaseMs                   *int          `json:"lease_ms,omitempty"`
-	TransitionRequeueDelayMs  *int          `json:"transition_requeue_delay_ms,omitempty"`
-	TransitionMaxAttempts     *int          `json:"transition_max_attempts,omitempty"`
-	TransitionLaneSize        *int          `json:"transition_lane_size,omitempty"`
-	TransitionLaneCapacity    *int          `json:"transition_lane_capacity,omitempty"`
-	RetryBaseMs               *int          `json:"retry_base_ms,omitempty"`
-	RetryMaxMs                *int          `json:"retry_max_ms,omitempty"`
-	WorkerCount               *int          `json:"worker_count,omitempty"`
-	QueueCapacity             *int          `json:"queue_capacity,omitempty"`
-	SchedulerTickMs           *int          `json:"scheduler_tick_ms,omitempty"`
-	SchedulerRelistIntervalMs *int          `json:"scheduler_relist_interval_ms,omitempty"`
-	SchedulePageSize          *int          `json:"schedule_page_size,omitempty"`
-	CloseGraceMs              *int          `json:"close_grace_ms,omitempty"`
-	ReconcileOpsPerSec        *int          `json:"reconcile_ops_per_sec,omitempty"`
-	MetricsIntervalMs         *int          `json:"metrics_interval_ms,omitempty"`
-	ShutdownGraceMs           *int          `json:"shutdown_grace_ms,omitempty"`
-	GCAfterDays               *int          `json:"gc_after_days,omitempty"`
-	GCSpreadDays              *int          `json:"gc_spread_days,omitempty"`
-	Policy                    policy.Policy `json:"policy"`
-	hasPolicy                 bool
+	CephCluster                  *string       `json:"ceph_cluster,omitempty"`
+	CephConf                     string        `json:"ceph_conf"`
+	CephIdentity                 string        `json:"ceph_identity"`
+	KeyringPath                  string        `json:"keyring_path"`
+	RadosOsdOpTimeoutSeconds     *int          `json:"rados_osd_op_timeout_seconds,omitempty"`
+	RadosMonOpTimeoutSeconds     *int          `json:"rados_mon_op_timeout_seconds,omitempty"`
+	StatePool                    string        `json:"state_pool"`
+	ControlPool                  string        `json:"control_pool"`
+	CounterPool                  string        `json:"counter_pool"`
+	SchedulePool                 string        `json:"schedule_pool"`
+	BaseNamespace                *string       `json:"base_namespace,omitempty"`
+	IngressIDsFile               string        `json:"ingress_ids_file"`
+	TransitionSocket             string        `json:"transition_socket"`
+	TransitionDialTimeoutMs      *int          `json:"transition_dial_timeout_ms,omitempty"`
+	DiscoverRpcTimeoutMs         *int          `json:"discover_rpc_timeout_ms,omitempty"`
+	TransitionRpcTimeoutMs       *int          `json:"transition_rpc_timeout_ms,omitempty"`
+	LeaseMs                      *int          `json:"lease_ms,omitempty"`
+	TransitionRequeueDelayMs     *int          `json:"transition_requeue_delay_ms,omitempty"`
+	TransitionMaxAttempts        *int          `json:"transition_max_attempts,omitempty"`
+	TransitionLaneSize           *int          `json:"transition_lane_size,omitempty"`
+	TransitionLaneCapacity       *int          `json:"transition_lane_capacity,omitempty"`
+	RetryBaseMs                  *int          `json:"retry_base_ms,omitempty"`
+	RetryMaxMs                   *int          `json:"retry_max_ms,omitempty"`
+	WorkerCount                  *int          `json:"worker_count,omitempty"`
+	QueueCapacity                *int          `json:"queue_capacity,omitempty"`
+	SchedulerTickMs              *int          `json:"scheduler_tick_ms,omitempty"`
+	SchedulerRelistIntervalMs    *int          `json:"scheduler_relist_interval_ms,omitempty"`
+	SchedulePageSize             *int          `json:"schedule_page_size,omitempty"`
+	CloseGraceMs                 *int          `json:"close_grace_ms,omitempty"`
+	ReconcileOpsPerSec           *int          `json:"reconcile_ops_per_sec,omitempty"`
+	MetricsIntervalMs            *int          `json:"metrics_interval_ms,omitempty"`
+	ShutdownGraceMs              *int          `json:"shutdown_grace_ms,omitempty"`
+	GCAfterDays                  *int          `json:"gc_after_days,omitempty"`
+	GCSpreadDays                 *int          `json:"gc_spread_days,omitempty"`
+	DispatchRatePerSec           *int          `json:"dispatch_rate_per_sec,omitempty"`
+	TransitiondBreakerFailures   *int          `json:"transitiond_breaker_failures,omitempty"`
+	TransitiondBreakerOpenBaseMs *int          `json:"transitiond_breaker_open_base_ms,omitempty"`
+	TransitiondBreakerOpenMaxMs  *int          `json:"transitiond_breaker_open_max_ms,omitempty"`
+	HoldoffBaseMs                *int          `json:"holdoff_base_ms,omitempty"`
+	HoldoffMaxMs                 *int          `json:"holdoff_max_ms,omitempty"`
+	HoldoffMaxEntries            *int          `json:"holdoff_max_entries,omitempty"`
+	DropLogIntervalMs            *int          `json:"drop_log_interval_ms,omitempty"`
+	DropLogFullPerInterval       *int          `json:"drop_log_full_per_interval,omitempty"`
+	Policy                       policy.Policy `json:"policy"`
+	hasPolicy                    bool
 }
 
 // ResolvedConfig holds the configuration with defaults filled in.
 type ResolvedConfig struct {
-	CephCluster               string
-	CephConf                  string
-	CephIdentity              string
-	KeyringPath               string
-	RadosOsdOpTimeoutSeconds  int
-	RadosMonOpTimeoutSeconds  int
-	StatePool                 string
-	ControlPool               string
-	CounterPool               string
-	SchedulePool              string
-	BaseNamespace             string
-	IngressIDsFile            string
-	TransitionSocket          string
-	TransitionDialTimeoutMs   int
-	DiscoverRpcTimeoutMs      int
-	TransitionRpcTimeoutMs    int
-	LeaseMs                   int
-	TransitionRequeueDelayMs  int
-	TransitionMaxAttempts     int
-	TransitionLaneSize        int
-	TransitionLaneCapacity    int
-	RetryBaseMs               int
-	RetryMaxMs                int
-	WorkerCount               int
-	QueueCapacity             int
-	SchedulerTickMs           int
-	SchedulerRelistIntervalMs int
-	SchedulePageSize          int
-	CloseGraceMs              int
-	ReconcileOpsPerSec        int
-	MetricsIntervalMs         int
-	ShutdownGraceMs           int
-	GCAfterDays               int
-	GCSpreadDays              int
-	Policy                    policy.Policy
+	CephCluster                  string
+	CephConf                     string
+	CephIdentity                 string
+	KeyringPath                  string
+	RadosOsdOpTimeoutSeconds     int
+	RadosMonOpTimeoutSeconds     int
+	StatePool                    string
+	ControlPool                  string
+	CounterPool                  string
+	SchedulePool                 string
+	BaseNamespace                string
+	IngressIDsFile               string
+	TransitionSocket             string
+	TransitionDialTimeoutMs      int
+	DiscoverRpcTimeoutMs         int
+	TransitionRpcTimeoutMs       int
+	LeaseMs                      int
+	TransitionRequeueDelayMs     int
+	TransitionMaxAttempts        int
+	TransitionLaneSize           int
+	TransitionLaneCapacity       int
+	RetryBaseMs                  int
+	RetryMaxMs                   int
+	WorkerCount                  int
+	QueueCapacity                int
+	SchedulerTickMs              int
+	SchedulerRelistIntervalMs    int
+	SchedulePageSize             int
+	CloseGraceMs                 int
+	ReconcileOpsPerSec           int
+	MetricsIntervalMs            int
+	ShutdownGraceMs              int
+	GCAfterDays                  int
+	GCSpreadDays                 int
+	DispatchRatePerSec           int
+	TransitiondBreakerFailures   int
+	TransitiondBreakerOpenBaseMs int
+	TransitiondBreakerOpenMaxMs  int
+	HoldoffBaseMs                int
+	HoldoffMaxMs                 int
+	HoldoffMaxEntries            int
+	DropLogIntervalMs            int
+	DropLogFullPerInterval       int
+	Policy                       policy.Policy
 }
 
 func defaultInt(val *int, def int) int {
@@ -216,41 +234,50 @@ func Load(r io.Reader) (*ResolvedConfig, error) {
 	}
 
 	res := &ResolvedConfig{
-		CephCluster:               cephCluster,
-		CephConf:                  raw.CephConf,
-		CephIdentity:              raw.CephIdentity,
-		KeyringPath:               raw.KeyringPath,
-		RadosOsdOpTimeoutSeconds:  defaultInt(raw.RadosOsdOpTimeoutSeconds, 30),
-		RadosMonOpTimeoutSeconds:  defaultInt(raw.RadosMonOpTimeoutSeconds, 5),
-		StatePool:                 raw.StatePool,
-		ControlPool:               raw.ControlPool,
-		CounterPool:               raw.CounterPool,
-		SchedulePool:              raw.SchedulePool,
-		BaseNamespace:             baseNS,
-		IngressIDsFile:            raw.IngressIDsFile,
-		TransitionSocket:          raw.TransitionSocket,
-		TransitionDialTimeoutMs:   defaultInt(raw.TransitionDialTimeoutMs, 5000),
-		DiscoverRpcTimeoutMs:      defaultInt(raw.DiscoverRpcTimeoutMs, 10000),
-		TransitionRpcTimeoutMs:    defaultInt(raw.TransitionRpcTimeoutMs, 1800000),
-		LeaseMs:                   defaultInt(raw.LeaseMs, 3600000),
-		TransitionRequeueDelayMs:  defaultInt(raw.TransitionRequeueDelayMs, 60000),
-		TransitionMaxAttempts:     defaultInt(raw.TransitionMaxAttempts, 3),
-		TransitionLaneSize:        defaultInt(raw.TransitionLaneSize, 1),
-		TransitionLaneCapacity:    defaultInt(raw.TransitionLaneCapacity, 64),
-		RetryBaseMs:               defaultInt(raw.RetryBaseMs, 200),
-		RetryMaxMs:                defaultInt(raw.RetryMaxMs, 5000),
-		WorkerCount:               defaultInt(raw.WorkerCount, 2),
-		QueueCapacity:             defaultInt(raw.QueueCapacity, 64),
-		SchedulerTickMs:           defaultInt(raw.SchedulerTickMs, 60000),
-		SchedulerRelistIntervalMs: defaultInt(raw.SchedulerRelistIntervalMs, 0),
-		SchedulePageSize:          defaultInt(raw.SchedulePageSize, 256),
-		CloseGraceMs:              defaultInt(raw.CloseGraceMs, 600000),
-		ReconcileOpsPerSec:        defaultInt(raw.ReconcileOpsPerSec, 100),
-		MetricsIntervalMs:         defaultInt(raw.MetricsIntervalMs, 10000),
-		ShutdownGraceMs:           defaultInt(raw.ShutdownGraceMs, 30000),
-		GCAfterDays:               defaultInt(raw.GCAfterDays, 1),
-		GCSpreadDays:              defaultInt(raw.GCSpreadDays, 7),
-		Policy:                    raw.Policy,
+		CephCluster:                  cephCluster,
+		CephConf:                     raw.CephConf,
+		CephIdentity:                 raw.CephIdentity,
+		KeyringPath:                  raw.KeyringPath,
+		RadosOsdOpTimeoutSeconds:     defaultInt(raw.RadosOsdOpTimeoutSeconds, 30),
+		RadosMonOpTimeoutSeconds:     defaultInt(raw.RadosMonOpTimeoutSeconds, 5),
+		StatePool:                    raw.StatePool,
+		ControlPool:                  raw.ControlPool,
+		CounterPool:                  raw.CounterPool,
+		SchedulePool:                 raw.SchedulePool,
+		BaseNamespace:                baseNS,
+		IngressIDsFile:               raw.IngressIDsFile,
+		TransitionSocket:             raw.TransitionSocket,
+		TransitionDialTimeoutMs:      defaultInt(raw.TransitionDialTimeoutMs, 5000),
+		DiscoverRpcTimeoutMs:         defaultInt(raw.DiscoverRpcTimeoutMs, 10000),
+		TransitionRpcTimeoutMs:       defaultInt(raw.TransitionRpcTimeoutMs, 1800000),
+		LeaseMs:                      defaultInt(raw.LeaseMs, 3600000),
+		TransitionRequeueDelayMs:     defaultInt(raw.TransitionRequeueDelayMs, 60000),
+		TransitionMaxAttempts:        defaultInt(raw.TransitionMaxAttempts, 3),
+		TransitionLaneSize:           defaultInt(raw.TransitionLaneSize, 1),
+		TransitionLaneCapacity:       defaultInt(raw.TransitionLaneCapacity, 64),
+		RetryBaseMs:                  defaultInt(raw.RetryBaseMs, 200),
+		RetryMaxMs:                   defaultInt(raw.RetryMaxMs, 5000),
+		WorkerCount:                  defaultInt(raw.WorkerCount, 2),
+		QueueCapacity:                defaultInt(raw.QueueCapacity, 64),
+		SchedulerTickMs:              defaultInt(raw.SchedulerTickMs, 60000),
+		SchedulerRelistIntervalMs:    defaultInt(raw.SchedulerRelistIntervalMs, 0),
+		SchedulePageSize:             defaultInt(raw.SchedulePageSize, 256),
+		CloseGraceMs:                 defaultInt(raw.CloseGraceMs, 600000),
+		ReconcileOpsPerSec:           defaultInt(raw.ReconcileOpsPerSec, 100),
+		MetricsIntervalMs:            defaultInt(raw.MetricsIntervalMs, 10000),
+		ShutdownGraceMs:              defaultInt(raw.ShutdownGraceMs, 30000),
+		GCAfterDays:                  defaultInt(raw.GCAfterDays, 1),
+		GCSpreadDays:                 defaultInt(raw.GCSpreadDays, 7),
+		DispatchRatePerSec:           defaultInt(raw.DispatchRatePerSec, 200),
+		TransitiondBreakerFailures:   defaultInt(raw.TransitiondBreakerFailures, 5),
+		TransitiondBreakerOpenBaseMs: defaultInt(raw.TransitiondBreakerOpenBaseMs, 1000),
+		TransitiondBreakerOpenMaxMs:  defaultInt(raw.TransitiondBreakerOpenMaxMs, 60000),
+		HoldoffBaseMs:                defaultInt(raw.HoldoffBaseMs, 10000),
+		HoldoffMaxMs:                 defaultInt(raw.HoldoffMaxMs, 600000),
+		HoldoffMaxEntries:            defaultInt(raw.HoldoffMaxEntries, 100000),
+		DropLogIntervalMs:            defaultInt(raw.DropLogIntervalMs, 60000),
+		DropLogFullPerInterval:       defaultInt(raw.DropLogFullPerInterval, 20),
+		Policy:                       raw.Policy,
 	}
 
 	if err := res.ValidateStatic(); err != nil {
@@ -475,6 +502,33 @@ func (c *ResolvedConfig) ValidateStatic() error {
 	}
 	if c.GCSpreadDays < 1 || c.GCSpreadDays > 365 {
 		return fmt.Errorf("%w: gc_spread_days must be 1..365", ErrConfigValidation)
+	}
+	if c.DispatchRatePerSec < 0 || c.DispatchRatePerSec > 100000 {
+		return fmt.Errorf("%w: dispatch_rate_per_sec must be 0..100000", ErrConfigValidation)
+	}
+	if c.TransitiondBreakerFailures < 0 || c.TransitiondBreakerFailures > 1000 {
+		return fmt.Errorf("%w: transitiond_breaker_failures must be 0..1000", ErrConfigValidation)
+	}
+	if c.TransitiondBreakerOpenBaseMs < 100 || c.TransitiondBreakerOpenBaseMs > 600000 {
+		return fmt.Errorf("%w: transitiond_breaker_open_base_ms must be 100..600000", ErrConfigValidation)
+	}
+	if c.TransitiondBreakerOpenMaxMs < c.TransitiondBreakerOpenBaseMs || c.TransitiondBreakerOpenMaxMs > 3600000 {
+		return fmt.Errorf("%w: transitiond_breaker_open_max_ms must be open_base_ms..3600000", ErrConfigValidation)
+	}
+	if c.HoldoffBaseMs < 1000 || c.HoldoffBaseMs > 3600000 {
+		return fmt.Errorf("%w: holdoff_base_ms must be 1000..3600000", ErrConfigValidation)
+	}
+	if c.HoldoffMaxMs < c.HoldoffBaseMs || c.HoldoffMaxMs > 86400000 {
+		return fmt.Errorf("%w: holdoff_max_ms must be holdoff_base_ms..86400000", ErrConfigValidation)
+	}
+	if c.HoldoffMaxEntries < 0 || c.HoldoffMaxEntries > 10000000 {
+		return fmt.Errorf("%w: holdoff_max_entries must be 0..10000000", ErrConfigValidation)
+	}
+	if c.DropLogIntervalMs < 1000 || c.DropLogIntervalMs > 3600000 {
+		return fmt.Errorf("%w: drop_log_interval_ms must be 1000..3600000", ErrConfigValidation)
+	}
+	if c.DropLogFullPerInterval < 0 || c.DropLogFullPerInterval > 1000000 {
+		return fmt.Errorf("%w: drop_log_full_per_interval must be 0..1000000", ErrConfigValidation)
 	}
 	if err := policy.Validate(c.Policy); err != nil {
 		return fmt.Errorf("%w: policy validation failed: %v", ErrConfigValidation, err)
