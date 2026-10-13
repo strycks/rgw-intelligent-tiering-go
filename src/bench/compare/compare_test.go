@@ -3,6 +3,8 @@ package compare
 import (
 	"encoding/csv"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,24 +17,12 @@ func setupEvidenceDir(t *testing.T, baseDir, runID, system string, count int, da
 	if err := os.MkdirAll(filepath.Join(baseDir, "config"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cfgJSON := `{"system":"` + system + `","object_count":` + strings.TrimSpace(string(rune('0'+count))) + `,"object_size":"64KiB","storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER","list_interval_s":10}`
-	if count >= 10 {
-		cfgJSON = `{"system":"` + system + `","object_count":100,"object_size":"64KiB","storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER","list_interval_s":10}`
-		if count == 200 {
-			cfgJSON = `{"system":"` + system + `","object_count":200,"object_size":"64KiB","storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER","list_interval_s":10}`
-		}
-	}
+	cfgJSON := fmt.Sprintf(`{"system":%q,"object_count":%d,"object_size":"64KiB","storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER","list_interval_s":10}`+"\n", system, count)
 	if err := os.WriteFile(filepath.Join(baseDir, "config", "bench.json"), []byte(cfgJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	manJSON := `{"run_id":"` + runID + `","system":"` + system + `","day_seconds":` + string(rune('0'+daySeconds)) + `,"day_seconds_source":"config"}`
-	if daySeconds >= 10 {
-		manJSON = `{"run_id":"` + runID + `","system":"` + system + `","day_seconds":86400,"day_seconds_source":"config"}`
-		if daySeconds == 3600 {
-			manJSON = `{"run_id":"` + runID + `","system":"` + system + `","day_seconds":3600,"day_seconds_source":"config"}`
-		}
-	}
+	manJSON := fmt.Sprintf(`{"run_id":%q,"system":%q,"day_seconds":%d,"day_seconds_source":"config"}`+"\n", runID, system, daySeconds)
 	if err := os.WriteFile(filepath.Join(baseDir, "manifest.json"), []byte(manJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -205,6 +195,307 @@ func TestUL14_CompareSubcommand(t *testing.T) {
 		}
 		if err == nil {
 			t.Fatal("expected error, got nil")
+		}
+	})
+}
+
+// U-L-21: compare: Two valid evidence directories, then:
+// each field of the §3.5 table missing in one run, and object_count missing in both runs;
+// config/bench.json has broken JSON; settle_summary.csv has only a header
+// -> exit 1; stderr names field + path (when both are missing it names both paths); --out is not created;
+// day_seconds_source missing in both runs -> exit 0, compare.json has "unknown"
+func TestUL21_CompareMetadataValidation(t *testing.T) {
+	type failureCase struct {
+		name          string
+		mutateA       func(dirA string)
+		mutateB       func(dirB string)
+		expectedField string
+		expectedPaths []string
+	}
+
+	failureCases := []failureCase{
+		{
+			name: "missing_object_count_in_run_a",
+			mutateA: func(dirA string) {
+				cfgJSON := `{"system":"agent","object_size":"64KiB","storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER","list_interval_s":10}` + "\n"
+				_ = os.WriteFile(filepath.Join(dirA, "config", "bench.json"), []byte(cfgJSON), 0o644)
+			},
+			expectedField: "object_count",
+			expectedPaths: []string{filepath.Join("run_a", "config", "bench.json")},
+		},
+		{
+			name: "missing_object_size_in_run_a",
+			mutateA: func(dirA string) {
+				cfgJSON := `{"system":"agent","object_count":100,"storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER","list_interval_s":10}` + "\n"
+				_ = os.WriteFile(filepath.Join(dirA, "config", "bench.json"), []byte(cfgJSON), 0o644)
+			},
+			expectedField: "object_size",
+			expectedPaths: []string{filepath.Join("run_a", "config", "bench.json")},
+		},
+		{
+			name: "missing_storage_classes_in_run_a",
+			mutateA: func(dirA string) {
+				cfgJSON := `{"system":"agent","object_count":100,"object_size":"64KiB","target_storage_class":"GLACIER","list_interval_s":10}` + "\n"
+				_ = os.WriteFile(filepath.Join(dirA, "config", "bench.json"), []byte(cfgJSON), 0o644)
+			},
+			expectedField: "storage_classes",
+			expectedPaths: []string{filepath.Join("run_a", "config", "bench.json")},
+		},
+		{
+			name: "missing_target_storage_class_in_run_a",
+			mutateA: func(dirA string) {
+				cfgJSON := `{"system":"agent","object_count":100,"object_size":"64KiB","storage_classes":["STANDARD","COLD","GLACIER"],"list_interval_s":10}` + "\n"
+				_ = os.WriteFile(filepath.Join(dirA, "config", "bench.json"), []byte(cfgJSON), 0o644)
+			},
+			expectedField: "target_storage_class",
+			expectedPaths: []string{filepath.Join("run_a", "config", "bench.json")},
+		},
+		{
+			name: "missing_list_interval_s_in_run_a",
+			mutateA: func(dirA string) {
+				cfgJSON := `{"system":"agent","object_count":100,"object_size":"64KiB","storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER"}` + "\n"
+				_ = os.WriteFile(filepath.Join(dirA, "config", "bench.json"), []byte(cfgJSON), 0o644)
+			},
+			expectedField: "list_interval_s",
+			expectedPaths: []string{filepath.Join("run_a", "config", "bench.json")},
+		},
+		{
+			name: "missing_run_id_in_run_a",
+			mutateA: func(dirA string) {
+				manJSON := `{"system":"agent","day_seconds":86400,"day_seconds_source":"config"}` + "\n"
+				_ = os.WriteFile(filepath.Join(dirA, "manifest.json"), []byte(manJSON), 0o644)
+			},
+			expectedField: "run_id",
+			expectedPaths: []string{filepath.Join("run_a", "manifest.json")},
+		},
+		{
+			name: "missing_day_seconds_in_run_a",
+			mutateA: func(dirA string) {
+				manJSON := `{"run_id":"RUN_A","system":"agent","day_seconds_source":"config"}` + "\n"
+				_ = os.WriteFile(filepath.Join(dirA, "manifest.json"), []byte(manJSON), 0o644)
+			},
+			expectedField: "day_seconds",
+			expectedPaths: []string{filepath.Join("run_a", "manifest.json")},
+		},
+		{
+			name: "missing_object_count_in_both_runs",
+			mutateA: func(dirA string) {
+				cfgJSON := `{"system":"agent","object_size":"64KiB","storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER","list_interval_s":10}` + "\n"
+				_ = os.WriteFile(filepath.Join(dirA, "config", "bench.json"), []byte(cfgJSON), 0o644)
+			},
+			mutateB: func(dirB string) {
+				cfgJSON := `{"system":"lifecycle","object_size":"64KiB","storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER","list_interval_s":10}` + "\n"
+				_ = os.WriteFile(filepath.Join(dirB, "config", "bench.json"), []byte(cfgJSON), 0o644)
+			},
+			expectedField: "object_count",
+			expectedPaths: []string{
+				filepath.Join("run_a", "config", "bench.json"),
+				filepath.Join("run_b", "config", "bench.json"),
+			},
+		},
+		{
+			name: "corrupt_json_in_config",
+			mutateA: func(dirA string) {
+				_ = os.WriteFile(filepath.Join(dirA, "config", "bench.json"), []byte("{corrupt-json"), 0o644)
+			},
+			expectedField: "failed to parse",
+			expectedPaths: []string{filepath.Join("run_a", "config", "bench.json")},
+		},
+		{
+			name: "settle_summary_only_header",
+			mutateA: func(dirA string) {
+				_ = os.WriteFile(filepath.Join(dirA, "graphs", "settle_summary.csv"), []byte("run_id,system,n_observed\n"), 0o644)
+			},
+			expectedField: "must have header and at least 1 data row",
+			expectedPaths: []string{filepath.Join("run_a", "graphs", "settle_summary.csv")},
+		},
+	}
+
+	for _, tc := range failureCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			dirA := filepath.Join(tempDir, "run_a")
+			dirB := filepath.Join(tempDir, "run_b")
+			outDir := filepath.Join(tempDir, "compare_out")
+
+			setupEvidenceDir(t, dirA, "RUN_A", "agent", 100, 86400)
+			setupEvidenceDir(t, dirB, "RUN_B", "lifecycle", 100, 86400)
+
+			if tc.mutateA != nil {
+				tc.mutateA(dirA)
+			}
+			if tc.mutateB != nil {
+				tc.mutateB(dirB)
+			}
+
+			code, err := RunCompare([]string{dirA, dirB}, outDir)
+			if code != 1 {
+				t.Fatalf("expected code 1, got code=%d, err=%v", code, err)
+			}
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			errMsg := err.Error()
+			if !strings.Contains(errMsg, tc.expectedField) {
+				t.Errorf("expected error to contain %q, got: %s", tc.expectedField, errMsg)
+			}
+			for _, p := range tc.expectedPaths {
+				if !strings.Contains(errMsg, p) {
+					t.Errorf("expected error to contain path %q, got: %s", p, errMsg)
+				}
+			}
+			if _, statErr := os.Stat(outDir); statErr == nil {
+				t.Errorf("outDir %s should not have been created", outDir)
+			}
+		})
+	}
+
+	// Missing day_seconds_source in both runs -> exit 0, compare.json has "unknown"
+	t.Run("missing_day_seconds_source_defaults_unknown", func(t *testing.T) {
+		tempDir := t.TempDir()
+		dirA := filepath.Join(tempDir, "run_a")
+		dirB := filepath.Join(tempDir, "run_b")
+		outDir := filepath.Join(tempDir, "compare_out")
+
+		setupEvidenceDir(t, dirA, "RUN_A", "agent", 100, 86400)
+		setupEvidenceDir(t, dirB, "RUN_B", "lifecycle", 100, 86400)
+
+		// Overwrite manifest without day_seconds_source
+		_ = os.WriteFile(filepath.Join(dirA, "manifest.json"), []byte(`{"run_id":"RUN_A","system":"agent","day_seconds":86400}`+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(dirB, "manifest.json"), []byte(`{"run_id":"RUN_B","system":"lifecycle","day_seconds":86400}`+"\n"), 0o644)
+
+		code, err := RunCompare([]string{dirA, dirB}, outDir)
+		if code != 0 || err != nil {
+			t.Fatalf("expected code 0, err nil, got code=%d, err=%v", code, err)
+		}
+
+		jBytes, err := os.ReadFile(filepath.Join(outDir, "compare.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out CompareOutput
+		if err := json.Unmarshal(jBytes, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Runs[0].DaySecondsSource != "unknown" || out.Runs[1].DaySecondsSource != "unknown" {
+			t.Errorf("expected day_seconds_source to be 'unknown', got %q and %q",
+				out.Runs[0].DaySecondsSource, out.Runs[1].DaySecondsSource)
+		}
+	})
+}
+
+// U-L-22: compare: Inject a rename error at the commit point:
+// with --out (a) not existing yet, (b) an empty directory;
+// (c) inject an error removing the temp directory on the error path
+// -> exit 1; (a) --out does not exist; (b) --out exists, empty; in no case does --out contain only compare.csv;
+// (c) stderr names the path of the leftover temp directory
+func TestUL22_CompareAtomicPublish(t *testing.T) {
+	origRename := rename
+	origRemoveAll := removeAll
+	defer func() {
+		rename = origRename
+		removeAll = origRemoveAll
+	}()
+
+	// Case (a): outDir does not exist initially, commit rename fails
+	t.Run("out_not_exist_commit_fails", func(t *testing.T) {
+		tempDir := t.TempDir()
+		dirA := filepath.Join(tempDir, "run_a")
+		dirB := filepath.Join(tempDir, "run_b")
+		outDir := filepath.Join(tempDir, "compare_out")
+
+		setupEvidenceDir(t, dirA, "RUN_A", "agent", 100, 86400)
+		setupEvidenceDir(t, dirB, "RUN_B", "lifecycle", 100, 86400)
+
+		rename = func(oldpath, newpath string) error {
+			if strings.Contains(oldpath, ".tmp-") && newpath == outDir {
+				return errors.New("injected commit rename failure")
+			}
+			return origRename(oldpath, newpath)
+		}
+
+		code, err := RunCompare([]string{dirA, dirB}, outDir)
+		if code != 1 {
+			t.Fatalf("expected code 1, got %d", code)
+		}
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if _, statErr := os.Stat(outDir); statErr == nil {
+			t.Errorf("outDir %s should not exist after failed commit", outDir)
+		}
+	})
+
+	// Case (b): outDir exists as empty directory initially, commit rename fails -> restored empty
+	t.Run("out_exists_empty_commit_fails_restored", func(t *testing.T) {
+		tempDir := t.TempDir()
+		dirA := filepath.Join(tempDir, "run_a")
+		dirB := filepath.Join(tempDir, "run_b")
+		outDir := filepath.Join(tempDir, "compare_out")
+
+		setupEvidenceDir(t, dirA, "RUN_A", "agent", 100, 86400)
+		setupEvidenceDir(t, dirB, "RUN_B", "lifecycle", 100, 86400)
+
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		rename = func(oldpath, newpath string) error {
+			if strings.Contains(oldpath, ".tmp-") && newpath == outDir {
+				return errors.New("injected commit rename failure")
+			}
+			return origRename(oldpath, newpath)
+		}
+
+		code, err := RunCompare([]string{dirA, dirB}, outDir)
+		if code != 1 {
+			t.Fatalf("expected code 1, got %d", code)
+		}
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+
+		entries, readErr := os.ReadDir(outDir)
+		if readErr != nil {
+			t.Fatalf("failed to read outDir: %v", readErr)
+		}
+		if len(entries) != 0 {
+			t.Errorf("expected outDir to remain empty, found %d entries", len(entries))
+		}
+	})
+
+	// Case (c): Commit fails AND removing tmp directory on error path fails -> err mentions tmp directory path
+	t.Run("cleanup_tmp_fails_mentions_path", func(t *testing.T) {
+		tempDir := t.TempDir()
+		dirA := filepath.Join(tempDir, "run_a")
+		dirB := filepath.Join(tempDir, "run_b")
+		outDir := filepath.Join(tempDir, "compare_out")
+
+		setupEvidenceDir(t, dirA, "RUN_A", "agent", 100, 86400)
+		setupEvidenceDir(t, dirB, "RUN_B", "lifecycle", 100, 86400)
+
+		rename = func(oldpath, newpath string) error {
+			if strings.Contains(oldpath, ".tmp-") && newpath == outDir {
+				return errors.New("injected commit rename failure")
+			}
+			return origRename(oldpath, newpath)
+		}
+		removeAll = func(path string) error {
+			if strings.Contains(path, ".tmp-") {
+				return errors.New("injected removeAll failure")
+			}
+			return origRemoveAll(path)
+		}
+
+		code, err := RunCompare([]string{dirA, dirB}, outDir)
+		if code != 1 {
+			t.Fatalf("expected code 1, got %d", code)
+		}
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if !strings.Contains(err.Error(), ".tmp-") {
+			t.Errorf("expected error to mention leftover tmp dir path (.tmp-), got: %v", err)
 		}
 	})
 }
