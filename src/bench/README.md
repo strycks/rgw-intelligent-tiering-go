@@ -20,6 +20,24 @@ The benchmark deployment uses a unified set of host and container paths across a
 | Access socket path | `/run/rgw-tiering-ingress/access.sock` (= `socket_path` in `compose/config/ingress.json` = build default) |
 | Native `.so` in RGW container | `/opt/rgw-tiering/sender/rgw_tiering_sender.so` |
 
+### 1.1.1. Compose Environment Variables (`.env`)
+
+The Docker Compose services in `compose/compose.yaml` are parameterized using `.env` (template in `compose/env.example`):
+
+| Variable | Description | Default / Example |
+|---|---|---|
+| `TAG` | Container image git revision tag | `a5b0e13` |
+| `TIERING_UID` | Non-root UID inside containers | `10001` |
+| `TIERING_GID` | Non-root GID inside containers | `10001` |
+| `CEPH_CONF` | Absolute path to `ceph.conf` on host | `/etc/ceph/ceph.conf` |
+| `TRANSITIOND_KEYRING` | Path to transitiond keyring on host | `/etc/ceph/ceph.client.rgw-tier-transition.keyring` |
+| `AGENT_KEYRING` | Path to tiering agent keyring on host | `/etc/ceph/ceph.client.rgw-tiering-agent.keyring` |
+| `INGRESS_KEYRING` | Path to ingress keyring on host | `/etc/ceph/ceph.client.rgw-tiering-ingress.keyring` |
+| `TRANSITION_SOCKET_DIR` | Host socket directory for transitiond | `/run/rgw-tiering-transition` |
+| `INGRESS_SOCKET_DIR` | Host socket directory for ingress | `/run/rgw-tiering-ingress` |
+| `INGRESS_ID_FILE` | Decimal ingress ID file (`1`, `2`, `3`) | `/etc/rgw-tiering/ingress-id` |
+| `AGENT_CONFIG_FILE` | Host file path for agent configuration | `./config/agent.json` |
+
 Example cephadm RGW spec snippet demonstrating `extra_container_args` mounts (example only; operators must check and adapt to their cluster configuration):
 
 ```yaml
@@ -223,7 +241,8 @@ The configuration file is strictly validated. Unknown fields, null values, and t
     {"name": "rgw-1", "address": "rgw-1", "components": ["ingress"]},
     {"name": "rgw-2", "address": "rgw-2", "components": ["ingress"]},
     {"name": "rgw-3", "address": "rgw-3", "components": ["ingress"]},
-    {"name": "agent-1", "address": "rgw-1", "components": ["agent", "transitiond"]}
+    {"name": "agent-1", "address": "rgw-1", "components": ["agent", "transitiond"]},
+    {"name": "agent-2", "address": "rgw-2", "components": ["agent", "transitiond"]}
   ],
   "agent_config_in_container": "/etc/rgw-tiering/agent.json",
   "prometheus_url": "http://prom-host:9095",
@@ -233,7 +252,14 @@ The configuration file is strictly validated. Unknown fields, null values, and t
 }
 ```
 
-### 2.2. Example Schema (system = lifecycle)
+### 2.2. Multiple agent shards
+1. Each agent host runs one `agent` and one `transitiond` (1:1); list both components on the host in `bench.json`.
+2. With `N` agent hosts, every agent config sets `agent_shard_count = N` and a distinct `agent_shard_index` in `0..N-1`; create one config file per host (for example `config/agent-0.json`) and set `AGENT_CONFIG_FILE` in that host's `.env`.
+3. Preflight checks that all agents return the same `day_seconds` and that shard indexes form a permutation of `0..N-1`, and records `preflight/agent_shards.json`.
+4. Changing `N` requires stopping every agent first; `reconcile` is not sharded and runs as a single instance.
+5. Background schedule OID reaping is tuned with `schedule_reap_workers` and `schedule_reap_ops_per_sec`.
+
+### 2.3. Example Schema (system = lifecycle)
 ```json
 {
   "system": "lifecycle",
@@ -278,7 +304,7 @@ The configuration file is strictly validated. Unknown fields, null values, and t
 
 With the sample policy (`ewma_alpha = 0.5`, `min_score` 1.0/0.25/0.0), the pilot timeline in `docs/PLANS/benchmark/evidence/plan_v1/20261008T014222Z/wait/settle/listing.jsonl` showed the agent transitioning objects to COLD after ~1 logical day and to GLACIER after ~3-4 logical days; the lifecycle thresholds (Days 1 and 3 in `compose/config/lifecycle.json`) ensure both systems traverse COLD without attempting to artificially match timings.
 
-### 2.3. Credentials Handling
+### 2.4. Credentials Handling
 - S3 access credentials (`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`) are read exclusively from environment variables.
 - Subprocesses invoking `warp` receive credentials via `WARP_ACCESS_KEY` and `WARP_SECRET_KEY` environment variables to prevent leaking keys into command-line arguments, process tables (`ps`), or command transcripts.
 
@@ -289,6 +315,39 @@ With the sample policy (`ewma_alpha = 0.5`, `min_score` 1.0/0.25/0.0), the pilot
 All commands accept `--config bench.json`. Commands operating on a run accept `--run <RUN_ID>`.
 
 - `preflight`: Performs cluster daemon version (Reef 18.2.5), bucket state, container uptime, clock offset, and Prometheus metric availability checks. Emits a new `RUN_ID`.
+
+#### Preflight Validation Steps (§4.4)
+1. **Run Directory Creation:** Creates `<evidence_root>/<RUN_ID>` and ensures it did not previously exist.
+2. **Credential Validation:** Checks S3 access credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`).
+3. **Ceph Cluster Health:** Checks Ceph daemon versions (Reef 18.2.5), cluster status, health details, df, osd pool ls detail, and zonegroup placement list.
+4. **Clock Offsets:** Checks clock offsets across all hosts relative to the local runner clock.
+5. **Container Health:** Inspects containers (`docker inspect`), confirming they are running, `RestartCount == 0`, bounded `json-file` logging (`max-size`, `max-file`), and container age ≤ `max_container_age_s`.
+6. **Container Provenance:** Validates running container image IDs against `provenance.json`.
+7. **Agent Logical Day Duration:** Runs `rgw-tiering-agent mode get` on each host in `AgentHosts()`. Uses runner label `agent-mode-get` (for single-agent topology) or `agent-mode-get-<host>` (for multi-agent topologies). All agent hosts must return identical `day_seconds`.
+8. **Configuration Extraction & Secret Scan:** Copies container configurations (`/etc/rgw-tiering/*.json`) to `config/<host>/` and scans for sensitive tokens.
+8b. **Agent Shard Check:** For system `agent`, parses each agent's configuration from `config/<host>/agent.json`. Validates that `agent_shard_count` matches the number of agent hosts, and that each `agent_shard_index` is distinct and within `[0, agent_shard_count)`. Writes `preflight/agent_shards.json`.
+9. **Bucket Inspection:** Queries bucket stats (`radosgw-admin bucket stats`) to check `intelligent-tiering` placement rule and empty bucket.
+9b. **Bucket Lifecycle Check:** Confirms no active lifecycle configuration exists on the bucket for system `agent`.
+10. **Warp Version & Metrics:** Checks `warp --version` matches `warp_version` and checks Prometheus metric availability.
+11. **Manifest Generation:** Atomically writes `manifest.json`.
+
+#### Preflight Artifacts
+The preflight phase emits the following artifacts under `<evidence_root>/<RUN_ID>/`:
+- `config/bench.json`: Complete benchmark configuration snapshot.
+- `config/<host>/<component>.json`: Extracted container configurations.
+- `provenance.json`: Verbatim copy of provenance metadata.
+- `preflight/ceph_versions.json`: JSON output of `ceph versions`.
+- `preflight/ceph_status.json`: JSON output of `ceph -s`.
+- `preflight/ceph_health_detail.json`: JSON output of `ceph health detail`.
+- `preflight/ceph_df.json`: JSON output of `ceph df`.
+- `preflight/containers/<host>/rgw-tiering-<component>.json`: Output of `docker inspect`.
+- `preflight/agent_shards.json`: Array of `{"host", "shard_count", "shard_index"}` records validating static sharding across agent hosts.
+- `preflight/bucket_stats.json`: Output of `radosgw-admin bucket stats`.
+- `preflight/bucket_lifecycle.json`: S3 bucket lifecycle inspection result.
+- `preflight/warp_version.txt`: Output of `warp --version`.
+- `preflight/prom_availability.json`: Prometheus endpoint probe results (if configured).
+- `manifest.json`: Run manifest containing system, day_seconds, host clock offsets, and provenance checks.
+
 - `warp put`: Uploads exactly `object_count` objects via Warp prepare phase with fixed flags (`--objects`, `--noclear`, `--full`). Records listing and tail GET metrics.
 - `wait`: Polls bucket object distribution every `list_interval_s`.
   - `--phase settle`: Blocks until all observed objects reach `target_storage_class`.
