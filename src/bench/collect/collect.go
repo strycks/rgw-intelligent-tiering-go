@@ -146,7 +146,7 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 	// 1. Containers inspect and logs for each host
 	var containerChecks []ContainerCheckResult
 	if cfg.System == "lifecycle" {
-		CollectLifecycleCommands(ctx, cfg, runDir, r, addError)
+		CollectLifecycleCommands(ctx, cfg, runDir, r, addError, removeTarget)
 	}
 	for _, h := range cfg.Hosts {
 		if cfg.System == "lifecycle" {
