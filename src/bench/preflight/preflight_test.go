@@ -1099,3 +1099,362 @@ exit 0
 		}
 	})
 }
+
+// B-SS-02: 2 agent host: the fake runner receives label agent-mode-get-<host> for both;
+// same day_seconds → passes step 7; different → error contains agents disagree on day_seconds and both host=value
+func TestSS_B02_ModeGetPerAgent(t *testing.T) {
+	ctx := context.Background()
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "dummy_ak")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "dummy_sk")
+
+	make2AgentEnv := func(testDir string, daySec1, daySec2 int64) (*config.Config, *runner.Runner, string) {
+		provFile := filepath.Join(testDir, "prov.json")
+		_ = os.WriteFile(provFile, []byte(`{"images":{"agent":{"image_id":"sha256:img-agent"},"transitiond":{"image_id":"sha256:img-agent"},"ingress":{"image_id":"sha256:img-agent"}}}`), 0o644)
+
+		_ = os.WriteFile(filepath.Join(testDir, "mode_1.json"), []byte(fmt.Sprintf(`{"day_seconds":%d}`, daySec1)), 0o644)
+		_ = os.WriteFile(filepath.Join(testDir, "mode_2.json"), []byte(fmt.Sprintf(`{"day_seconds":%d}`, daySec2)), 0o644)
+		_ = os.WriteFile(filepath.Join(testDir, "cat_1.json"), []byte(`{"agent_shard_count":2,"agent_shard_index":0}`), 0o644)
+		_ = os.WriteFile(filepath.Join(testDir, "cat_2.json"), []byte(`{"agent_shard_count":2,"agent_shard_index":1}`), 0o644)
+
+		validStartedAt := time.Now().UTC().Add(-60 * time.Second).Format(time.RFC3339)
+		scriptPath := filepath.Join(testDir, "script.sh")
+		code := fmt.Sprintf(`#!/bin/sh
+DIR="%s"
+if echo "$@" | grep -q "ceph versions"; then echo '{"overall":{"ceph version 18.2.5":1}}'; exit 0; fi
+if echo "$@" | grep -q "ceph -s"; then echo '{"health":{"status":"HEALTH_OK"}}'; exit 0; fi
+if echo "$@" | grep -q "ceph health detail"; then echo '{"status":"HEALTH_OK"}'; exit 0; fi
+if echo "$@" | grep -q "ceph df"; then echo '{"pools":[]}'; exit 0; fi
+if echo "$@" | grep -q "osd pool ls detail"; then echo '[]'; exit 0; fi
+if echo "$@" | grep -q "zonegroup placement list"; then echo '[]'; exit 0; fi
+if echo "$@" | grep -q "date"; then date +%%%%s.%%%%N; exit 0; fi
+if echo "$@" | grep -q "inspect"; then
+    echo '[{"Id":"sha256:img-agent","Image":"sha256:img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-size":"256m","max-file":"4"}}}}]'
+    exit 0
+fi
+if echo "$@" | grep -q "mode get"; then
+    if [ ! -f "$DIR/mode_called" ]; then
+        touch "$DIR/mode_called"
+        cat "$DIR/mode_1.json"
+    else
+        cat "$DIR/mode_2.json"
+    fi
+    exit 0
+fi
+if echo "$@" | grep -q "cat"; then
+    if echo "$@" | grep -q "rgw-tiering-agent"; then
+        if [ ! -f "$DIR/cat_agent_called" ]; then
+            touch "$DIR/cat_agent_called"
+            cat "$DIR/cat_1.json"
+        else
+            cat "$DIR/cat_2.json"
+        fi
+        exit 0
+    fi
+    echo '{"status":"ok"}'
+    exit 0
+fi
+if echo "$@" | grep -q "bucket stats"; then echo '{"placement_rule":"intelligent-tiering"}'; exit 0; fi
+if echo "$@" | grep -q "warp-version"; then echo 'warp version v1.6.1'; exit 0; fi
+exit 0
+`, testDir, validStartedAt)
+		_ = os.WriteFile(scriptPath, []byte(code), 0o755)
+
+		cfg := &config.Config{
+			System:                 "agent",
+			EvidenceRoot:           testDir,
+			S3Endpoints:            []string{"http://127.0.0.1:8080"},
+			S3Region:               "default",
+			Bucket:                 "bench-it",
+			CephCmd:                []string{scriptPath},
+			DockerCmd:              []string{scriptPath},
+			WarpCmd:                []string{scriptPath, "warp-version"},
+			WarpVersion:            "v1.6.1",
+			ProvenanceFile:         provFile,
+			AgentConfigInContainer: "/etc/rgw-tiering/agent.json",
+			Hosts: []config.HostConfig{
+				{Name: "agent-1", Address: "local", Components: []string{"agent", "transitiond"}},
+				{Name: "agent-2", Address: "local", Components: []string{"agent", "transitiond"}},
+				{Name: "ingress-1", Address: "local", Components: []string{"ingress"}},
+			},
+		}
+		runID := "RUN_B02"
+		r := runner.NewRunner(filepath.Join(testDir, runID))
+		return cfg, r, runID
+	}
+
+	t.Run("same day_seconds", func(t *testing.T) {
+		testDir := t.TempDir()
+		cfg, r, runID := make2AgentEnv(testDir, 60, 60)
+		checker := &mockBucketChecker{empty: true}
+
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err != nil {
+			t.Fatalf("expected preflight to succeed, got: %v", err)
+		}
+
+		cmdsDir := filepath.Join(testDir, runID, "commands")
+		entries, err := os.ReadDir(cmdsDir)
+		if err != nil {
+			t.Fatalf("failed to read commands dir: %v", err)
+		}
+		found1 := false
+		found2 := false
+		for _, e := range entries {
+			if strings.Contains(e.Name(), "agent-mode-get-agent-1") {
+				found1 = true
+			}
+			if strings.Contains(e.Name(), "agent-mode-get-agent-2") {
+				found2 = true
+			}
+		}
+		if !found1 {
+			t.Errorf("missing command transcript for agent-mode-get-agent-1 in %s", cmdsDir)
+		}
+		if !found2 {
+			t.Errorf("missing command transcript for agent-mode-get-agent-2 in %s", cmdsDir)
+		}
+	})
+
+	t.Run("different day_seconds", func(t *testing.T) {
+		testDir := t.TempDir()
+		cfg, r, runID := make2AgentEnv(testDir, 60, 120)
+		checker := &mockBucketChecker{empty: true}
+
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err == nil {
+			t.Fatalf("expected preflight error for differing day_seconds, got nil")
+		}
+
+		if !strings.Contains(err.Error(), "agents disagree on day_seconds") {
+			t.Errorf("error does not contain 'agents disagree on day_seconds': %v", err)
+		}
+		if !strings.Contains(err.Error(), "agent-1=60") || !strings.Contains(err.Error(), "agent-2=120") {
+			t.Errorf("error does not contain both host=value (agent-1=60, agent-2=120): %v", err)
+		}
+
+		cmdsDir := filepath.Join(testDir, runID, "commands")
+		entries, err := os.ReadDir(cmdsDir)
+		if err != nil {
+			t.Fatalf("failed to read commands dir: %v", err)
+		}
+		found1 := false
+		found2 := false
+		for _, e := range entries {
+			if strings.Contains(e.Name(), "agent-mode-get-agent-1") {
+				found1 = true
+			}
+			if strings.Contains(e.Name(), "agent-mode-get-agent-2") {
+				found2 = true
+			}
+		}
+		if !found1 {
+			t.Errorf("missing command transcript for agent-mode-get-agent-1 in %s", cmdsDir)
+		}
+		if !found2 {
+			t.Errorf("missing command transcript for agent-mode-get-agent-2 in %s", cmdsDir)
+		}
+	})
+}
+
+// B-SS-03: 2 agent host: index 0/1 count 2 → agent_shards.json is correct;
+// count 1 on one host → error expected 2; same index → error share; index 2 → error outside;
+// both keys missing on both hosts → error expected 2; 1 agent host missing the keys → valid (count 1, index 0)
+func TestSS_B03_AgentShardCheck(t *testing.T) {
+	ctx := context.Background()
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "dummy_ak")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "dummy_sk")
+
+	setupEnv := func(testDir, cat1, cat2 string, singleAgent bool) (*config.Config, *runner.Runner, string) {
+		provFile := filepath.Join(testDir, "prov.json")
+		_ = os.WriteFile(provFile, []byte(`{"images":{"agent":{"image_id":"sha256:img-agent"},"transitiond":{"image_id":"sha256:img-agent"},"ingress":{"image_id":"sha256:img-agent"}}}`), 0o644)
+
+		_ = os.WriteFile(filepath.Join(testDir, "mode.json"), []byte(`{"day_seconds":60}`), 0o644)
+		_ = os.WriteFile(filepath.Join(testDir, "cat_1.json"), []byte(cat1), 0o644)
+		_ = os.WriteFile(filepath.Join(testDir, "cat_2.json"), []byte(cat2), 0o644)
+
+		validStartedAt := time.Now().UTC().Add(-60 * time.Second).Format(time.RFC3339)
+		scriptPath := filepath.Join(testDir, "script.sh")
+		code := fmt.Sprintf(`#!/bin/sh
+DIR="%s"
+if echo "$@" | grep -q "ceph versions"; then echo '{"overall":{"ceph version 18.2.5":1}}'; exit 0; fi
+if echo "$@" | grep -q "ceph -s"; then echo '{"health":{"status":"HEALTH_OK"}}'; exit 0; fi
+if echo "$@" | grep -q "ceph health detail"; then echo '{"status":"HEALTH_OK"}'; exit 0; fi
+if echo "$@" | grep -q "ceph df"; then echo '{"pools":[]}'; exit 0; fi
+if echo "$@" | grep -q "osd pool ls detail"; then echo '[]'; exit 0; fi
+if echo "$@" | grep -q "zonegroup placement list"; then echo '[]'; exit 0; fi
+if echo "$@" | grep -q "date"; then date +%%%%s.%%%%N; exit 0; fi
+if echo "$@" | grep -q "inspect"; then
+    echo '[{"Id":"sha256:img-agent","Image":"sha256:img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-size":"256m","max-file":"4"}}}}]'
+    exit 0
+fi
+if echo "$@" | grep -q "mode get"; then
+    cat "$DIR/mode.json"
+    exit 0
+fi
+if echo "$@" | grep -q "cat"; then
+    if echo "$@" | grep -q "rgw-tiering-agent"; then
+        if [ ! -f "$DIR/cat_agent_called" ]; then
+            touch "$DIR/cat_agent_called"
+            cat "$DIR/cat_1.json"
+        else
+            cat "$DIR/cat_2.json"
+        fi
+        exit 0
+    fi
+    echo '{"status":"ok"}'
+    exit 0
+fi
+if echo "$@" | grep -q "bucket stats"; then echo '{"placement_rule":"intelligent-tiering"}'; exit 0; fi
+if echo "$@" | grep -q "warp-version"; then echo 'warp version v1.6.1'; exit 0; fi
+exit 0
+`, testDir, validStartedAt)
+		_ = os.WriteFile(scriptPath, []byte(code), 0o755)
+
+		var hosts []config.HostConfig
+		if singleAgent {
+			hosts = []config.HostConfig{
+				{Name: "agent-1", Address: "local", Components: []string{"agent", "transitiond"}},
+				{Name: "ingress-1", Address: "local", Components: []string{"ingress"}},
+			}
+		} else {
+			hosts = []config.HostConfig{
+				{Name: "agent-1", Address: "local", Components: []string{"agent", "transitiond"}},
+				{Name: "agent-2", Address: "local", Components: []string{"agent", "transitiond"}},
+				{Name: "ingress-1", Address: "local", Components: []string{"ingress"}},
+			}
+		}
+
+		cfg := &config.Config{
+			System:                 "agent",
+			EvidenceRoot:           testDir,
+			S3Endpoints:            []string{"http://127.0.0.1:8080"},
+			S3Region:               "default",
+			Bucket:                 "bench-it",
+			CephCmd:                []string{scriptPath},
+			DockerCmd:              []string{scriptPath},
+			WarpCmd:                []string{scriptPath, "warp-version"},
+			WarpVersion:            "v1.6.1",
+			ProvenanceFile:         provFile,
+			AgentConfigInContainer: "/etc/rgw-tiering/agent.json",
+			Hosts:                  hosts,
+		}
+		runID := "RUN_B03"
+		r := runner.NewRunner(filepath.Join(testDir, runID))
+		return cfg, r, runID
+	}
+
+	checker := &mockBucketChecker{empty: true}
+
+	t.Run("index 0/1 count 2 valid", func(t *testing.T) {
+		testDir := t.TempDir()
+		cfg, r, runID := setupEnv(testDir, `{"agent_shard_count":2,"agent_shard_index":0}`, `{"agent_shard_count":2,"agent_shard_index":1}`, false)
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err != nil {
+			t.Fatalf("expected preflight to succeed, got: %v", err)
+		}
+		shardsPath := filepath.Join(testDir, runID, "preflight", "agent_shards.json")
+		data, err := os.ReadFile(shardsPath)
+		if err != nil {
+			t.Fatalf("failed to read agent_shards.json: %v", err)
+		}
+		var records []struct {
+			Host       string `json:"host"`
+			ShardCount int    `json:"shard_count"`
+			ShardIndex int    `json:"shard_index"`
+		}
+		if err := json.Unmarshal(data, &records); err != nil {
+			t.Fatalf("failed to parse agent_shards.json: %v", err)
+		}
+		if len(records) != 2 {
+			t.Fatalf("expected 2 records, got %d", len(records))
+		}
+		if records[0].Host != "agent-1" || records[0].ShardCount != 2 || records[0].ShardIndex != 0 {
+			t.Errorf("unexpected record 0: %+v", records[0])
+		}
+		if records[1].Host != "agent-2" || records[1].ShardCount != 2 || records[1].ShardIndex != 1 {
+			t.Errorf("unexpected record 1: %+v", records[1])
+		}
+	})
+
+	t.Run("count 1 at one host", func(t *testing.T) {
+		testDir := t.TempDir()
+		cfg, r, runID := setupEnv(testDir, `{"agent_shard_count":1,"agent_shard_index":0}`, `{"agent_shard_count":2,"agent_shard_index":1}`, false)
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		expectedErr := "agent agent-1 has agent_shard_count 1, expected 2 (number of agent hosts)"
+		if !strings.Contains(err.Error(), expectedErr) {
+			t.Errorf("expected error %q, got: %v", expectedErr, err)
+		}
+	})
+
+	t.Run("same index", func(t *testing.T) {
+		testDir := t.TempDir()
+		cfg, r, runID := setupEnv(testDir, `{"agent_shard_count":2,"agent_shard_index":0}`, `{"agent_shard_count":2,"agent_shard_index":0}`, false)
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		expectedErr := "agents agent-1 and agent-2 share agent_shard_index 0"
+		if !strings.Contains(err.Error(), expectedErr) {
+			t.Errorf("expected error %q, got: %v", expectedErr, err)
+		}
+	})
+
+	t.Run("index 2 outside", func(t *testing.T) {
+		testDir := t.TempDir()
+		cfg, r, runID := setupEnv(testDir, `{"agent_shard_count":2,"agent_shard_index":0}`, `{"agent_shard_count":2,"agent_shard_index":2}`, false)
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		expectedErr := "agent agent-2 has agent_shard_index 2 outside [0,2)"
+		if !strings.Contains(err.Error(), expectedErr) {
+			t.Errorf("expected error %q, got: %v", expectedErr, err)
+		}
+	})
+
+	t.Run("missing both keys on both hosts", func(t *testing.T) {
+		testDir := t.TempDir()
+		cfg, r, runID := setupEnv(testDir, `{}`, `{}`, false)
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		expectedErr := "agent agent-1 has agent_shard_count 1, expected 2 (number of agent hosts)"
+		if !strings.Contains(err.Error(), expectedErr) {
+			t.Errorf("expected error %q, got: %v", expectedErr, err)
+		}
+	})
+
+	t.Run("1 agent host missing keys valid", func(t *testing.T) {
+		testDir := t.TempDir()
+		cfg, r, runID := setupEnv(testDir, `{}`, ``, true)
+		err := ExecutePreflight(ctx, cfg, r, runID, checker)
+		if err != nil {
+			t.Fatalf("expected preflight to succeed, got: %v", err)
+		}
+		shardsPath := filepath.Join(testDir, runID, "preflight", "agent_shards.json")
+		data, err := os.ReadFile(shardsPath)
+		if err != nil {
+			t.Fatalf("failed to read agent_shards.json: %v", err)
+		}
+		var records []struct {
+			Host       string `json:"host"`
+			ShardCount int    `json:"shard_count"`
+			ShardIndex int    `json:"shard_index"`
+		}
+		if err := json.Unmarshal(data, &records); err != nil {
+			t.Fatalf("failed to parse agent_shards.json: %v", err)
+		}
+		if len(records) != 1 {
+			t.Fatalf("expected 1 record, got %d", len(records))
+		}
+		if records[0].Host != "agent-1" || records[0].ShardCount != 1 || records[0].ShardIndex != 0 {
+			t.Errorf("unexpected record 0: %+v", records[0])
+		}
+	})
+}

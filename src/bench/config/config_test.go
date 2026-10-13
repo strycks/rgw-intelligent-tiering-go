@@ -155,14 +155,14 @@ func TestU02_InvalidConfigs(t *testing.T) {
 			modifyJSON: func(orig string) string {
 				return strings.Replace(orig, `["agent", "transitiond"]`, `["transitiond"]`, 1)
 			},
-			errContains: "exactly 1 host must have 'agent' component",
+			errContains: "at least 1 host must have 'agent' component",
 		},
 		{
 			name: "2 host agent",
 			modifyJSON: func(orig string) string {
 				return strings.Replace(orig, `{"name": "rgw-2", "address": "rgw-2", "components": ["ingress"]}`, `{"name": "rgw-2", "address": "rgw-2", "components": ["ingress", "agent"]}`, 1)
 			},
-			errContains: "exactly 1 host must have 'agent' component",
+			errContains: "hosts[1] must have both 'agent' and 'transitiond' or neither (agent and transitiond run 1:1)",
 		},
 		{
 			name: "has deleted field quiet_window_s",
@@ -543,4 +543,122 @@ func TestUL04_LifecycleFileValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// B-SS-01: 2 hosts both ["agent","transitiond"] + 1 ingress host → valid, AgentHosts() returns 2 hosts in the right order;
+// host with only agent → exact error of §10.1; host with only transitiond → the same error; 0 agent → error at least 1 host ...
+func TestSS_B01_MultiAgentHosts(t *testing.T) {
+	multiAgentJSON := `{
+  "system": "agent",
+  "evidence_root": "/var/tmp/rgw-tiering-bench",
+  "s3_endpoints": ["http://rgw-1:8080"],
+  "s3_region": "default",
+  "bucket": "bench-it",
+  "target_storage_class": "GLACIER",
+  "storage_classes": ["STANDARD", "COLD", "GLACIER"],
+  "warp_cmd": ["warp"],
+  "warp_version": "v1.6.1",
+  "object_size": "4KiB",
+  "object_count": 100,
+  "put_concurrent": 10,
+  "put_tail_duration": "1s",
+  "get_duration": "1s",
+  "get_concurrent": 10,
+  "list_interval_s": 10,
+  "settle_timeout_s": 10,
+  "stall_window_s": 10,
+  "resettle_timeout_s": 10,
+  "max_container_age_s": 10,
+  "ceph_cmd": ["cephadm", "shell", "--"],
+  "docker_cmd": ["docker"],
+  "ssh": {"user": "root", "options": []},
+  "hosts": [
+    {"name": "agent-1", "address": "host-1", "components": ["agent", "transitiond"]},
+    {"name": "agent-2", "address": "host-2", "components": ["agent", "transitiond"]},
+    {"name": "ingress-1", "address": "host-3", "components": ["ingress"]}
+  ],
+  "agent_config_in_container": "/etc/rgw-tiering/agent.json",
+  "prometheus_step_s": 15,
+  "provenance_file": "/root/provenance.json"
+}`
+
+	t.Run("valid 2 agents", func(t *testing.T) {
+		cfg, err := ParseConfig([]byte(multiAgentJSON))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		agHosts := cfg.AgentHosts()
+		if len(agHosts) != 2 {
+			t.Fatalf("expected 2 agent hosts, got %d", len(agHosts))
+		}
+		if agHosts[0].Name != "agent-1" || agHosts[1].Name != "agent-2" {
+			t.Errorf("unexpected agent hosts order: %s, %s", agHosts[0].Name, agHosts[1].Name)
+		}
+	})
+
+	t.Run("host with only agent", func(t *testing.T) {
+		badJSON := strings.Replace(multiAgentJSON, `["agent", "transitiond"]`, `["agent"]`, 1)
+		_, err := ParseConfig([]byte(badJSON))
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		expectedErr := "hosts[0] must have both 'agent' and 'transitiond' or neither (agent and transitiond run 1:1)"
+		if !strings.Contains(err.Error(), expectedErr) {
+			t.Errorf("expected error %q, got %q", expectedErr, err.Error())
+		}
+	})
+
+	t.Run("host with only transitiond", func(t *testing.T) {
+		badJSON := strings.Replace(multiAgentJSON, `["agent", "transitiond"]`, `["transitiond"]`, 1)
+		_, err := ParseConfig([]byte(badJSON))
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		expectedErr := "hosts[0] must have both 'agent' and 'transitiond' or neither (agent and transitiond run 1:1)"
+		if !strings.Contains(err.Error(), expectedErr) {
+			t.Errorf("expected error %q, got %q", expectedErr, err.Error())
+		}
+	})
+
+	t.Run("0 agent", func(t *testing.T) {
+		noAgentJSON := `{
+  "system": "agent",
+  "evidence_root": "/var/tmp/rgw-tiering-bench",
+  "s3_endpoints": ["http://rgw-1:8080"],
+  "s3_region": "default",
+  "bucket": "bench-it",
+  "target_storage_class": "GLACIER",
+  "storage_classes": ["STANDARD", "COLD", "GLACIER"],
+  "warp_cmd": ["warp"],
+  "warp_version": "v1.6.1",
+  "object_size": "4KiB",
+  "object_count": 100,
+  "put_concurrent": 10,
+  "put_tail_duration": "1s",
+  "get_duration": "1s",
+  "get_concurrent": 10,
+  "list_interval_s": 10,
+  "settle_timeout_s": 10,
+  "stall_window_s": 10,
+  "resettle_timeout_s": 10,
+  "max_container_age_s": 10,
+  "ceph_cmd": ["cephadm", "shell", "--"],
+  "docker_cmd": ["docker"],
+  "ssh": {"user": "root", "options": []},
+  "hosts": [
+    {"name": "ingress-1", "address": "host-3", "components": ["ingress"]}
+  ],
+  "agent_config_in_container": "/etc/rgw-tiering/agent.json",
+  "prometheus_step_s": 15,
+  "provenance_file": "/root/provenance.json"
+}`
+		_, err := ParseConfig([]byte(noAgentJSON))
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		expectedErr := "at least 1 host must have 'agent' component, found 0"
+		if !strings.Contains(err.Error(), expectedErr) {
+			t.Errorf("expected error %q, got %q", expectedErr, err.Error())
+		}
+	})
 }

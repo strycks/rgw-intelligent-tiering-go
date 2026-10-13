@@ -36,7 +36,7 @@ services:
         max-size: "256m"
         max-file: "4"
     volumes:
-      - ./config/agent.json:/etc/rgw-tiering/agent.json:ro
+      - ${AGENT_CONFIG_FILE:-./config/agent.json}:/etc/rgw-tiering/agent.json:ro
       - ./config/ingress-ids:/etc/rgw-tiering/ingress-ids:ro
       - ${CEPH_CONF}:/etc/ceph/ceph.conf:ro
       - ${AGENT_KEYRING}:/etc/ceph/ceph.client.rgw-tiering-agent.keyring:ro

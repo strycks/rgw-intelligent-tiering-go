@@ -116,6 +116,20 @@ func (c *Config) AgentHost() *HostConfig {
 	return nil
 }
 
+// AgentHosts returns all hosts configured with the agent component in host order.
+func (c *Config) AgentHosts() []*HostConfig {
+	var res []*HostConfig
+	for i := range c.Hosts {
+		for _, comp := range c.Hosts[i].Components {
+			if comp == "agent" {
+				res = append(res, &c.Hosts[i])
+				break
+			}
+		}
+	}
+	return res
+}
+
 // TransitiondHost returns the host configured with transitiond.
 func (c *Config) TransitiondHost() *HostConfig {
 	for i := range c.Hosts {
@@ -382,11 +396,23 @@ func validateConfig(cfg *Config) error {
 			}
 		}
 
-		if agentCount != 1 {
-			return NewConfigError("exactly 1 host must have 'agent' component, found %d", agentCount)
+		if agentCount < 1 {
+			return NewConfigError("at least 1 host must have 'agent' component, found %d", agentCount)
 		}
-		if transitiondCount != 1 {
-			return NewConfigError("exactly 1 host must have 'transitiond' component, found %d", transitiondCount)
+		for i, h := range cfg.Hosts {
+			hasAgent := false
+			hasTransitiond := false
+			for _, comp := range h.Components {
+				if comp == "agent" {
+					hasAgent = true
+				}
+				if comp == "transitiond" {
+					hasTransitiond = true
+				}
+			}
+			if hasAgent != hasTransitiond {
+				return NewConfigError("hosts[%d] must have both 'agent' and 'transitiond' or neither (agent and transitiond run 1:1)", i)
+			}
 		}
 		if ingressCount < 1 {
 			return NewConfigError("at least 1 host must have 'ingress' component, found %d", ingressCount)

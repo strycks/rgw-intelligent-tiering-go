@@ -368,4 +368,14 @@ func TestUL15_LifecycleConfigValidation(t *testing.T) {
 	}
 }
 
-
+// B-SS-04: Parse compose.yaml: the agent's config volume is the literal string ${AGENT_CONFIG_FILE:-./config/agent.json}:/etc/rgw-tiering/agent.json:ro
+func TestSS_B04_AgentConfigFileVar(t *testing.T) {
+	data, err := os.ReadFile("compose.yaml")
+	if err != nil {
+		t.Fatalf("failed to read compose.yaml: %v", err)
+	}
+	expectedMount := "${AGENT_CONFIG_FILE:-./config/agent.json}:/etc/rgw-tiering/agent.json:ro"
+	if !strings.Contains(string(data), expectedMount) {
+		t.Errorf("compose.yaml does not contain expected agent volume mount: %s", expectedMount)
+	}
+}

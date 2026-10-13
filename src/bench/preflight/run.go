@@ -303,25 +303,49 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 	}
 
 	// 7. mode get
-	agHost := cfg.AgentHost()
-	if agHost == nil {
+	agHosts := cfg.AgentHosts()
+	if len(agHosts) == 0 {
 		return fmt.Errorf("no agent host configured")
 	}
-	modeCmd := BuildHostCmd(cfg, agHost.Address, append(append([]string{}, cfg.DockerCmd...), "exec", "rgw-tiering-agent", "rgw-tiering-agent", "mode", "get", "--config", cfg.AgentConfigInContainer))
-	resMode, err := r.Run(ctx, "agent-mode-get", modeCmd)
-	if err != nil {
-		return fmt.Errorf("agent mode get command failed: %w", err)
+
+	type hostDaySec struct {
+		host string
+		val  int64
 	}
-	var modeRes struct {
-		DaySeconds int64 `json:"day_seconds"`
+	var daySecList []hostDaySec
+
+	for _, agHost := range agHosts {
+		label := "agent-mode-get"
+		if len(agHosts) >= 2 {
+			label = fmt.Sprintf("agent-mode-get-%s", agHost.Name)
+		}
+		modeCmd := BuildHostCmd(cfg, agHost.Address, append(append([]string{}, cfg.DockerCmd...), "exec", "rgw-tiering-agent", "rgw-tiering-agent", "mode", "get", "--config", cfg.AgentConfigInContainer))
+		resMode, err := r.Run(ctx, label, modeCmd)
+		if err != nil {
+			return fmt.Errorf("agent mode get command failed: %w", err)
+		}
+		var modeRes struct {
+			DaySeconds int64 `json:"day_seconds"`
+		}
+		if err := json.Unmarshal(resMode.Stdout, &modeRes); err != nil {
+			return fmt.Errorf("failed to parse agent mode get JSON: %w", err)
+		}
+		if modeRes.DaySeconds <= 0 {
+			return fmt.Errorf("invalid day_seconds %d from agent mode get", modeRes.DaySeconds)
+		}
+		daySecList = append(daySecList, hostDaySec{host: agHost.Name, val: modeRes.DaySeconds})
 	}
-	if err := json.Unmarshal(resMode.Stdout, &modeRes); err != nil {
-		return fmt.Errorf("failed to parse agent mode get JSON: %w", err)
+
+	for i := 1; i < len(daySecList); i++ {
+		if daySecList[i].val != daySecList[0].val {
+			var parts []string
+			for _, item := range daySecList {
+				parts = append(parts, fmt.Sprintf("%s=%d", item.host, item.val))
+			}
+			return fmt.Errorf("agents disagree on day_seconds: %s", strings.Join(parts, ", "))
+		}
 	}
-	if modeRes.DaySeconds <= 0 {
-		return fmt.Errorf("invalid day_seconds %d from agent mode get", modeRes.DaySeconds)
-	}
-	daySeconds := modeRes.DaySeconds
+	daySeconds := daySecList[0].val
 
 	// 8. Copy config from containers & secret scan
 	secScanner := secret.NewScanner()
@@ -355,6 +379,64 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 				return fmt.Errorf("secret scan failed for container config %s on %s (hits: %v, unscannables: %v)", cName, h.Name, hits, unscannables)
 			}
 		}
+	}
+
+	// 8b. Agent shards check
+	expectedShardCount := len(agHosts)
+	type agentShardRecord struct {
+		Host       string `json:"host"`
+		ShardCount int    `json:"shard_count"`
+		ShardIndex int    `json:"shard_index"`
+	}
+	var shardRecords []agentShardRecord
+	seenShardIndexes := make(map[int]string) // index -> host
+
+	for _, h := range agHosts {
+		agentCfgFile := filepath.Join(cfgDir, h.Name, "agent.json")
+		rawCfg, err := os.ReadFile(agentCfgFile)
+		if err != nil {
+			return fmt.Errorf("failed to read agent config for %s: %w", h.Name, err)
+		}
+		var parsed struct {
+			AgentShardCount *int `json:"agent_shard_count"`
+			AgentShardIndex *int `json:"agent_shard_index"`
+		}
+		if err := json.Unmarshal(rawCfg, &parsed); err != nil {
+			return fmt.Errorf("failed to parse agent config for %s: %w", h.Name, err)
+		}
+		shardCount := 1
+		if parsed.AgentShardCount != nil {
+			shardCount = *parsed.AgentShardCount
+		}
+		shardIndex := 0
+		if parsed.AgentShardIndex != nil {
+			shardIndex = *parsed.AgentShardIndex
+		}
+
+		if shardCount != expectedShardCount {
+			return fmt.Errorf("agent %s has agent_shard_count %d, expected %d (number of agent hosts)", h.Name, shardCount, expectedShardCount)
+		}
+		if shardIndex < 0 || shardIndex >= shardCount {
+			return fmt.Errorf("agent %s has agent_shard_index %d outside [0,%d)", h.Name, shardIndex, shardCount)
+		}
+		if prevHost, exists := seenShardIndexes[shardIndex]; exists {
+			return fmt.Errorf("agents %s and %s share agent_shard_index %d", prevHost, h.Name, shardIndex)
+		}
+		seenShardIndexes[shardIndex] = h.Name
+
+		shardRecords = append(shardRecords, agentShardRecord{
+			Host:       h.Name,
+			ShardCount: shardCount,
+			ShardIndex: shardIndex,
+		})
+	}
+
+	shardsBytes, err := json.MarshalIndent(shardRecords, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal agent_shards.json: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(preDir, "agent_shards.json"), shardsBytes, 0o644); err != nil {
+		return fmt.Errorf("failed to save agent_shards.json: %w", err)
 	}
 
 	// 9. Bucket check
