@@ -27,9 +27,9 @@ func formatFloat3(val float64) string {
 }
 
 type manifestSummaryData struct {
-	RunID     string  `json:"run_id"`
-	System    string  `json:"system"`
-	NObserved *int64  `json:"n_observed"`
+	RunID     string `json:"run_id"`
+	System    string `json:"system"`
+	NObserved *int64 `json:"n_observed"`
 }
 
 type listingLine struct {

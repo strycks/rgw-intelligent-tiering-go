@@ -138,7 +138,7 @@ func TestU14_PreflightFailClosed(t *testing.T) {
 			catLogic = fmt.Sprintf("echo '%s'\nexit 0", catConfigBody)
 		}
 
-				code := fmt.Sprintf(`#!/bin/sh
+		code := fmt.Sprintf(`#!/bin/sh
 if echo "$@" | grep -q "versions"; then
     echo '{"mon":{"18.2.5":1},"overall":{"18.2.5":1}}'
     exit 0

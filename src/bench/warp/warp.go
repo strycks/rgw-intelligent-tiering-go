@@ -180,7 +180,7 @@ type DefaultS3Lister struct {
 
 func NewDefaultS3Lister(endpoint, region, ak, sk string) *DefaultS3Lister {
 	cfg := aws.Config{
-		Region: region,
+		Region:      region,
 		Credentials: credentials.NewStaticCredentialsProvider(ak, sk, ""),
 	}
 	client := s3.NewFromConfig(cfg, func(o *s3.Options) {

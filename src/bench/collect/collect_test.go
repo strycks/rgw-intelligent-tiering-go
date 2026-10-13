@@ -25,13 +25,13 @@ import (
 // httptest has no series → EMPTY;
 // post/collect_errors.json lists exactly the errors
 // FIX_v2:
-// - In turn place a directory at post/containers_check.json, one prometheus/<id>.json, prometheus/status.json → collect exit 1,
-//   collect_errors.json has the matching error, logs/inspect of the other containers are still there;
-// - Place a directory at post/collect_errors.json → returns a runtime error;
-// - Each phase bounds error case of §2.3 (missing file, missing put start, missing end, broken JSONL, end before put start) →
-//   httptest receives no request (counter = 0), every status is ERROR with reason phase bounds unavailable, exit 1, container logs are still written;
-// - Valid case: httptest records start/end = putStart − 300 s and lastEnd + 300 s with the right values;
-// - Run collect successfully then run it again with docker logs of one container exiting 1 → that container's .stdout.log file is gone.
+//   - In turn place a directory at post/containers_check.json, one prometheus/<id>.json, prometheus/status.json → collect exit 1,
+//     collect_errors.json has the matching error, logs/inspect of the other containers are still there;
+//   - Place a directory at post/collect_errors.json → returns a runtime error;
+//   - Each phase bounds error case of §2.3 (missing file, missing put start, missing end, broken JSONL, end before put start) →
+//     httptest receives no request (counter = 0), every status is ERROR with reason phase bounds unavailable, exit 1, container logs are still written;
+//   - Valid case: httptest records start/end = putStart − 300 s and lastEnd + 300 s with the right values;
+//   - Run collect successfully then run it again with docker logs of one container exiting 1 → that container's .stdout.log file is gone.
 func TestU16_CollectErrorsAndChecks(t *testing.T) {
 	ctx := context.Background()
 

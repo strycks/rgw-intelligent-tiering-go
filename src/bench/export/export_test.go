@@ -91,10 +91,10 @@ func TestU17_ExportOutputAndHeaders(t *testing.T) {
 
 	// 1. Verify headers
 	expectedHeaders := map[string][]string{
-		"phases.csv":        {"ts", "t_s", "phase", "event", "status", "name"},
-		"listing.csv":       {"ts_start", "ts_end", "t_s", "phase", "storage_class", "count"},
-		"unparsable.csv":    {"file", "line_no"},
-		"prom/_status.csv":  {"query_id", "status", "reason"},
+		"phases.csv":            {"ts", "t_s", "phase", "event", "status", "name"},
+		"listing.csv":           {"ts_start", "ts_end", "t_s", "phase", "storage_class", "count"},
+		"unparsable.csv":        {"file", "line_no"},
+		"prom/_status.csv":      {"query_id", "status", "reason"},
 		"prom/pool_objects.csv": {"ts", "t_s", "series", "value"},
 	}
 

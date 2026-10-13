@@ -62,6 +62,7 @@ type validatedManifest struct {
 //   - --out is empty
 //   - --out exists but is not a directory, not empty, or cannot be read
 //   - one evidence directory lacks graphs/settle_summary.csv (does not exist)
+//
 // exitCode = 1 on all other errors: read/parse errors, missing/invalid metadata, field mismatches, publish errors.
 // exitCode = 0 on success.
 func RunCompare(evidenceDirs []string, outDir string) (int, error) {

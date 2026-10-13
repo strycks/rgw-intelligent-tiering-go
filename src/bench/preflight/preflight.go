@@ -24,9 +24,9 @@ func CheckWarpVersion(versionOutput string, expectedVersion string) error {
 }
 
 type BucketLifecycleOutput struct {
-	Present       *bool                  `json:"present"`
+	Present       *bool                   `json:"present"`
 	Configuration *config.LifecycleConfig `json:"configuration,omitempty"`
-	Error         string                 `json:"error,omitempty"`
+	Error         string                  `json:"error,omitempty"`
 }
 
 type S3BucketChecker interface {
@@ -44,7 +44,7 @@ func NewDefaultS3BucketChecker(client *s3.Client) *DefaultS3BucketChecker {
 
 func DefaultS3Client(endpoint, region, ak, sk string) *s3.Client {
 	cfg := aws.Config{
-		Region: region,
+		Region:      region,
 		Credentials: credentials.NewStaticCredentialsProvider(ak, sk, ""),
 	}
 	return s3.NewFromConfig(cfg, func(o *s3.Options) {
