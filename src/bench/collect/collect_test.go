@@ -2,6 +2,8 @@ package collect
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -707,13 +709,11 @@ exit 0
 	})
 }
 
-// U-L-23: collect: Create an orphan file old.json in the output dir of Prometheus and component logs;
-// run the collector; assert old.json is gone, only new output remains.
-// Also check validate options: output dir is not writable -> returns a clear error right at the setup step.
-func TestUL23_CollectorStaleCleanupAndOptions(t *testing.T) {
+// TestCollectStaleLogCleanup tests that stale component logs and orphan artifacts are cleaned up.
+func TestCollectStaleLogCleanup(t *testing.T) {
 	ctx := context.Background()
 
-	setupRunForUL23 := func(t *testing.T, tmpDir string) *config.Config {
+	setupRunForStaleLogCleanup := func(t *testing.T, tmpDir string) *config.Config {
 		t.Helper()
 		scriptPath := filepath.Join(tmpDir, "docker_mock.sh")
 		scriptContent := `#!/bin/sh
@@ -722,6 +722,7 @@ if echo "$@" | grep -q "inspect rgw-tiering-agent"; then
   exit 0
 fi
 if echo "$@" | grep -q "logs --timestamps rgw-tiering-agent"; then
+  echo '2026-10-08T12:00:00Z {"event":"startup"}'
   echo '2026-10-08T12:00:00Z {"event":"heartbeat"}'
   exit 0
 fi
@@ -761,17 +762,7 @@ exit 0
 
 	t.Run("stale_orphan_files_cleaned", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		cfg := setupRunForUL23(t, tmpDir)
-
-		// Create directories with orphan old.json files
-		promDir := filepath.Join(tmpDir, "prometheus")
-		if err := os.MkdirAll(promDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		promOldPath := filepath.Join(promDir, "old.json")
-		if err := os.WriteFile(promOldPath, []byte(`{"orphan":true}`), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		cfg := setupRunForStaleLogCleanup(t, tmpDir)
 
 		hostLogsDir := filepath.Join(tmpDir, "logs", "h1")
 		if err := os.MkdirAll(hostLogsDir, 0o755); err != nil {
@@ -794,9 +785,6 @@ exit 0
 		}
 
 		// Verify old.json files are gone
-		if _, err := os.Stat(promOldPath); !os.IsNotExist(err) {
-			t.Errorf("expected prometheus/old.json to be deleted, got err: %v", err)
-		}
 		if _, err := os.Stat(logsOldPath); !os.IsNotExist(err) {
 			t.Errorf("expected logs/h1/old.json to be deleted, got err: %v", err)
 		}
@@ -805,34 +793,273 @@ exit 0
 		}
 
 		// Verify only expected new outputs exist
-		if _, err := os.Stat(filepath.Join(promDir, "status.json")); err != nil {
+		if _, err := os.Stat(filepath.Join(tmpDir, "prometheus", "status.json")); err != nil {
 			t.Errorf("expected prometheus/status.json to exist, got: %v", err)
 		}
 		if _, err := os.Stat(filepath.Join(hostLogsDir, "rgw-tiering-agent.stdout.log")); err != nil {
 			t.Errorf("expected agent stdout log to exist, got: %v", err)
 		}
 	})
+}
 
-	t.Run("unwritable_output_dir_fails_setup", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		cfg := setupRunForUL23(t, tmpDir)
+// U-L-25: Collect keeps preflight prometheus files
+func TestUL25_CollectKeepsPreflightPrometheusFiles(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
 
-		// Create a read-only directory for logs
-		logsDir := filepath.Join(tmpDir, "logs")
-		if err := os.MkdirAll(logsDir, 0o555); err != nil {
-			t.Fatal(err)
+	fileHash := func(p string) string {
+		t.Helper()
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", p, err)
 		}
-		defer func() {
-			_ = os.Chmod(logsDir, 0o755)
-		}()
+		h := sha256.Sum256(data)
+		return hex.EncodeToString(h[:])
+	}
 
-		r := runner.NewRunner(tmpDir)
-		err := RunCollect(ctx, cfg, tmpDir, r)
-		if err == nil {
-			t.Fatalf("expected RunCollect to fail on unwritable output directory, got nil")
+	promDir := filepath.Join(tmpDir, "prometheus")
+	if err := os.MkdirAll(promDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	availPath := filepath.Join(promDir, "availability.json")
+	if err := os.WriteFile(availPath, []byte(`{"fixture":"availability"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buildPath := filepath.Join(promDir, "buildinfo.json")
+	if err := os.WriteFile(buildPath, []byte(`{"fixture":"buildinfo"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	orphanPath := filepath.Join(promDir, "orphan.txt")
+	if err := os.WriteFile(orphanPath, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	availHash0 := fileHash(availPath)
+	buildHash0 := fileHash(buildPath)
+	orphanHash0 := fileHash(orphanPath)
+
+	manifest := map[string]any{
+		"system": "agent",
+		"images": []map[string]any{
+			{"host": "h1", "component": "agent", "container_id": "c_agent_1"},
+		},
+	}
+	mData, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	phasesContent := `{"phase":"put","event":"start","ts":"2026-10-08T10:00:00Z"}
+{"phase":"put","event":"end","ts":"2026-10-08T10:10:00Z","status":"OK"}
+{"phase":"settle","event":"start","ts":"2026-10-08T10:10:00Z"}
+{"phase":"settle","event":"end","ts":"2026-10-08T10:20:00Z","status":"SETTLED"}
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "phases.jsonl"), []byte(phasesContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	scriptSuccess := filepath.Join(tmpDir, "docker_mock_success.sh")
+	scriptSuccessContent := `#!/bin/sh
+if echo "$@" | grep -q "inspect rgw-tiering-agent"; then
+  echo '[{"Id":"c_agent_1","RestartCount":0,"State":{"Running":true}}]'
+  exit 0
+fi
+if echo "$@" | grep -q "logs --timestamps rgw-tiering-agent"; then
+  echo '2026-10-08T12:00:00Z {"event":"startup"}'
+  echo '2026-10-08T12:00:00Z {"event":"heartbeat"}'
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(scriptSuccess, []byte(scriptSuccessContent), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	scriptFail := filepath.Join(tmpDir, "docker_mock_fail.sh")
+	if err := os.WriteFile(scriptFail, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgA := &config.Config{
+		System:        "agent",
+		DockerCmd:     []string{scriptSuccess},
+		PrometheusURL: "",
+		Hosts: []config.HostConfig{
+			{Name: "h1", Address: "local", Components: []string{"agent"}},
+		},
+	}
+
+	rA := runner.NewRunner(tmpDir)
+	_ = RunCollect(ctx, cfgA, tmpDir, rA)
+
+	if h := fileHash(availPath); h != availHash0 {
+		t.Errorf("availability.json sha256 changed after (a): got %s, want %s", h, availHash0)
+	}
+	if h := fileHash(buildPath); h != buildHash0 {
+		t.Errorf("buildinfo.json sha256 changed after (a): got %s, want %s", h, buildHash0)
+	}
+	if h := fileHash(orphanPath); h != orphanHash0 {
+		t.Errorf("orphan.txt sha256 changed after (a): got %s, want %s", h, orphanHash0)
+	}
+
+	cfgB := &config.Config{
+		System:        "agent",
+		DockerCmd:     []string{scriptFail},
+		PrometheusURL: "",
+		Hosts: []config.HostConfig{
+			{Name: "h1", Address: "local", Components: []string{"agent"}},
+		},
+	}
+
+	rB := runner.NewRunner(tmpDir)
+	_ = RunCollect(ctx, cfgB, tmpDir, rB)
+
+	if h := fileHash(availPath); h != availHash0 {
+		t.Errorf("availability.json sha256 changed after (b): got %s, want %s", h, availHash0)
+	}
+	if h := fileHash(buildPath); h != buildHash0 {
+		t.Errorf("buildinfo.json sha256 changed after (b): got %s, want %s", h, buildHash0)
+	}
+	if h := fileHash(orphanPath); h != orphanHash0 {
+		t.Errorf("orphan.txt sha256 changed after (b): got %s, want %s", h, orphanHash0)
+	}
+}
+
+// U-L-26: Collect continues after directory error
+func TestUL26_CollectContinuesAfterDirectoryError(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	cephScript := filepath.Join(tmpDir, "ceph_mock.sh")
+	scriptContent := `#!/bin/sh
+cmd="$*"
+if echo "$cmd" | grep -q "lc list"; then
+  echo '[]'
+  exit 0
+fi
+if echo "$cmd" | grep -q "lc get"; then
+  echo '{"rule":"rule1"}'
+  exit 0
+fi
+if echo "$cmd" | grep -q "bucket stats"; then
+  echo '{"usage":{"rgw.main":{"size":1024}}}'
+  exit 0
+fi
+if echo "$cmd" | grep -q "ceph -s"; then
+  echo '{"health":{"status":"HEALTH_OK"}}'
+  exit 0
+fi
+if echo "$cmd" | grep -q "ceph health"; then
+  echo '{"status":"HEALTH_OK"}'
+  exit 0
+fi
+echo "{}"
+exit 0
+`
+	if err := os.WriteFile(cephScript, []byte(scriptContent), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dockerScript := filepath.Join(tmpDir, "docker_mock.sh")
+	if err := os.WriteFile(dockerScript, []byte("#!/bin/sh\necho docker called >&2\nexit 99\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	manifest := map[string]any{
+		"system": "lifecycle",
+	}
+	mData, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	phasesContent := `{"phase":"put","event":"start","ts":"2026-10-08T10:00:00Z"}
+{"phase":"put","event":"end","ts":"2026-10-08T10:10:00Z","status":"OK"}
+{"phase":"settle","event":"start","ts":"2026-10-08T10:10:00Z"}
+{"phase":"settle","event":"end","ts":"2026-10-08T10:20:00Z","status":"SETTLED"}
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "phases.jsonl"), []byte(phasesContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create logs as a regular file so MkdirAll fails
+	logsFilePath := filepath.Join(tmpDir, "logs")
+	if err := os.WriteFile(logsFilePath, []byte("regular file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create post/collect_errors.json with OLD entry
+	postDir := filepath.Join(tmpDir, "post")
+	if err := os.MkdirAll(postDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldErrors := `[{"step":"OLD","host":"","container":"","error":"old"}]`
+	if err := os.WriteFile(filepath.Join(postDir, "collect_errors.json"), []byte(oldErrors), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		System:        "lifecycle",
+		EvidenceRoot:  tmpDir,
+		Bucket:        "test-bucket",
+		S3Endpoints:   []string{"http://127.0.0.1:8000"},
+		CephCmd:       []string{cephScript},
+		DockerCmd:     []string{dockerScript},
+		PrometheusURL: "",
+		Hosts: []config.HostConfig{
+			{Name: "host1", Address: "127.0.0.1", Components: []string{}},
+		},
+	}
+
+	r := runner.NewRunner(tmpDir)
+	err := RunCollect(ctx, cfg, tmpDir, r)
+	if err == nil {
+		t.Fatalf("expected RunCollect to return error, got nil")
+	}
+
+	// 5 post/ files must exist
+	postFiles := []string{
+		"rgw_lc_list.json",
+		"rgw_lc_get.json",
+		"bucket_stats.json",
+		"ceph_status.json",
+		"ceph_health.json",
+	}
+	for _, pf := range postFiles {
+		if _, err := os.Stat(filepath.Join(postDir, pf)); err != nil {
+			t.Errorf("expected post/%s to exist, got: %v", pf, err)
 		}
-		if !strings.Contains(err.Error(), "not writable") && !strings.Contains(err.Error(), "permission denied") {
-			t.Errorf("expected error about writability, got: %v", err)
+	}
+
+	// post/collect_errors.json must parse, have at least one step="mkdir" containing logs path, no step="OLD"
+	ceData, err := os.ReadFile(filepath.Join(postDir, "collect_errors.json"))
+	if err != nil {
+		t.Fatalf("failed to read collect_errors.json: %v", err)
+	}
+	var ceList []CollectError
+	if err := json.Unmarshal(ceData, &ceList); err != nil {
+		t.Fatalf("failed to unmarshal collect_errors.json: %v", err)
+	}
+
+	hasMkdir := false
+	hasOld := false
+	for _, ce := range ceList {
+		if ce.Step == "OLD" {
+			hasOld = true
 		}
-	})
+		if ce.Step == "mkdir" && strings.Contains(ce.Error, logsFilePath) {
+			hasMkdir = true
+		}
+	}
+	if hasOld {
+		t.Errorf("collect_errors.json still contains step=OLD: %+v", ceList)
+	}
+	if !hasMkdir {
+		t.Errorf("collect_errors.json does not contain step=mkdir for %s: %+v", logsFilePath, ceList)
+	}
+
+	// prometheus/status.json must exist
+	if _, err := os.Stat(filepath.Join(tmpDir, "prometheus", "status.json")); err != nil {
+		t.Errorf("expected prometheus/status.json to exist, got: %v", err)
+	}
 }

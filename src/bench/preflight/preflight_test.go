@@ -671,7 +671,7 @@ if echo "$@" | grep -q "date"; then
     exit 0
 fi
 if echo "$@" | grep -q "inspect"; then
-    echo '[{"Id":"sha256:img-agent","Image":"sha256:img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"sha256:img-agent","Image":"sha256:img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-size":"256m","max-file":"4"}}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "mode get"; then
@@ -882,7 +882,7 @@ if echo "$@" | grep -q "osd pool ls detail"; then echo '[]'; exit 0; fi
 if echo "$@" | grep -q "zonegroup placement list"; then echo '[]'; exit 0; fi
 if echo "$@" | grep -q "date"; then date +%%%%s.%%%%N; exit 0; fi
 if echo "$@" | grep -q "inspect"; then
-    echo '[{"Id":"sha256:img-agent","Image":"sha256:img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file"}}}]'
+    echo '[{"Id":"sha256:img-agent","Image":"sha256:img-agent","RestartCount":0,"State":{"Running":true,"StartedAt":"%s"},"HostConfig":{"LogConfig":{"Type":"json-file","Config":{"max-size":"256m","max-file":"4"}}}}]'
     exit 0
 fi
 if echo "$@" | grep -q "mode get"; then echo '{"day_seconds":60}'; exit 0; fi

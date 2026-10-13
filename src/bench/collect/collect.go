@@ -86,26 +86,19 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 		}
 	}
 
-	// Validate options / output directories upfront (FIX_v1 §3.6)
 	if strings.TrimSpace(runDir) == "" {
 		return errors.New("runDir is required")
 	}
 
-	for _, d := range []string{postDir, logsDir, containersPostDir, promDir, grafanaDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return fmt.Errorf("failed to create output directory %s: %w", d, err)
-		}
-		probeFile := filepath.Join(d, fmt.Sprintf(".write_probe-%d", os.Getpid()))
-		if err := os.WriteFile(probeFile, []byte("ok"), 0o600); err != nil {
-			return fmt.Errorf("output directory %s is not writable: %w", d, err)
-		}
-		if err := os.Remove(probeFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("failed to remove probe file %s: %w", probeFile, err)
-		}
-	}
-
 	// 0. Clean prior collect_errors.json if present
 	removeTarget("collect_errors", filepath.Join(postDir, "collect_errors.json"))
+
+	// Create directories; record error into collect_errors and continue
+	for _, d := range []string{postDir, logsDir, containersPostDir, promDir, grafanaDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			addError("mkdir", "", "", fmt.Sprintf("failed to create directory %s: %v", d, err))
+		}
+	}
 
 	// Clean stale files directly under logsDir
 	if entries, err := os.ReadDir(logsDir); err == nil {
@@ -153,7 +146,7 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 	// 1. Containers inspect and logs for each host
 	var containerChecks []ContainerCheckResult
 	if cfg.System == "lifecycle" {
-		CollectLifecycleCommands(ctx, cfg, runDir, r, addError)
+		CollectLifecycleCommands(ctx, cfg, runDir, r, addError, removeTarget)
 	}
 	for _, h := range cfg.Hosts {
 		if cfg.System == "lifecycle" {
@@ -297,25 +290,11 @@ func RunCollect(ctx context.Context, cfg *config.Config, runDir string, r *runne
 		}
 	}
 
-	// Clean stale prometheus output files and orphan artifacts per FIX_v1 §3.6
-	knownPromTargets := make(map[string]bool)
+	// Clean prior prometheus output files
 	for _, q := range queries {
-		knownPromTargets[q.ID+".json"] = true
+		removeTarget("prometheus", filepath.Join(promDir, q.ID+".json"))
 	}
-	knownPromTargets["status.json"] = true
-
-	if entries, err := os.ReadDir(promDir); err == nil {
-		for _, e := range entries {
-			targetPath := filepath.Join(promDir, e.Name())
-			if e.IsDir() && knownPromTargets[e.Name()] {
-				// Leave directory collision intact so writing later fails and records evidence error
-				continue
-			}
-			if err := os.RemoveAll(targetPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				addError("prometheus", "", "", fmt.Sprintf("failed to remove prior prometheus artifact %s: %v", targetPath, err))
-			}
-		}
-	}
+	removeTarget("prometheus", filepath.Join(promDir, "status.json"))
 
 	// 2. Determine Prometheus query bounds per FIX_v2 §2.3
 	phasesPath := filepath.Join(runDir, "phases.jsonl")

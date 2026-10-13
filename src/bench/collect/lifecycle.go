@@ -12,7 +12,7 @@ import (
 
 // CollectLifecycleCommands executes the 5 post-run RGW lifecycle and Ceph status commands
 // per PLAN_v1 §6.
-func CollectLifecycleCommands(ctx context.Context, cfg *config.Config, runDir string, r *runner.Runner, addError func(step, host, container, msg string)) {
+func CollectLifecycleCommands(ctx context.Context, cfg *config.Config, runDir string, r *runner.Runner, addError func(step, host, container, msg string), removeTarget func(step, path string)) {
 	postDir := filepath.Join(runDir, "post")
 
 	cmds := []struct {
@@ -29,13 +29,14 @@ func CollectLifecycleCommands(ctx context.Context, cfg *config.Config, runDir st
 	}
 
 	for _, sc := range cmds {
+		outPath := filepath.Join(postDir, sc.file)
+		removeTarget(sc.step, outPath)
 		fullCmd := append(append([]string{}, cfg.CephCmd...), sc.args...)
 		res, err := r.Run(ctx, sc.name, fullCmd)
 		if err != nil {
 			addError(sc.step, "", "", fmt.Sprintf("command %s failed: %v", sc.name, err))
 			continue
 		}
-		outPath := filepath.Join(postDir, sc.file)
 		if err := os.WriteFile(outPath, res.Stdout, 0o644); err != nil {
 			addError(sc.step, "", "", fmt.Sprintf("failed to write %s: %v", sc.file, err))
 		}
