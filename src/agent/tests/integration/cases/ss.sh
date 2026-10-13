@@ -18,7 +18,8 @@ I_SS_01() {
   register_cleanup rm_oid -- "$it_sched" rm-prefix --config "${WS}/agent.json" --ns "$NS" --prefix "$OID"
 
   local vg_out="${CURRENT_CASE_DIR}/vg.json"
-  run_cmd run_vg -- "$it_sched" version-guard --config "${WS}/agent.json" --ns "$NS" --oid "$OID" > "$vg_out"
+  run_cmd run_vg -- "$it_sched" version-guard --config "${WS}/agent.json" --ns "$NS" --oid "$OID"
+  cp "${CURRENT_CASE_DIR}/${CMD_STEP_SEQ_STR}-run_vg.out" "$vg_out"
 
   local eval_res
   eval_res=$(python3 -c '
@@ -332,7 +333,7 @@ I_SS_03() {
     register_cleanup "purge_k_${n}" -- python3 "$ITLIB_PY" s3_purge_key it-unver "$k"
 
     local id_json
-    id_json=$(python3 "$ITLIB_PY" identity "$NS" "$B" "$kh")
+    capture id_json "identity_${n}" -- python3 "$ITLIB_PY" identity "$NS" "$B" "$kh"
     local shard
     shard=$(echo "$id_json" | jq -r '.shard')
 
