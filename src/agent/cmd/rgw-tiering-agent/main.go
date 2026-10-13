@@ -180,6 +180,11 @@ type startupLog struct {
 	TransitiondBreakerFailures int           `json:"transitiond_breaker_failures"`
 	HoldoffMaxEntries          int           `json:"holdoff_max_entries"`
 	DropLogFullPerInterval     int           `json:"drop_log_full_per_interval"`
+	AgentShardCount            int           `json:"agent_shard_count"`
+	AgentShardIndex            int           `json:"agent_shard_index"`
+	SchedulerScanConcurrency   int           `json:"scheduler_scan_concurrency"`
+	ScheduleReapWorkers        int           `json:"schedule_reap_workers"`
+	ScheduleReapOpsPerSec      int           `json:"schedule_reap_ops_per_sec"`
 }
 
 func newStartupLog(cfg *config.ResolvedConfig, ds int64, ns string, ingressIDs []uint32) startupLog {
@@ -197,6 +202,11 @@ func newStartupLog(cfg *config.ResolvedConfig, ds int64, ns string, ingressIDs [
 		TransitiondBreakerFailures: cfg.TransitiondBreakerFailures,
 		HoldoffMaxEntries:          cfg.HoldoffMaxEntries,
 		DropLogFullPerInterval:     cfg.DropLogFullPerInterval,
+		AgentShardCount:            cfg.AgentShardCount,
+		AgentShardIndex:            cfg.AgentShardIndex,
+		SchedulerScanConcurrency:   cfg.SchedulerScanConcurrency,
+		ScheduleReapWorkers:        cfg.ScheduleReapWorkers,
+		ScheduleReapOpsPerSec:      cfg.ScheduleReapOpsPerSec,
 	}
 }
 
@@ -208,6 +218,34 @@ func newJitter() dispatch.JitterFunc {
 		defer mu.Unlock()
 		return r.Float64()
 	}
+}
+
+func buildScanAndReaper(cfg *config.ResolvedConfig, newStore func() (store.ScheduleStore, error),
+	clk clock.Clock, m *observability.Metrics, l *observability.Logger) ([]store.ScheduleStore, *scheduler.Reaper, error) {
+	scanStores := make([]store.ScheduleStore, 0, cfg.SchedulerScanConcurrency)
+	for i := 0; i < cfg.SchedulerScanConcurrency; i++ {
+		st, err := newStore()
+		if err != nil {
+			return nil, nil, err
+		}
+		scanStores = append(scanStores, st)
+	}
+
+	reapStores := make([]store.ScheduleStore, 0, cfg.ScheduleReapWorkers)
+	for i := 0; i < cfg.ScheduleReapWorkers; i++ {
+		st, err := newStore()
+		if err != nil {
+			return nil, nil, err
+		}
+		reapStores = append(reapStores, st)
+	}
+
+	var lim *dispatch.Limiter
+	if cfg.ScheduleReapOpsPerSec > 0 {
+		lim = dispatch.NewLimiter(cfg.ScheduleReapOpsPerSec, clk, dispatch.RealSleep)
+	}
+	r := scheduler.NewReaper(reapStores, cfg.ScheduleReapQueueCapacity, lim, m, l)
+	return scanStores, r, nil
 }
 
 func buildDispatchGuard(cfg *config.ResolvedConfig, clk clock.Clock, m *observability.Metrics) (scheduler.Guard, *observability.DropLogLimiter) {
@@ -288,6 +326,16 @@ func runDaemon(args []string) {
 	guard, dropLog := buildDispatchGuard(cfg, clk, metrics)
 	sched.SetGuard(guard)
 
+	scanStores, reaper, err := buildScanAndReaper(cfg, func() (store.ScheduleStore, error) {
+		return cc.conn.NewSchedulerStores(effNS)
+	}, clk, metrics, logger)
+	if err != nil {
+		logStartupError("open_stores", err)
+		os.Exit(1)
+	}
+	sched.SetScanStores(scanStores)
+	sched.SetReaper(reaper)
+
 	sigCtx, stopSignal := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignal()
 
@@ -309,6 +357,7 @@ func runDaemon(args []string) {
 	deps := lifecycle.Deps{
 		Cfg:       cfg,
 		Scheduler: sched,
+		Reaper:    reaper,
 		Workers:   workers,
 		Lane:      lane,
 		Queue:     q,

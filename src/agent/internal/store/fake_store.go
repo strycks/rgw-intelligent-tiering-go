@@ -386,6 +386,7 @@ func (s *FakeStateStore) ListOIDs(ctx context.Context, fn func(oid string) error
 // FakeScheduleStore implements ScheduleStore in-memory.
 type FakeScheduleStore struct {
 	mu       sync.Mutex
+	dataMu   *sync.Mutex
 	data     map[string]map[string]struct{} // oid -> key -> struct{}
 	versions map[string]uint64              // oid -> version (PLAN_v1 §4.3)
 
@@ -415,7 +416,19 @@ func NewFakeScheduleStore() *FakeScheduleStore {
 	return &FakeScheduleStore{
 		data:     make(map[string]map[string]struct{}),
 		versions: make(map[string]uint64),
+		dataMu:   &sync.Mutex{},
 	}
+}
+
+// ShareDataFrom configures s to share underlying OMAP data and versions with other.
+func (s *FakeScheduleStore) ShareDataFrom(other *FakeScheduleStore) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	other.mu.Lock()
+	defer other.mu.Unlock()
+	s.data = other.data
+	s.versions = other.versions
+	s.dataMu = other.dataMu
 }
 
 func (s *FakeScheduleStore) ListCalls() int {
@@ -466,10 +479,12 @@ func (s *FakeScheduleStore) ListOIDs(ctx context.Context, fn func(oid string) er
 	nextErr := s.NextListError
 	s.NextListError = nil
 
+	s.dataMu.Lock()
 	var oids []string
 	for oid := range s.data {
 		oids = append(oids, oid)
 	}
+	s.dataMu.Unlock()
 	s.mu.Unlock()
 
 	if hook != nil {
@@ -517,8 +532,10 @@ func (s *FakeScheduleStore) ReadPage(ctx context.Context, oid, startAfter string
 	}
 	defer s.mu.Unlock()
 
+	s.dataMu.Lock()
 	omap, ok := s.data[oid]
 	if !ok || len(omap) == 0 {
+		s.dataMu.Unlock()
 		return nil, false, nil
 	}
 
@@ -528,6 +545,7 @@ func (s *FakeScheduleStore) ReadPage(ctx context.Context, oid, startAfter string
 			allKeys = append(allKeys, k)
 		}
 	}
+	s.dataMu.Unlock()
 	sort.Strings(allKeys)
 
 	if len(allKeys) <= max {
@@ -561,6 +579,7 @@ func (s *FakeScheduleStore) Insert(ctx context.Context, oid, key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.dataMu.Lock()
 	omap, ok := s.data[oid]
 	if !ok {
 		omap = make(map[string]struct{})
@@ -570,6 +589,7 @@ func (s *FakeScheduleStore) Insert(ctx context.Context, oid, key string) error {
 		s.versions[oid]++
 	}
 	omap[key] = struct{}{}
+	s.dataMu.Unlock()
 	return nil
 }
 
@@ -598,12 +618,15 @@ func (s *FakeScheduleStore) DeleteKey(ctx context.Context, oid, key string) erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.dataMu.Lock()
 	omap, ok := s.data[oid]
 	if !ok {
+		s.dataMu.Unlock()
 		return nil
 	}
 	s.versions[oid]++
 	delete(omap, key)
+	s.dataMu.Unlock()
 	return nil
 }
 
@@ -632,8 +655,10 @@ func (s *FakeScheduleStore) RemoveOID(ctx context.Context, oid string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.dataMu.Lock()
 	delete(s.data, oid)
 	delete(s.versions, oid)
+	s.dataMu.Unlock()
 	return nil
 }
 
@@ -662,11 +687,14 @@ func (s *FakeScheduleStore) HasKey(ctx context.Context, oid, key string) (bool, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.dataMu.Lock()
 	omap, ok := s.data[oid]
 	if !ok {
+		s.dataMu.Unlock()
 		return false, nil
 	}
 	_, has := omap[key]
+	s.dataMu.Unlock()
 	return has, nil
 }
 
@@ -695,12 +723,15 @@ func (s *FakeScheduleStore) ReadPageVersioned(ctx context.Context, oid, startAft
 	}
 	defer s.mu.Unlock()
 
+	s.dataMu.Lock()
 	omap, ok := s.data[oid]
 	if !ok {
+		s.dataMu.Unlock()
 		return nil, false, 0, nil
 	}
 	ver = s.versions[oid]
 	if len(omap) == 0 {
+		s.dataMu.Unlock()
 		return nil, false, ver, nil
 	}
 
@@ -710,6 +741,7 @@ func (s *FakeScheduleStore) ReadPageVersioned(ctx context.Context, oid, startAft
 			allKeys = append(allKeys, k)
 		}
 	}
+	s.dataMu.Unlock()
 	sort.Strings(allKeys)
 
 	if len(allKeys) <= max {
@@ -743,16 +775,20 @@ func (s *FakeScheduleStore) RemoveOIDIfVersion(ctx context.Context, oid string, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.dataMu.Lock()
 	_, ok := s.data[oid]
 	if !ok {
+		s.dataMu.Unlock()
 		return nil
 	}
 	if s.versions[oid] != ver {
+		s.dataMu.Unlock()
 		return ErrVersionMismatch
 	}
 
 	delete(s.data, oid)
 	delete(s.versions, oid)
+	s.dataMu.Unlock()
 	return nil
 }
 

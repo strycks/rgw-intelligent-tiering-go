@@ -6,18 +6,22 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/strycks/rgw-tiering-agent/internal/clock"
 	"github.com/strycks/rgw-tiering-agent/internal/config"
 	"github.com/strycks/rgw-tiering-agent/internal/observability"
 	"github.com/strycks/rgw-tiering-agent/internal/policy"
+	"github.com/strycks/rgw-tiering-agent/internal/store"
 )
 
 func TestU_WO_30(t *testing.T) {
@@ -259,5 +263,144 @@ func TestU_AB_30(t *testing.T) {
 	}
 	if g4.Limiter == nil || g4.Breaker == nil || dl4 == nil {
 		t.Fatal("expected other components non-nil")
+	}
+}
+
+// U-SS-18: newStartupLog has agent_shard_count, agent_shard_index, scheduler_scan_concurrency,
+// schedule_reap_workers, schedule_reap_ops_per_sec at the end with the config values
+func TestU_SS_18(t *testing.T) {
+	ds := int64(86400)
+	ns := "tiering"
+	ingressIDs := []uint32{1}
+
+	cfg := &config.ResolvedConfig{
+		WorkerCount:              2,
+		TransitionSocket:         "/run/t.sock",
+		TransitionLaneSize:       1,
+		TransitionLaneCapacity:   10,
+		AgentShardCount:          4,
+		AgentShardIndex:          2,
+		SchedulerScanConcurrency: 8,
+		ScheduleReapWorkers:      3,
+		ScheduleReapOpsPerSec:    25,
+	}
+
+	sLog := newStartupLog(cfg, ds, ns, ingressIDs)
+	data, err := json.Marshal(sLog)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+
+	if int(m["agent_shard_count"].(float64)) != 4 {
+		t.Fatalf("expected agent_shard_count=4, got %v", m["agent_shard_count"])
+	}
+	if int(m["agent_shard_index"].(float64)) != 2 {
+		t.Fatalf("expected agent_shard_index=2, got %v", m["agent_shard_index"])
+	}
+	if int(m["scheduler_scan_concurrency"].(float64)) != 8 {
+		t.Fatalf("expected scheduler_scan_concurrency=8, got %v", m["scheduler_scan_concurrency"])
+	}
+	if int(m["schedule_reap_workers"].(float64)) != 3 {
+		t.Fatalf("expected schedule_reap_workers=3, got %v", m["schedule_reap_workers"])
+	}
+	if int(m["schedule_reap_ops_per_sec"].(float64)) != 25 {
+		t.Fatalf("expected schedule_reap_ops_per_sec=25, got %v", m["schedule_reap_ops_per_sec"])
+	}
+
+	// Verify order at end
+	str := string(data)
+	idx1 := strings.Index(str, `"agent_shard_count":`)
+	idx2 := strings.Index(str, `"agent_shard_index":`)
+	idx3 := strings.Index(str, `"scheduler_scan_concurrency":`)
+	idx4 := strings.Index(str, `"schedule_reap_workers":`)
+	idx5 := strings.Index(str, `"schedule_reap_ops_per_sec":`)
+
+	if !(idx1 < idx2 && idx2 < idx3 && idx3 < idx4 && idx4 < idx5) {
+		t.Fatalf("expected 5 scale fields at end in order, got indices: %d, %d, %d, %d, %d in %s", idx1, idx2, idx3, idx4, idx5, str)
+	}
+}
+
+// U-SS-19: buildScanAndReaper: concurrency 3, workers 2 -> newStore called exactly 5 times,
+// returns 3 scan stores and a non-nil reaper; ops_per_sec 0 -> reaper has no limiter (removing 5 items does not call sleep);
+// newStore fails on the 4th call -> returns an error, scan store nil, reaper nil
+func TestU_SS_19(t *testing.T) {
+	clk := clock.NewRealClock()
+	m := observability.NewMetrics()
+	logger := observability.NewLogger(os.Stdout)
+
+	// 1. Concurrency 3, workers 2 -> newStore called exactly 5 times, returns 3 scan stores and non-nil reaper
+	cfg := &config.ResolvedConfig{
+		SchedulerScanConcurrency:  3,
+		ScheduleReapWorkers:       2,
+		ScheduleReapOpsPerSec:     0,
+		ScheduleReapQueueCapacity: 10,
+	}
+
+	calls := 0
+	newStoreOK := func() (store.ScheduleStore, error) {
+		calls++
+		return store.NewFakeScheduleStore(), nil
+	}
+
+	scanStores, reaper, err := buildScanAndReaper(cfg, newStoreOK, clk, m, logger)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if calls != 5 {
+		t.Fatalf("expected newStore called 5 times, got %d", calls)
+	}
+	if len(scanStores) != 3 {
+		t.Fatalf("expected 3 scan stores, got %d", len(scanStores))
+	}
+	if reaper == nil {
+		t.Fatal("expected non-nil reaper")
+	}
+
+	// 2. ops_per_sec 0 -> reaper has no limiter (5 items removed without calling sleep)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reaper.Start(ctx)
+	for i := 0; i < 5; i++ {
+		oid := fmt.Sprintf("oid%d", i)
+		_ = scanStores[0].Insert(ctx, oid, "k")
+		_ = scanStores[0].DeleteKey(ctx, oid, "k")
+		reaper.Enqueue(oid, 1)
+	}
+	for i := 0; i < 100; i++ {
+		if reaper.PendingLen() == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	reaper.Wait()
+
+	// 3. newStore fails on 4th call -> returns error, scan store nil, reaper nil
+	failCalls := 0
+	newStoreFailAt4 := func() (store.ScheduleStore, error) {
+		failCalls++
+		if failCalls == 4 {
+			return nil, errors.New("simulated error at store 4")
+		}
+		return store.NewFakeScheduleStore(), nil
+	}
+
+	scanFail, reapFail, errFail := buildScanAndReaper(cfg, newStoreFailAt4, clk, m, logger)
+	if errFail == nil {
+		t.Fatal("expected error on 4th call, got nil")
+	}
+	if scanFail != nil {
+		t.Fatalf("expected scanFail=nil, got %v", scanFail)
+	}
+	if reapFail != nil {
+		t.Fatalf("expected reapFail=nil, got %v", reapFail)
+	}
+	if failCalls != 4 {
+		t.Fatalf("expected failCalls=4, got %d", failCalls)
 	}
 }

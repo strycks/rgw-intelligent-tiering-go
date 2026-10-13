@@ -1522,3 +1522,118 @@ func TestU_AB_28(t *testing.T) {
 		t.Fatalf("expected job_log_suppressed=0 in Once, got %d", snap.JobLogSuppressed)
 	}
 }
+
+// U-SS-17: Run with Reaper (fake store, RemoveOIDHook blocks): shutdown -> scheduler stops first,
+// reaper ctx is canceled afterwards; Run returns after the hook is released; items left in the channel are not processed;
+// the last metrics line has the correct schedule_reap_pending
+func TestU_SS_17(t *testing.T) {
+	sigCtx, cancelSig := context.WithCancel(context.Background())
+	defer cancelSig()
+
+	schedStore := store.NewFakeScheduleStore()
+	reapStore := store.NewFakeScheduleStore()
+
+	var runningOps atomic.Int32
+	hookEntered := make(chan struct{})
+	releaseHook := make(chan struct{})
+
+	reapStore.RemoveOIDHook = func(n int, oid string) error {
+		runningOps.Add(1)
+		defer runningOps.Add(-1)
+		select {
+		case hookEntered <- struct{}{}:
+		default:
+		}
+		<-releaseHook
+		return nil
+	}
+
+	cfg := &config.ResolvedConfig{
+		ShutdownGraceMs:  50,
+		SchedulerTickMs:  10000,
+		CloseGraceMs:     0,
+		SchedulePageSize: 10,
+	}
+	clk := clock.NewFakeClock(time.Unix(200, 0))
+	q := queue.NewChannelQueue(10)
+	inf := inflight.NewSet()
+	m := observability.NewMetrics()
+	var out safeBuffer
+	logger := observability.NewLogger(&out)
+
+	r := scheduler.NewReaper([]store.ScheduleStore{reapStore}, 10, nil, m, logger)
+	// Enqueue 3 items before Run
+	r.Enqueue("1..a.0.0", 1)
+	r.Enqueue("1..b.0.0", 1)
+	r.Enqueue("1..c.0.0", 1)
+
+	sched := scheduler.NewScheduler(cfg, 60, clk, schedStore, q, inf, m, logger)
+
+	d := Deps{
+		Cfg:       cfg,
+		Scheduler: sched,
+		Reaper:    r,
+		Workers:   nil,
+		Queue:     q,
+		Inflight:  inf,
+		Metrics:   m,
+		Log:       logger,
+	}
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- Run(sigCtx, d)
+	}()
+
+	// Wait until 1 item is running inside RemoveOIDHook
+	<-hookEntered
+
+	// Trigger shutdown: scheduler stops first, reaper context canceled after
+	cancelSig()
+
+	// Ensure Run does not return before hook is released
+	select {
+	case <-runDone:
+		t.Fatal("Run returned before reaper hook was released")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Release hook
+	close(releaseHook)
+
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("Run timed out after releasing hook")
+	}
+
+	// The 2 items remaining in channel were not processed
+	if reapStore.RemoveOIDCalls() != 1 {
+		t.Fatalf("expected RemoveOIDCalls=1 (remaining items discarded), got %d", reapStore.RemoveOIDCalls())
+	}
+
+	// Write final metrics line as daemon main.go does at shutdown
+	_ = logger.Metrics(m, q.Len(), inf.Len())
+
+	// Check final metrics output reflects schedule_reap_pending=2
+	snap := m.Snapshot(q.Len(), inf.Len())
+	if snap.ScheduleReapPending != 2 {
+		t.Fatalf("expected schedule_reap_pending=2, got %d", snap.ScheduleReapPending)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	lastLine := lines[len(lines)-1]
+	var parsedMetrics map[string]any
+	if err := json.Unmarshal([]byte(lastLine), &parsedMetrics); err != nil {
+		t.Fatalf("unmarshal last metrics line failed: %v", err)
+	}
+	if parsedMetrics["event"] != "metrics" {
+		t.Fatalf("expected event=metrics in last line, got %v", parsedMetrics["event"])
+	}
+	if int(parsedMetrics["schedule_reap_pending"].(float64)) != 2 {
+		t.Fatalf("expected schedule_reap_pending=2 in metrics log, got %v", parsedMetrics["schedule_reap_pending"])
+	}
+}

@@ -1,6 +1,6 @@
 // Purpose: Lifecycle coordination for daemon run and once subcommand.
-// Spec reference: docs/PLANS/agent/FIX_v1.md §5.1, §5.2, PLAN_v1.md §13, §14.2; docs/PLANS/worker-v1/PLAN_v1.md §8.2; docs/PLANS/agent-backoff/PLAN_v1.md §7.3.
-// Key Invariant: Strict shutdown ordering: stop scheduler, close queue, drain workers under grace, stop metrics.
+// Spec reference: docs/PLANS/agent/FIX_v1.md §5.1, §5.2, PLAN_v1.md §13, §14.2; docs/PLANS/worker-v1/PLAN_v1.md §8.2; docs/PLANS/agent-backoff/PLAN_v1.md §7.3; docs/PLANS/sched-scale/PLAN_v1.md §6.5.
+// Key Invariant: Strict shutdown ordering: stop scheduler, stop reaper, close queue, drain workers under grace, stop metrics.
 // Boundary: Coordinates goroutines; does not open or close stores/connections.
 
 package lifecycle
@@ -21,6 +21,7 @@ import (
 type Deps struct {
 	Cfg       *config.ResolvedConfig
 	Scheduler *scheduler.Scheduler
+	Reaper    *scheduler.Reaper
 	Workers   []*worker.Worker
 	Lane      *worker.TransitionLane
 	Queue     queue.JobQueue
@@ -76,6 +77,14 @@ func Run(sigCtx context.Context, d Deps) error {
 				})
 			}
 		}(w)
+	}
+
+	reapCtx, cancelReap := context.WithCancel(context.Background())
+	defer cancelReap()
+
+	// Start reaper if configured
+	if d.Reaper != nil {
+		d.Reaper.Start(reapCtx)
 	}
 
 	// Start scheduler goroutine
@@ -141,6 +150,12 @@ func Run(sigCtx context.Context, d Deps) error {
 	// 1. Cancel schedCtx; wait for Scheduler goroutine to return
 	cancelSched()
 	<-schedDone
+
+	// Stop reaper after scheduler stops
+	if d.Reaper != nil {
+		cancelReap()
+		d.Reaper.Wait()
+	}
 
 	// 2. Queue.Close() (no more producers)
 	d.Queue.Close()
