@@ -615,3 +615,133 @@ exit 0
 		}
 	})
 }
+
+// U-L-23: collect: Create an orphan file old.json in the output dir of Prometheus and component logs;
+// run the collector; assert old.json is gone, only new output remains.
+// Also check validate options: output dir is not writable -> returns a clear error right at the setup step.
+func TestUL23_CollectorStaleCleanupAndOptions(t *testing.T) {
+	ctx := context.Background()
+
+	setupRunForUL23 := func(t *testing.T, tmpDir string) *config.Config {
+		t.Helper()
+		scriptPath := filepath.Join(tmpDir, "docker_mock.sh")
+		scriptContent := `#!/bin/sh
+if echo "$@" | grep -q "inspect rgw-tiering-agent"; then
+  echo '[{"Id":"c_agent_1","RestartCount":0,"State":{"Running":true}}]'
+  exit 0
+fi
+if echo "$@" | grep -q "logs --timestamps rgw-tiering-agent"; then
+  echo '2026-10-08T12:00:00Z {"event":"heartbeat"}'
+  exit 0
+fi
+exit 0
+`
+		if err := os.WriteFile(scriptPath, []byte(scriptContent), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		manifest := map[string]any{
+			"images": []map[string]any{
+				{"host": "h1", "component": "agent", "container_id": "c_agent_1"},
+			},
+		}
+		mData, _ := json.Marshal(manifest)
+		if err := os.WriteFile(filepath.Join(tmpDir, "manifest.json"), mData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		phasesContent := `{"phase":"put","event":"start","ts":"2026-10-08T10:00:00Z"}
+{"phase":"put","event":"end","ts":"2026-10-08T10:10:00Z","status":"OK"}
+{"phase":"settle","event":"start","ts":"2026-10-08T10:10:00Z"}
+{"phase":"settle","event":"end","ts":"2026-10-08T10:20:00Z","status":"SETTLED"}
+`
+		if err := os.WriteFile(filepath.Join(tmpDir, "phases.jsonl"), []byte(phasesContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		return &config.Config{
+			DockerCmd:     []string{scriptPath},
+			PrometheusURL: "",
+			Hosts: []config.HostConfig{
+				{Name: "h1", Address: "local", Components: []string{"agent"}},
+			},
+		}
+	}
+
+	t.Run("stale_orphan_files_cleaned", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cfg := setupRunForUL23(t, tmpDir)
+
+		// Create directories with orphan old.json files
+		promDir := filepath.Join(tmpDir, "prometheus")
+		if err := os.MkdirAll(promDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		promOldPath := filepath.Join(promDir, "old.json")
+		if err := os.WriteFile(promOldPath, []byte(`{"orphan":true}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		hostLogsDir := filepath.Join(tmpDir, "logs", "h1")
+		if err := os.MkdirAll(hostLogsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		logsOldPath := filepath.Join(hostLogsDir, "old.json")
+		if err := os.WriteFile(logsOldPath, []byte(`{"orphan":true}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		topLogsOldPath := filepath.Join(tmpDir, "logs", "old.json")
+		if err := os.WriteFile(topLogsOldPath, []byte(`{"orphan":true}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		r := runner.NewRunner(tmpDir)
+		err := RunCollect(ctx, cfg, tmpDir, r)
+		if err != nil {
+			t.Fatalf("expected RunCollect to succeed, got: %v", err)
+		}
+
+		// Verify old.json files are gone
+		if _, err := os.Stat(promOldPath); !os.IsNotExist(err) {
+			t.Errorf("expected prometheus/old.json to be deleted, got err: %v", err)
+		}
+		if _, err := os.Stat(logsOldPath); !os.IsNotExist(err) {
+			t.Errorf("expected logs/h1/old.json to be deleted, got err: %v", err)
+		}
+		if _, err := os.Stat(topLogsOldPath); !os.IsNotExist(err) {
+			t.Errorf("expected logs/old.json to be deleted, got err: %v", err)
+		}
+
+		// Verify only expected new outputs exist
+		if _, err := os.Stat(filepath.Join(promDir, "status.json")); err != nil {
+			t.Errorf("expected prometheus/status.json to exist, got: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(hostLogsDir, "rgw-tiering-agent.stdout.log")); err != nil {
+			t.Errorf("expected agent stdout log to exist, got: %v", err)
+		}
+	})
+
+	t.Run("unwritable_output_dir_fails_setup", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cfg := setupRunForUL23(t, tmpDir)
+
+		// Create a read-only directory for logs
+		logsDir := filepath.Join(tmpDir, "logs")
+		if err := os.MkdirAll(logsDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = os.Chmod(logsDir, 0o755)
+		}()
+
+		r := runner.NewRunner(tmpDir)
+		err := RunCollect(ctx, cfg, tmpDir, r)
+		if err == nil {
+			t.Fatalf("expected RunCollect to fail on unwritable output directory, got nil")
+		}
+		if !strings.Contains(err.Error(), "not writable") && !strings.Contains(err.Error(), "permission denied") {
+			t.Errorf("expected error about writability, got: %v", err)
+		}
+	})
+}
