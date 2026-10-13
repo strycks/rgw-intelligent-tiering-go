@@ -453,7 +453,34 @@ func (s *libradosScheduleStore) RemoveOIDIfVersion(ctx context.Context, oid stri
 		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
 			return nil
 		}
-		if errors.Is(err, syscall.ERANGE) || errors.Is(err, syscall.EOVERFLOW) {
+		if errno, ok := radosop.Errno(err); ok {
+			if errno == syscall.ERANGE {
+				return ErrVersionMismatch
+			}
+			if errno == syscall.EOVERFLOW {
+				if _, statErr := s.ioctx.Stat(oid); statErr != nil {
+					if errors.Is(statErr, rados.ErrNotFound) || errors.Is(statErr, syscall.ENOENT) {
+						return nil
+					}
+					if se, sok := radosop.Errno(statErr); sok && se == syscall.ENOENT {
+						return nil
+					}
+				}
+				return ErrVersionMismatch
+			}
+		}
+		if errors.Is(err, syscall.ERANGE) {
+			return ErrVersionMismatch
+		}
+		if errors.Is(err, syscall.EOVERFLOW) {
+			if _, statErr := s.ioctx.Stat(oid); statErr != nil {
+				if errors.Is(statErr, rados.ErrNotFound) || errors.Is(statErr, syscall.ENOENT) {
+					return nil
+				}
+				if se, sok := radosop.Errno(statErr); sok && se == syscall.ENOENT {
+					return nil
+				}
+			}
 			return ErrVersionMismatch
 		}
 		return mapWriteError("remove_schedule_oid", oid, err)
