@@ -3,6 +3,7 @@ package preflight
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -102,7 +103,10 @@ func runLifecyclePreflight(
 
 	// 5.3.2. Check no Lua postrequest script
 	scriptGetCmd := append(append([]string{}, cephPrefix...), "radosgw-admin", "script", "get", "--context=postrequest")
-	resScript, _ := r.Run(ctx, "rgw-script-get", scriptGetCmd, runner.RunOpts{AllowExitCodes: []int{0, 1, 2, 22}})
+	resScript, scriptErr := r.Run(ctx, "rgw-script-get", scriptGetCmd, runner.RunOpts{AllowExitCodes: []int{0, 1, 2, 22}})
+	if resScript == nil {
+		return fmt.Errorf("failed to run rgw-script-get: %w", scriptErr)
+	}
 	scriptRecord := struct {
 		ExitCode int    `json:"exit_code"`
 		Stdout   string `json:"stdout"`
@@ -117,8 +121,18 @@ func runLifecyclePreflight(
 	if err := os.WriteFile(filepath.Join(preDir, "rgw_script_postrequest.json"), scriptRecordData, 0o644); err != nil {
 		return fmt.Errorf("failed to save rgw_script_postrequest.json: %w", err)
 	}
+	var matchErr error
 	if resScript.ExitCode != 0 || strings.TrimSpace(string(resScript.Stdout)) != "no script exists for context: postrequest" {
-		return fmt.Errorf("unexpected rgw script postrequest state (exit %d, stdout %q)", resScript.ExitCode, strings.TrimSpace(string(resScript.Stdout)))
+		matchErr = fmt.Errorf("unexpected rgw script postrequest state (exit %d, stdout %q)", resScript.ExitCode, strings.TrimSpace(string(resScript.Stdout)))
+	}
+	if scriptErr != nil {
+		if matchErr != nil {
+			return errors.Join(scriptErr, matchErr)
+		}
+		return scriptErr
+	}
+	if matchErr != nil {
+		return matchErr
 	}
 
 	// 5.3.3. RGW LC config check
@@ -127,10 +141,13 @@ func runLifecyclePreflight(
 	for _, who := range cfg.RgwDaemons {
 		lcConfigMap[who] = make(map[string]string)
 		for _, opt := range lcOptions {
-			cfgGetCmd := append(append([]string{}, cephPrefix...), "ceph", "config", "get", who, opt)
-			resCfg, err := r.Run(ctx, fmt.Sprintf("rgw-config-%s-%s", who, opt), cfgGetCmd)
+			cfgCmd := append(append([]string{}, cephPrefix...), "ceph", "config", "show", who, opt)
+			resCfg, err := r.Run(ctx, fmt.Sprintf("rgw-config-%s-%s", who, opt), cfgCmd, runner.RunOpts{Timeout: 30 * time.Second})
 			if err != nil {
 				return fmt.Errorf("failed to get rgw config %s for %s: %w", opt, who, err)
+			}
+			if resCfg == nil || resCfg.ExitCode != 0 {
+				return fmt.Errorf("failed to get rgw config %s for %s: non-zero exit code", opt, who)
 			}
 			val := strings.TrimSpace(string(resCfg.Stdout))
 			lcConfigMap[who][opt] = val
