@@ -300,9 +300,31 @@ All commands accept `--config bench.json`. Commands operating on a run accept `-
 - `compare`: Compares two exported evidence directories (`--evidence <dir_A> --evidence <dir_B> --out <dir>`), checking consistency across `object_count`, `object_size`, `storage_classes`, `target_storage_class`, `list_interval_s`, and `day_seconds`. Produces concatenated `compare.csv` and metadata `compare.json`.
 - `mark`: Appends manual operational events (e.g. restarts or configuration changes) into `phases.jsonl`.
 
-### 3.1. RGW Lifecycle Probes (Reef v18.2.5)
-- Probe P-01 (daemon who format): `client.rgw` (or `client.rgw.8000`) using `ceph config get <who> <option>`. On Ceph Reef v18.2.5 vstart clusters lacking `ceph-mgr`, `ceph config show` blocks waiting for MGR; `ceph config get` queries the monitor directly and resolves configuration.
-- Probe P-02 (script absent exit code and stdout): Exit code 0, stdout `no script exists for context: postrequest`.
+### 3.1. RGW Lifecycle Probes (Reef v18.2.5) & Preflight Configuration Checks
+- **Running Daemon Configuration (`ceph config show`):** Preflight lifecycle (§5.3.3) uses `ceph config show <who> <option>` (e.g. `ceph config show client.rgw.rgw-1.zone1 rgw_lc_debug_interval`) with a 30-second timeout instead of `config get`. Reason: `show` queries the active running daemon directly, guaranteeing inspection of applied in-memory parameters; `get` queries the monitor map, which can diverge if daemon restart has not applied changes or if monitor overrides differ from daemon state.
+- **S3 Preflight Error Expectation (`NoSuchLifecycleConfiguration`):** When checking that an agent bucket has no lifecycle configuration, preflight strictly requires the standard S3 API error code `NoSuchLifecycleConfiguration` (via AWS SDK `smithy.APIError`). Non-standard error codes such as `NoSuchLifecycle` from older or diverging S3 implementations are explicitly rejected.
+- **Postrequest Script Check:** `radosgw-admin script get --context=postrequest` checks exit code 0 and stdout `no script exists for context: postrequest`. Preflight inspects command execution errors to ensure timeouts or execution failures fail preflight immediately.
+
+### 3.2. Compare Invocation & Exit Code Classification
+The `compare` subcommand validates evidence compatibility and publishes atomically:
+
+- **Exit Code 2 (Usage & File Presence):**
+  Triggered when flag syntax is violated, `--out` is empty/non-empty/not a directory, number of `--evidence` arguments is not exactly 2, or `graphs/settle_summary.csv` does not exist in an evidence directory.
+  ```bash
+  # Exit 2: Missing evidence directory or non-empty out directory
+  rgw-tiering-bench compare --evidence docs/PLANS/bench-lifecycle/evidence/RUN_A --out /tmp/existing_non_empty
+  ```
+- **Exit Code 1 (Validation & Mismatches):**
+  Triggered on corrupt JSON/CSV files, missing or invalid required metadata fields (`object_count`, `object_size`, `storage_classes`, `target_storage_class`, `list_interval_s`, `run_id`, `day_seconds`), summary CSV lacking data rows, mismatched configuration between runs, or atomic commit errors.
+  ```bash
+  # Exit 1: Mismatched object_count or missing metadata
+  rgw-tiering-bench compare \
+    --evidence docs/PLANS/bench-lifecycle/evidence/RUN_A \
+    --evidence docs/PLANS/bench-lifecycle/evidence/RUN_B \
+    --out docs/PLANS/bench-lifecycle/evidence/compare-RUN_A-RUN_B
+  ```
+- **Exit Code 0 (Success):**
+  Both evidence directories are compatible; `compare.csv` and `compare.json` are written atomically to `--out`.
 
 ---
 
@@ -388,3 +410,54 @@ idx	thread	op	client_id	n_objects	bytes	endpoint	file	error	start	first_byte	las
   ```
   While Warp's internal analyzer skips statistical throughput analysis for the preparation phase, records are kept verbatim in `<run>/warp/put/warp-put.csv.zst`; the tool does not parse them, and `export` does not read them.
 - Warp appends a small duration of GET requests (tail GETs) during the prepare phase. These tail GET operations are documented in `analyze.json`.
+
+---
+
+## 7. Test Suite Summary (Unit & Integration Tests)
+
+The test suite validates benchmark orchestration, error handling, atomic publishing, and safety invariants.
+
+### 7.1. Unit Tests (`U-L-01` .. `U-L-24`)
+
+| ID | Package | Focus / Scenario |
+|---|---|---|
+| `U-L-01` | `config` | Parse `bench.json` with `system == "lifecycle"`, validate `rgw_daemons` and `lifecycle_config_file`. |
+| `U-L-02` | `config` | Lifecycle configuration validation: storage class membership, day progression, duplicate targets. |
+| `U-L-03` | `warp` | Command line construction for `warp put` and `warp get`. |
+| `U-L-04` | `phases` | Recorder state transitions and timestamps. |
+| `U-L-05` | `preflight` | Execution of `ceph config show <who> <opt>` with 30s timeout; assertion of argv and daemon query. |
+| `U-L-06` | `preflight` | Preflight lifecycle checks: daemon debug intervals, script absence, bucket lifecycle rules. |
+| `U-L-07` | `wait` | Settle polling algorithm and termination on target class settling. |
+| `U-L-08` | `wait` | Resettle rejection under `system == "lifecycle"` (exit code 2). |
+| `U-L-09` | `warp` | Rejection of `warp get` under `system == "lifecycle"` (exit code 2). |
+| `U-L-10` | `collect` | Execution of lifecycle commands in `collect` phase without container inspects. |
+| `U-L-11` | `export` | Export CSV series and `settle_summary.csv` generation. |
+| `U-L-12` | `export` | Atomic directory swap and error recovery during export publish. |
+| `U-L-13` | `export` | Header validation and unparsable line collection. |
+| `U-L-14` | `compare` | Confirmation of compatibility checks and output concatenation. |
+| `U-L-15` | `pack` | Sensitive token scanning and archive creation. |
+| `U-L-16` | `collect` | Container ID mismatch, inspect failures, Prometheus query error handling. |
+| `U-L-17` | `preflight` | `ceph config show` running daemon query check; manifest `day_seconds` recording. |
+| `U-L-18` | `preflight` | Command execution error handling on `radosgw-admin script get` (transcript error -> exit 1, no panic). |
+| `U-L-19` | `preflight` | Strict S3 error code check: only `NoSuchLifecycleConfiguration` accepted; 403, 500, other errors fail. |
+| `U-L-20` | `export` | Mandatory metadata validation in `export`: missing/invalid fields fail before output creation. |
+| `U-L-21` | `compare` | Mandatory metadata validation in `compare`: exit 1 on field violations or mismatches, exit 2 on usage/presence. |
+| `U-L-22` | `compare` | Atomic publish in `compare`: directory swap, rollback on failure, cleanup error handling. |
+| `U-L-23` | `collect` | Stale artifact cleanup: orphan files (`old.json`) removed from Prometheus and log output directories. |
+| `U-L-24` | `runner` | AST linting: all `r.Run` calls must assign `(res, err)` and check `err != nil` before accessing `res` fields. |
+
+### 7.2. Integration Tests (`I-L-01` .. `I-L-11`)
+
+| ID | Description |
+|---|---|
+| `I-L-01` | Full preflight against mock cluster daemons. |
+| `I-L-02` | `warp put` execution with mock Warp and S3 listing. |
+| `I-L-03` | `wait --phase settle` tracking object transitions across polls. |
+| `I-L-04` | Full lifecycle run pipeline end-to-end. |
+| `I-L-05` | Secret scanning of run directory during `pack`. |
+| `I-L-06` | Exporting evidence into graph series. |
+| `I-L-07` | Dual-run comparison of matching agent and lifecycle evidence. |
+| `I-L-08` | Rejection of `warp get` and `wait --phase resettle` in lifecycle pipelines. |
+| `I-L-09` | Preflight rejection when S3 bucket returns 403 AccessDenied for lifecycle get. |
+| `I-L-10` | Compare rejection (exit 1) on mismatched `object_count` between runs. |
+| `I-L-11` | Atomic publish validation in export and compare under injected filesystem failures. |
