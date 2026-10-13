@@ -3,7 +3,6 @@ package preflight
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -104,8 +103,11 @@ func runLifecyclePreflight(
 	// 5.3.2. Check no Lua postrequest script
 	scriptGetCmd := append(append([]string{}, cephPrefix...), "radosgw-admin", "script", "get", "--context=postrequest")
 	resScript, scriptErr := r.Run(ctx, "rgw-script-get", scriptGetCmd, runner.RunOpts{AllowExitCodes: []int{0, 1, 2, 22}})
-	if resScript == nil {
+	if scriptErr != nil {
 		return fmt.Errorf("failed to run rgw-script-get: %w", scriptErr)
+	}
+	if resScript == nil {
+		return fmt.Errorf("failed to run rgw-script-get: nil result")
 	}
 	scriptRecord := struct {
 		ExitCode int    `json:"exit_code"`
@@ -121,18 +123,8 @@ func runLifecyclePreflight(
 	if err := os.WriteFile(filepath.Join(preDir, "rgw_script_postrequest.json"), scriptRecordData, 0o644); err != nil {
 		return fmt.Errorf("failed to save rgw_script_postrequest.json: %w", err)
 	}
-	var matchErr error
 	if resScript.ExitCode != 0 || strings.TrimSpace(string(resScript.Stdout)) != "no script exists for context: postrequest" {
-		matchErr = fmt.Errorf("unexpected rgw script postrequest state (exit %d, stdout %q)", resScript.ExitCode, strings.TrimSpace(string(resScript.Stdout)))
-	}
-	if scriptErr != nil {
-		if matchErr != nil {
-			return errors.Join(scriptErr, matchErr)
-		}
-		return scriptErr
-	}
-	if matchErr != nil {
-		return matchErr
+		return fmt.Errorf("unexpected rgw script postrequest state (exit %d, stdout %q)", resScript.ExitCode, strings.TrimSpace(string(resScript.Stdout)))
 	}
 
 	// 5.3.3. RGW LC config check
