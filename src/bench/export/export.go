@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/strycks/rgw-tiering-bench/config"
 	"github.com/strycks/rgw-tiering-bench/logparse"
 	"github.com/strycks/rgw-tiering-bench/phases"
 	"github.com/strycks/rgw-tiering-bench/prom"
@@ -32,7 +31,7 @@ func ExportRun(evidenceDir string, outDir string) error {
 	}
 	outDir = filepath.Clean(outDir)
 
-	// 1. Mandatory checks upfront: phases.jsonl, config/bench.json, logs/ directory
+	// 1. Mandatory checks upfront: phases.jsonl, config/bench.json, manifest.json, logs/ directory
 	phasesPath := filepath.Join(evidenceDir, "phases.jsonl")
 	if st, err := os.Stat(phasesPath); err != nil {
 		return fmt.Errorf("missing %s: %w", phasesPath, err)
@@ -47,6 +46,13 @@ func ExportRun(evidenceDir string, outDir string) error {
 		return fmt.Errorf("failed to read %s: path is a directory", cfgPath)
 	}
 
+	manifestPath := filepath.Join(evidenceDir, "manifest.json")
+	if st, err := os.Stat(manifestPath); err != nil {
+		return fmt.Errorf("missing %s: %w", manifestPath, err)
+	} else if st.IsDir() {
+		return fmt.Errorf("failed to read %s: path is a directory", manifestPath)
+	}
+
 	logsDir := filepath.Join(evidenceDir, "logs")
 	if st, err := os.Stat(logsDir); err != nil {
 		return fmt.Errorf("missing logs directory in %s: %w", evidenceDir, err)
@@ -54,14 +60,136 @@ func ExportRun(evidenceDir string, outDir string) error {
 		return fmt.Errorf("%s is not a directory", logsDir)
 	}
 
-	// Load bench config to read storage_classes
+	// Read and decode config/bench.json and manifest.json using pointer/RawMessage structs
 	cfgBytes, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return fmt.Errorf("failed to read %s: %w", cfgPath, err)
 	}
-	var benchCfg config.Config
-	if err := json.Unmarshal(cfgBytes, &benchCfg); err != nil {
+	var benchCfgRaw struct {
+		StorageClasses     *[]string        `json:"storage_classes"`
+		TargetStorageClass *string          `json:"target_storage_class"`
+		ListIntervalS      *json.RawMessage `json:"list_interval_s"`
+	}
+	if err := json.Unmarshal(cfgBytes, &benchCfgRaw); err != nil {
 		return fmt.Errorf("failed to parse %s: %w", cfgPath, err)
+	}
+
+	mBytes, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return fmt.Errorf("failed to read %s: %w", manifestPath, err)
+	}
+	var manifestRaw struct {
+		RunID     *string          `json:"run_id"`
+		NObserved *json.RawMessage `json:"n_observed"`
+		System    *string          `json:"system"`
+	}
+	if err := json.Unmarshal(mBytes, &manifestRaw); err != nil {
+		return fmt.Errorf("failed to parse %s: %w", manifestPath, err)
+	}
+
+	var violations []string
+
+	// Validate config/bench.json (PLAN_v1 §7.1, FIX_v1 §3.4)
+	if benchCfgRaw.StorageClasses == nil {
+		violations = append(violations, fmt.Sprintf("%s: field storage_classes missing", cfgPath))
+	} else {
+		scList := *benchCfgRaw.StorageClasses
+		if len(scList) < 2 {
+			violations = append(violations, fmt.Sprintf("%s: field storage_classes invalid: must have at least 2 elements", cfgPath))
+		} else {
+			seen := make(map[string]bool)
+			hasEmpty := false
+			hasDup := false
+			for _, sc := range scList {
+				if sc == "" {
+					hasEmpty = true
+				}
+				if seen[sc] {
+					hasDup = true
+				}
+				seen[sc] = true
+			}
+			if hasEmpty {
+				violations = append(violations, fmt.Sprintf("%s: field storage_classes invalid: element must not be empty", cfgPath))
+			}
+			if hasDup {
+				violations = append(violations, fmt.Sprintf("%s: field storage_classes invalid: duplicate element found", cfgPath))
+			}
+		}
+	}
+
+	if benchCfgRaw.TargetStorageClass == nil {
+		violations = append(violations, fmt.Sprintf("%s: field target_storage_class missing", cfgPath))
+	} else if *benchCfgRaw.TargetStorageClass == "" {
+		violations = append(violations, fmt.Sprintf("%s: field target_storage_class invalid: must not be empty", cfgPath))
+	} else if benchCfgRaw.StorageClasses != nil {
+		found := false
+		for _, sc := range *benchCfgRaw.StorageClasses {
+			if sc == *benchCfgRaw.TargetStorageClass {
+				found = true
+				break
+			}
+		}
+		if !found {
+			violations = append(violations, fmt.Sprintf("%s: field target_storage_class invalid: not in storage_classes", cfgPath))
+		}
+	}
+
+	var listIntervalSVal int
+	if benchCfgRaw.ListIntervalS == nil {
+		violations = append(violations, fmt.Sprintf("%s: field list_interval_s missing", cfgPath))
+	} else {
+		rawStr := strings.TrimSpace(string(*benchCfgRaw.ListIntervalS))
+		var validInt bool
+		if !strings.HasPrefix(rawStr, "\"") && !strings.ContainsAny(rawStr, ".eE") {
+			v, err := strconv.ParseInt(rawStr, 10, 64)
+			if err == nil && v > 0 {
+				validInt = true
+				listIntervalSVal = int(v)
+			}
+		}
+		if !validInt {
+			violations = append(violations, fmt.Sprintf("%s: field list_interval_s invalid: must be integer > 0", cfgPath))
+		}
+	}
+
+	// Validate manifest.json
+	if manifestRaw.RunID == nil {
+		violations = append(violations, fmt.Sprintf("%s: field run_id missing", manifestPath))
+	} else if strings.TrimSpace(*manifestRaw.RunID) == "" {
+		violations = append(violations, fmt.Sprintf("%s: field run_id invalid: must not be empty", manifestPath))
+	}
+
+	if manifestRaw.NObserved == nil {
+		violations = append(violations, fmt.Sprintf("%s: field n_observed missing", manifestPath))
+	} else {
+		rawStr := strings.TrimSpace(string(*manifestRaw.NObserved))
+		var validInt bool
+		if !strings.HasPrefix(rawStr, "\"") && !strings.ContainsAny(rawStr, ".eE") {
+			v, err := strconv.ParseInt(rawStr, 10, 64)
+			if err == nil && v > 0 {
+				validInt = true
+			}
+		}
+		if !validInt {
+			violations = append(violations, fmt.Sprintf("%s: field n_observed invalid: must be integer > 0", manifestPath))
+		}
+	}
+
+	if len(violations) > 0 {
+		msg := strings.Join(violations, "\n")
+		fmt.Fprintf(os.Stderr, "%s\n", msg)
+		return errors.New(msg)
+	}
+
+	benchCfg := struct {
+		StorageClasses     []string
+		TargetStorageClass string
+		ListIntervalS      int
+	}{
+		StorageClasses:     *benchCfgRaw.StorageClasses,
+		TargetStorageClass: *benchCfgRaw.TargetStorageClass,
+		ListIntervalS:      listIntervalSVal,
 	}
 
 	// 2. Read phases.jsonl and find last start of phase \"put\"
@@ -129,6 +257,11 @@ func ExportRun(evidenceDir string, outDir string) error {
 	// 6. Export components/<component>__<host>__<event>.csv and unparsable.csv into tmpDir
 	if err := exportComponents(evidenceDir, tmpDir, calcTs); err != nil {
 		return cleanTmp(fmt.Errorf("failed to export component logs: %w", err))
+	}
+
+	// 6b. Export settle_summary.csv into tmpDir (PLAN_v1 §7.1)
+	if _, err := ExportSettleSummary(evidenceDir, tmpDir, phaseRecords, benchCfg.StorageClasses, benchCfg.ListIntervalS); err != nil {
+		return cleanTmp(fmt.Errorf("failed to export settle_summary.csv: %w", err))
 	}
 
 	// 7. Generate SCHEMA.md into tmpDir
@@ -575,9 +708,6 @@ func exportProm(evidenceDir, outDir string, calcTs func(time.Time) (string, stri
 func exportComponents(evidenceDir, outDir string, calcTs func(time.Time) (string, string)) error {
 	logsDir := filepath.Join(evidenceDir, "logs")
 	compOutDir := filepath.Join(outDir, "components")
-	if err := os.MkdirAll(compOutDir, 0o755); err != nil {
-		return err
-	}
 
 	type compEventKey struct {
 		component string
@@ -700,6 +830,11 @@ func exportComponents(evidenceDir, outDir string, calcTs func(time.Time) (string
 	for k := range eventGroups {
 		sortedKeys = append(sortedKeys, k)
 	}
+	if len(sortedKeys) > 0 {
+		if err := os.MkdirAll(compOutDir, 0o755); err != nil {
+			return err
+		}
+	}
 	sort.Slice(sortedKeys, func(i, j int) bool {
 		if sortedKeys[i].component != sortedKeys[j].component {
 			return sortedKeys[i].component < sortedKeys[j].component
@@ -804,8 +939,19 @@ This document describes all CSV files exported under ` + "`graphs/`" + ` accordi
 | ` + "`prom/<query_id>.csv`" + ` | ` + "`ts,t_s,series,value`" + ` | ` + "`prometheus/<query_id>.json`" + ` |
 | ` + "`prom/_status.csv`" + ` | ` + "`query_id,status,reason`" + ` | ` + "`prometheus/status.json`" + ` |
 | ` + "`components/<component>__<host>__<event>.csv`" + ` | ` + "`ts,t_s,<flattened_keys...>`" + ` | ` + "`logs/*/*.stdout.log`" + ` |
+| ` + "`settle_summary.csv`" + ` | ` + "`run_id,system,n_observed,list_interval_s,storage_class,first_lo_s,first_hi_s,all_lo_s,all_hi_s,ramp_min_s,ramp_max_s,rate_min_obj_s,rate_max_obj_s,settle_status`" + ` | ` + "`wait/settle/listing.jsonl`, `manifest.json`, `config/bench.json`, `phases.jsonl`" + ` |
 | ` + "`unparsable.csv`" + ` | ` + "`file,line_no`" + ` | Unparsable lines from stdout logs |
 | ` + "`SCHEMA.md`" + ` | Self-describing schema documentation | Auto-generated |
+` + `
+### settle_summary.csv Definitions (PLAN_v1 §7.1)
+- ` + "`t0`" + `: ts of the last end event of the put phase with status OK (all times are in seconds from t0, 3 decimal places, rounded half-away-from-zero).
+- ` + "`reached_k(s)`" + `: for class C with index k ≥ 1 in storage_classes, reached_k(s) = Σ count(s, c) over all c with index ≥ k.
+- ` + "`first`" + `: the first sample with reached_k > 0.
+- ` + "`all`" + `: the first sample with reached_k = n_observed.
+- With event sample s_i: ` + "`hi = ts_end(s_i) - t0`" + `; ` + "`lo = ts_start(s_{i-1}) - t0`" + ` if i > 1, otherwise ` + "`lo = 0`" + `.
+- ` + "`ramp_min = max(0, all_lo - first_hi)`" + `, ` + "`ramp_max = all_hi - first_lo`" + `.
+- ` + "`rate_min = n_observed / ramp_max`" + `; ` + "`rate_max = n_observed / ramp_min`" + ` (left empty if ramp_min = 0). Unit objects/s, 3 decimal places.
+- ` + "`settle_status`" + `: status of the last end event of the settle phase (SETTLED, TIMEOUT, ..., or NO_END).
 `)
 
 	if missingWarpPut {

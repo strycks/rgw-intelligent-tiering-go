@@ -44,8 +44,8 @@ fi
 
 # Canonical check on remote host via realpath -m
 CANONICAL_ROOT=$(ssh "$REMOTE_HOST" "realpath -m '$REMOTE_ROOT'")
-if [[ "$CANONICAL_ROOT" != "/scratch/bench" && "$CANONICAL_ROOT" != "/scratch/bench/"* ]]; then
-  echo "ERROR: Canonical remote root must be /scratch/bench or under it, got: $CANONICAL_ROOT" >&2
+if [[ "$CANONICAL_ROOT" != "/scratch/bench" && "$CANONICAL_ROOT" != "/scratch/bench/"* && "$CANONICAL_ROOT" != "/scratch/bench-lifecycle" && "$CANONICAL_ROOT" != "/scratch/bench-lifecycle/"* ]]; then
+  echo "ERROR: Canonical remote root must be /scratch/bench, /scratch/bench-lifecycle or under them, got: $CANONICAL_ROOT" >&2
   exit 2
 fi
 

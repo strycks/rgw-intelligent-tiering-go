@@ -2,12 +2,16 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
 
 const validConfigJSON = `{
+  "system": "agent",
   "evidence_root": "/var/tmp/rgw-tiering-bench",
   "s3_endpoints": ["http://rgw-1:8080", "http://rgw-2:8080", "http://rgw-3:8080"],
   "s3_region": "default",
@@ -192,6 +196,348 @@ func TestU02_InvalidConfigs(t *testing.T) {
 				t.Errorf("expected exit code %d, got %d", ExitUsage, cfgErr.ExitCode())
 			}
 
+			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.errContains)) {
+				t.Errorf("expected error containing %q, got: %v", tc.errContains, err)
+			}
+		})
+	}
+}
+
+// U-L-01: Valid agent config with system; config missing system; system = "lc"
+func TestUL01_SystemSelection(t *testing.T) {
+	// 1. Valid agent config with system
+	cfg, err := ParseConfig([]byte(validConfigJSON))
+	if err != nil {
+		t.Fatalf("unexpected error parsing valid agent config: %v", err)
+	}
+	if cfg.System != "agent" {
+		t.Errorf("expected system 'agent', got %q", cfg.System)
+	}
+
+	// 2. Config missing system
+	jsonNoSystem := strings.Replace(validConfigJSON, `"system": "agent",`, ``, 1)
+	_, err = ParseConfig([]byte(jsonNoSystem))
+	if err == nil {
+		t.Fatalf("expected error for missing system, got nil")
+	}
+	var cfgErr *ConfigError
+	if !errors.As(err, &cfgErr) || cfgErr.ExitCode() != ExitUsage {
+		t.Errorf("expected ConfigError with exit 2, got %v", err)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "system") {
+		t.Errorf("expected error message to contain 'system', got: %v", err)
+	}
+
+	// 3. system = "lc"
+	jsonInvalidSystem := strings.Replace(validConfigJSON, `"system": "agent",`, `"system": "lc",`, 1)
+	_, err = ParseConfig([]byte(jsonInvalidSystem))
+	if err == nil {
+		t.Fatalf("expected error for system 'lc', got nil")
+	}
+	if !errors.As(err, &cfgErr) || cfgErr.ExitCode() != ExitUsage {
+		t.Errorf("expected ConfigError with exit 2, got %v", err)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "system") {
+		t.Errorf("expected error message to contain 'system', got: %v", err)
+	}
+}
+
+// U-L-02: lifecycle: valid; host has components; missing lifecycle_config_file; rgw_daemons empty/duplicate; agent_config_in_container not empty; target is not the last element
+func TestUL02_LifecycleConfigValidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	validLifecycleFile := filepath.Join(tmpDir, "lifecycle.json")
+	validLCContent := `{
+  "Rules": [
+    {
+      "ID": "rule-1",
+      "Status": "Enabled",
+      "Filter": {"Prefix": ""},
+      "Transitions": [
+        {"Days": 1, "StorageClass": "COLD"},
+        {"Days": 3, "StorageClass": "GLACIER"}
+      ]
+    }
+  ]
+}`
+	if err := os.WriteFile(validLifecycleFile, []byte(validLCContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	makeLifecycleJSON := func() string {
+		return fmt.Sprintf(`{
+  "system": "lifecycle",
+  "lifecycle_config_file": %q,
+  "rgw_daemons": ["client.rgw.daemon1"],
+  "evidence_root": "/var/tmp/rgw-tiering-bench",
+  "s3_endpoints": ["http://rgw-1:8080"],
+  "s3_region": "default",
+  "bucket": "bench-it",
+  "target_storage_class": "GLACIER",
+  "storage_classes": ["STANDARD", "COLD", "GLACIER"],
+  "warp_cmd": ["warp"],
+  "warp_version": "v1.6.1",
+  "object_size": "4KiB",
+  "object_count": 10000,
+  "put_concurrent": 64,
+  "put_tail_duration": "1s",
+  "get_duration": "5m",
+  "get_concurrent": 64,
+  "list_interval_s": 10,
+  "settle_timeout_s": 3600,
+  "stall_window_s": 180,
+  "resettle_timeout_s": 900,
+  "max_container_age_s": 3600,
+  "ceph_cmd": ["cephadm", "shell", "--"],
+  "docker_cmd": ["docker"],
+  "ssh": {"user": "root", "options": ["-o", "BatchMode=yes"]},
+  "hosts": [
+    {"name": "rgw-1", "address": "rgw-1", "components": []}
+  ],
+  "prometheus_url": "http://prom-host:9095",
+  "prometheus_step_s": 15,
+  "grafana_url": "http://grafana-host:3000",
+  "provenance_file": "/root/rgw-tiering/provenance.json"
+}`, validLifecycleFile)
+	}
+
+	// 1. Valid lifecycle config parses successfully
+	validJSON := makeLifecycleJSON()
+	cfg, err := ParseConfig([]byte(validJSON))
+	if err != nil {
+		t.Fatalf("unexpected error parsing valid lifecycle config: %v", err)
+	}
+	if cfg.System != "lifecycle" {
+		t.Errorf("expected system 'lifecycle', got %q", cfg.System)
+	}
+	if cfg.Lifecycle == nil || len(cfg.Lifecycle.Transitions) != 2 {
+		t.Fatalf("expected 2 lifecycle transitions, got %v", cfg.Lifecycle)
+	}
+
+	// Invalid cases
+	cases := []struct {
+		name        string
+		modifyJSON  func(string) string
+		errContains string
+	}{
+		{
+			name: "host has component",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"components": []`, `"components": ["ingress"]`, 1)
+			},
+			errContains: "components",
+		},
+		{
+			name: "missing lifecycle_config_file",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, fmt.Sprintf(`"lifecycle_config_file": %q,`, validLifecycleFile), ``, 1)
+			},
+			errContains: "lifecycle_config_file",
+		},
+		{
+			name: "rgw_daemons empty",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"rgw_daemons": ["client.rgw.daemon1"]`, `"rgw_daemons": []`, 1)
+			},
+			errContains: "rgw_daemons",
+		},
+		{
+			name: "rgw_daemons duplicate",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"rgw_daemons": ["client.rgw.daemon1"]`, `"rgw_daemons": ["client.rgw.daemon1", "client.rgw.daemon1"]`, 1)
+			},
+			errContains: "duplicate",
+		},
+		{
+			name: "agent_config_in_container not empty",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"hosts":`, `"agent_config_in_container": "/etc/agent.json", "hosts":`, 1)
+			},
+			errContains: "agent_config_in_container",
+		},
+		{
+			name: "target_storage_class not last element",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"target_storage_class": "GLACIER"`, `"target_storage_class": "COLD"`, 1)
+			},
+			errContains: "target_storage_class",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jsonStr := tc.modifyJSON(validJSON)
+			_, err := ParseConfig([]byte(jsonStr))
+			if err == nil {
+				t.Fatalf("expected error for case %q, got nil", tc.name)
+			}
+			var cfgErr *ConfigError
+			if !errors.As(err, &cfgErr) || cfgErr.ExitCode() != ExitUsage {
+				t.Errorf("expected ConfigError with exit 2, got %v", err)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.errContains)) {
+				t.Errorf("expected error containing %q, got: %v", tc.errContains, err)
+			}
+		})
+	}
+}
+
+// U-L-03: agent with lifecycle_config_file or non-empty rgw_daemons -> exit 2
+func TestUL03_AgentRejectsLifecycleFields(t *testing.T) {
+	// 1. Agent with lifecycle_config_file
+	jsonWithLCFile := strings.Replace(validConfigJSON, `"system": "agent",`, `"system": "agent", "lifecycle_config_file": "/tmp/lc.json",`, 1)
+	_, err := ParseConfig([]byte(jsonWithLCFile))
+	if err == nil {
+		t.Fatalf("expected error when agent has lifecycle_config_file, got nil")
+	}
+	var cfgErr *ConfigError
+	if !errors.As(err, &cfgErr) || cfgErr.ExitCode() != ExitUsage {
+		t.Errorf("expected ConfigError with exit 2, got %v", err)
+	}
+
+	// 2. Agent with rgw_daemons non-empty
+	jsonWithDaemons := strings.Replace(validConfigJSON, `"system": "agent",`, `"system": "agent", "rgw_daemons": ["client.rgw.1"],`, 1)
+	_, err = ParseConfig([]byte(jsonWithDaemons))
+	if err == nil {
+		t.Fatalf("expected error when agent has rgw_daemons non-empty, got nil")
+	}
+	if !errors.As(err, &cfgErr) || cfgErr.ExitCode() != ExitUsage {
+		t.Errorf("expected ConfigError with exit 2, got %v", err)
+	}
+}
+
+// U-L-04: File lifecycle: valid; 2 rule; Status Disabled; prefix other than ""; Days not strictly increasing; class outside storage_classes; first class; last class ≠ target; has Expiration; unknown field; null -> valid for the exact normalized form; each remaining case exits 2
+func TestUL04_LifecycleFileValidation(t *testing.T) {
+	storageClasses := []string{"STANDARD", "COLD", "GLACIER"}
+	targetClass := "GLACIER"
+
+	validLCJSON := `{
+  "Rules": [
+    {
+      "ID": "rule-valid",
+      "Status": "Enabled",
+      "Filter": {"Prefix": ""},
+      "Transitions": [
+        {"Days": 1, "StorageClass": "COLD"},
+        {"Days": 3, "StorageClass": "GLACIER"}
+      ]
+    }
+  ]
+}`
+
+	// 1. Valid lifecycle configuration produces normalized struct
+	norm, err := ParseLifecycleConfig([]byte(validLCJSON), storageClasses, targetClass)
+	if err != nil {
+		t.Fatalf("unexpected error parsing valid lifecycle JSON: %v", err)
+	}
+	if norm.ID != "rule-valid" || norm.Status != "Enabled" || norm.Prefix != "" {
+		t.Errorf("unexpected normalized header: %+v", norm)
+	}
+	if len(norm.Transitions) != 2 ||
+		norm.Transitions[0].Days != 1 || norm.Transitions[0].StorageClass != "COLD" ||
+		norm.Transitions[1].Days != 3 || norm.Transitions[1].StorageClass != "GLACIER" {
+		t.Errorf("unexpected normalized transitions: %+v", norm.Transitions)
+	}
+
+	// 2. Invalid cases
+	cases := []struct {
+		name        string
+		modifyJSON  func(string) string
+		errContains string
+	}{
+		{
+			name: "2 rules",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"Rules": [`, `"Rules": [ {"ID":"r0","Status":"Enabled","Filter":{"Prefix":""},"Transitions":[{"Days":1,"StorageClass":"GLACIER"}]},`, 1)
+			},
+			errContains: "1 rule",
+		},
+		{
+			name: "status disabled",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"Status": "Enabled"`, `"Status": "Disabled"`, 1)
+			},
+			errContains: "status",
+		},
+		{
+			name: "prefix not empty",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `{"Prefix": ""}`, `{"Prefix": "logs/"}`, 1)
+			},
+			errContains: "prefix",
+		},
+		{
+			name: "days not strictly increasing",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `{"Days": 3, "StorageClass": "GLACIER"}`, `{"Days": 1, "StorageClass": "GLACIER"}`, 1)
+			},
+			errContains: "increase",
+		},
+		{
+			name: "class outside storage_classes",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"StorageClass": "COLD"`, `"StorageClass": "DEEP_ARCHIVE"`, 1)
+			},
+			errContains: "storage_classes",
+		},
+		{
+			name: "class is first element (STANDARD)",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"StorageClass": "COLD"`, `"StorageClass": "STANDARD"`, 1)
+			},
+			errContains: "first storage class",
+		},
+		{
+			name: "last class not target (target is GLACIER)",
+			modifyJSON: func(orig string) string {
+				return `{
+  "Rules": [
+    {
+      "ID": "rule-valid",
+      "Status": "Enabled",
+      "Filter": {"Prefix": ""},
+      "Transitions": [
+        {"Days": 1, "StorageClass": "COLD"}
+      ]
+    }
+  ]
+}`
+			},
+			errContains: "target_storage_class",
+		},
+		{
+			name: "has Expiration",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"Transitions":`, `"Expiration": {"Days": 30}, "Transitions":`, 1)
+			},
+			errContains: "unknown field",
+		},
+		{
+			name: "unknown field",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `"ID": "rule-valid"`, `"ID": "rule-valid", "ExtraField": 123`, 1)
+			},
+			errContains: "unknown field",
+		},
+		{
+			name: "null value",
+			modifyJSON: func(orig string) string {
+				return strings.Replace(orig, `{"Prefix": ""}`, `null`, 1)
+			},
+			errContains: "null value",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jsonStr := tc.modifyJSON(validLCJSON)
+			_, err := ParseLifecycleConfig([]byte(jsonStr), storageClasses, targetClass)
+			if err == nil {
+				t.Fatalf("expected error for case %q, got nil", tc.name)
+			}
+			var cfgErr *ConfigError
+			if !errors.As(err, &cfgErr) || cfgErr.ExitCode() != ExitUsage {
+				t.Errorf("expected ConfigError with exit 2, got %v", err)
+			}
 			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.errContains)) {
 				t.Errorf("expected error containing %q, got: %v", tc.errContains, err)
 			}

@@ -58,6 +58,9 @@ type HostConfig struct {
 
 // Config represents the parsed and validated bench.json.
 type Config struct {
+	System                 string       `json:"system"`
+	LifecycleConfigFile    string       `json:"lifecycle_config_file,omitempty"`
+	RgwDaemons             []string     `json:"rgw_daemons,omitempty"`
 	EvidenceRoot           string       `json:"evidence_root"`
 	S3Endpoints            []string     `json:"s3_endpoints"`
 	S3Region               string       `json:"s3_region"`
@@ -87,9 +90,10 @@ type Config struct {
 	GrafanaURL             string       `json:"grafana_url"`
 	ProvenanceFile         string       `json:"provenance_file"`
 
-	// Parsed cached durations
+	// Parsed cached durations and lifecycle
 	putTailDur time.Duration
 	getDur     time.Duration
+	Lifecycle  *LifecycleConfig `json:"-"`
 }
 
 func (c *Config) PutTailDurationVal() time.Duration {
@@ -219,6 +223,14 @@ func ParseConfig(data []byte) (*Config, error) {
 }
 
 func validateConfig(cfg *Config) error {
+	switch cfg.System {
+	case "agent", "lifecycle":
+	case "":
+		return NewConfigError("missing required field 'system': must be \"agent\" or \"lifecycle\"")
+	default:
+		return NewConfigError("invalid 'system' %q: must be \"agent\" or \"lifecycle\"", cfg.System)
+	}
+
 	if strings.TrimSpace(cfg.EvidenceRoot) == "" {
 		return NewConfigError("evidence_root must not be empty")
 	}
@@ -245,15 +257,12 @@ func validateConfig(cfg *Config) error {
 	if len(cfg.StorageClasses) == 0 {
 		return NewConfigError("storage_classes must not be empty")
 	}
-	targetFound := false
+	seenSC := make(map[string]bool)
 	for _, sc := range cfg.StorageClasses {
-		if sc == cfg.TargetStorageClass {
-			targetFound = true
-			break
+		if seenSC[sc] {
+			return NewConfigError("storage_classes contains duplicate class %q", sc)
 		}
-	}
-	if !targetFound {
-		return NewConfigError("storage_classes must contain target_storage_class %q", cfg.TargetStorageClass)
+		seenSC[sc] = true
 	}
 
 	if len(cfg.WarpCmd) == 0 {
@@ -320,55 +329,123 @@ func validateConfig(cfg *Config) error {
 		cfg.SSH.Options = []string{}
 	}
 
-	// Hosts validation:
-	// exactly 1 host has "agent"
-	// exactly 1 host has "transitiond"
-	// >= 1 host has "ingress"
 	if len(cfg.Hosts) == 0 {
 		return NewConfigError("hosts must contain at least one host")
 	}
-	agentCount := 0
-	transitiondCount := 0
-	ingressCount := 0
-	allowedComponents := map[string]bool{"ingress": true, "agent": true, "transitiond": true}
 
-	for i, h := range cfg.Hosts {
-		if strings.TrimSpace(h.Name) == "" {
-			return NewConfigError("hosts[%d].name must not be empty", i)
+	if cfg.System == "agent" {
+		if strings.TrimSpace(cfg.LifecycleConfigFile) != "" {
+			return NewConfigError("lifecycle_config_file must be empty or omitted for system 'agent'")
 		}
-		if strings.TrimSpace(h.Address) == "" {
-			return NewConfigError("hosts[%d].address must not be empty", i)
+		if len(cfg.RgwDaemons) > 0 {
+			return NewConfigError("rgw_daemons must be empty or omitted for system 'agent'")
 		}
-		if len(h.Components) == 0 {
-			return NewConfigError("hosts[%d].components must not be empty", i)
-		}
-		for _, comp := range h.Components {
-			if !allowedComponents[comp] {
-				return NewConfigError("hosts[%d] has unknown component %q (allowed: ingress, agent, transitiond)", i, comp)
-			}
-			switch comp {
-			case "agent":
-				agentCount++
-			case "transitiond":
-				transitiondCount++
-			case "ingress":
-				ingressCount++
+
+		targetFound := false
+		for _, sc := range cfg.StorageClasses {
+			if sc == cfg.TargetStorageClass {
+				targetFound = true
+				break
 			}
 		}
-	}
+		if !targetFound {
+			return NewConfigError("storage_classes must contain target_storage_class %q", cfg.TargetStorageClass)
+		}
 
-	if agentCount != 1 {
-		return NewConfigError("exactly 1 host must have 'agent' component, found %d", agentCount)
-	}
-	if transitiondCount != 1 {
-		return NewConfigError("exactly 1 host must have 'transitiond' component, found %d", transitiondCount)
-	}
-	if ingressCount < 1 {
-		return NewConfigError("at least 1 host must have 'ingress' component, found %d", ingressCount)
-	}
+		agentCount := 0
+		transitiondCount := 0
+		ingressCount := 0
+		allowedComponents := map[string]bool{"ingress": true, "agent": true, "transitiond": true}
 
-	if strings.TrimSpace(cfg.AgentConfigInContainer) == "" {
-		return NewConfigError("agent_config_in_container must not be empty")
+		for i, h := range cfg.Hosts {
+			if strings.TrimSpace(h.Name) == "" {
+				return NewConfigError("hosts[%d].name must not be empty", i)
+			}
+			if strings.TrimSpace(h.Address) == "" {
+				return NewConfigError("hosts[%d].address must not be empty", i)
+			}
+			if len(h.Components) == 0 {
+				return NewConfigError("hosts[%d].components must not be empty", i)
+			}
+			for _, comp := range h.Components {
+				if !allowedComponents[comp] {
+					return NewConfigError("hosts[%d] has unknown component %q (allowed: ingress, agent, transitiond)", i, comp)
+				}
+				switch comp {
+				case "agent":
+					agentCount++
+				case "transitiond":
+					transitiondCount++
+				case "ingress":
+					ingressCount++
+				}
+			}
+		}
+
+		if agentCount != 1 {
+			return NewConfigError("exactly 1 host must have 'agent' component, found %d", agentCount)
+		}
+		if transitiondCount != 1 {
+			return NewConfigError("exactly 1 host must have 'transitiond' component, found %d", transitiondCount)
+		}
+		if ingressCount < 1 {
+			return NewConfigError("at least 1 host must have 'ingress' component, found %d", ingressCount)
+		}
+
+		if strings.TrimSpace(cfg.AgentConfigInContainer) == "" {
+			return NewConfigError("agent_config_in_container must not be empty")
+		}
+	} else if cfg.System == "lifecycle" {
+		if strings.TrimSpace(cfg.LifecycleConfigFile) == "" {
+			return NewConfigError("lifecycle_config_file must be specified for system 'lifecycle'")
+		}
+		if len(cfg.RgwDaemons) == 0 {
+			return NewConfigError("rgw_daemons must contain at least one daemon for system 'lifecycle'")
+		}
+		seenDaemons := make(map[string]bool)
+		for i, d := range cfg.RgwDaemons {
+			trimmed := strings.TrimSpace(d)
+			if trimmed == "" {
+				return NewConfigError("rgw_daemons[%d] must not be empty", i)
+			}
+			if seenDaemons[trimmed] {
+				return NewConfigError("rgw_daemons contains duplicate daemon %q", trimmed)
+			}
+			seenDaemons[trimmed] = true
+		}
+
+		if cfg.TargetStorageClass != cfg.StorageClasses[len(cfg.StorageClasses)-1] {
+			return NewConfigError("target_storage_class %q must be the last element of storage_classes %v for system 'lifecycle'", cfg.TargetStorageClass, cfg.StorageClasses)
+		}
+
+		for i, h := range cfg.Hosts {
+			if strings.TrimSpace(h.Name) == "" {
+				return NewConfigError("hosts[%d].name must not be empty", i)
+			}
+			if strings.TrimSpace(h.Address) == "" {
+				return NewConfigError("hosts[%d].address must not be empty", i)
+			}
+			if h.Components == nil {
+				return NewConfigError("hosts[%d].components must not be omitted, must be empty array []", i)
+			}
+			if len(h.Components) > 0 {
+				return NewConfigError("hosts[%d].components must be empty array [] for system 'lifecycle', got %v", i, h.Components)
+			}
+		}
+
+		if strings.TrimSpace(cfg.AgentConfigInContainer) != "" {
+			return NewConfigError("agent_config_in_container must be empty or omitted for system 'lifecycle'")
+		}
+
+		lcData, err := os.ReadFile(cfg.LifecycleConfigFile)
+		if err != nil {
+			return NewConfigError("failed to read lifecycle_config_file %q: %w", cfg.LifecycleConfigFile, err)
+		}
+		lc, err := ParseLifecycleConfig(lcData, cfg.StorageClasses, cfg.TargetStorageClass)
+		if err != nil {
+			return NewConfigError("invalid lifecycle configuration in %q: %w", cfg.LifecycleConfigFile, err)
+		}
+		cfg.Lifecycle = lc
 	}
 
 	if cfg.PrometheusURL != "" {

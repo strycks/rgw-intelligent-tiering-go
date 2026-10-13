@@ -109,6 +109,11 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 	if err := os.WriteFile(filepath.Join(cfgDir, "bench.json"), cfgData, 0o644); err != nil {
 		return err
 	}
+	if cfg.System == "lifecycle" && cfg.LifecycleConfigFile != "" {
+		if err := copyLifecycleConfigFile(cfg.LifecycleConfigFile, filepath.Join(cfgDir, "lifecycle.json")); err != nil {
+			return err
+		}
+	}
 
 	preDir := filepath.Join(runDir, "preflight")
 	if err := os.MkdirAll(preDir, 0o755); err != nil {
@@ -168,6 +173,10 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 		}
 		midSec := float64(tBefore.UnixNano()+tAfter.UnixNano()) / 2.0 / 1e9
 		clockOffsets[h.Name] = hostSec - midSec
+	}
+
+	if cfg.System == "lifecycle" {
+		return runLifecyclePreflight(ctx, cfg, r, runID, customChecker, runDir, preDir, cfgDir, cephPrefix, creds, clockOffsets)
 	}
 
 	// 5. Container inspect
@@ -367,6 +376,54 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 		return err
 	}
 
+	// 9b. Bucket lifecycle check (PLAN_v1 §5.1, §5.2)
+	lcPath := filepath.Join(preDir, "bucket_lifecycle.json")
+	lcConfig, lcPresent, lcErr := checker.GetBucketLifecycle(ctx, cfg.Bucket)
+	if lcErr != nil {
+		out := BucketLifecycleOutput{
+			Present: nil,
+			Error:   lcErr.Error(),
+		}
+		outData, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			return fmt.Errorf("failed to marshal bucket_lifecycle.json: %w", err)
+		}
+		if err := os.WriteFile(lcPath, outData, 0o644); err != nil {
+			return fmt.Errorf("failed to save bucket_lifecycle.json: %w", err)
+		}
+		return fmt.Errorf("failed to get bucket lifecycle configuration: %w", lcErr)
+	}
+
+	if lcPresent {
+		bTrue := true
+		out := BucketLifecycleOutput{
+			Present:       &bTrue,
+			Configuration: lcConfig,
+		}
+		outData, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			return fmt.Errorf("failed to marshal bucket_lifecycle.json: %w", err)
+		}
+		if err := os.WriteFile(lcPath, outData, 0o644); err != nil {
+			return fmt.Errorf("failed to save bucket_lifecycle.json: %w", err)
+		}
+		if cfg.System == "agent" {
+			return fmt.Errorf("bucket %q has active lifecycle configuration; agent requires bucket with no lifecycle", cfg.Bucket)
+		}
+	} else {
+		bFalse := false
+		out := BucketLifecycleOutput{
+			Present: &bFalse,
+		}
+		outData, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			return fmt.Errorf("failed to marshal bucket_lifecycle.json: %w", err)
+		}
+		if err := os.WriteFile(lcPath, outData, 0o644); err != nil {
+			return fmt.Errorf("failed to save bucket_lifecycle.json: %w", err)
+		}
+	}
+
 	// 10. Warp version check & Prometheus availability
 	warpVerCmd := append(append([]string{}, cfg.WarpCmd...), "--version")
 	resWarpVer, err := r.Run(ctx, "warp-version", warpVerCmd)
@@ -387,6 +444,11 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 		return fmt.Errorf("prometheus availability check failed: %w", err)
 	}
 
+	daySecondsSource := "agent_mode_get"
+	if cfg.System == "lifecycle" {
+		daySecondsSource = "rgw_lc_debug_interval"
+	}
+
 	// 11. Write manifest.json atomically
 	manifest := map[string]any{
 		"run_id":           runID,
@@ -402,6 +464,8 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 		"provenance":       provParsed,
 		"warnings":         []any{},
 	}
+	manifest["system"] = cfg.System
+	manifest["day_seconds_source"] = daySecondsSource
 	mBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal manifest: %w", err)

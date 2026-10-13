@@ -16,10 +16,15 @@ import (
 
 func setupEvidenceFixture(t *testing.T, baseDir string) {
 	t.Helper()
+	// 0. manifest.json
+	_ = os.WriteFile(filepath.Join(baseDir, "manifest.json"), []byte(
+		`{"run_id":"20261008T120000Z","system":"agent","n_observed":100}`+"\n",
+	), 0o644)
+
 	// 1. config/bench.json
 	_ = os.MkdirAll(filepath.Join(baseDir, "config"), 0o755)
 	_ = os.WriteFile(filepath.Join(baseDir, "config", "bench.json"), []byte(
-		`{"storage_classes":["STANDARD","COLD","GLACIER"]}`+"\n",
+		`{"system":"agent","storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER","list_interval_s":1}`+"\n",
 	), 0o644)
 
 	// 2. phases.jsonl with put start at 12:00:00Z
@@ -86,10 +91,10 @@ func TestU17_ExportOutputAndHeaders(t *testing.T) {
 
 	// 1. Verify headers
 	expectedHeaders := map[string][]string{
-		"phases.csv":        {"ts", "t_s", "phase", "event", "status", "name"},
-		"listing.csv":       {"ts_start", "ts_end", "t_s", "phase", "storage_class", "count"},
-		"unparsable.csv":    {"file", "line_no"},
-		"prom/_status.csv":  {"query_id", "status", "reason"},
+		"phases.csv":            {"ts", "t_s", "phase", "event", "status", "name"},
+		"listing.csv":           {"ts_start", "ts_end", "t_s", "phase", "storage_class", "count"},
+		"unparsable.csv":        {"file", "line_no"},
+		"prom/_status.csv":      {"query_id", "status", "reason"},
 		"prom/pool_objects.csv": {"ts", "t_s", "series", "value"},
 	}
 
@@ -831,6 +836,229 @@ func TestU18_ExportValidationAndErrors(t *testing.T) {
 		stderrStr := strings.TrimSpace(stderrBuf.String())
 		if !strings.HasPrefix(stderrStr, "warning: failed to remove") || !strings.Contains(stderrStr, ".old-") {
 			t.Errorf("expected stderr to contain 'warning: failed to remove ... .old-', got:\n%s", stderrStr)
+		}
+	})
+}
+
+// U-L-13: export with empty logs/ directory: exit 0, no components/*.csv, unparsable.csv has only header.
+func TestUL13_ExportEmptyLogs(t *testing.T) {
+	tmpDir := t.TempDir()
+	setupEvidenceFixture(t, tmpDir)
+
+	// Clean out logs directory so it is completely empty
+	logsDir := filepath.Join(tmpDir, "logs")
+	if err := os.RemoveAll(logsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(tmpDir, "graphs")
+	if err := ExportRun(tmpDir, outDir); err != nil {
+		t.Fatalf("expected ExportRun to succeed with empty logs, got: %v", err)
+	}
+
+	// 1. Verify no components/*.csv files exist
+	compMatches, err := filepath.Glob(filepath.Join(outDir, "components", "*.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compMatches) != 0 {
+		t.Errorf("expected 0 components/*.csv files, found: %v", compMatches)
+	}
+
+	// 2. Verify unparsable.csv exists and has only header
+	unpData, err := os.ReadFile(filepath.Join(outDir, "unparsable.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(unpData)), "\n")
+	if len(lines) != 1 || lines[0] != "file,line_no" {
+		t.Errorf("expected unparsable.csv to have only header 'file,line_no', got: %s", string(unpData))
+	}
+}
+
+// U-L-20: export: Valid evidence, then in turn:
+// each field of the §3.4 table missing (5 fields); list_interval_s is the string "10"; n_observed = 0; manifest missing system
+// The first 7 cases: exit 1, stderr contains the field name and file path, the output directory is not created (and an existing --out keeps its sha256);
+// missing system: exit 0, column system = unknown
+func TestUL20_ExportMetadataValidation(t *testing.T) {
+	fileSHA256 := func(t *testing.T, path string) string {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", path, err)
+		}
+		h := sha256.Sum256(data)
+		return hex.EncodeToString(h[:])
+	}
+
+	type failureCase struct {
+		name          string
+		cfgJSON       string // non-empty overrides config/bench.json
+		manifestJSON  string // non-empty overrides manifest.json
+		expectedField string
+		expectedPath  string // "config/bench.json" or "manifest.json"
+	}
+
+	failureCases := []failureCase{
+		{
+			name:          "missing_storage_classes",
+			cfgJSON:       `{"system":"agent","target_storage_class":"GLACIER","list_interval_s":1}` + "\n",
+			expectedField: "storage_classes",
+			expectedPath:  filepath.Join("config", "bench.json"),
+		},
+		{
+			name:          "missing_target_storage_class",
+			cfgJSON:       `{"system":"agent","storage_classes":["STANDARD","COLD","GLACIER"],"list_interval_s":1}` + "\n",
+			expectedField: "target_storage_class",
+			expectedPath:  filepath.Join("config", "bench.json"),
+		},
+		{
+			name:          "missing_list_interval_s",
+			cfgJSON:       `{"system":"agent","storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER"}` + "\n",
+			expectedField: "list_interval_s",
+			expectedPath:  filepath.Join("config", "bench.json"),
+		},
+		{
+			name:          "missing_run_id",
+			manifestJSON:  `{"system":"agent","n_observed":100}` + "\n",
+			expectedField: "run_id",
+			expectedPath:  "manifest.json",
+		},
+		{
+			name:          "missing_n_observed",
+			manifestJSON:  `{"run_id":"20261008T120000Z","system":"agent"}` + "\n",
+			expectedField: "n_observed",
+			expectedPath:  "manifest.json",
+		},
+		{
+			name:          "list_interval_s_as_string",
+			cfgJSON:       `{"system":"agent","storage_classes":["STANDARD","COLD","GLACIER"],"target_storage_class":"GLACIER","list_interval_s":"10"}` + "\n",
+			expectedField: "list_interval_s",
+			expectedPath:  filepath.Join("config", "bench.json"),
+		},
+		{
+			name:          "n_observed_zero",
+			manifestJSON:  `{"run_id":"20261008T120000Z","system":"agent","n_observed":0}` + "\n",
+			expectedField: "n_observed",
+			expectedPath:  "manifest.json",
+		},
+	}
+
+	for _, tc := range failureCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Subtest A: outDir does not exist -> must not be created
+			t.Run("out_not_created", func(t *testing.T) {
+				tmpDir := t.TempDir()
+				setupEvidenceFixture(t, tmpDir)
+
+				if tc.cfgJSON != "" {
+					if err := os.WriteFile(filepath.Join(tmpDir, "config", "bench.json"), []byte(tc.cfgJSON), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.manifestJSON != "" {
+					if err := os.WriteFile(filepath.Join(tmpDir, "manifest.json"), []byte(tc.manifestJSON), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				outDir := filepath.Join(tmpDir, "nonexistent-out")
+				err := ExportRun(tmpDir, outDir)
+				if err == nil {
+					t.Fatalf("expected ExportRun to fail on %s, got nil", tc.name)
+				}
+				if !strings.Contains(err.Error(), tc.expectedField) {
+					t.Errorf("expected error to contain field %q, got: %v", tc.expectedField, err)
+				}
+				if !strings.Contains(err.Error(), tc.expectedPath) {
+					t.Errorf("expected error to contain path %q, got: %v", tc.expectedPath, err)
+				}
+				if _, statErr := os.Stat(outDir); statErr == nil {
+					t.Errorf("output directory %s must NOT be created on failure", outDir)
+				}
+			})
+
+			// Subtest B: outDir already exists -> content sha256 preserved
+			t.Run("existing_out_preserved", func(t *testing.T) {
+				tmpDir := t.TempDir()
+				setupEvidenceFixture(t, tmpDir)
+
+				if tc.cfgJSON != "" {
+					if err := os.WriteFile(filepath.Join(tmpDir, "config", "bench.json"), []byte(tc.cfgJSON), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.manifestJSON != "" {
+					if err := os.WriteFile(filepath.Join(tmpDir, "manifest.json"), []byte(tc.manifestJSON), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				outDir := filepath.Join(tmpDir, "existing-out")
+				if err := os.MkdirAll(outDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				dummyFile := filepath.Join(outDir, "dummy.txt")
+				if err := os.WriteFile(dummyFile, []byte("precious-data-do-not-delete"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				shaBefore := fileSHA256(t, dummyFile)
+
+				err := ExportRun(tmpDir, outDir)
+				if err == nil {
+					t.Fatalf("expected ExportRun to fail on %s, got nil", tc.name)
+				}
+				if !strings.Contains(err.Error(), tc.expectedField) {
+					t.Errorf("expected error to contain field %q, got: %v", tc.expectedField, err)
+				}
+				if !strings.Contains(err.Error(), tc.expectedPath) {
+					t.Errorf("expected error to contain path %q, got: %v", tc.expectedPath, err)
+				}
+
+				shaAfter := fileSHA256(t, dummyFile)
+				if shaBefore != shaAfter {
+					t.Errorf("pre-existing file sha256 modified: before=%s, after=%s", shaBefore, shaAfter)
+				}
+			})
+		})
+	}
+
+	// 8. Manifest missing system -> exit 0, settle_summary.csv has system = unknown
+	t.Run("missing_system_defaults_to_unknown", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setupEvidenceFixture(t, tmpDir)
+
+		manifestJSON := `{"run_id":"RUN_SYS_OPT","n_observed":100}` + "\n"
+		if err := os.WriteFile(filepath.Join(tmpDir, "manifest.json"), []byte(manifestJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		outDir := filepath.Join(tmpDir, "graphs")
+		if err := ExportRun(tmpDir, outDir); err != nil {
+			t.Fatalf("expected ExportRun to succeed with missing system, got: %v", err)
+		}
+
+		summaryCSVPath := filepath.Join(outDir, "settle_summary.csv")
+		f, err := os.Open(summaryCSVPath)
+		if err != nil {
+			t.Fatalf("failed to open %s: %v", summaryCSVPath, err)
+		}
+		defer f.Close()
+
+		rows, err := csv.NewReader(f).ReadAll()
+		if err != nil {
+			t.Fatalf("failed to read %s: %v", summaryCSVPath, err)
+		}
+		if len(rows) < 2 {
+			t.Fatalf("expected at least 2 rows in %s, got %d", summaryCSVPath, len(rows))
+		}
+		// header: run_id,system,n_observed,...
+		// row 1: column index 1 is system
+		if rows[1][1] != "unknown" {
+			t.Errorf("expected system column to be 'unknown', got %q", rows[1][1])
 		}
 	})
 }

@@ -9,9 +9,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/strycks/rgw-tiering-bench/collect"
+	"github.com/strycks/rgw-tiering-bench/compare"
 	"github.com/strycks/rgw-tiering-bench/config"
 	"github.com/strycks/rgw-tiering-bench/export"
 	"github.com/strycks/rgw-tiering-bench/pack"
@@ -60,6 +62,8 @@ func runCLI(ctx context.Context, args []string) int {
 		return runPackCmd(ctx, rest)
 	case "export":
 		return runExportCmd(ctx, rest)
+	case "compare":
+		return runCompareCmd(ctx, rest)
 	case "mark":
 		return runMarkCmd(ctx, rest)
 	default:
@@ -80,6 +84,7 @@ Subcommands:
   collect      Collect container logs, inspect details, and Prometheus data
   pack         Perform secret scan and package evidence archive
   export       Export evidence to graphs CSV files
+  compare      Compare two exported evidence directories
   mark         Record a manual mark event in phases.jsonl
 `)
 }
@@ -108,6 +113,8 @@ func readDaySeconds(runDir string) int64 {
 	}
 	return 86400
 }
+
+var _ = readDaySeconds
 
 func runPreflightCmd(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("preflight", flag.ContinueOnError)
@@ -172,6 +179,27 @@ func runWarpPutCmd(ctx context.Context, args []string) int {
 	return config.ExitOK
 }
 
+func resolveSystem(cfg *config.Config, runDir string) string {
+	if cfg == nil {
+		return "agent"
+	}
+	sys := cfg.System
+	if runDir != "" {
+		if mData, err := os.ReadFile(filepath.Join(runDir, "manifest.json")); err == nil {
+			var m struct {
+				System string `json:"system"`
+			}
+			if json.Unmarshal(mData, &m) == nil && m.System != "" {
+				sys = m.System
+			}
+		}
+	}
+	if sys == "" {
+		sys = "agent"
+	}
+	return sys
+}
+
 func runWarpGetCmd(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("warp get", flag.ContinueOnError)
 	cfgPath, runID, err := parseCommonFlags(fs, args, true)
@@ -192,6 +220,10 @@ func runWarpGetCmd(ctx context.Context, args []string) int {
 	}
 
 	runDir := filepath.Join(cfg.EvidenceRoot, runID)
+	if resolveSystem(cfg, runDir) == "lifecycle" {
+		fmt.Fprintln(os.Stderr, "warp get is not supported for system lifecycle (settle-only)")
+		return config.ExitUsage
+	}
 	r := runner.NewRunner(runDir)
 	rec := phases.NewRecorder(runDir)
 
@@ -234,6 +266,10 @@ func runWaitCmd(ctx context.Context, args []string) int {
 	}
 
 	runDir := filepath.Join(cfg.EvidenceRoot, runID)
+	if phase == "resettle" && resolveSystem(cfg, runDir) == "lifecycle" {
+		fmt.Fprintln(os.Stderr, "wait --phase resettle is not supported for system lifecycle (settle-only)")
+		return config.ExitUsage
+	}
 	r := runner.NewRunner(runDir)
 	rec := phases.NewRecorder(runDir)
 
@@ -266,6 +302,7 @@ func runCollectCmd(ctx context.Context, args []string) int {
 	}
 
 	runDir := filepath.Join(cfg.EvidenceRoot, runID)
+	cfg.System = resolveSystem(cfg, runDir)
 	r := runner.NewRunner(runDir)
 
 	if err := collect.RunCollect(ctx, cfg, runDir, r); err != nil {
@@ -276,7 +313,7 @@ func runCollectCmd(ctx context.Context, args []string) int {
 }
 
 
-func runPackCmd(ctx context.Context, args []string) int {
+func runPackCmd(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("pack", flag.ContinueOnError)
 	var evidenceDir string
 	fs.StringVar(&evidenceDir, "evidence", "", "Evidence directory")
@@ -304,7 +341,7 @@ func runPackCmd(ctx context.Context, args []string) int {
 }
 
 
-func runExportCmd(ctx context.Context, args []string) int {
+func runExportCmd(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	var evidenceDir, outDir string
 	fs.StringVar(&evidenceDir, "evidence", "", "Evidence directory")
@@ -328,7 +365,35 @@ func runExportCmd(ctx context.Context, args []string) int {
 	return config.ExitOK
 }
 
-func runMarkCmd(ctx context.Context, args []string) int {
+func runCompareCmd(_ context.Context, args []string) int {
+	fs := flag.NewFlagSet("compare", flag.ContinueOnError)
+	var evidenceDirs stringSliceFlag
+	var outDir string
+	fs.Var(&evidenceDirs, "evidence", "Evidence directory (must be specified exactly twice)")
+	fs.StringVar(&outDir, "out", "", "Output directory")
+	if err := fs.Parse(args); err != nil {
+		return config.ExitUsage
+	}
+
+	code, err := compare.RunCompare(evidenceDirs, outDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "compare error: %v\n", err)
+	}
+	return code
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
+func runMarkCmd(_ context.Context, args []string) int {
 	fs := flag.NewFlagSet("mark", flag.ContinueOnError)
 	var name string
 	fs.StringVar(&name, "name", "", "Mark event description")

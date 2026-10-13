@@ -180,7 +180,7 @@ type DefaultS3Lister struct {
 
 func NewDefaultS3Lister(endpoint, region, ak, sk string) *DefaultS3Lister {
 	cfg := aws.Config{
-		Region: region,
+		Region:      region,
 		Credentials: credentials.NewStaticCredentialsProvider(ak, sk, ""),
 	}
 	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
@@ -280,7 +280,8 @@ func RunPut(ctx context.Context, cfg *config.Config, runDir string, r *runner.Ru
 		CaptureStderr: stderrFile,
 	}
 
-	_, runErr := r.Run(ctx, "warp-put", args, opts)
+	resPut, runErr := r.Run(ctx, "warp-put", args, opts)
+	_ = resPut
 	if runErr != nil {
 		return failPhase(rec, "put", fmt.Errorf("warp put failed: %w", runErr))
 	}
@@ -437,7 +438,8 @@ func RunGet(ctx context.Context, cfg *config.Config, runDir string, r *runner.Ru
 		CaptureStderr: stderrFile,
 	}
 
-	_, runErr := r.Run(ctx, "warp-get", args, opts)
+	resGet, runErr := r.Run(ctx, "warp-get", args, opts)
+	_ = resGet
 	if runErr != nil {
 		return failPhase(rec, "get", fmt.Errorf("warp get failed: %w", runErr))
 	}
