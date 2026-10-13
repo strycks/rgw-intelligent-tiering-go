@@ -27,10 +27,9 @@ func formatFloat3(val float64) string {
 }
 
 type manifestSummaryData struct {
-	RunID       string `json:"run_id"`
-	System      string `json:"system"`
-	NObserved   *int64 `json:"n_observed"`
-	ObjectCount *int64 `json:"object_count"`
+	RunID     string  `json:"run_id"`
+	System    string  `json:"system"`
+	NObserved *int64  `json:"n_observed"`
 }
 
 type listingLine struct {
@@ -67,14 +66,10 @@ func ExportSettleSummary(evidenceDir, outDir string, phaseRecords []phases.Phase
 	if strings.TrimSpace(system) == "" {
 		system = "unknown"
 	}
-	var nObserved int64
-	if m.NObserved != nil {
-		nObserved = *m.NObserved
-	} else if m.ObjectCount != nil {
-		nObserved = *m.ObjectCount
-	} else {
-		return false, fmt.Errorf("missing n_observed and object_count in %s", manifestPath)
+	if m.NObserved == nil || *m.NObserved <= 0 {
+		return false, fmt.Errorf("missing or invalid n_observed in %s", manifestPath)
 	}
+	nObserved := *m.NObserved
 
 	// 2. Find t0: last OK end event of phase "put"
 	var t0 time.Time

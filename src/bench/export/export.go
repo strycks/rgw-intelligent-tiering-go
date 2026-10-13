@@ -31,7 +31,7 @@ func ExportRun(evidenceDir string, outDir string) error {
 	}
 	outDir = filepath.Clean(outDir)
 
-	// 1. Mandatory checks upfront: phases.jsonl, config/bench.json, logs/ directory
+	// 1. Mandatory checks upfront: phases.jsonl, config/bench.json, manifest.json, logs/ directory
 	phasesPath := filepath.Join(evidenceDir, "phases.jsonl")
 	if st, err := os.Stat(phasesPath); err != nil {
 		return fmt.Errorf("missing %s: %w", phasesPath, err)
@@ -46,6 +46,13 @@ func ExportRun(evidenceDir string, outDir string) error {
 		return fmt.Errorf("failed to read %s: path is a directory", cfgPath)
 	}
 
+	manifestPath := filepath.Join(evidenceDir, "manifest.json")
+	if st, err := os.Stat(manifestPath); err != nil {
+		return fmt.Errorf("missing %s: %w", manifestPath, err)
+	} else if st.IsDir() {
+		return fmt.Errorf("failed to read %s: path is a directory", manifestPath)
+	}
+
 	logsDir := filepath.Join(evidenceDir, "logs")
 	if st, err := os.Stat(logsDir); err != nil {
 		return fmt.Errorf("missing logs directory in %s: %w", evidenceDir, err)
@@ -53,18 +60,136 @@ func ExportRun(evidenceDir string, outDir string) error {
 		return fmt.Errorf("%s is not a directory", logsDir)
 	}
 
-	// Load bench config to read storage_classes
+	// Read and decode config/bench.json and manifest.json using pointer/RawMessage structs
 	cfgBytes, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return fmt.Errorf("failed to read %s: %w", cfgPath, err)
 	}
-	var benchCfg struct {
-		StorageClasses     []string `json:"storage_classes"`
-		TargetStorageClass string   `json:"target_storage_class"`
-		ListIntervalS      int      `json:"list_interval_s"`
+	var benchCfgRaw struct {
+		StorageClasses     *[]string        `json:"storage_classes"`
+		TargetStorageClass *string          `json:"target_storage_class"`
+		ListIntervalS      *json.RawMessage `json:"list_interval_s"`
 	}
-	if err := json.Unmarshal(cfgBytes, &benchCfg); err != nil {
+	if err := json.Unmarshal(cfgBytes, &benchCfgRaw); err != nil {
 		return fmt.Errorf("failed to parse %s: %w", cfgPath, err)
+	}
+
+	mBytes, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return fmt.Errorf("failed to read %s: %w", manifestPath, err)
+	}
+	var manifestRaw struct {
+		RunID     *string          `json:"run_id"`
+		NObserved *json.RawMessage `json:"n_observed"`
+		System    *string          `json:"system"`
+	}
+	if err := json.Unmarshal(mBytes, &manifestRaw); err != nil {
+		return fmt.Errorf("failed to parse %s: %w", manifestPath, err)
+	}
+
+	var violations []string
+
+	// Validate config/bench.json (PLAN_v1 §7.1, FIX_v1 §3.4)
+	if benchCfgRaw.StorageClasses == nil {
+		violations = append(violations, fmt.Sprintf("%s: field storage_classes missing", cfgPath))
+	} else {
+		scList := *benchCfgRaw.StorageClasses
+		if len(scList) < 2 {
+			violations = append(violations, fmt.Sprintf("%s: field storage_classes invalid: must have at least 2 elements", cfgPath))
+		} else {
+			seen := make(map[string]bool)
+			hasEmpty := false
+			hasDup := false
+			for _, sc := range scList {
+				if sc == "" {
+					hasEmpty = true
+				}
+				if seen[sc] {
+					hasDup = true
+				}
+				seen[sc] = true
+			}
+			if hasEmpty {
+				violations = append(violations, fmt.Sprintf("%s: field storage_classes invalid: element must not be empty", cfgPath))
+			}
+			if hasDup {
+				violations = append(violations, fmt.Sprintf("%s: field storage_classes invalid: duplicate element found", cfgPath))
+			}
+		}
+	}
+
+	if benchCfgRaw.TargetStorageClass == nil {
+		violations = append(violations, fmt.Sprintf("%s: field target_storage_class missing", cfgPath))
+	} else if *benchCfgRaw.TargetStorageClass == "" {
+		violations = append(violations, fmt.Sprintf("%s: field target_storage_class invalid: must not be empty", cfgPath))
+	} else if benchCfgRaw.StorageClasses != nil {
+		found := false
+		for _, sc := range *benchCfgRaw.StorageClasses {
+			if sc == *benchCfgRaw.TargetStorageClass {
+				found = true
+				break
+			}
+		}
+		if !found {
+			violations = append(violations, fmt.Sprintf("%s: field target_storage_class invalid: not in storage_classes", cfgPath))
+		}
+	}
+
+	var listIntervalSVal int
+	if benchCfgRaw.ListIntervalS == nil {
+		violations = append(violations, fmt.Sprintf("%s: field list_interval_s missing", cfgPath))
+	} else {
+		rawStr := strings.TrimSpace(string(*benchCfgRaw.ListIntervalS))
+		var validInt bool
+		if !strings.HasPrefix(rawStr, "\"") && !strings.ContainsAny(rawStr, ".eE") {
+			v, err := strconv.ParseInt(rawStr, 10, 64)
+			if err == nil && v > 0 {
+				validInt = true
+				listIntervalSVal = int(v)
+			}
+		}
+		if !validInt {
+			violations = append(violations, fmt.Sprintf("%s: field list_interval_s invalid: must be integer > 0", cfgPath))
+		}
+	}
+
+	// Validate manifest.json
+	if manifestRaw.RunID == nil {
+		violations = append(violations, fmt.Sprintf("%s: field run_id missing", manifestPath))
+	} else if strings.TrimSpace(*manifestRaw.RunID) == "" {
+		violations = append(violations, fmt.Sprintf("%s: field run_id invalid: must not be empty", manifestPath))
+	}
+
+	if manifestRaw.NObserved == nil {
+		violations = append(violations, fmt.Sprintf("%s: field n_observed missing", manifestPath))
+	} else {
+		rawStr := strings.TrimSpace(string(*manifestRaw.NObserved))
+		var validInt bool
+		if !strings.HasPrefix(rawStr, "\"") && !strings.ContainsAny(rawStr, ".eE") {
+			v, err := strconv.ParseInt(rawStr, 10, 64)
+			if err == nil && v > 0 {
+				validInt = true
+			}
+		}
+		if !validInt {
+			violations = append(violations, fmt.Sprintf("%s: field n_observed invalid: must be integer > 0", manifestPath))
+		}
+	}
+
+	if len(violations) > 0 {
+		msg := strings.Join(violations, "\n")
+		fmt.Fprintf(os.Stderr, "%s\n", msg)
+		return errors.New(msg)
+	}
+
+	benchCfg := struct {
+		StorageClasses     []string
+		TargetStorageClass string
+		ListIntervalS      int
+	}{
+		StorageClasses:     *benchCfgRaw.StorageClasses,
+		TargetStorageClass: *benchCfgRaw.TargetStorageClass,
+		ListIntervalS:      listIntervalSVal,
 	}
 
 	// 2. Read phases.jsonl and find last start of phase \"put\"
