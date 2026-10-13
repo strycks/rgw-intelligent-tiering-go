@@ -1,5 +1,5 @@
 // Purpose: Unit tests for dispatch limiter, breaker, and holdoff (U-AB-01..09, U-AB-31..32).
-// Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §4, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.1–§3.3
+// Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §4, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.1–§3.3; docs/PLANS/agent-backoff/FIX_v3.md §3.2
 // Key Invariant: ABI6: in-memory dispatch guards only; agent does not write State or Schedule Store for backoff.
 // Boundary: In-memory unit tests; uses fake clock and deterministic jitter.
 
@@ -538,7 +538,7 @@ func TestU_AB_09(t *testing.T) {
 	wg.Wait()
 }
 
-// U-AB-31: Limiter rate 10, fake clock: ctx already canceled while the bucket is full → (false, context.Canceled), 0 sleeps, the next 10 Waits do not sleep; out of tokens, fake sleep cancels ctx, advances the clock 100 ms and returns nil → (true, context.Canceled), the next Wait does not sleep; fake sleep returns context.Canceled → (true, context.Canceled)
+// U-AB-31: Limiter rate 10, fake clock: pre-canceled ctx when bucket full -> (false, context.Canceled), 0 sleeps, next 10 Wait calls do not sleep; exhausted tokens, fake sleep cancels ctx, advances clock 100 ms and returns nil -> (true, context.Canceled), next Wait does not sleep; fake sleep returns context.Canceled -> (true, context.Canceled)
 func TestU_AB_31(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	clk := clock.NewFakeClock(t0)
@@ -567,7 +567,7 @@ func TestU_AB_31(t *testing.T) {
 
 	l := NewLimiter(10, clk, sleepFn)
 
-	// Step 1: Bucket full. ctx already cancel()ed before the call -> (false, context.Canceled), 0 sleeps
+	// Step 1: Bucket full. ctx canceled before call -> (false, context.Canceled), 0 sleeps
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	cancel1()
 	slept, err := l.Wait(ctx1)
@@ -581,7 +581,7 @@ func TestU_AB_31(t *testing.T) {
 		t.Fatalf("step 1: expected 0 sleeps, got %d", sleepCount)
 	}
 
-	// Step 2: 10 calls to Wait(context.Background()), clock stopped -> each time (false, nil), 0 sleeps
+	// Step 2: 10 calls to Wait(context.Background()), clock unchanged -> each (false, nil), 0 sleeps
 	for i := 0; i < 10; i++ {
 		slept, err := l.Wait(context.Background())
 		if slept {
@@ -595,7 +595,7 @@ func TestU_AB_31(t *testing.T) {
 		t.Fatalf("step 2: expected sleepCount=0, got %d", sleepCount)
 	}
 
-	// Step 3: mode = cancelThenNil: sleep calls cancel() of the new ctx, clk.Advance(d), returns nil.
+	// Step 3: mode = cancelThenNil: sleep calls cancel() on new ctx, clk.Advance(d), returns nil.
 	// Call Wait(ctx) -> returns (true, context.Canceled); sleep count = 1; d = 100 ms (±1 ms)
 	mode = "cancelThenNil"
 	ctx3, cancel3 := context.WithCancel(context.Background())
@@ -615,7 +615,7 @@ func TestU_AB_31(t *testing.T) {
 		t.Fatalf("step 3: expected sleep ~100ms, got %v", lastDur)
 	}
 
-	// Step 4: Wait(context.Background()), clock stopped -> (false, nil); sleep count still = 1
+	// Step 4: Wait(context.Background()), clock unchanged -> (false, nil); sleep count remains 1
 	slept, err = l.Wait(context.Background())
 	if slept {
 		t.Fatalf("step 4: expected slept=false, got true")
@@ -627,8 +627,8 @@ func TestU_AB_31(t *testing.T) {
 		t.Fatalf("step 4: expected sleepCount=1, got %d", sleepCount)
 	}
 
-	// Step 5: mode = returnCanceled: sleep returns context.Canceled, clock does not advance.
-	// Call Wait with a new, uncanceled ctx -> returns (true, context.Canceled); sleep count = 2
+	// Step 5: mode = returnCanceled: sleep returns context.Canceled, clock not advanced.
+	// Call Wait with new uncancelled ctx -> returns (true, context.Canceled); sleep count = 2
 	mode = "returnCanceled"
 	ctx5 := context.Background()
 	slept, err = l.Wait(ctx5)
@@ -643,7 +643,7 @@ func TestU_AB_31(t *testing.T) {
 	}
 }
 
-// U-AB-32: Breaker failures 1, base 1000, max 4000, jitter 1: open at t0; clock reaches t0+1000, RecordFailure before any IsOpen/WaitClosed is ignored (breaker_opens=1, breaker_open=1); IsOpen=false (probing, breaker_open=0); RecordFailure → open for 2000 ms (IsOpen=true at t0+2999, false at t0+3000), breaker_opens=2
+// U-AB-32: Breaker failures 1, base 1000, max 4000, jitter 1: opens at t0; clock reaches t0+1000, RecordFailure before any IsOpen/WaitClosed is ignored (breaker_opens=1, breaker_open=1); IsOpen=false (probing, breaker_open=0); RecordFailure -> opens 2000 ms (IsOpen=true at t0+2999, false at t0+3000), breaker_opens=2
 func TestU_AB_32(t *testing.T) {
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	clk := clock.NewFakeClock(t0)
@@ -663,7 +663,7 @@ func TestU_AB_32(t *testing.T) {
 		t.Fatalf("step 1: expected BreakerOpen=1, got %d", snap.BreakerOpen)
 	}
 
-	// Step 2: clk.Advance(1000 ms); RecordFailure() (without calling IsOpen/WaitClosed first) -> breaker_opens = 1, breaker_open = 1
+	// Step 2: clk.Advance(1000 ms); RecordFailure() (without prior IsOpen/WaitClosed) -> breaker_opens = 1, breaker_open = 1
 	clk.Advance(1000 * time.Millisecond)
 	b.RecordFailure()
 	snap = m.Snapshot(0, 0)

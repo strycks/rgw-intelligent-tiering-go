@@ -1,5 +1,5 @@
 // Purpose: Unit tests for Worker dispatch backoff integration (U-AB-15..22).
-// Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §6.2, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.5
+// Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §6.2, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.5; docs/PLANS/agent-backoff/FIX_v3.md §3.2
 // Key Invariant: Enforces breaker rejection, failure tracking, and holdoff updates across discover and transition paths.
 // Boundary: In-memory worker tests using fake stores, transitioner, and dispatch guards.
 
@@ -522,7 +522,7 @@ func TestU_AB_19(t *testing.T) {
 			t.Fatal("breaker should not be open after 1 failure")
 		}
 
-		// Then b.RecordFailure() once -> IsOpen = false; the second time -> IsOpen = true
+		// Then b.RecordFailure() once -> IsOpen = false; second time -> IsOpen = true
 		b.RecordFailure()
 		if b.IsOpen() {
 			t.Fatal("breaker should not be open after 2nd failure")
@@ -589,7 +589,7 @@ func TestU_AB_19(t *testing.T) {
 			t.Fatal("breaker should not be open")
 		}
 
-		// Then b.RecordFailure() twice -> IsOpen = false; the third time -> IsOpen = true
+		// Then b.RecordFailure() twice -> IsOpen = false; third time -> IsOpen = true
 		b.RecordFailure()
 		if b.IsOpen() {
 			t.Fatal("breaker should not be open after 1 failure")
@@ -794,7 +794,7 @@ func TestU_AB_21(t *testing.T) {
 	}
 
 	// 4. lane_canceled, new env and holdoff (BaseMs 1000, MaxMs 10000, MaxEntries 10, jitter 0),
-	// fixture that needs a transition, as in TestU_AB_19 (state Score 0.1, schedule day 99), cfg.TransitionMaxAttempts = 1:
+	// fixture requiring transition like TestU_AB_19 (state Score 0.1, schedule day 99), cfg.TransitionMaxAttempts = 1:
 	env4 := newTestEnv(100*60 + 20)
 	env4.cfg.TransitionMaxAttempts = 1
 	h4 := dispatch.NewHoldoff(dispatch.HoldoffConfig{

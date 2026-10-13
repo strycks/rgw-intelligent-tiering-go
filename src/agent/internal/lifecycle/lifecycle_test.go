@@ -1,5 +1,5 @@
 // Purpose: Unit tests for lifecycle coordination (U-LC-01..U-LC-04) and the dropped-log summary (U-AB-26..U-AB-28).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.1, section 5.2, section 6.4; docs/PLANS/agent/FIX_v3.md §7.1; docs/PLANS/worker-v1/FIX_v2.md §2.2; docs/PLANS/agent-backoff/PLAN_v1.md §7.3, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.4
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.1, section 5.2, section 6.4; docs/PLANS/agent/FIX_v3.md §7.1; docs/PLANS/worker-v1/FIX_v2.md §2.2; docs/PLANS/agent-backoff/PLAN_v1.md §7.3, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.4; docs/PLANS/agent-backoff/FIX_v3.md §3.2
 // Key Invariant: Verifies graceful shutdown, queue draining under grace, and Once single-pass execution.
 // Boundary: In-memory tests using fake stores, transitioner, and clock.
 
@@ -1096,7 +1096,7 @@ func TestU_AB_26(t *testing.T) {
 	}
 	oidState := protocol.StateOID("", "b1", 0, 0)
 
-	// Two committed keys r1, r2: same "recalc" fixture as TestU_WO_23
+	// Two committed keys r1, r2: matches "recalc" fixture of TestU_WO_23
 	for _, key := range []string{"r1", "r2"} {
 		st := state.State{Generation: 1, Score: 2.0, LastEvalDay: 2, NextEvalDay: 3, LastCnt: 2}
 		raw, err := state.Encode(st)
@@ -1148,7 +1148,7 @@ func TestU_AB_26(t *testing.T) {
 		runErrCh <- Run(sigCtx, d)
 	}()
 
-	// Poll (real time, every 10 ms, at most 5 s) until metrics.Snapshot(0, 0) has ResultCommitted == 2 and ResultDropped == 5; expired → t.Fatalf.
+	// Poll (real time, every 10 ms, up to 5 s) until metrics.Snapshot(0, 0) has ResultCommitted == 2 and ResultDropped == 5; timeout -> t.Fatalf.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		snap := metrics.Snapshot(0, 0)
@@ -1172,7 +1172,7 @@ func TestU_AB_26(t *testing.T) {
 		t.Fatal("Run timed out after cancel")
 	}
 
-	// Assertion (every stdout line parses as JSON, keep line indexes):
+	// Assertion (every stdout line parses as JSON, preserving line index):
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	type indexedLog struct {
 		lineIdx int
@@ -1198,7 +1198,7 @@ func TestU_AB_26(t *testing.T) {
 		}
 	}
 
-	// 1. Lines with event = job: exactly 3.
+	// 1. Event = job lines: exactly 3.
 	if len(jobLogs) != 3 {
 		t.Fatalf("expected exactly 3 job log lines, got %d", len(jobLogs))
 	}
@@ -1233,8 +1233,8 @@ func TestU_AB_26(t *testing.T) {
 		t.Fatalf("expected committed key_hex [%s, %s], got %v", expectedHexR1, expectedHexR2, committedKeys)
 	}
 
-	// 2. Lines with event = drop_summary: exactly 1, drop_reason = state_corrupt, interval_ms = 3600000, logged = 1, suppressed = 4;
-	// its line index is greater than that of every job line.
+	// 2. Event = drop_summary line: exactly 1, drop_reason = state_corrupt, interval_ms = 3600000, logged = 1, suppressed = 4;
+	// its line index is greater than all job line indices.
 	if len(summaryLogs) != 1 {
 		t.Fatalf("expected exactly 1 drop_summary line, got %d", len(summaryLogs))
 	}
@@ -1355,7 +1355,7 @@ func TestU_AB_27(t *testing.T) {
 		t.Fatal("Run timed out after cancel")
 	}
 
-	// Assertion 4: In pre (before cancel): number of drop_summary lines >= 2
+	// Assertion 4: In pre (before cancel): drop_summary line count >= 2
 	preSummaryCount := 0
 	for _, l := range strings.Split(strings.TrimSpace(pre), "\n") {
 		var m map[string]any
@@ -1367,7 +1367,7 @@ func TestU_AB_27(t *testing.T) {
 		t.Fatalf("expected at least 2 drop_summary lines in pre (periodic flush), got %d", preSummaryCount)
 	}
 
-	// Parse the whole stdout
+	// Parse entire stdout
 	allLines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	jobDropControlMissingCount := 0
 	var sumLogged uint64
@@ -1395,7 +1395,7 @@ func TestU_AB_27(t *testing.T) {
 				suppressed := uint64(m["suppressed"].(float64))
 				intMs := int64(m["interval_ms"].(float64))
 
-				// Assertion 3: Each of those drop_summary lines has logged <= 1 and interval_ms = 100
+				// Assertion 3: All those drop_summary lines have logged <= 1 and interval_ms = 100
 				if logged > 1 {
 					t.Fatalf("expected logged <= 1, got %d", logged)
 				}
@@ -1409,12 +1409,12 @@ func TestU_AB_27(t *testing.T) {
 		}
 	}
 
-	// Assertion 1: Over the whole stdout: Σ(logged + suppressed) over all drop_summary lines with drop_reason = control_missing = 50.
+	// Assertion 1: Across entire stdout: sum(logged + suppressed) of all drop_summary lines with drop_reason = control_missing == 50.
 	if sumLogged+sumSuppressed != 50 {
 		t.Fatalf("expected sum(logged + suppressed) == 50, got %d", sumLogged+sumSuppressed)
 	}
 
-	// Assertion 2: Σ logged of those lines = number of event = job lines with drop_reason = control_missing.
+	// Assertion 2: sum(logged) of those lines == number of event = job lines with drop_reason = control_missing.
 	if int(sumLogged) != jobDropControlMissingCount {
 		t.Fatalf("expected sumLogged (%d) == jobDropControlMissingCount (%d)", sumLogged, jobDropControlMissingCount)
 	}
