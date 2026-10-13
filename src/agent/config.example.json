@@ -42,6 +42,12 @@
   "holdoff_max_entries": 100000,
   "drop_log_interval_ms": 60000,
   "drop_log_full_per_interval": 20,
+  "scheduler_scan_concurrency": 8,
+  "schedule_reap_workers": 4,
+  "schedule_reap_ops_per_sec": 100,
+  "schedule_reap_queue_capacity": 262144,
+  "agent_shard_count": 1,
+  "agent_shard_index": 0,
   "policy": {
     "ewma_alpha": 0.5,
     "tiers": [

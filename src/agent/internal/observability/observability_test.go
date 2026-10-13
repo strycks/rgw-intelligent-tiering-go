@@ -1,5 +1,5 @@
 // Purpose: Unit tests for observability log format and metrics (U-OBS-01).
-// Spec reference: PLAN_v1.md section 15.1, section 15.2, section 21.1 (U-OBS-01); docs/PLANS/sched-recon/PLAN_v1.md §4.4, §8.1 (U-SR-11); docs/PLANS/agent-backoff/PLAN_v1.md §5.2, §8.
+// Spec reference: PLAN_v1.md section 15.1, section 15.2, section 21.1 (U-OBS-01); docs/PLANS/sched-recon/PLAN_v1.md §4.4, §8.1 (U-SR-11); docs/PLANS/agent-backoff/PLAN_v1.md §5.2, §8; docs/PLANS/sched-scale/PLAN_v1.md §5.2, §8.
 // Key Invariant: JSON keys match exact specified ordering; key_hex correctly encodes raw bytes including 0xFF.
 // Boundary: In-memory serialization tests.
 
@@ -107,6 +107,12 @@ var expectedMetricsSnapshotKeys = []string{
 	"holdoff_full",
 	"dispatch_throttled",
 	"job_log_suppressed",
+	"schedule_oid_foreign",
+	"schedule_reap_enqueued",
+	"schedule_reap_queue_full",
+	"schedule_reap_version_mismatch",
+	"schedule_reap_errors",
+	"schedule_reap_pending",
 }
 
 func extractJSONKeysInOrder(t *testing.T, data []byte) []string {
@@ -603,5 +609,61 @@ func TestU_AB_25(t *testing.T) {
 	keys := extractJSONKeysInOrder(t, data)
 	if !reflect.DeepEqual(keys, expectedMetricsSnapshotKeys) {
 		t.Fatalf("metrics keys mismatch:\nexpected: %v\ngot:      %v", expectedMetricsSnapshotKeys, keys)
+	}
+}
+
+func TestU_SS_04(t *testing.T) {
+	m := NewMetrics()
+	m.IncScheduleOidForeign()
+	m.IncScheduleReapEnqueued()
+	m.IncScheduleReapQueueFull()
+	m.IncScheduleReapVersionMismatch()
+	m.IncScheduleReapErrors()
+	m.SetScheduleReapPending(5)
+	m.SetScheduleReapPending(10) // overwrite old value
+
+	snap := m.Snapshot(0, 0)
+	if snap.ScheduleOidForeign != 1 {
+		t.Fatalf("expected ScheduleOidForeign=1, got %d", snap.ScheduleOidForeign)
+	}
+	if snap.ScheduleReapEnqueued != 1 {
+		t.Fatalf("expected ScheduleReapEnqueued=1, got %d", snap.ScheduleReapEnqueued)
+	}
+	if snap.ScheduleReapQueueFull != 1 {
+		t.Fatalf("expected ScheduleReapQueueFull=1, got %d", snap.ScheduleReapQueueFull)
+	}
+	if snap.ScheduleReapVersionMismatch != 1 {
+		t.Fatalf("expected ScheduleReapVersionMismatch=1, got %d", snap.ScheduleReapVersionMismatch)
+	}
+	if snap.ScheduleReapErrors != 1 {
+		t.Fatalf("expected ScheduleReapErrors=1, got %d", snap.ScheduleReapErrors)
+	}
+	if snap.ScheduleReapPending != 10 {
+		t.Fatalf("expected ScheduleReapPending=10, got %d", snap.ScheduleReapPending)
+	}
+
+	data, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	keys := extractJSONKeysInOrder(t, data)
+	if !reflect.DeepEqual(keys, expectedMetricsSnapshotKeys) {
+		t.Fatalf("metrics keys mismatch:\nexpected: %v\ngot:      %v", expectedMetricsSnapshotKeys, keys)
+	}
+	// Verify last 6 keys match C11 exactly
+	expectedLast6 := []string{
+		"schedule_oid_foreign",
+		"schedule_reap_enqueued",
+		"schedule_reap_queue_full",
+		"schedule_reap_version_mismatch",
+		"schedule_reap_errors",
+		"schedule_reap_pending",
+	}
+	if len(keys) < 6 {
+		t.Fatalf("expected at least 6 keys, got %d", len(keys))
+	}
+	last6 := keys[len(keys)-6:]
+	if !reflect.DeepEqual(last6, expectedLast6) {
+		t.Fatalf("last 6 keys mismatch: expected %v, got %v", expectedLast6, last6)
 	}
 }

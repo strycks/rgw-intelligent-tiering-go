@@ -1,5 +1,5 @@
 // Purpose: Store interfaces and error classifications for tiering agent RADOS access.
-// Spec reference: PLAN_v1.md section 4.1, section 8.1; docs/PLANS/agent/FIX_v3.md §5.5; docs/PLANS/sched-recon/PLAN_v1.md §6.1.
+// Spec reference: PLAN_v1.md section 4.1, section 8.1; docs/PLANS/agent/FIX_v3.md §5.5; docs/PLANS/sched-recon/PLAN_v1.md §6.1; docs/PLANS/sched-scale/PLAN_v1.md §4.1.
 // Key Invariant: Interfaces hide backend specifics; error classification distinguishes CAS conflicts from transient/permanent failures.
 // Boundary: Data access contracts; implementations reside in fake_store.go and store_librados.go.
 
@@ -22,6 +22,7 @@ var (
 	ErrCounterInvalid  = errors.New("counter value invalid")
 	ErrCounterOverflow = errors.New("counter total overflow")
 	ErrModeCorrupt     = protocol.ErrModeCorrupt
+	ErrVersionMismatch = errors.New("object version mismatch")
 )
 
 type KV struct {
@@ -51,6 +52,15 @@ type ScheduleStore interface {
 	DeleteKey(ctx context.Context, oid, key string) error
 	RemoveOID(ctx context.Context, oid string) error
 	HasKey(ctx context.Context, oid, key string) (bool, error)
+
+	// ReadPageVersioned is ReadPage plus the object version observed by the same read op.
+	// Absent object -> (nil, false, 0, nil). The version is only valid when the caller is the
+	// only goroutine using this store instance (SSI5).
+	ReadPageVersioned(ctx context.Context, oid, startAfter string, max int) (keys []string, more bool, ver uint64, err error)
+
+	// RemoveOIDIfVersion removes oid only if its object version still equals ver
+	// (assert_version + remove in one write op). Absent -> nil. Version differs -> ErrVersionMismatch.
+	RemoveOIDIfVersion(ctx context.Context, oid string, ver uint64) error
 }
 
 type CounterStore interface {

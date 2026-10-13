@@ -1,5 +1,5 @@
 // Purpose: librados backed store implementations for State, Schedule, Counter, Control, and Mode.
-// Spec reference: PLAN_v1.md section 5.1, section 8.1, section 8.3; docs/PLANS/agent/FIX_v3.md §5.5; docs/PLANS/sched-recon/PLAN_v1.md §6.1.
+// Spec reference: PLAN_v1.md section 5.1, section 8.1, section 8.3; docs/PLANS/agent/FIX_v3.md §5.5; docs/PLANS/sched-recon/PLAN_v1.md §6.1; docs/PLANS/sched-scale/PLAN_v1.md §4.2.
 // Key Invariant: Dedicated ioctx per worker/scheduler/reconciler; strict error mapping and CAS semantics.
 // Boundary: Interacts with Ceph cluster through go-ceph and radosop; requires librados build tag.
 
@@ -407,6 +407,58 @@ func (s *libradosScheduleStore) HasKey(ctx context.Context, oid, key string) (bo
 		return false, mapReadError("has_schedule_key", oid, err)
 	}
 	return entry != nil, nil
+}
+
+func (s *libradosScheduleStore) ReadPageVersioned(ctx context.Context, oid, startAfter string, max int) (keys []string, more bool, ver uint64, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, 0, err
+	}
+	op := rados.CreateReadOp()
+	defer op.Release()
+	step := op.GetOmapValues(startAfter, "", uint64(max))
+	err = op.Operate(s.ioctx, oid, rados.OperationNoFlag)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return nil, false, 0, nil
+		}
+		return nil, false, 0, mapReadError("read_schedule_page", oid, err)
+	}
+	v, err := s.ioctx.GetLastVersion()
+	if err != nil {
+		return nil, false, 0, mapReadError("read_schedule_page", oid, err)
+	}
+	for {
+		entry, err := step.Next()
+		if err != nil {
+			return nil, false, 0, mapReadError("read_schedule_page", oid, err)
+		}
+		if entry == nil {
+			break
+		}
+		keys = append(keys, entry.Key)
+	}
+	return keys, step.More(), v, nil
+}
+
+func (s *libradosScheduleStore) RemoveOIDIfVersion(ctx context.Context, oid string, ver uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	op := rados.CreateWriteOp()
+	defer op.Release()
+	op.AssertVersion(ver)
+	op.Remove()
+	err := op.Operate(s.ioctx, oid, rados.OperationNoFlag)
+	if err != nil {
+		if errors.Is(err, rados.ErrNotFound) || errors.Is(err, syscall.ENOENT) {
+			return nil
+		}
+		if errors.Is(err, syscall.ERANGE) || errors.Is(err, syscall.EOVERFLOW) {
+			return ErrVersionMismatch
+		}
+		return mapWriteError("remove_schedule_oid", oid, err)
+	}
+	return nil
 }
 
 // libradosCounterStore

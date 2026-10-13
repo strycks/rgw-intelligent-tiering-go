@@ -1,5 +1,5 @@
 // Purpose: Unit tests for agent config parsing, validation, and ingress IDs file parsing.
-// Spec reference: PLAN_v1.md section 21.1 (U-CFG-01, U-IDS-01); docs/PLANS/sched-recon/PLAN_v1.md §4.1, §8.1 (U-SR-10); docs/PLANS/agent-backoff/PLAN_v1.md §5.1, §9.1 (U-AB-10).
+// Spec reference: PLAN_v1.md section 21.1 (U-CFG-01, U-IDS-01); docs/PLANS/sched-recon/PLAN_v1.md §4.1, §8.1 (U-SR-10); docs/PLANS/agent-backoff/PLAN_v1.md §5.1, §9.1 (U-AB-10); docs/PLANS/sched-scale/PLAN_v1.md §5.1, §8.
 // Key Invariant: Rejects unknown fields, invalid values, and invalid IDs with proper errors.
 // Boundary: Unit tests only; uses temp files.
 
@@ -856,5 +856,165 @@ func TestU_AB_10(t *testing.T) {
 	}
 	if cfgVs.DispatchRatePerSec != 200 || cfgVs.TransitiondBreakerFailures != 5 {
 		t.Fatalf("config.vstart.json values mismatch: %+v", cfgVs)
+	}
+}
+
+func TestU_SS_03(t *testing.T) {
+	cephConf := writeTempFile(t, "[global]\n")
+	keyring := writeTempFile(t, "[client.admin]\nkey = AQB\n")
+	ingressFile := writeTempFile(t, "1\n")
+
+	base := validMinimalJSON(cephConf, keyring, ingressFile)
+
+	// 1. Defaults
+	cfg, err := Load(strings.NewReader(base))
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.SchedulerScanConcurrency != 8 {
+		t.Fatalf("expected default scheduler_scan_concurrency=8, got %d", cfg.SchedulerScanConcurrency)
+	}
+	if cfg.ScheduleReapWorkers != 4 {
+		t.Fatalf("expected default schedule_reap_workers=4, got %d", cfg.ScheduleReapWorkers)
+	}
+	if cfg.ScheduleReapOpsPerSec != 100 {
+		t.Fatalf("expected default schedule_reap_ops_per_sec=100, got %d", cfg.ScheduleReapOpsPerSec)
+	}
+	if cfg.ScheduleReapQueueCapacity != 262144 {
+		t.Fatalf("expected default schedule_reap_queue_capacity=262144, got %d", cfg.ScheduleReapQueueCapacity)
+	}
+	if cfg.AgentShardCount != 1 {
+		t.Fatalf("expected default agent_shard_count=1, got %d", cfg.AgentShardCount)
+	}
+	if cfg.AgentShardIndex != 0 {
+		t.Fatalf("expected default agent_shard_index=0, got %d", cfg.AgentShardIndex)
+	}
+
+	withField := func(field string, val interface{}) string {
+		vBytes, _ := json.Marshal(val)
+		return strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"` + field + `": ` + string(vBytes) + `}`
+	}
+
+	// 2. Bounds testing: lower-1 and upper+1
+	boundsCases := []struct {
+		field      string
+		lowerMinus int
+		upperPlus  int
+	}{
+		{"scheduler_scan_concurrency", 0, 257},
+		{"schedule_reap_workers", 0, 257},
+		{"schedule_reap_ops_per_sec", -1, 100001},
+		{"schedule_reap_queue_capacity", 0, 4194305},
+		{"agent_shard_count", 0, 65537},
+	}
+
+	for _, bc := range boundsCases {
+		badLower := withField(bc.field, bc.lowerMinus)
+		if _, err := Load(strings.NewReader(badLower)); err == nil {
+			t.Fatalf("expected error for %s = %d", bc.field, bc.lowerMinus)
+		}
+		badUpper := withField(bc.field, bc.upperPlus)
+		if _, err := Load(strings.NewReader(badUpper)); err == nil {
+			t.Fatalf("expected error for %s = %d", bc.field, bc.upperPlus)
+		}
+	}
+
+	// agent_shard_index lower-1 (-1)
+	badShardIdxLower := withField("agent_shard_index", -1)
+	if _, err := Load(strings.NewReader(badShardIdxLower)); err == nil {
+		t.Fatalf("expected error for agent_shard_index = -1")
+	}
+
+	// 3. schedule_reap_ops_per_sec = 0 is valid
+	zeroReapOps := withField("schedule_reap_ops_per_sec", 0)
+	cfgZero, err := Load(strings.NewReader(zeroReapOps))
+	if err != nil {
+		t.Fatalf("expected schedule_reap_ops_per_sec=0 to be valid: %v", err)
+	}
+	if cfgZero.ScheduleReapOpsPerSec != 0 {
+		t.Fatalf("expected 0, got %d", cfgZero.ScheduleReapOpsPerSec)
+	}
+
+	// 4. agent_shard_index = agent_shard_count fails with exact message §5.1: "agent_shard_index must be 0..agent_shard_count-1"
+	// With default count=1, index=1
+	badShardIdx := withField("agent_shard_index", 1)
+	_, err = Load(strings.NewReader(badShardIdx))
+	if err == nil {
+		t.Fatalf("expected error for agent_shard_index = agent_shard_count")
+	}
+	expectedMsg := "agent_shard_index must be 0..agent_shard_count-1"
+	if !strings.Contains(err.Error(), expectedMsg) {
+		t.Fatalf("expected error message to contain %q, got: %v", expectedMsg, err)
+	}
+
+	// Also with count=4, index=4
+	badShardIdx4 := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"agent_shard_count": 4, "agent_shard_index": 4}`
+	_, err = Load(strings.NewReader(badShardIdx4))
+	if err == nil {
+		t.Fatalf("expected error for agent_shard_index = agent_shard_count with count=4")
+	}
+	if !strings.Contains(err.Error(), expectedMsg) {
+		t.Fatalf("expected error message to contain %q, got: %v", expectedMsg, err)
+	}
+
+	// 5. null rejected for all 6 fields
+	all6Fields := []string{
+		"scheduler_scan_concurrency",
+		"schedule_reap_workers",
+		"schedule_reap_ops_per_sec",
+		"schedule_reap_queue_capacity",
+		"agent_shard_count",
+		"agent_shard_index",
+	}
+	for _, f := range all6Fields {
+		nullJSON := strings.TrimSuffix(strings.TrimSpace(base), "}") + `,"` + f + `": null}`
+		if _, err := Load(strings.NewReader(nullJSON)); err == nil || !strings.Contains(err.Error(), "null value not allowed") {
+			t.Fatalf("expected null error for %s, got: %v", f, err)
+		}
+	}
+
+	// 6. config.example.json loads and has correct defaults for 6 new keys
+	exampleData, err := os.ReadFile("../../config.example.json")
+	if err != nil {
+		t.Fatalf("failed to read config.example.json: %v", err)
+	}
+	var exMap map[string]interface{}
+	if err := json.Unmarshal(exampleData, &exMap); err != nil {
+		t.Fatalf("unmarshal config.example.json failed: %v", err)
+	}
+	exMap["ceph_conf"] = cephConf
+	exMap["keyring_path"] = keyring
+	exMap["ingress_ids_file"] = ingressFile
+	exJSON, _ := json.Marshal(exMap)
+	cfgEx, err := Load(bytes.NewReader(exJSON))
+	if err != nil {
+		t.Fatalf("Load config.example.json failed: %v", err)
+	}
+	if cfgEx.SchedulerScanConcurrency != 8 || cfgEx.ScheduleReapWorkers != 4 ||
+		cfgEx.ScheduleReapOpsPerSec != 100 || cfgEx.ScheduleReapQueueCapacity != 262144 ||
+		cfgEx.AgentShardCount != 1 || cfgEx.AgentShardIndex != 0 {
+		t.Fatalf("config.example.json new keys mismatch: %+v", cfgEx)
+	}
+
+	// 7. config.vstart.json loads
+	vstartData, err := os.ReadFile("../../config.vstart.json")
+	if err != nil {
+		t.Fatalf("failed to read config.vstart.json: %v", err)
+	}
+	var vsMap map[string]interface{}
+	if err := json.Unmarshal(vstartData, &vsMap); err != nil {
+		t.Fatalf("unmarshal config.vstart.json failed: %v", err)
+	}
+	vsMap["ceph_conf"] = cephConf
+	vsMap["keyring_path"] = keyring
+	vsMap["ingress_ids_file"] = ingressFile
+	vsMap["transition_socket"] = "/tmp/transition.sock"
+	vsJSON, _ := json.Marshal(vsMap)
+	cfgVs, err := Load(bytes.NewReader(vsJSON))
+	if err != nil {
+		t.Fatalf("Load config.vstart.json failed: %v", err)
+	}
+	if cfgVs.SchedulerScanConcurrency != 8 || cfgVs.ScheduleReapWorkers != 4 {
+		t.Fatalf("config.vstart.json new keys mismatch: %+v", cfgVs)
 	}
 }

@@ -1,5 +1,5 @@
 // Purpose: In-memory fake RADOS store implementations for agent unit testing.
-// Spec reference: PLAN_v1.md section 4.1, section 8.1, section 8.3, section 21.1 (U-CAS-F); docs/PLANS/agent/FIX_v3.md §5.7; docs/PLANS/sched-recon/PLAN_v1.md §4.2, §6.1.
+// Spec reference: PLAN_v1.md section 4.1, section 8.1, section 8.3, section 21.1 (U-CAS-F); docs/PLANS/agent/FIX_v3.md §5.7; docs/PLANS/sched-recon/PLAN_v1.md §4.2, §6.1; docs/PLANS/sched-scale/PLAN_v1.md §4.3.
 // Key Invariant: Replicates Ceph OMAP semantics and strict CAS comparison (E6-E8).
 // Boundary: In-memory only; no network or librados cgo dependencies.
 
@@ -385,8 +385,9 @@ func (s *FakeStateStore) ListOIDs(ctx context.Context, fn func(oid string) error
 
 // FakeScheduleStore implements ScheduleStore in-memory.
 type FakeScheduleStore struct {
-	mu   sync.Mutex
-	data map[string]map[string]struct{} // oid -> key -> struct{}
+	mu       sync.Mutex
+	data     map[string]map[string]struct{} // oid -> key -> struct{}
+	versions map[string]uint64              // oid -> version (PLAN_v1 §4.3)
 
 	listCalls      int
 	readPageCalls  int
@@ -412,7 +413,8 @@ type FakeScheduleStore struct {
 
 func NewFakeScheduleStore() *FakeScheduleStore {
 	return &FakeScheduleStore{
-		data: make(map[string]map[string]struct{}),
+		data:     make(map[string]map[string]struct{}),
+		versions: make(map[string]uint64),
 	}
 }
 
@@ -563,6 +565,9 @@ func (s *FakeScheduleStore) Insert(ctx context.Context, oid, key string) error {
 	if !ok {
 		omap = make(map[string]struct{})
 		s.data[oid] = omap
+		s.versions[oid] = 1
+	} else {
+		s.versions[oid]++
 	}
 	omap[key] = struct{}{}
 	return nil
@@ -597,6 +602,7 @@ func (s *FakeScheduleStore) DeleteKey(ctx context.Context, oid, key string) erro
 	if !ok {
 		return nil
 	}
+	s.versions[oid]++
 	delete(omap, key)
 	return nil
 }
@@ -627,6 +633,7 @@ func (s *FakeScheduleStore) RemoveOID(ctx context.Context, oid string) error {
 	defer s.mu.Unlock()
 
 	delete(s.data, oid)
+	delete(s.versions, oid)
 	return nil
 }
 
@@ -661,6 +668,92 @@ func (s *FakeScheduleStore) HasKey(ctx context.Context, oid, key string) (bool, 
 	}
 	_, has := omap[key]
 	return has, nil
+}
+
+func (s *FakeScheduleStore) ReadPageVersioned(ctx context.Context, oid, startAfter string, max int) (keys []string, more bool, ver uint64, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, 0, err
+	}
+
+	s.mu.Lock()
+	s.readPageCalls++
+	n := s.readPageCalls
+	hook := s.ReadPageHook
+	nextErr := s.NextReadPageError
+	s.NextReadPageError = nil
+
+	if hook != nil {
+		s.mu.Unlock()
+		if err := hook(n, oid, startAfter, max); err != nil {
+			return nil, false, 0, err
+		}
+		s.mu.Lock()
+	}
+	if nextErr != nil {
+		s.mu.Unlock()
+		return nil, false, 0, nextErr
+	}
+	defer s.mu.Unlock()
+
+	omap, ok := s.data[oid]
+	if !ok {
+		return nil, false, 0, nil
+	}
+	ver = s.versions[oid]
+	if len(omap) == 0 {
+		return nil, false, ver, nil
+	}
+
+	var allKeys []string
+	for k := range omap {
+		if startAfter == "" || k > startAfter {
+			allKeys = append(allKeys, k)
+		}
+	}
+	sort.Strings(allKeys)
+
+	if len(allKeys) <= max {
+		return allKeys, false, ver, nil
+	}
+	return allKeys[:max], true, ver, nil
+}
+
+func (s *FakeScheduleStore) RemoveOIDIfVersion(ctx context.Context, oid string, ver uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	s.removeOIDCalls++
+	n := s.removeOIDCalls
+	hook := s.RemoveOIDHook
+	nextErr := s.NextRemoveOIDError
+	s.NextRemoveOIDError = nil
+	s.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(n, oid); err != nil {
+			return err
+		}
+	}
+	if nextErr != nil {
+		return nextErr
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, ok := s.data[oid]
+	if !ok {
+		return nil
+	}
+	if s.versions[oid] != ver {
+		return ErrVersionMismatch
+	}
+
+	delete(s.data, oid)
+	delete(s.versions, oid)
+	return nil
 }
 
 // FakeCounterStore implements CounterStore in-memory.

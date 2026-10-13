@@ -1,5 +1,5 @@
 // Purpose: Structured JSON logging and cumulative atomic metrics for agent observability.
-// Spec reference: PLAN_v1.md section 15.1, section 15.2; docs/PLANS/worker-v1/PLAN_v1.md §8.8; docs/PLANS/sched-recon/PLAN_v1.md §4.4; docs/PLANS/agent-backoff/PLAN_v1.md §5.2.
+// Spec reference: PLAN_v1.md section 15.1, section 15.2; docs/PLANS/worker-v1/PLAN_v1.md §8.8; docs/PLANS/sched-recon/PLAN_v1.md §4.4; docs/PLANS/agent-backoff/PLAN_v1.md §5.2; docs/PLANS/sched-scale/PLAN_v1.md §5.2.
 // Key Invariant: JSON log keys follow exact specification order; metrics use thread-safe atomics.
 // Boundary: Stdout JSON formatting and metrics aggregation.
 
@@ -64,121 +64,133 @@ type DiagLog struct {
 }
 
 type MetricsSnapshot struct {
-	Ts                     string `json:"ts"`
-	Event                  string `json:"event"`
-	QueueLen               int    `json:"queue_len"`
-	Inflight               int    `json:"inflight"`
-	Passes                 uint64 `json:"passes"`
-	JobsPushed             uint64 `json:"jobs_pushed"`
-	JobsDone               uint64 `json:"jobs_done"`
-	PathDeferPending       uint64 `json:"path_defer_pending"`
-	PathK0                 uint64 `json:"path_k0"`
-	PathRecalc             uint64 `json:"path_recalc"`
-	PathTransition         uint64 `json:"path_transition"`
-	PathResume             uint64 `json:"path_resume"`
-	PathTombstone          uint64 `json:"path_tombstone"`
-	PathDropped            uint64 `json:"path_dropped"`
-	ResultCommitted        uint64 `json:"result_committed"`
-	ResultConflict         uint64 `json:"result_conflict"`
-	ResultDeferred         uint64 `json:"result_deferred"`
-	ResultDropped          uint64 `json:"result_dropped"`
-	OutcomeCompleted       uint64 `json:"outcome_COMPLETED"`
-	OutcomeAlreadyInTarget uint64 `json:"outcome_ALREADY_IN_TARGET"`
-	OutcomeStale           uint64 `json:"outcome_STALE"`
-	OutcomeNotFound        uint64 `json:"outcome_NOT_FOUND"`
-	OutcomeBusy            uint64 `json:"outcome_BUSY"`
-	OutcomeOverloaded      uint64 `json:"outcome_OVERLOADED"`
-	OutcomeRetryable       uint64 `json:"outcome_RETRYABLE"`
-	OutcomeUnknown         uint64 `json:"outcome_UNKNOWN"`
-	OutcomeInvalidRequest  uint64 `json:"outcome_INVALID_REQUEST"`
-	OutcomeUnsupported     uint64 `json:"outcome_UNSUPPORTED"`
-	OutcomeInternalError   uint64 `json:"outcome_INTERNAL_ERROR"`
-	OutcomeShuttingDown    uint64 `json:"outcome_SHUTTING_DOWN"`
-	OidUnparsed            uint64 `json:"oid_unparsed"`
-	ListError              uint64 `json:"list_error"`
-	ScheduleOidRemoved     uint64 `json:"schedule_oid_removed"`
-	EntryDeleteError       uint64 `json:"entry_delete_error"`
-	RadosPermanent         uint64 `json:"rados_permanent"`
-	PathNoData             uint64 `json:"path_no_data"`
-	PathGCWait             uint64 `json:"path_gc_wait"`
-	PathGC                 uint64 `json:"path_gc"`
-	PathBucketDeleted      uint64 `json:"path_bucket_deleted"`
-	GCStateDeleted         uint64 `json:"gc_state_deleted"`
-	GCCounterDeleted       uint64 `json:"gc_counter_deleted"`
-	GCCounterConflict      uint64 `json:"gc_counter_conflict"`
-	BucketMarkedDeleted    uint64 `json:"bucket_marked_deleted"`
-	PendingCacheHit        uint64 `json:"pending_cache_hit"`
-	TransitionRequeued     uint64 `json:"transition_requeued"`
-	TransitionLaneQueued   int    `json:"transition_lane_queued"`
-	TransitionLaneActive   int    `json:"transition_lane_active"`
-	ScheduleOidListings    uint64 `json:"schedule_oid_listings"`
-	ScheduleDueOids        int    `json:"schedule_due_oids"`
-	DiscoverRpcCalls       uint64 `json:"discover_rpc_calls"`
-	BreakerOpen            int    `json:"breaker_open"`
-	BreakerOpens           uint64 `json:"breaker_opens"`
-	BreakerRejected        uint64 `json:"breaker_rejected"`
-	HoldoffSkipped         uint64 `json:"holdoff_skipped"`
-	HoldoffEntries         int    `json:"holdoff_entries"`
-	HoldoffFull            uint64 `json:"holdoff_full"`
-	DispatchThrottled      uint64 `json:"dispatch_throttled"`
-	JobLogSuppressed       uint64 `json:"job_log_suppressed"`
+	Ts                          string `json:"ts"`
+	Event                       string `json:"event"`
+	QueueLen                    int    `json:"queue_len"`
+	Inflight                    int    `json:"inflight"`
+	Passes                      uint64 `json:"passes"`
+	JobsPushed                  uint64 `json:"jobs_pushed"`
+	JobsDone                    uint64 `json:"jobs_done"`
+	PathDeferPending            uint64 `json:"path_defer_pending"`
+	PathK0                      uint64 `json:"path_k0"`
+	PathRecalc                  uint64 `json:"path_recalc"`
+	PathTransition              uint64 `json:"path_transition"`
+	PathResume                  uint64 `json:"path_resume"`
+	PathTombstone               uint64 `json:"path_tombstone"`
+	PathDropped                 uint64 `json:"path_dropped"`
+	ResultCommitted             uint64 `json:"result_committed"`
+	ResultConflict              uint64 `json:"result_conflict"`
+	ResultDeferred              uint64 `json:"result_deferred"`
+	ResultDropped               uint64 `json:"result_dropped"`
+	OutcomeCompleted            uint64 `json:"outcome_COMPLETED"`
+	OutcomeAlreadyInTarget      uint64 `json:"outcome_ALREADY_IN_TARGET"`
+	OutcomeStale                uint64 `json:"outcome_STALE"`
+	OutcomeNotFound             uint64 `json:"outcome_NOT_FOUND"`
+	OutcomeBusy                 uint64 `json:"outcome_BUSY"`
+	OutcomeOverloaded           uint64 `json:"outcome_OVERLOADED"`
+	OutcomeRetryable            uint64 `json:"outcome_RETRYABLE"`
+	OutcomeUnknown              uint64 `json:"outcome_UNKNOWN"`
+	OutcomeInvalidRequest       uint64 `json:"outcome_INVALID_REQUEST"`
+	OutcomeUnsupported          uint64 `json:"outcome_UNSUPPORTED"`
+	OutcomeInternalError        uint64 `json:"outcome_INTERNAL_ERROR"`
+	OutcomeShuttingDown         uint64 `json:"outcome_SHUTTING_DOWN"`
+	OidUnparsed                 uint64 `json:"oid_unparsed"`
+	ListError                   uint64 `json:"list_error"`
+	ScheduleOidRemoved          uint64 `json:"schedule_oid_removed"`
+	EntryDeleteError            uint64 `json:"entry_delete_error"`
+	RadosPermanent              uint64 `json:"rados_permanent"`
+	PathNoData                  uint64 `json:"path_no_data"`
+	PathGCWait                  uint64 `json:"path_gc_wait"`
+	PathGC                      uint64 `json:"path_gc"`
+	PathBucketDeleted           uint64 `json:"path_bucket_deleted"`
+	GCStateDeleted              uint64 `json:"gc_state_deleted"`
+	GCCounterDeleted            uint64 `json:"gc_counter_deleted"`
+	GCCounterConflict           uint64 `json:"gc_counter_conflict"`
+	BucketMarkedDeleted         uint64 `json:"bucket_marked_deleted"`
+	PendingCacheHit             uint64 `json:"pending_cache_hit"`
+	TransitionRequeued          uint64 `json:"transition_requeued"`
+	TransitionLaneQueued        int    `json:"transition_lane_queued"`
+	TransitionLaneActive        int    `json:"transition_lane_active"`
+	ScheduleOidListings         uint64 `json:"schedule_oid_listings"`
+	ScheduleDueOids             int    `json:"schedule_due_oids"`
+	DiscoverRpcCalls            uint64 `json:"discover_rpc_calls"`
+	BreakerOpen                 int    `json:"breaker_open"`
+	BreakerOpens                uint64 `json:"breaker_opens"`
+	BreakerRejected             uint64 `json:"breaker_rejected"`
+	HoldoffSkipped              uint64 `json:"holdoff_skipped"`
+	HoldoffEntries              int    `json:"holdoff_entries"`
+	HoldoffFull                 uint64 `json:"holdoff_full"`
+	DispatchThrottled           uint64 `json:"dispatch_throttled"`
+	JobLogSuppressed            uint64 `json:"job_log_suppressed"`
+	ScheduleOidForeign          uint64 `json:"schedule_oid_foreign"`
+	ScheduleReapEnqueued        uint64 `json:"schedule_reap_enqueued"`
+	ScheduleReapQueueFull       uint64 `json:"schedule_reap_queue_full"`
+	ScheduleReapVersionMismatch uint64 `json:"schedule_reap_version_mismatch"`
+	ScheduleReapErrors          uint64 `json:"schedule_reap_errors"`
+	ScheduleReapPending         int    `json:"schedule_reap_pending"`
 }
 
 type Metrics struct {
-	passes                 uint64
-	jobsPushed             uint64
-	jobsDone               uint64
-	pathDeferPending       uint64
-	pathK0                 uint64
-	pathRecalc             uint64
-	pathTransition         uint64
-	pathResume             uint64
-	pathTombstone          uint64
-	pathDropped            uint64
-	resultCommitted        uint64
-	resultConflict         uint64
-	resultDeferred         uint64
-	resultDropped          uint64
-	outcomeCompleted       uint64
-	outcomeAlreadyInTarget uint64
-	outcomeStale           uint64
-	outcomeNotFound        uint64
-	outcomeBusy            uint64
-	outcomeOverloaded      uint64
-	outcomeRetryable       uint64
-	outcomeUnknown         uint64
-	outcomeInvalidRequest  uint64
-	outcomeUnsupported     uint64
-	outcomeInternalError   uint64
-	outcomeShuttingDown    uint64
-	oidUnparsed            uint64
-	listError              uint64
-	scheduleOidRemoved     uint64
-	entryDeleteError       uint64
-	radosPermanent         uint64
-	pathNoData             uint64
-	pathGCWait             uint64
-	pathGC                 uint64
-	pathBucketDeleted      uint64
-	gcStateDeleted         uint64
-	gcCounterDeleted       uint64
-	gcCounterConflict      uint64
-	bucketMarkedDeleted    uint64
-	pendingCacheHit        uint64
-	transitionRequeued     uint64
-	transitionLaneQueued   int64
-	transitionLaneActive   int64
-	scheduleOidListings    uint64
-	scheduleDueOids        int64
-	discoverRpcCalls       uint64
-	breakerOpen            int64
-	breakerOpens           uint64
-	breakerRejected        uint64
-	holdoffSkipped         uint64
-	holdoffEntries         int64
-	holdoffFull            uint64
-	dispatchThrottled      uint64
-	jobLogSuppressed       uint64
+	passes                      uint64
+	jobsPushed                  uint64
+	jobsDone                    uint64
+	pathDeferPending            uint64
+	pathK0                      uint64
+	pathRecalc                  uint64
+	pathTransition              uint64
+	pathResume                  uint64
+	pathTombstone               uint64
+	pathDropped                 uint64
+	resultCommitted             uint64
+	resultConflict              uint64
+	resultDeferred              uint64
+	resultDropped               uint64
+	outcomeCompleted            uint64
+	outcomeAlreadyInTarget      uint64
+	outcomeStale                uint64
+	outcomeNotFound             uint64
+	outcomeBusy                 uint64
+	outcomeOverloaded           uint64
+	outcomeRetryable            uint64
+	outcomeUnknown              uint64
+	outcomeInvalidRequest       uint64
+	outcomeUnsupported          uint64
+	outcomeInternalError        uint64
+	outcomeShuttingDown         uint64
+	oidUnparsed                 uint64
+	listError                   uint64
+	scheduleOidRemoved          uint64
+	entryDeleteError            uint64
+	radosPermanent              uint64
+	pathNoData                  uint64
+	pathGCWait                  uint64
+	pathGC                      uint64
+	pathBucketDeleted           uint64
+	gcStateDeleted              uint64
+	gcCounterDeleted            uint64
+	gcCounterConflict           uint64
+	bucketMarkedDeleted         uint64
+	pendingCacheHit             uint64
+	transitionRequeued          uint64
+	transitionLaneQueued        int64
+	transitionLaneActive        int64
+	scheduleOidListings         uint64
+	scheduleDueOids             int64
+	discoverRpcCalls            uint64
+	breakerOpen                 int64
+	breakerOpens                uint64
+	breakerRejected             uint64
+	holdoffSkipped              uint64
+	holdoffEntries              int64
+	holdoffFull                 uint64
+	dispatchThrottled           uint64
+	jobLogSuppressed            uint64
+	scheduleOidForeign          uint64
+	scheduleReapEnqueued        uint64
+	scheduleReapQueueFull       uint64
+	scheduleReapVersionMismatch uint64
+	scheduleReapErrors          uint64
+	scheduleReapPending         int64
 }
 
 func NewMetrics() *Metrics {
@@ -285,6 +297,42 @@ func (m *Metrics) IncJobLogSuppressed() {
 	}
 }
 
+func (m *Metrics) IncScheduleOidForeign() {
+	if m != nil {
+		atomic.AddUint64(&m.scheduleOidForeign, 1)
+	}
+}
+
+func (m *Metrics) IncScheduleReapEnqueued() {
+	if m != nil {
+		atomic.AddUint64(&m.scheduleReapEnqueued, 1)
+	}
+}
+
+func (m *Metrics) IncScheduleReapQueueFull() {
+	if m != nil {
+		atomic.AddUint64(&m.scheduleReapQueueFull, 1)
+	}
+}
+
+func (m *Metrics) IncScheduleReapVersionMismatch() {
+	if m != nil {
+		atomic.AddUint64(&m.scheduleReapVersionMismatch, 1)
+	}
+}
+
+func (m *Metrics) IncScheduleReapErrors() {
+	if m != nil {
+		atomic.AddUint64(&m.scheduleReapErrors, 1)
+	}
+}
+
+func (m *Metrics) SetScheduleReapPending(n int) {
+	if m != nil {
+		atomic.StoreInt64(&m.scheduleReapPending, int64(n))
+	}
+}
+
 func (m *Metrics) IncResult(res string) {
 	switch res {
 	case "committed":
@@ -329,64 +377,70 @@ func (m *Metrics) IncOutcome(out string) {
 
 func (m *Metrics) Snapshot(queueLen, inflight int) MetricsSnapshot {
 	return MetricsSnapshot{
-		Ts:                     time.Now().UTC().Format(time.RFC3339Nano),
-		Event:                  "metrics",
-		QueueLen:               queueLen,
-		Inflight:               inflight,
-		Passes:                 atomic.LoadUint64(&m.passes),
-		JobsPushed:             atomic.LoadUint64(&m.jobsPushed),
-		JobsDone:               atomic.LoadUint64(&m.jobsDone),
-		PathDeferPending:       atomic.LoadUint64(&m.pathDeferPending),
-		PathK0:                 atomic.LoadUint64(&m.pathK0),
-		PathRecalc:             atomic.LoadUint64(&m.pathRecalc),
-		PathTransition:         atomic.LoadUint64(&m.pathTransition),
-		PathResume:             atomic.LoadUint64(&m.pathResume),
-		PathTombstone:          atomic.LoadUint64(&m.pathTombstone),
-		PathDropped:            atomic.LoadUint64(&m.pathDropped),
-		ResultCommitted:        atomic.LoadUint64(&m.resultCommitted),
-		ResultConflict:         atomic.LoadUint64(&m.resultConflict),
-		ResultDeferred:         atomic.LoadUint64(&m.resultDeferred),
-		ResultDropped:          atomic.LoadUint64(&m.resultDropped),
-		OutcomeCompleted:       atomic.LoadUint64(&m.outcomeCompleted),
-		OutcomeAlreadyInTarget: atomic.LoadUint64(&m.outcomeAlreadyInTarget),
-		OutcomeStale:           atomic.LoadUint64(&m.outcomeStale),
-		OutcomeNotFound:        atomic.LoadUint64(&m.outcomeNotFound),
-		OutcomeBusy:            atomic.LoadUint64(&m.outcomeBusy),
-		OutcomeOverloaded:      atomic.LoadUint64(&m.outcomeOverloaded),
-		OutcomeRetryable:       atomic.LoadUint64(&m.outcomeRetryable),
-		OutcomeUnknown:         atomic.LoadUint64(&m.outcomeUnknown),
-		OutcomeInvalidRequest:  atomic.LoadUint64(&m.outcomeInvalidRequest),
-		OutcomeUnsupported:     atomic.LoadUint64(&m.outcomeUnsupported),
-		OutcomeInternalError:   atomic.LoadUint64(&m.outcomeInternalError),
-		OutcomeShuttingDown:    atomic.LoadUint64(&m.outcomeShuttingDown),
-		OidUnparsed:            atomic.LoadUint64(&m.oidUnparsed),
-		ListError:              atomic.LoadUint64(&m.listError),
-		ScheduleOidRemoved:     atomic.LoadUint64(&m.scheduleOidRemoved),
-		EntryDeleteError:       atomic.LoadUint64(&m.entryDeleteError),
-		RadosPermanent:         atomic.LoadUint64(&m.radosPermanent),
-		PathNoData:             atomic.LoadUint64(&m.pathNoData),
-		PathGCWait:             atomic.LoadUint64(&m.pathGCWait),
-		PathGC:                 atomic.LoadUint64(&m.pathGC),
-		PathBucketDeleted:      atomic.LoadUint64(&m.pathBucketDeleted),
-		GCStateDeleted:         atomic.LoadUint64(&m.gcStateDeleted),
-		GCCounterDeleted:       atomic.LoadUint64(&m.gcCounterDeleted),
-		GCCounterConflict:      atomic.LoadUint64(&m.gcCounterConflict),
-		BucketMarkedDeleted:    atomic.LoadUint64(&m.bucketMarkedDeleted),
-		PendingCacheHit:        atomic.LoadUint64(&m.pendingCacheHit),
-		TransitionRequeued:     atomic.LoadUint64(&m.transitionRequeued),
-		TransitionLaneQueued:   int(atomic.LoadInt64(&m.transitionLaneQueued)),
-		TransitionLaneActive:   int(atomic.LoadInt64(&m.transitionLaneActive)),
-		ScheduleOidListings:    atomic.LoadUint64(&m.scheduleOidListings),
-		ScheduleDueOids:        int(atomic.LoadInt64(&m.scheduleDueOids)),
-		DiscoverRpcCalls:       atomic.LoadUint64(&m.discoverRpcCalls),
-		BreakerOpen:            int(atomic.LoadInt64(&m.breakerOpen)),
-		BreakerOpens:           atomic.LoadUint64(&m.breakerOpens),
-		BreakerRejected:        atomic.LoadUint64(&m.breakerRejected),
-		HoldoffSkipped:         atomic.LoadUint64(&m.holdoffSkipped),
-		HoldoffEntries:         int(atomic.LoadInt64(&m.holdoffEntries)),
-		HoldoffFull:            atomic.LoadUint64(&m.holdoffFull),
-		DispatchThrottled:      atomic.LoadUint64(&m.dispatchThrottled),
-		JobLogSuppressed:       atomic.LoadUint64(&m.jobLogSuppressed),
+		Ts:                          time.Now().UTC().Format(time.RFC3339Nano),
+		Event:                       "metrics",
+		QueueLen:                    queueLen,
+		Inflight:                    inflight,
+		Passes:                      atomic.LoadUint64(&m.passes),
+		JobsPushed:                  atomic.LoadUint64(&m.jobsPushed),
+		JobsDone:                    atomic.LoadUint64(&m.jobsDone),
+		PathDeferPending:            atomic.LoadUint64(&m.pathDeferPending),
+		PathK0:                      atomic.LoadUint64(&m.pathK0),
+		PathRecalc:                  atomic.LoadUint64(&m.pathRecalc),
+		PathTransition:              atomic.LoadUint64(&m.pathTransition),
+		PathResume:                  atomic.LoadUint64(&m.pathResume),
+		PathTombstone:               atomic.LoadUint64(&m.pathTombstone),
+		PathDropped:                 atomic.LoadUint64(&m.pathDropped),
+		ResultCommitted:             atomic.LoadUint64(&m.resultCommitted),
+		ResultConflict:              atomic.LoadUint64(&m.resultConflict),
+		ResultDeferred:              atomic.LoadUint64(&m.resultDeferred),
+		ResultDropped:               atomic.LoadUint64(&m.resultDropped),
+		OutcomeCompleted:            atomic.LoadUint64(&m.outcomeCompleted),
+		OutcomeAlreadyInTarget:      atomic.LoadUint64(&m.outcomeAlreadyInTarget),
+		OutcomeStale:                atomic.LoadUint64(&m.outcomeStale),
+		OutcomeNotFound:             atomic.LoadUint64(&m.outcomeNotFound),
+		OutcomeBusy:                 atomic.LoadUint64(&m.outcomeBusy),
+		OutcomeOverloaded:           atomic.LoadUint64(&m.outcomeOverloaded),
+		OutcomeRetryable:            atomic.LoadUint64(&m.outcomeRetryable),
+		OutcomeUnknown:              atomic.LoadUint64(&m.outcomeUnknown),
+		OutcomeInvalidRequest:       atomic.LoadUint64(&m.outcomeInvalidRequest),
+		OutcomeUnsupported:          atomic.LoadUint64(&m.outcomeUnsupported),
+		OutcomeInternalError:        atomic.LoadUint64(&m.outcomeInternalError),
+		OutcomeShuttingDown:         atomic.LoadUint64(&m.outcomeShuttingDown),
+		OidUnparsed:                 atomic.LoadUint64(&m.oidUnparsed),
+		ListError:                   atomic.LoadUint64(&m.listError),
+		ScheduleOidRemoved:          atomic.LoadUint64(&m.scheduleOidRemoved),
+		EntryDeleteError:            atomic.LoadUint64(&m.entryDeleteError),
+		RadosPermanent:              atomic.LoadUint64(&m.radosPermanent),
+		PathNoData:                  atomic.LoadUint64(&m.pathNoData),
+		PathGCWait:                  atomic.LoadUint64(&m.pathGCWait),
+		PathGC:                      atomic.LoadUint64(&m.pathGC),
+		PathBucketDeleted:           atomic.LoadUint64(&m.pathBucketDeleted),
+		GCStateDeleted:              atomic.LoadUint64(&m.gcStateDeleted),
+		GCCounterDeleted:            atomic.LoadUint64(&m.gcCounterDeleted),
+		GCCounterConflict:           atomic.LoadUint64(&m.gcCounterConflict),
+		BucketMarkedDeleted:         atomic.LoadUint64(&m.bucketMarkedDeleted),
+		PendingCacheHit:             atomic.LoadUint64(&m.pendingCacheHit),
+		TransitionRequeued:          atomic.LoadUint64(&m.transitionRequeued),
+		TransitionLaneQueued:        int(atomic.LoadInt64(&m.transitionLaneQueued)),
+		TransitionLaneActive:        int(atomic.LoadInt64(&m.transitionLaneActive)),
+		ScheduleOidListings:         atomic.LoadUint64(&m.scheduleOidListings),
+		ScheduleDueOids:             int(atomic.LoadInt64(&m.scheduleDueOids)),
+		DiscoverRpcCalls:            atomic.LoadUint64(&m.discoverRpcCalls),
+		BreakerOpen:                 int(atomic.LoadInt64(&m.breakerOpen)),
+		BreakerOpens:                atomic.LoadUint64(&m.breakerOpens),
+		BreakerRejected:             atomic.LoadUint64(&m.breakerRejected),
+		HoldoffSkipped:              atomic.LoadUint64(&m.holdoffSkipped),
+		HoldoffEntries:              int(atomic.LoadInt64(&m.holdoffEntries)),
+		HoldoffFull:                 atomic.LoadUint64(&m.holdoffFull),
+		DispatchThrottled:           atomic.LoadUint64(&m.dispatchThrottled),
+		JobLogSuppressed:            atomic.LoadUint64(&m.jobLogSuppressed),
+		ScheduleOidForeign:          atomic.LoadUint64(&m.scheduleOidForeign),
+		ScheduleReapEnqueued:        atomic.LoadUint64(&m.scheduleReapEnqueued),
+		ScheduleReapQueueFull:       atomic.LoadUint64(&m.scheduleReapQueueFull),
+		ScheduleReapVersionMismatch: atomic.LoadUint64(&m.scheduleReapVersionMismatch),
+		ScheduleReapErrors:          atomic.LoadUint64(&m.scheduleReapErrors),
+		ScheduleReapPending:         int(atomic.LoadInt64(&m.scheduleReapPending)),
 	}
 }
 

@@ -1,5 +1,5 @@
 // Purpose: Stub implementation of LibradosStore for builds without librados.
-// Spec reference: PLAN_v1.md §4.1, §18.1.
+// Spec reference: PLAN_v1.md §4.1, §18.1; docs/PLANS/sched-scale/PLAN_v1.md §4.3.
 // Key Invariant: Allows building agent binaries and unit tests without librados/cgo.
 // Boundary: Returns ErrNoLibrados on instantiation attempts.
 

@@ -1,5 +1,5 @@
 // Purpose: Agent configuration parsing, validation, and ingress IDs file parsing.
-// Spec reference: PLAN_v1.md section 5.4, section 7.2, section 14.1; docs/PLANS/agent/FIX_v3.md §5.4; docs/PLANS/worker-v1/PLAN_v1.md §7.1; docs/PLANS/sched-recon/PLAN_v1.md §4.1; docs/PLANS/agent-backoff/PLAN_v1.md §5.1.
+// Spec reference: PLAN_v1.md section 5.4, section 7.2, section 14.1; docs/PLANS/agent/FIX_v3.md §5.4; docs/PLANS/worker-v1/PLAN_v1.md §7.1; docs/PLANS/sched-recon/PLAN_v1.md §4.1; docs/PLANS/agent-backoff/PLAN_v1.md §5.1; docs/PLANS/sched-scale/PLAN_v1.md §5.1.
 // Key Invariant: Unknown fields, invalid bounds, non-canonical numbers, or missing files are rejected.
 // Boundary: Pure configuration logic; does not establish RADOS or transition RPC connections.
 
@@ -69,6 +69,12 @@ type Config struct {
 	HoldoffMaxEntries            *int          `json:"holdoff_max_entries,omitempty"`
 	DropLogIntervalMs            *int          `json:"drop_log_interval_ms,omitempty"`
 	DropLogFullPerInterval       *int          `json:"drop_log_full_per_interval,omitempty"`
+	SchedulerScanConcurrency     *int          `json:"scheduler_scan_concurrency,omitempty"`
+	ScheduleReapWorkers          *int          `json:"schedule_reap_workers,omitempty"`
+	ScheduleReapOpsPerSec        *int          `json:"schedule_reap_ops_per_sec,omitempty"`
+	ScheduleReapQueueCapacity    *int          `json:"schedule_reap_queue_capacity,omitempty"`
+	AgentShardCount              *int          `json:"agent_shard_count,omitempty"`
+	AgentShardIndex              *int          `json:"agent_shard_index,omitempty"`
 	Policy                       policy.Policy `json:"policy"`
 	hasPolicy                    bool
 }
@@ -118,6 +124,12 @@ type ResolvedConfig struct {
 	HoldoffMaxEntries            int
 	DropLogIntervalMs            int
 	DropLogFullPerInterval       int
+	SchedulerScanConcurrency     int
+	ScheduleReapWorkers          int
+	ScheduleReapOpsPerSec        int
+	ScheduleReapQueueCapacity    int
+	AgentShardCount              int
+	AgentShardIndex              int
 	Policy                       policy.Policy
 }
 
@@ -277,6 +289,12 @@ func Load(r io.Reader) (*ResolvedConfig, error) {
 		HoldoffMaxEntries:            defaultInt(raw.HoldoffMaxEntries, 100000),
 		DropLogIntervalMs:            defaultInt(raw.DropLogIntervalMs, 60000),
 		DropLogFullPerInterval:       defaultInt(raw.DropLogFullPerInterval, 20),
+		SchedulerScanConcurrency:     defaultInt(raw.SchedulerScanConcurrency, 8),
+		ScheduleReapWorkers:          defaultInt(raw.ScheduleReapWorkers, 4),
+		ScheduleReapOpsPerSec:        defaultInt(raw.ScheduleReapOpsPerSec, 100),
+		ScheduleReapQueueCapacity:    defaultInt(raw.ScheduleReapQueueCapacity, 262144),
+		AgentShardCount:              defaultInt(raw.AgentShardCount, 1),
+		AgentShardIndex:              defaultInt(raw.AgentShardIndex, 0),
 		Policy:                       raw.Policy,
 	}
 
@@ -529,6 +547,24 @@ func (c *ResolvedConfig) ValidateStatic() error {
 	}
 	if c.DropLogFullPerInterval < 0 || c.DropLogFullPerInterval > 1000000 {
 		return fmt.Errorf("%w: drop_log_full_per_interval must be 0..1000000", ErrConfigValidation)
+	}
+	if c.SchedulerScanConcurrency < 1 || c.SchedulerScanConcurrency > 256 {
+		return fmt.Errorf("%w: scheduler_scan_concurrency must be 1..256", ErrConfigValidation)
+	}
+	if c.ScheduleReapWorkers < 1 || c.ScheduleReapWorkers > 256 {
+		return fmt.Errorf("%w: schedule_reap_workers must be 1..256", ErrConfigValidation)
+	}
+	if c.ScheduleReapOpsPerSec < 0 || c.ScheduleReapOpsPerSec > 100000 {
+		return fmt.Errorf("%w: schedule_reap_ops_per_sec must be 0..100000", ErrConfigValidation)
+	}
+	if c.ScheduleReapQueueCapacity < 1 || c.ScheduleReapQueueCapacity > 4194304 {
+		return fmt.Errorf("%w: schedule_reap_queue_capacity must be 1..4194304", ErrConfigValidation)
+	}
+	if c.AgentShardCount < 1 || c.AgentShardCount > 65536 {
+		return fmt.Errorf("%w: agent_shard_count must be 1..65536", ErrConfigValidation)
+	}
+	if c.AgentShardIndex < 0 || c.AgentShardIndex >= c.AgentShardCount {
+		return fmt.Errorf("%w: agent_shard_index must be 0..agent_shard_count-1", ErrConfigValidation)
 	}
 	if err := policy.Validate(c.Policy); err != nil {
 		return fmt.Errorf("%w: policy validation failed: %v", ErrConfigValidation, err)
