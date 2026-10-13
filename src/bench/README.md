@@ -301,8 +301,8 @@ All commands accept `--config bench.json`. Commands operating on a run accept `-
 - `mark`: Appends manual operational events (e.g. restarts or configuration changes) into `phases.jsonl`.
 
 ### 3.1. RGW Lifecycle Probes (Reef v18.2.5)
-- Probe P-01 (daemon who format): TBD after probe.
-- Probe P-02 (script absent exit code and stdout): TBD after probe.
+- Probe P-01 (daemon who format): `client.rgw` (or `client.rgw.8000`) using `ceph config get <who> <option>`. On Ceph Reef v18.2.5 vstart clusters lacking `ceph-mgr`, `ceph config show` blocks waiting for MGR; `ceph config get` queries the monitor directly and resolves configuration.
+- Probe P-02 (script absent exit code and stdout): Exit code 0, stdout `no script exists for context: postrequest`.
 
 ---
 

@@ -109,6 +109,11 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 	if err := os.WriteFile(filepath.Join(cfgDir, "bench.json"), cfgData, 0o644); err != nil {
 		return err
 	}
+	if cfg.System == "lifecycle" && cfg.LifecycleConfigFile != "" {
+		if err := copyLifecycleConfigFile(cfg.LifecycleConfigFile, filepath.Join(cfgDir, "lifecycle.json")); err != nil {
+			return err
+		}
+	}
 
 	preDir := filepath.Join(runDir, "preflight")
 	if err := os.MkdirAll(preDir, 0o755); err != nil {
@@ -168,6 +173,10 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 		}
 		midSec := float64(tBefore.UnixNano()+tAfter.UnixNano()) / 2.0 / 1e9
 		clockOffsets[h.Name] = hostSec - midSec
+	}
+
+	if cfg.System == "lifecycle" {
+		return runLifecyclePreflight(ctx, cfg, r, runID, customChecker, runDir, preDir, cfgDir, cephPrefix, creds, clockOffsets)
 	}
 
 	// 5. Container inspect
