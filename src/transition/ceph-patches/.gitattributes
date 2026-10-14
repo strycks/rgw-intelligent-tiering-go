@@ -1,0 +1,2 @@
+# Patch context lines carry Ceph whitespace verbatim.
+*.patch -whitespace

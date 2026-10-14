@@ -1,0 +1,96 @@
+--- a/src/rgw/driver/rados/rgw_rados.cc
++++ b/src/rgw/driver/rados/rgw_rados.cc
+@@ -4670,7 +4670,10 @@
+ }
+ 
+ 
+-int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
++// rgw-tier transitiond patch: copy_obj_data() body with a pcanceled out-param, kept
++// file-local so rgw_rados.h (and every other translation unit) stays unchanged.
++static int copy_obj_data_impl(RGWRados* store, CephContext* cct,
++               RGWObjectCtx& obj_ctx,
+                RGWBucketInfo& dest_bucket_info,
+                const rgw_placement_rule& dest_placement,
+ 	       RGWRados::Object::Read& read_op, off_t end,
+@@ -4683,14 +4686,15 @@
+                string *petag,
+                const DoutPrefixProvider *dpp,
+                optional_yield y,
+-               bool log_op)
++               bool log_op,
++               bool *pcanceled)
+ {
+   string tag;
+   append_rand_alpha(cct, tag, tag, 32);
+ 
+   auto aio = rgw::make_throttle(cct->_conf->rgw_put_obj_min_window_size, y);
+   using namespace rgw::putobj;
+-  AtomicObjectProcessor processor(aio.get(), this, dest_bucket_info,
++  AtomicObjectProcessor processor(aio.get(), store, dest_bucket_info,
+                                   &dest_placement, dest_bucket_info.owner,
+                                   obj_ctx, dest_obj, olh_epoch, tag, dpp, y);
+   int ret = processor.prepare(y);
+@@ -4746,10 +4750,31 @@
+   }
+ 
+   return processor.complete(accounted_size, etag, mtime, set_mtime, attrs, delete_at,
+-                            nullptr, nullptr, nullptr, nullptr, nullptr, y,
++                            nullptr, nullptr, nullptr, nullptr, pcanceled, y,
+                             log_op ? rgw::sal::FLAG_LOG_OP : 0);
+ }
+ 
++int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
++               RGWBucketInfo& dest_bucket_info,
++               const rgw_placement_rule& dest_placement,
++	       RGWRados::Object::Read& read_op, off_t end,
++               const rgw_obj& dest_obj,
++	       real_time *mtime,
++	       real_time set_mtime,
++               rgw::sal::Attrs& attrs,
++               uint64_t olh_epoch,
++	       real_time delete_at,
++               string *petag,
++               const DoutPrefixProvider *dpp,
++               optional_yield y,
++               bool log_op)
++{
++  return copy_obj_data_impl(this, cct, obj_ctx, dest_bucket_info, dest_placement,
++                            read_op, end, dest_obj, mtime, set_mtime, attrs,
++                            olh_epoch, delete_at, petag, dpp, y, log_op,
++                            nullptr);
++}
++
+ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
+                              RGWBucketInfo& bucket_info,
+                              const rgw_obj& obj,
+@@ -4786,7 +4811,9 @@
+   attrs.erase(RGW_ATTR_ID_TAG);
+   attrs.erase(RGW_ATTR_TAIL_TAG);
+ 
+-  ret = copy_obj_data(obj_ctx,
++  bool canceled = false;
++  ret = copy_obj_data_impl(this, cct,
++                      obj_ctx,
+                       bucket_info,
+                       placement_rule,
+                       read_op,
+@@ -4800,10 +4827,18 @@
+                       nullptr /* petag */,
+                       dpp,
+                       y,
+-                      log_op);
++                      log_op,
++                      &canceled);
+   if (ret < 0) {
+     return ret;
+   }
++  if (canceled) {
++    /* rgw-tier transitiond patch: the final head write lost the race (ID tag
++     * changed or head removed) and _do_write_meta() reported success; surface it */
++    ldpp_dout(dpp, 0) << __func__ << " ERROR: failed to transition obj(" << obj.key
++                      << "): final publication canceled" << dendl;
++    return -ECANCELED;
++  }
+ 
+   return 0;
+ }
