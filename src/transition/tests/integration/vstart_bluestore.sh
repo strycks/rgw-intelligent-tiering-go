@@ -206,7 +206,7 @@ stop_rgw() {
   done
 
   printf 'RGW PID %s did not stop after 30 seconds; sending SIGKILL...\n' "$pid" >&2
-  kill -KILL "$pid"
+  kill -KILL "$pid" 2>/dev/null || true
   for attempt in $(seq 1 10); do
     if ! pid_is_expected_rgw "$pid_file"; then
       return 0
