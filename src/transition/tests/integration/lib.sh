@@ -1258,7 +1258,7 @@ head_json() {
   local k="$2"
   local ver="${3:-}"
   if [ -n "$ver" ] && [ "$ver" != "-" ]; then
-    s3 head-object --bucket "$b" --key "$k" --version-id "$ver"
+    s3 head-object --bucket "$b" --key "$k" "--version-id=$ver"
   else
     s3 head-object --bucket "$b" --key "$k"
   fi
@@ -1272,7 +1272,7 @@ md5_of() {
   tmp="$(mktemp "${IT_WS:-/tmp}/md5.XXXXXX")"
   local get_rc=0
   if [ -n "$ver" ] && [ "$ver" != "-" ]; then
-    s3 get-object --bucket "$b" --key "$k" --version-id "$ver" "$tmp" >/dev/null 2>&1 || get_rc=$?
+    s3 get-object --bucket "$b" --key "$k" "--version-id=$ver" "$tmp" >/dev/null 2>&1 || get_rc=$?
   else
     s3 get-object --bucket "$b" --key "$k" "$tmp" >/dev/null 2>&1 || get_rc=$?
   fi
@@ -2547,7 +2547,7 @@ assert_s3_object() {
   # Verify class via head-object
   local head_args=(head-object --bucket "$b" --key "$k")
   if [ "$ver" != "-" ] && [ -n "$ver" ]; then
-    head_args+=(--version-id "$ver")
+    head_args+=("--version-id=$ver")
   fi
   local head_out=""
   local head_rc=0
@@ -2578,7 +2578,7 @@ assert_s3_object() {
       tmp_file="$(mktemp "$tmp_dir/get_obj.XXXXXX")"
       local get_args=(get-object --bucket "$b" --key "$k")
       if [ "$ver" != "-" ] && [ -n "$ver" ]; then
-        get_args+=(--version-id "$ver")
+        get_args+=("--version-id=$ver")
       fi
       get_args+=("$tmp_file")
 
@@ -2729,7 +2729,7 @@ assert_s3_absent() {
   # 1. head-object (with --version-id if present) must fail with HTTP 404
   local head_args=(head-object --bucket "$b" --key "$k")
   if [ "$ver" != "-" ] && [ -n "$ver" ]; then
-    head_args+=(--version-id "$ver")
+    head_args+=("--version-id=$ver")
   fi
 
   local head_err=""

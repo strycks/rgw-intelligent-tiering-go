@@ -187,7 +187,7 @@ tc_delete_key() {
 }
 
 tc_delete_v1() {
-  s3 delete-object --bucket "$TC_B" --key "$TC_K" --version-id "$TC_V1" >/dev/null
+  s3 delete-object --bucket "$TC_B" --key "$TC_K" "--version-id=$TC_V1" >/dev/null
 }
 
 # TC01: no race (control).
