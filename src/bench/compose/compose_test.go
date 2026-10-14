@@ -2,10 +2,12 @@ package compose
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -368,14 +370,175 @@ func TestUL15_LifecycleConfigValidation(t *testing.T) {
 	}
 }
 
-// B-SS-04: Parse compose.yaml: the agent's config volume is the literal string ${AGENT_CONFIG_FILE:-./config/agent.json}:/etc/rgw-tiering/agent.json:ro
+// agentVolumes extracts the volumes list under services.agent in compose YAML data.
+func agentVolumes(data []byte) ([]string, error) {
+	lines := strings.Split(string(data), "\n")
+	inServices := false
+	inAgent := false
+	inVolumes := false
+	foundAgent := false
+	foundVolumes := false
+	var vols []string
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		// Column 0
+		if len(line) > 0 && line[0] != ' ' && line[0] != '\t' {
+			if strings.TrimRight(trimmed, ":") == "services" {
+				inServices = true
+			} else if inServices {
+				break
+			}
+			continue
+		}
+		if !inServices {
+			continue
+		}
+
+		// Count leading spaces
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if indent == 2 {
+			if inVolumes {
+				break
+			}
+			svcName := strings.TrimSuffix(trimmed, ":")
+			if svcName == "agent" {
+				inAgent = true
+				foundAgent = true
+			} else {
+				inAgent = false
+			}
+			inVolumes = false
+			continue
+		}
+
+		if inAgent {
+			if indent == 4 {
+				if inVolumes {
+					break
+				}
+				if trimmed == "volumes:" {
+					inVolumes = true
+					foundVolumes = true
+				}
+				continue
+			}
+			if inVolumes {
+				if indent <= 4 {
+					break
+				}
+				if strings.HasPrefix(trimmed, "- ") {
+					item := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+					item = strings.Trim(item, `"'`)
+					vols = append(vols, item)
+				}
+			}
+		}
+	}
+
+	if !foundAgent {
+		return nil, errors.New("service agent not found")
+	}
+	if !foundVolumes {
+		return nil, errors.New("volumes block not found in service agent")
+	}
+	return vols, nil
+}
+
+// checkAgentConfigMount verifies that vols contains exactly one item ending with
+// :/etc/rgw-tiering/agent.json:ro and that it matches the expected mount string.
+func checkAgentConfigMount(vols []string) error {
+	const suffix = ":/etc/rgw-tiering/agent.json:ro"
+	const expected = "${AGENT_CONFIG_FILE:-./config/agent.json}:/etc/rgw-tiering/agent.json:ro"
+
+	var matches []string
+	for _, v := range vols {
+		item := strings.Trim(strings.TrimSpace(v), `"'`)
+		if strings.HasSuffix(item, suffix) {
+			matches = append(matches, item)
+		}
+	}
+	if len(matches) == 0 {
+		return errors.New("no agent config volume mount found ending with :/etc/rgw-tiering/agent.json:ro")
+	}
+	if len(matches) > 1 {
+		return fmt.Errorf("multiple agent config volume mounts found (%d), want exactly 1", len(matches))
+	}
+	if matches[0] != expected {
+		return fmt.Errorf("agent config volume mount is %q, want %q", matches[0], expected)
+	}
+	return nil
+}
+
+// B-SS-04: Parse compose.yaml: volume config of agent is exactly ${AGENT_CONFIG_FILE:-./config/agent.json}:/etc/rgw-tiering/agent.json:ro
 func TestSS_B04_AgentConfigFileVar(t *testing.T) {
 	data, err := os.ReadFile("compose.yaml")
 	if err != nil {
 		t.Fatalf("failed to read compose.yaml: %v", err)
 	}
-	expectedMount := "${AGENT_CONFIG_FILE:-./config/agent.json}:/etc/rgw-tiering/agent.json:ro"
-	if !strings.Contains(string(data), expectedMount) {
-		t.Errorf("compose.yaml does not contain expected agent volume mount: %s", expectedMount)
+
+	vols, err := agentVolumes(data)
+	if err != nil {
+		t.Fatalf("agentVolumes failed on compose.yaml: %v", err)
+	}
+	if err := checkAgentConfigMount(vols); err != nil {
+		t.Fatalf("checkAgentConfigMount failed on compose.yaml: %v", err)
+	}
+
+	subtests := []struct {
+		name      string
+		yaml      string
+		expectErr bool
+	}{
+		{
+			name: "valid mount only in comment",
+			yaml: `services:
+  agent:
+    volumes:
+      # - ${AGENT_CONFIG_FILE:-./config/agent.json}:/etc/rgw-tiering/agent.json:ro
+      - ./config/agent.json:/etc/rgw-tiering/agent.json:ro
+`,
+			expectErr: true,
+		},
+		{
+			name: "valid mount under transitiond",
+			yaml: `services:
+  transitiond:
+    volumes:
+      - ${AGENT_CONFIG_FILE:-./config/agent.json}:/etc/rgw-tiering/agent.json:ro
+  agent:
+    volumes:
+      - ./config/agent.json:/etc/rgw-tiering/agent.json:ro
+`,
+			expectErr: true,
+		},
+		{
+			name: "valid mount under agent",
+			yaml: `services:
+  agent:
+    volumes:
+      - ${AGENT_CONFIG_FILE:-./config/agent.json}:/etc/rgw-tiering/agent.json:ro
+`,
+			expectErr: false,
+		},
+	}
+
+	for _, tc := range subtests {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := agentVolumes([]byte(tc.yaml))
+			if err != nil {
+				t.Fatalf("unexpected agentVolumes error: %v", err)
+			}
+			err = checkAgentConfigMount(v)
+			if tc.expectErr && err == nil {
+				t.Errorf("expected error, got nil")
+			}
+			if !tc.expectErr && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		})
 	}
 }

@@ -1,6 +1,7 @@
 package preflight
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -199,9 +200,9 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 
 	nowUTC := nowFunc().UTC()
 	type containerInfo struct {
-		host      string
-		comp      string
-		cData     InspectContainer
+		host  string
+		comp  string
+		cData InspectContainer
 	}
 	var inspectedContainers []containerInfo
 
@@ -397,20 +398,28 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 		if err != nil {
 			return fmt.Errorf("failed to read agent config for %s: %w", h.Name, err)
 		}
-		var parsed struct {
-			AgentShardCount *int `json:"agent_shard_count"`
-			AgentShardIndex *int `json:"agent_shard_index"`
-		}
+		var parsed map[string]json.RawMessage
 		if err := json.Unmarshal(rawCfg, &parsed); err != nil {
 			return fmt.Errorf("failed to parse agent config for %s: %w", h.Name, err)
 		}
-		shardCount := 1
-		if parsed.AgentShardCount != nil {
-			shardCount = *parsed.AgentShardCount
+		readShardInt := func(key string, def int) (int, error) {
+			raw, ok := parsed[key]
+			if !ok {
+				return def, nil
+			}
+			var v int
+			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &v) != nil {
+				return 0, fmt.Errorf("agent %s has invalid %s: must be a JSON integer", h.Name, key)
+			}
+			return v, nil
 		}
-		shardIndex := 0
-		if parsed.AgentShardIndex != nil {
-			shardIndex = *parsed.AgentShardIndex
+		shardCount, err := readShardInt("agent_shard_count", 1)
+		if err != nil {
+			return err
+		}
+		shardIndex, err := readShardInt("agent_shard_index", 0)
+		if err != nil {
+			return err
 		}
 
 		if shardCount != expectedShardCount {
@@ -533,18 +542,18 @@ func ExecutePreflight(ctx context.Context, cfg *config.Config, r *runner.Runner,
 
 	// 11. Write manifest.json atomically
 	manifest := map[string]any{
-		"run_id":           runID,
-		"tool_version":     "1.0.0",
-		"start_time":       time.Now().UTC().Format(time.RFC3339Nano),
-		"bucket":           cfg.Bucket,
-		"day_seconds":      daySeconds,
-		"object_count":     cfg.ObjectCount,
-		"object_size":      cfg.ObjectSize,
-		"configuration":    cfg,
-		"clock_offsets_s":  clockOffsets,
-		"images":           imageChecks,
-		"provenance":       provParsed,
-		"warnings":         []any{},
+		"run_id":          runID,
+		"tool_version":    "1.0.0",
+		"start_time":      time.Now().UTC().Format(time.RFC3339Nano),
+		"bucket":          cfg.Bucket,
+		"day_seconds":     daySeconds,
+		"object_count":    cfg.ObjectCount,
+		"object_size":     cfg.ObjectSize,
+		"configuration":   cfg,
+		"clock_offsets_s": clockOffsets,
+		"images":          imageChecks,
+		"provenance":      provParsed,
+		"warnings":        []any{},
 	}
 	manifest["system"] = cfg.System
 	manifest["day_seconds_source"] = daySecondsSource

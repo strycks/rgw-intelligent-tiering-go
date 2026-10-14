@@ -1100,8 +1100,8 @@ exit 0
 	})
 }
 
-// B-SS-02: 2 agent host: the fake runner receives label agent-mode-get-<host> for both;
-// same day_seconds → passes step 7; different → error contains agents disagree on day_seconds and both host=value
+// B-SS-02: 2 agent hosts: mock runner receives label agent-mode-get-<host> for both;
+// same day_seconds -> passes step 7; different -> error contains agents disagree on day_seconds and both host=value.
 func TestSS_B02_ModeGetPerAgent(t *testing.T) {
 	ctx := context.Background()
 
@@ -1257,9 +1257,9 @@ exit 0
 	})
 }
 
-// B-SS-03: 2 agent host: index 0/1 count 2 → agent_shards.json is correct;
-// count 1 on one host → error expected 2; same index → error share; index 2 → error outside;
-// both keys missing on both hosts → error expected 2; 1 agent host missing the keys → valid (count 1, index 0)
+// B-SS-03: 2 agent hosts: index 0/1 count 2 -> valid agent_shards.json;
+// count 1 at one host -> expected 2 error; same index -> share error; index 2 -> outside error;
+// missing both keys on both hosts -> expected 2 error; 1 agent host missing keys -> valid (count 1, index 0).
 func TestSS_B03_AgentShardCheck(t *testing.T) {
 	ctx := context.Background()
 
@@ -1455,6 +1455,41 @@ exit 0
 		}
 		if records[0].Host != "agent-1" || records[0].ShardCount != 1 || records[0].ShardIndex != 0 {
 			t.Errorf("unexpected record 0: %+v", records[0])
+		}
+	})
+
+	t.Run("null and non-integer shard fields rejected", func(t *testing.T) {
+		// host 1 with "agent_shard_count": null -> error contains "has invalid agent_shard_count: must be a JSON integer"
+		testDir1 := t.TempDir()
+		cfg1, r1, runID1 := setupEnv(testDir1, `{"agent_shard_count":null,"agent_shard_index":0}`, `{"agent_shard_count":2,"agent_shard_index":1}`, false)
+		err1 := ExecutePreflight(ctx, cfg1, r1, runID1, checker)
+		if err1 == nil {
+			t.Fatal("expected error for null agent_shard_count, got nil")
+		}
+		if !strings.Contains(err1.Error(), "has invalid agent_shard_count: must be a JSON integer") {
+			t.Errorf("expected error containing 'has invalid agent_shard_count: must be a JSON integer', got: %v", err1)
+		}
+
+		// host 2 with "agent_shard_index": "1" -> error contains "has invalid agent_shard_index: must be a JSON integer"
+		testDir2 := t.TempDir()
+		cfg2, r2, runID2 := setupEnv(testDir2, `{"agent_shard_count":2,"agent_shard_index":0}`, `{"agent_shard_count":2,"agent_shard_index":"1"}`, false)
+		err2 := ExecutePreflight(ctx, cfg2, r2, runID2, checker)
+		if err2 == nil {
+			t.Fatal("expected error for string agent_shard_index, got nil")
+		}
+		if !strings.Contains(err2.Error(), "has invalid agent_shard_index: must be a JSON integer") {
+			t.Errorf("expected error containing 'has invalid agent_shard_index: must be a JSON integer', got: %v", err2)
+		}
+
+		// "agent_shard_index": 1.5 -> error contains "has invalid agent_shard_index: must be a JSON integer"
+		testDir3 := t.TempDir()
+		cfg3, r3, runID3 := setupEnv(testDir3, `{"agent_shard_count":2,"agent_shard_index":0}`, `{"agent_shard_count":2,"agent_shard_index":1.5}`, false)
+		err3 := ExecutePreflight(ctx, cfg3, r3, runID3, checker)
+		if err3 == nil {
+			t.Fatal("expected error for float agent_shard_index, got nil")
+		}
+		if !strings.Contains(err3.Error(), "has invalid agent_shard_index: must be a JSON integer") {
+			t.Errorf("expected error containing 'has invalid agent_shard_index: must be a JSON integer', got: %v", err3)
 		}
 	})
 }

@@ -545,8 +545,8 @@ func TestUL04_LifecycleFileValidation(t *testing.T) {
 	}
 }
 
-// B-SS-01: 2 hosts both ["agent","transitiond"] + 1 ingress host → valid, AgentHosts() returns 2 hosts in the right order;
-// host with only agent → exact error of §10.1; host with only transitiond → the same error; 0 agent → error at least 1 host ...
+// B-SS-01: 2 hosts with ["agent","transitiond"] + 1 ingress host -> valid, AgentHosts() returns 2 hosts in order;
+// host with only agent -> error §10.1; host with only transitiond -> error; 0 agents -> at least 1 host error.
 func TestSS_B01_MultiAgentHosts(t *testing.T) {
 	multiAgentJSON := `{
   "system": "agent",
