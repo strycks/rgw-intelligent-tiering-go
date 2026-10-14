@@ -1,7 +1,8 @@
-// Responsibility: Errno mapping and post-check decision table classification.
-// Inputs/Outputs: Transition return code + pre/post snapshots -> final Outcome and error code.
+// Responsibility: Errno mapping and native transition classification without post-check.
+// Inputs/Outputs: Transition return code + id_tag_real flag -> final Outcome, error code, and decision.
 // Ownership: Pure decision logic; no state or network operations.
 // What it does NOT do: Does not execute post-checks, does not call Ceph SAL.
+// Spec: docs/PLANS/transition-nopostcheck/PLAN_v1.md §4
 
 #ifndef RGW_TIER_TRANSITION_DAEMON_CLASSIFY_H_
 #define RGW_TIER_TRANSITION_DAEMON_CLASSIFY_H_
@@ -37,38 +38,21 @@ struct DiscoveredSnapshot {
   bool is_current{false};
 };
 
-enum class PostHeadStatus : uint8_t {
-  Read,                 // head was read (fields head_* are valid)
-  MissingEntryPresent,  // head ENOENT, re-list still finds the exact data entry
-  NullNoncurrent,       // null identity became non-current; head intentionally not read
-};
+// Classification of the native transition return code (PLAN_v1 §4). No post-check.
+enum class NativeDecision : uint8_t { Ok, OkUnfenced, Canceled, Enoent, Retryable, Error };
 
-struct PostCheckResult {
-  bool found{false};  // true only when the exact index entry exists and the index fields below are filled
-  int read_error{0};
-  PostHeadStatus head_status{PostHeadStatus::Read};
-  uint64_t index_mtime_ns{0};  // renamed from mtime_ns: source is the bucket index entry
-  uint64_t head_mtime_ns{0};   // NEW: RGWObjState::mtime of the head read in post-check (0 unless head_status == Read)
-  uint64_t olh_epoch{0};
-  uint64_t size{0};
-  std::string index_class;
-  std::string head_class;
-  bool id_tag_real{false};
-  bool is_current{false};
-};
-
-struct ClassificationResult {
+struct NativeClassification {
   Outcome outcome{Outcome::InternalError};
   int32_t error_code{0};
-  std::string_view row;  // NEW: "1".."10" or "4b"; static literal
+  NativeDecision decision{NativeDecision::Error};
 };
 
-// Pure decision table implementing Section 9.3 of AGENTS_PLAN.
-// Must be evaluated strictly in row order; first matching row determines the outcome.
-ClassificationResult classify_transition(int r,
-                                         const DiscoveredSnapshot& discovered,
-                                         const PostCheckResult& post,
-                                         std::string_view target_storage_class);
+NativeClassification classify_native_result(int r, bool id_tag_real) noexcept;
+
+std::string_view native_decision_to_string(NativeDecision d) noexcept;
+
+// -ENOENT from an index listing I/O error (shard object missing) becomes -EAGAIN (TNP4); other values unchanged.
+int normalize_index_read_error(int r) noexcept;
 
 }  // namespace rgw::tier::transition
 
