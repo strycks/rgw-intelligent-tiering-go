@@ -126,14 +126,6 @@ void record_transition_phases(Metrics& m, const TransitionPhases& p) {
                current_max, p.copy_us, std::memory_order_relaxed)) {
     }
   }
-  if (p.postcheck_us > 0) {
-    m.transition_postcheck_us_sum.fetch_add(p.postcheck_us, std::memory_order_relaxed);
-    uint64_t current_max = m.transition_postcheck_us_max.load(std::memory_order_relaxed);
-    while (p.postcheck_us > current_max &&
-           !m.transition_postcheck_us_max.compare_exchange_weak(
-               current_max, p.postcheck_us, std::memory_order_relaxed)) {
-    }
-  }
 }
 
 std::string format_metrics_json(const Metrics& m, std::string_view ts) {
@@ -180,9 +172,7 @@ std::string format_metrics_json(const Metrics& m, std::string_view ts) {
       << R"("transition_precheck_us_sum":)" << m.transition_precheck_us_sum.load(std::memory_order_relaxed) << R"(,)"
       << R"("transition_precheck_us_max":)" << m.transition_precheck_us_max.load(std::memory_order_relaxed) << R"(,)"
       << R"("transition_copy_us_sum":)" << m.transition_copy_us_sum.load(std::memory_order_relaxed) << R"(,)"
-      << R"("transition_copy_us_max":)" << m.transition_copy_us_max.load(std::memory_order_relaxed) << R"(,)"
-      << R"("transition_postcheck_us_sum":)" << m.transition_postcheck_us_sum.load(std::memory_order_relaxed) << R"(,)"
-      << R"("transition_postcheck_us_max":)" << m.transition_postcheck_us_max.load(std::memory_order_relaxed) << R"(})";
+      << R"("transition_copy_us_max":)" << m.transition_copy_us_max.load(std::memory_order_relaxed) << R"(})";
   return oss.str();
 }
 
@@ -209,8 +199,7 @@ std::string format_transition_log_json(std::string_view job_id,
       << R"("lookup":")" << lookup_path_to_string(trace.path) << R"(",)"
       << R"("lookup_us":)" << trace.lookup_us << R"(,)"
       << R"("precheck_us":)" << phases.precheck_us << R"(,)"
-      << R"("copy_us":)" << phases.copy_us << R"(,)"
-      << R"("postcheck_us":)" << phases.postcheck_us << R"(})";
+      << R"("copy_us":)" << phases.copy_us << R"(})";
   return oss.str();
 }
 

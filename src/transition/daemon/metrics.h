@@ -68,14 +68,11 @@ struct Metrics {
   std::atomic<uint64_t> transition_precheck_us_max{0};
   std::atomic<uint64_t> transition_copy_us_sum{0};
   std::atomic<uint64_t> transition_copy_us_max{0};
-  std::atomic<uint64_t> transition_postcheck_us_sum{0};
-  std::atomic<uint64_t> transition_postcheck_us_max{0};
 };
 
 struct TransitionPhases {
   uint64_t precheck_us{0};   // execute_transition start -> just before obj->transition(); or until early return
   uint64_t copy_us{0};       // obj->transition() call; 0 if not reached
-  uint64_t postcheck_us{0};  // run_post_check() call; 0 if not reached
 };
 
 // Records operation execution metrics atomically.

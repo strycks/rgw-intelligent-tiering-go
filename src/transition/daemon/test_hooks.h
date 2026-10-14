@@ -37,7 +37,6 @@ inline void discover_after_index_read() { pause_point("discover"); }
 inline void precheck_after_index_read() { pause_point("precheck"); }
 inline void before_native_transition() { pause_point("pretransition"); }
 inline void after_native_transition() { pause_point("post_transition"); }
-inline void postcheck_after_index_read() { pause_point("postcheck"); }
 
 }  // namespace rgw::tier::transition::test_hooks
 
