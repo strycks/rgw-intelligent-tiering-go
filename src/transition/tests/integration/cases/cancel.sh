@@ -65,6 +65,24 @@ tc_mp_put() {
   rm -f "$part_f" "$all_f"
 }
 
+# Proves that the head holds no data (so reading the data during the copy is not fenced by the ID tag):
+# manifest.head_size == 0, size and manifest prefix of this multipart upload. Works for versioned objects.
+tc_assert_tail_only() {
+  local stat_f="$CURRENT_CASE_DIR/object_stat_before.json"
+  local args=(object stat --bucket "$TC_B" --object "$TC_K")
+  [ -n "$TC_V1" ] && args+=(--object-version "$TC_V1")
+  radmin "${args[@]}" > "$stat_f" || case_error "object_stat_failed"
+  local got want
+  got="$(jq -c '{head_size: .manifest.head_size, size: .size, prefix: .manifest.prefix}' "$stat_f")"
+  want="$(jq -nc --argjson size "$((TC_PARTS * TC_PART_MIB * 1048576))" \
+    --arg prefix "${TC_K}.$(cat "$CURRENT_CASE_DIR/upload_id.txt")" '{head_size: 0, size: $size, prefix: $prefix}')"
+  if [ "$got" != "$want" ]; then
+    record_assertion "FAIL" "multipart_tail_only" "$got" "$want" "$stat_f"
+    case_error "multipart_tail_not_proven"
+  fi
+  record_assertion "PASS" "multipart_tail_only" "$got" "$want" "$stat_f"
+}
+
 # Writes the sorted COLD pool objects of the bucket (by bucket marker) to $CURRENT_CASE_DIR/cold_<label>.txt.
 tc_cold_list() {
   local marker="$1" label="$2"
@@ -141,10 +159,7 @@ tc_race() {
   TC_MARKER="$(radmin bucket stats --bucket "$TC_B" | jq -r '.marker // empty')"
   [ -n "$TC_MARKER" ] || case_error "bucket_marker_missing"
 
-  local tail_pool="" tail_prefix="" tail_oids=() tail_sel=""
-  get_proven_tail_set "$TC_B" "$TC_K" multipart "$TC_PARTS" "$((TC_PART_MIB * 1048576))" \
-    "$(cat "$CURRENT_CASE_DIR/upload_id.txt")" tail_pool tail_prefix tail_oids tail_sel "before" \
-    || case_error "multipart_tail_not_proven"
+  tc_assert_tail_only
 
   cli_discover "$TC_B" "$TC_BID" "$TC_K" "$TC_V1" "disc"
   TC_G1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
