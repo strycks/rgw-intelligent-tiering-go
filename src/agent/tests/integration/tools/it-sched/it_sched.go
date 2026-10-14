@@ -1,5 +1,5 @@
 // Purpose: Schedule inspection and manipulation tool for integration tests (it-sched).
-// Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §9.1.
+// Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §9.1; docs/PLANS/sched-scale/FIX_v1.md §3.6.
 // Key Invariant: Output single-line JSON with sorted keys; error to stderr with exit code 1.
 // Boundary: Uses store.LibradosConn and store.ScheduleStore; requires librados build tag.
 
@@ -211,25 +211,31 @@ func runMkEmpty(args []string) error {
 	var firstErr atomic.Pointer[error]
 	var wg sync.WaitGroup
 
+	stores := make([]store.ScheduleStore, 0, *concurrency)
 	for w := 0; w < *concurrency; w++ {
 		s, err := conn.NewSchedulerStores(*ns)
 		if err != nil {
 			return fmt.Errorf("create scheduler store: %w", err)
 		}
+		stores = append(stores, s)
+	}
+	// All stores are open before any worker starts, so an open error never leaves a worker
+	// running while the deferred conn.Close destroys the ioctxs.
+	for _, s := range stores {
 		wg.Add(1)
-		go func(store store.ScheduleStore) {
+		go func(st store.ScheduleStore) {
 			defer wg.Done()
 			for t := range taskCh {
 				if ctx.Err() != nil {
 					return
 				}
 				oid := fmt.Sprintf("%d..%s.0.%d", *day, *bucket, t.i)
-				if err := store.Insert(ctx, oid, "x"); err != nil {
+				if err := st.Insert(ctx, oid, "x"); err != nil {
 					firstErr.CompareAndSwap(nil, &err)
 					cancel()
 					return
 				}
-				if err := store.DeleteKey(ctx, oid, "x"); err != nil {
+				if err := st.DeleteKey(ctx, oid, "x"); err != nil {
 					firstErr.CompareAndSwap(nil, &err)
 					cancel()
 					return

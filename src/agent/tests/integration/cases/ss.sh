@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Purpose: Integration test cases for scheduler scale, oid reaper and agent shards (I-SS-01..I-SS-03).
-# Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §9.2.
+# Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §9.2; docs/PLANS/sched-scale/FIX_v1.md §3.7.
 # Key Invariant: I-SS-01 has no OBSERVED path; I-SS-02 (a_dispatch_fast) and I-SS-03 (all_committed) have single-assertion OBSERVED downgrade.
 # Boundary: Exercises version guard, empty OID background reaper, and static agent sharding against Ceph cluster.
 
@@ -113,8 +113,8 @@ I_SS_02() {
   local E=3000
   local empty_bucket="it-ss-empty-${RANDOM}"
 
-  run_cmd mk_empty -- "$it_sched" mk-empty --config "${WS}/agent.json" --ns "$NS" --day "$((D-1))" --bucket "$empty_bucket" --count "$E" --concurrency 16
   register_cleanup rm_empty -- "$it_sched" rm-prefix --config "${WS}/agent.json" --ns "$NS" --prefix "$((D-1))..${empty_bucket}"
+  run_cmd mk_empty -- "$it_sched" mk-empty --config "${WS}/agent.json" --ns "$NS" --day "$((D-1))" --bucket "$empty_bucket" --count "$E" --concurrency 16
 
   wait_day_closed "$D"
 
@@ -223,7 +223,7 @@ with open(run_stdout) as f:
 t_a = int(t_a_str) if t_a_str else 0
 a_committed = (t_a > 0)
 
-# a_before_reap_done: last metrics before t_a_ms has schedule_oid_removed < 3000 (treated as 0 if there is no line)
+# a_before_reap_done: last metrics before t_a_ms has schedule_oid_removed < 3000 (if no line, treat as 0)
 last_removed_before_a = 0
 for m in metrics_lines:
     if "ts" in m and parse_iso(m["ts"]) <= t_a:
@@ -234,7 +234,7 @@ a_before_reap_done = (last_removed_before_a < 3000)
 a_delay = (t_a - t_start) if a_committed else 999999
 a_dispatch_fast = (a_committed and a_delay <= 60000)
 
-# reap_rate_bounded: every metrics line m: schedule_oid_removed(m) <= 20 * (ts(m) - t_start)/1000 + 20 + 2
+# reap_rate_bounded: each metrics line m: schedule_oid_removed(m) <= 20 * (ts(m) - t_start)/1000 + 20 + 2
 rate_bounded = True
 for m in metrics_lines:
     if "ts" in m:
@@ -434,71 +434,72 @@ print(len(found))
 
   local eval_res
   eval_res=$(python3 -c '
-import sys, json
+# I-SS-03 eval (sched-scale FIX_v1 3.7.2)
+import json, sys
 
-shard0_keys = set(sys.argv[1:7])
-shard1_keys = set(sys.argv[7:13])
-all_keys = shard0_keys | shard1_keys
-f0 = sys.argv[13]
-f1 = sys.argv[14]
-rc0 = int(sys.argv[15])
-rc1 = int(sys.argv[16])
+shard_keys = [set(sys.argv[1:7]), set(sys.argv[7:13])]
+selected = shard_keys[0] | shard_keys[1]
+files = [sys.argv[13], sys.argv[14]]
+rcs = [int(sys.argv[15]), int(sys.argv[16])]
 
-def read_jobs_and_metrics(fn):
-    jobs = []
-    metrics = []
+def read_events(fn):
+    jobs, metrics = [], []
     try:
         with open(fn) as f:
             for line in f:
                 line = line.strip()
-                if not line: continue
+                if not line:
+                    continue
                 try:
                     d = json.loads(line)
-                    if d.get("event") == "job":
-                        jobs.append(d)
-                    elif d.get("event") == "metrics":
-                        metrics.append(d)
-                except: pass
-    except: pass
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                if d.get("event") == "job":
+                    jobs.append(d)
+                elif d.get("event") == "metrics":
+                    metrics.append(d)
+    except OSError:
+        pass
     return jobs, metrics
 
-jobs0, metrics0 = read_jobs_and_metrics(f0)
-jobs1, metrics1 = read_jobs_and_metrics(f1)
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
 
-# all_committed: 12 keys committed across both agents
-committed0 = set(j.get("key_hex") for j in jobs0 if j.get("result") == "committed" and j.get("key_hex") in all_keys)
-committed1 = set(j.get("key_hex") for j in jobs1 if j.get("result") == "committed" and j.get("key_hex") in all_keys)
-all_committed = (len(committed0 | committed1) == 12)
+def owned(d, i):
+    s = d.get("shard")
+    return is_int(s) and s >= 0 and s % 2 == i
 
-# owner_only: every job line of agent i, every key, has shard % 2 = i
-# jobs of agent 0 with tracked keys must be in shard0_keys
-# jobs of agent 1 with tracked keys must be in shard1_keys
-owner_only0 = all(j.get("key_hex") in shard0_keys for j in jobs0 if j.get("key_hex") in all_keys)
-owner_only1 = all(j.get("key_hex") in shard1_keys for j in jobs1 if j.get("key_hex") in all_keys)
-owner_only = (owner_only0 and owner_only1)
+def identity(d):
+    return (d.get("tenant"), d.get("bucket_instance"), d.get("shard_version"), d.get("shard"), d.get("key_hex"))
 
-# no_double_commit: no key has a committed line in both agents
-no_double_commit = (len(committed0 & committed1) == 0)
+events = [read_events(fn) for fn in files]
+jobs = [events[0][0], events[1][0]]
+metrics = [events[0][1], events[1][1]]
 
-# foreign_counted: last metrics of every agent has schedule_oid_foreign >= 1
-last_m0 = metrics0[-1] if metrics0 else {}
-last_m1 = metrics1[-1] if metrics1 else {}
-foreign_counted = (last_m0.get("schedule_oid_foreign", 0) >= 1 and last_m1.get("schedule_oid_foreign", 0) >= 1)
-
-# agents_exit_zero: both exit 0
-agents_exit_zero = (rc0 == 0 and rc1 == 0)
+committed_selected = set(d.get("key_hex") for i in (0, 1) for d in jobs[i] if d.get("result") == "committed" and d.get("key_hex") in selected)
+owner_violations = sum(1 for i in (0, 1) for d in jobs[i] if not owned(d, i))
+committed_ids = [set(identity(d) for d in jobs[i] if d.get("result") == "committed") for i in (0, 1)]
+double = committed_ids[0] & committed_ids[1]
+last = [m[-1] if m else {} for m in metrics]
+foreign = [l.get("schedule_oid_foreign", 0) for l in last]
 
 out = {
-    "all_committed": all_committed,
-    "committed_count": len(committed0 | committed1),
-    "owner_only": owner_only,
-    "no_double_commit": no_double_commit,
-    "foreign_counted": foreign_counted,
-    "foreign0": last_m0.get("schedule_oid_foreign", 0),
-    "foreign1": last_m1.get("schedule_oid_foreign", 0),
-    "agents_exit_zero": agents_exit_zero,
+    "all_committed": len(committed_selected) == 12,
+    "committed_count": len(committed_selected),
+    "owner_only": owner_violations == 0,
+    "owner_violations": owner_violations,
+    "job_lines0": len(jobs[0]),
+    "job_lines1": len(jobs[1]),
+    "no_double_commit": len(double) == 0,
+    "double_count": len(double),
+    "foreign_counted": all(is_int(x) and x >= 1 for x in foreign),
+    "foreign0": foreign[0],
+    "foreign1": foreign[1],
+    "agents_exit_zero": rcs == [0, 0],
 }
-print(json.dumps(out))
+print(json.dumps(out, sort_keys=True))
 ' "${keys_shard0_hex[@]}" "${keys_shard1_hex[@]}" "$agent0_out" "$agent1_out" "$rc0" "$rc1")
 
   local ok_all_comm ok_owner ok_no_double ok_foreign ok_exit
@@ -509,8 +510,8 @@ print(json.dumps(out))
   ok_exit=$(jq -r '.agents_exit_zero' <<< "$eval_res")
 
   record_assertion "all_committed" "12" "$(jq -r '.committed_count' <<< "$eval_res")" "$ok_all_comm"
-  record_assertion "owner_only" "true" "$ok_owner" "$ok_owner"
-  record_assertion "no_double_commit" "true" "$ok_no_double" "$ok_no_double"
+  record_assertion "owner_only" "0 violations" "violations=$(jq -r '.owner_violations' <<< "$eval_res"),lines0=$(jq -r '.job_lines0' <<< "$eval_res"),lines1=$(jq -r '.job_lines1' <<< "$eval_res")" "$ok_owner"
+  record_assertion "no_double_commit" "0" "$(jq -r '.double_count' <<< "$eval_res")" "$ok_no_double"
   record_assertion "foreign_counted" ">=1" "agent0=$(jq -r '.foreign0' <<< "$eval_res"),agent1=$(jq -r '.foreign1' <<< "$eval_res")" "$ok_foreign"
   record_assertion "agents_exit_zero" "0" "rc0=${rc0},rc1=${rc1}" "$ok_exit"
 
