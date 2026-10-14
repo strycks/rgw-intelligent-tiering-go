@@ -2,7 +2,7 @@
 // Inputs/Outputs: Requests -> SAL Driver calls -> Response with structured outcomes and snapshots.
 // Ownership: Manages Ceph Driver lifecycle and native RGW transition calls.
 // What it does NOT do: Does not bind Unix domain sockets, does not manage Worker queues.
-// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §6, FIX_v1.md §3.6
+// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §6, FIX_v1.md §3.6, docs/PLANS/transition-nopostcheck/PLAN_v1.md §3, §5
 
 #include "sal_backend.h"
 
@@ -31,6 +31,9 @@
 #include "index_lookup.h"
 #include "protocol.h"
 #include "test_hooks.h"
+
+// Invariant: TNP2: defined by ceph-patches/0002; an unpatched Ceph build fails to link here.
+extern "C" const int rgw_tier_transition_obj_reports_canceled;
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -533,6 +536,12 @@ int init_sal(const Config& cfg, SalContext* out_ctx, std::string* err_msg) {
             << " rados_osd_op_timeout=" << g_conf().get_val<std::chrono::seconds>("rados_osd_op_timeout").count()
             << " rados_mon_op_timeout=" << g_conf().get_val<std::chrono::seconds>("rados_mon_op_timeout").count()
             << std::endl;
+
+  // Invariant: TNP2: verify link-time marker symbol value before driver initialization
+  if (rgw_tier_transition_obj_reports_canceled != 1) {
+    if (err_msg) *err_msg = "ceph build lacks transitiond patch 0001 (transition_obj canceled reporting)";
+    return -EINVAL;
+  }
 
   // Initialize prefix provider for logging
   DoutPrefix dpp(out_ctx->cct.get(), dout_subsys, "rgw-tier-transitiond: ");

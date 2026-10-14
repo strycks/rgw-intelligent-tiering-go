@@ -1,0 +1,10 @@
+--- a/src/rgw/driver/rados/rgw_rados.cc
++++ b/src/rgw/driver/rados/rgw_rados.cc
+@@ -10181,3 +10181,7 @@
+   encode_json("time", ut, f);
+ }
+ 
++
++// rgw-tier transitiond patch 0002: link-time marker. rgw-tier-transitiond references this symbol so it cannot
++// be linked against a Ceph build that lacks patch 0001 (transition_obj() reporting a canceled publication).
++extern "C" const int rgw_tier_transition_obj_reports_canceled = 1;
