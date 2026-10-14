@@ -117,14 +117,10 @@ Run harness self-test (33 verification assertions without Ceph/S3):
 ./selftest.sh
 ```
 
-Run the canceled publication experiment (TC01–TC05, `registry_cancel.txt`; spec
-`docs/PLANS/transition-cancel/PLAN_v1.md`) once per binary, then compare both runs:
+Run native transition no-postcheck tests (NP01–NP03):
 ```bash
-IT_REGISTRY_FILE=registry_cancel.txt TC_VARIANT=vanilla DAEMON_TESTHOOKS_BIN=<vanilla testhooks> ./run.sh
-IT_REGISTRY_FILE=registry_cancel.txt TC_VARIANT=cancel DAEMON_TESTHOOKS_BIN=<patched testhooks> ./run.sh
-python3 cancel_report.py "$IT_WS/evidence/<vanilla RUN_ID>" "$IT_WS/evidence/<cancel RUN_ID>" > cancel_report.md
+./run.sh NP01 NP02 NP03
 ```
-The vanilla and patched binaries are built in one separate Ceph source copy, following `../../ceph-patches/README.md`.
 
 ## Special Test Considerations & Operational Warnings
 
@@ -148,6 +144,10 @@ The vanilla and patched binaries are built in one separate Ceph source copy, fol
   - `LK12`: TRANSITION pre-check in both modes (completed, already in target, noncurrent version, stale mtime, missing object)
   - `LK13`: invalid `index_lookup` rejected at startup; default config uses point lookup without discover logs
   - `LK14`: 200-object ramp per mode on vstart; descriptive numbers only, no performance conclusion
+- **Native Transition No-Postcheck Cases (NP01–NP03)**:
+  - `NP01`: happy path unversioned transition across both index lookup modes (`point` and `list`), verifying no postcheck phase in transition log and clean classification.
+  - `NP02`: happy path versioned transition across both index lookup modes (`point` and `list`), verifying object version integrity and cold class transition.
+  - `NP03`: raced cancel classification with patch marker verification, asserting `rc_canceled`, `outcome=STALE`, `error_code=-125`, and preserving uncommitted cold tails without publication.
 - **Pending Tool Warning**: `rgw-tier-index-pending-tool` writes pending entries into a bucket index shard. Run it only on the disposable vstart test cluster.
 
 ## Evidence Layout

@@ -507,7 +507,7 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
 
   is_race=false
   case "$cid" in
-    R*|H8b|N2|N3|N4|A1|X05|X06|TC02|TC03|TC04) is_race=true ;;
+    R*|H8b|N2|N3|N4|A1|X05|X06|TC02|TC03|TC04|NP03) is_race=true ;;
   esac
 
   if [ "$is_race" = false ]; then
