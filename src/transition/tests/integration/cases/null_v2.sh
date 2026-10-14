@@ -30,7 +30,7 @@ case_N1() {
 
   # Compare mtime_ns with the mtime of the null version per FIX_v5 §7.6
   local head_null_out
-  head_null_out="$(s3 head-object --bucket "$b" --key "$k" --version-id "null")"
+  head_null_out="$(s3 head-object --bucket "$b" --key "$k" --version-id="null")"
   local s3_null_mtime
   s3_null_mtime="$(echo "$head_null_out" | jq -r .LastModified)"
   local s3_null_ns
@@ -160,29 +160,29 @@ case_N4() {
   echo "c1 $c1" > "$CURRENT_CASE_DIR/md5.txt"
   s3 put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled >/dev/null
 
-  hook_arm "postcheck"
+  hook_arm "post_transition"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" || true &
   local cli_pid=$!
   register_bg_pid "$cli_pid"
 
-  hook_wait "postcheck" 30
+  hook_wait "post_transition" 30
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
-  hook_release "postcheck"
+  hook_release "post_transition"
 
   wait "$cli_pid" 2>/dev/null || true
   unregister_bg_pid "$cli_pid"
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
-  assert_response "$resp" outcome="UNKNOWN"
-  assert_decision "$(jq -r .job_id "$resp")" "row3c"
+  assert_response "$resp" outcome="COMPLETED"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
 
   # Record actual storage class of null and assert md5 per §7.3
   local head_out
-  head_out="$(s3 head-object --bucket "$b" --key "$k" --version-id "null" 2>/dev/null || true)"
+  head_out="$(s3 head-object --bucket "$b" --key "$k" --version-id="null" 2>/dev/null || true)"
   local actual_class
   actual_class="$(echo "$head_out" | jq -r '.StorageClass // "STANDARD"')"
   echo "null_actual_class=$actual_class" > "$CURRENT_CASE_DIR/null_class.txt"
-  record_assertion "PASS" "s3_class_recorded" "$actual_class" "recorded" "head-object"
+  assert_eq "s3_null_class" "$actual_class" "$COLD_CLASS" "head-object"
 
   local actual_md5
   actual_md5="$(md5_of "$b" "$k" "null" || true)"
@@ -209,7 +209,7 @@ case_N5() {
   s3 put-bucket-versioning --bucket "$b" --versioning-configuration Status=Enabled >/dev/null
   echo "content-n5-v1" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
 
-  s3 delete-object --bucket "$b" --key "$k" --version-id "null" >/dev/null
+  s3 delete-object --bucket "$b" --key "$k" --version-id="null" >/dev/null
 
   cli_discover "$b" "$bid" "$k" "null" "disc" || true
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "null" "" "main" || true

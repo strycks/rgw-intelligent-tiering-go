@@ -23,7 +23,8 @@ write_h8b_observations() {
   local upload_id="${11:-}"
   local t_old_pfx="${12:-}"
   local t_new_pfx="${13:-}"
-  local helper_checks="${14:-{}}"
+  local helper_checks="${14:-}"
+  [ -n "$helper_checks" ] || helper_checks="{}"
   local gc_rounds="${15:-1}"
   local stderr_lines="${16:-0}"
   local final_verdict="${17:-inconclusive}"
@@ -144,7 +145,7 @@ case_H8a() {
     stderr_lines_before="$(wc -l < "$main_err")"
   fi
 
-  # Execute transition expected G1 -> must return UNKNOWN row8
+  # Execute transition expected G1 -> must return UNKNOWN rc_enoent
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" || true
   local resp="$CURRENT_CASE_DIR/responses/main.json"
 
@@ -156,7 +157,7 @@ case_H8a() {
   fi
 
   assert_response "$resp" outcome="UNKNOWN" error_code=-2 present=1 mtime_ns="$g1" storage_class="STANDARD"
-  assert_decision "main" "$(jq -r .job_id "$resp")" "row8"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "rc_enoent"
 
   if grep -q "fail to read object data, ret = -2" "$stderr_window_file"; then
     record_assertion "PASS" "stderr_enoent_logged" "logged" "logged" "$stderr_window_file"
@@ -178,7 +179,7 @@ case_H8a() {
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "retry" || true
   local resp_ret="$CURRENT_CASE_DIR/responses/retry.json"
   assert_response "$resp_ret" outcome="UNKNOWN" error_code=-2
-  assert_decision "main" "$(jq -r .job_id "$resp_ret")" "row8"
+  assert_decision "main" "$(jq -r .job_id "$resp_ret")" "rc_enoent"
 
   daemon_stop
 
@@ -275,7 +276,7 @@ case_H8b() {
   # Step 3: Arm hook and launch background transition
   hook_arm "pretransition"
   local main_job_id="job_main_${RANDOM}"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" "$main_job_id" || true &
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" "120s" "$main_job_id" || true &
   local cli_pid=$!
   register_bg_pid "$cli_pid"
 
@@ -488,7 +489,7 @@ print(json.dumps(checks))
 
   # Step 7: Retry transition in ALL branches per §9.3 step 8
   local retry_job_id="job_retry_${RANDOM}"
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "retry" "$retry_job_id" || true
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "retry" "120s" "$retry_job_id" || true
   local resp_ret="$CURRENT_CASE_DIR/responses/retry.json"
   local retry_out="" retry_dec=""
   if [ -f "$resp_ret" ]; then
@@ -572,23 +573,32 @@ print(json.dumps(checks))
   fi
 
   local final_verdict="inconclusive"
-  if [ "$main_out" = "UNKNOWN" ] && [ "$main_dec" = "row8" ]; then
+  if [ "$main_out" = "UNKNOWN" ] && [ "$main_dec" = "rc_enoent" ]; then
     if [ "$enoent_stderr_seen" = "true" ]; then
       record_assertion "PASS" "h8b_enoent_stderr_logged" "logged" "logged" "$stderr_window_file"
-      record_assertion "PASS" "h8b_expected_row8" "row8" "row8" "$resp"
+      record_assertion "PASS" "h8b_expected_rc_enoent" "rc_enoent" "rc_enoent" "$resp"
+      assert_response "$resp" outcome="UNKNOWN" error_code=-2 mtime_ns="$g1"
+      local retry_ok_val=0
+      if [ "$retry_out" = "COMPLETED" ] || [ "$retry_out" = "ALREADY_IN_TARGET" ]; then
+        retry_ok_val=1
+      fi
+      assert_eq "h8b_retry_outcome_ok" "$retry_ok_val" "1" "$resp_ret"
+      local sc_cold
+      sc_cold="$(head_json "$b" "$k" | jq -r '.StorageClass // "STANDARD"')"
+      assert_eq "h8b_s3_class_cold" "$sc_cold" "$COLD_CLASS" "head-object"
       final_verdict="pass"
     else
       record_assertion "FAIL" "h8b_enoent_stderr_logged" "missing" "logged" "$stderr_window_file"
       final_verdict="fail"
     fi
-  elif [ "$main_out" = "COMPLETED" ]; then
+  elif [ "$main_out" = "COMPLETED" ] || [ "$main_dec" = "rc_ok" ]; then
     mark_inconclusive "h8b_main_not_stale: COMPLETED"
     final_verdict="inconclusive"
-  elif [[ "$main_dec" =~ ^(row1|row4b|pre_expected_mtime_mismatch)$ ]] || [ "$main_out" = "STALE" ]; then
+  elif [[ "$main_dec" =~ ^(rc_canceled|pre_expected_mtime_mismatch)$ ]] || [ "$main_out" = "STALE" ]; then
     mark_inconclusive "branch_stale_observed"
     final_verdict="inconclusive"
   else
-    record_assertion "FAIL" "h8b_expected_row8_missed" "$main_out:$main_dec" "UNKNOWN:row8" "$resp"
+    record_assertion "FAIL" "h8b_expected_rc_enoent_missed" "$main_out:$main_dec" "UNKNOWN:rc_enoent" "$resp"
     final_verdict="fail"
   fi
 

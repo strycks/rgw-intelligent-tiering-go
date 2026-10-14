@@ -1453,7 +1453,7 @@ large_object_prepare() {
       decision_found="$(echo "$poll_out" | jq -r '.decision // empty' 2>/dev/null || echo "")"
     fi
 
-    if [ $trans_rc -ne 0 ] || [ "$trans_outcome" != "COMPLETED" ] || [ "$decision_found" != "row5" ]; then
+    if [ $trans_rc -ne 0 ] || [ "$trans_outcome" != "COMPLETED" ] || [ "$decision_found" != "rc_ok" ]; then
       _lop_reason="sample_validation_failed(rc=$trans_rc,outcome=$trans_outcome,decision=$decision_found)"
       _lop_measure_err=1
       s3 delete-object --bucket "$m_b" --key "$k" >/dev/null 2>&1 || true

@@ -42,7 +42,7 @@ case_T1() {
   local cli_exit_code=0
   local cli_err="$CURRENT_CASE_DIR/t1_cli.err"
 
-  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" "$t1_job_id" "1s" || cli_exit_code=$?
+  cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main" "1s" "$t1_job_id" || cli_exit_code=$?
   assert_cli_exit "$cli_exit_code" "5"
 
   local last_err=""
@@ -107,22 +107,24 @@ case_T1() {
 
   daemon_stop
 
-  # Assert decision log for timed out request is row5 and outcome is COMPLETED
-  assert_decision "main" "$t1_job_id" "row5"
-  local main_stdout="$CURRENT_CASE_DIR/daemon/01-main/stdout"
+  # Assert decision log for timed out request is rc_ok and outcome is COMPLETED
+  assert_decision "main" "$t1_job_id" "rc_ok"
   local t1_completed=0
-  if [ -f "$main_stdout" ]; then
+  local found_stdout=""
+  for out_f in "$CURRENT_CASE_DIR"/daemon/*/stdout; do
+    [ -f "$out_f" ] || continue
     while IFS= read -r line; do
       if echo "$line" | jq -e --arg j "$t1_job_id" 'select(.job_id == $j and .outcome == "COMPLETED")' >/dev/null 2>&1; then
         t1_completed=1
-        break
+        found_stdout="$out_f"
+        break 2
       fi
-    done < <(grep '"event":"transition"' "$main_stdout" 2>/dev/null || true)
-  fi
+    done < <(grep '"event":"transition"' "$out_f" 2>/dev/null || true)
+  done
   if [ $t1_completed -eq 1 ]; then
-    record_assertion "PASS" "t1_outcome_log_completed" "COMPLETED" "COMPLETED" "$main_stdout"
+    record_assertion "PASS" "t1_outcome_log_completed" "COMPLETED" "COMPLETED" "$found_stdout"
   else
-    record_assertion "FAIL" "t1_outcome_log_completed" "missing" "COMPLETED" "$main_stdout"
+    record_assertion "FAIL" "t1_outcome_log_completed" "missing" "COMPLETED" "$CURRENT_CASE_DIR/daemon"
   fi
 
   assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
@@ -737,7 +739,7 @@ case_S1() {
   cat <<'EOF' > "$py_script"
 import socket, sys, time, json, os, subprocess, threading, struct
 sys.path.insert(0, sys.argv[7])
-from wire_decode import decode_request, decode_response
+from wire_decode import decode_request, decode_response, encode_request
 
 sock_path = sys.argv[1]
 b = sys.argv[2]
@@ -789,6 +791,7 @@ par_json = {}
 
 def run_parallel():
     global t_done, par_rc, par_json
+    psock = None
     try:
         psock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         psock.connect(sock_path)
@@ -815,7 +818,6 @@ def run_parallel():
                 if not chunk:
                     break
                 resp_buf.extend(chunk)
-        psock.close()
         t_done = time.monotonic()
 
         raw_resp = bytes(resp_buf)
@@ -830,6 +832,12 @@ def run_parallel():
         sys.stderr.write(f"Parallel client error: {e}\n")
         t_done = time.monotonic()
         par_rc = 1
+    finally:
+        if psock:
+            try:
+                psock.close()
+            except Exception:
+                pass
 
 th = threading.Thread(target=run_parallel)
 th.start()

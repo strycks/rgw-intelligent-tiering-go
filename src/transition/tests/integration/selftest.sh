@@ -409,7 +409,7 @@ if [ "$op" = "transition" ]; then
                   exit 0
                   ;;
                 completed)
-                  echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"row5\"}" >> "$inv_dir/stdout"
+                  echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"rc_ok\"}" >> "$inv_dir/stdout"
                   echo "{\"outcome\":\"COMPLETED\",\"job_id\":\"${job_id:-job_stub}\"}"
                   exit 0
                   ;;
@@ -419,17 +419,17 @@ if [ "$op" = "transition" ]; then
                   exit 0
                   ;;
                 missing_stderr)
-                  echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"row8\"}" >> "$inv_dir/stdout"
+                  echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"rc_enoent\"}" >> "$inv_dir/stdout"
                   echo "{\"outcome\":\"UNKNOWN\",\"error_code\":-2,\"job_id\":\"${job_id:-job_stub}\",\"mtime_ns\":\"1700000000000000000\",\"storage_class\":\"STANDARD\"}"
                   exit 0
                   ;;
                 *)
                   if [ "${job_id:-}" = "job_retry"* ] || [ -f "$rd/responses/main.json" ]; then
-                    echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"row5\"}" >> "$inv_dir/stdout"
+                    echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"rc_ok\"}" >> "$inv_dir/stdout"
                     echo "{\"outcome\":\"COMPLETED\",\"job_id\":\"${job_id:-job_stub}\"}"
                     exit 0
                   else
-                    echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"row8\"}" >> "$inv_dir/stdout"
+                    echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"rc_enoent\"}" >> "$inv_dir/stdout"
                     echo "fail to read object data, ret = -2" >> "$inv_dir/stderr"
                     echo "{\"outcome\":\"UNKNOWN\",\"error_code\":-2,\"job_id\":\"${job_id:-job_stub}\",\"mtime_ns\":\"1700000000000000000\",\"storage_class\":\"STANDARD\"}"
                     exit 0
@@ -446,7 +446,7 @@ if [ "$op" = "transition" ]; then
         if [ -f "$rd/last_inv_dir" ]; then
           inv_dir="$(cat "$rd/last_inv_dir")"
           if [ -d "$inv_dir" ]; then
-            echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"row5\"}" >> "$inv_dir/stdout"
+            echo "{\"event\":\"transition\",\"job_id\":\"${job_id:-job_stub}\",\"decision\":\"rc_ok\"}" >> "$inv_dir/stdout"
           fi
         fi
       fi
@@ -1440,12 +1440,12 @@ p30_had_pending=0
   REGISTERED_DAEMON_PIDS["$p30_dpid"]="$p30_dpid"
 
   # Assert decision while daemon is running but before decision logged -> pending
-  assert_decision "01-main" "job_shutdown" "row5"
+  assert_decision "01-main" "job_shutdown" "rc_ok"
 )
 [ -f "$p30_case_dir/pending_decisions.tsv" ] && grep -q "job_shutdown" "$p30_case_dir/pending_decisions.tsv" && p30_had_pending=1
 
 # Decision appears at shutdown
-echo '{"event": "transition", "job_id": "job_shutdown", "decision": "row5"}' >> "$p30_case_dir/daemon/01-main/stdout"
+echo '{"event": "transition", "job_id": "job_shutdown", "decision": "rc_ok"}' >> "$p30_case_dir/daemon/01-main/stdout"
 kill "$p30_dpid" 2>/dev/null || true
 wait "$p30_dpid" 2>/dev/null || true
 echo 0 > "$p30_case_dir/daemon/01-main/exit_code"
@@ -1463,7 +1463,7 @@ echo 0 > "$p30_case_dir/daemon/01-main/exit_code"
 )
 
 p30_pending_resolved=0
-if [ $p30_had_pending -eq 1 ] && [ -f "$p30_case_dir/assertions.txt" ] && grep -q "PASS.*decision.*row5" "$p30_case_dir/assertions.txt" 2>/dev/null; then
+if [ $p30_had_pending -eq 1 ] && [ -f "$p30_case_dir/assertions.txt" ] && grep -q "PASS.*decision.*rc_ok" "$p30_case_dir/assertions.txt" 2>/dev/null; then
   if [ ! -f "$p30_case_dir/pending_decisions.tsv" ] || [ ! -s "$p30_case_dir/pending_decisions.tsv" ]; then
     p30_pending_resolved=1
   fi

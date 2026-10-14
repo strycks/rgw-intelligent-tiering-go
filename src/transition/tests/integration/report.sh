@@ -417,11 +417,11 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
           dec="$(get_decision_from_log "$out_stdout" "$jid")"
 
           if [ -z "$dec" ]; then
-            echo "- **VIOLATION:** Case \`$cid\` response \`$rf_base\` is COMPLETED but has missing decision in log (expected row5)"
+            echo "- **VIOLATION:** Case \`$cid\` response \`$rf_base\` is COMPLETED but has missing decision in log (expected rc_ok)"
             missing_decision_count=$((missing_decision_count + 1))
             regression_violations=$((regression_violations + 1))
-          elif [ "$dec" != "row5" ]; then
-            echo "- **VIOLATION:** Case \`$cid\` response \`$rf_base\` is COMPLETED but decision is \`$dec\` (expected row5)"
+          elif [ "$dec" != "rc_ok" ]; then
+            echo "- **VIOLATION:** Case \`$cid\` response \`$rf_base\` is COMPLETED but decision is \`$dec\` (expected rc_ok)"
             regression_violations=$((regression_violations + 1))
           fi
         fi
@@ -430,10 +430,10 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
   done
 done
 
-# 3. No case other than H8a/H8b has decision row8 (across all responses, logs and assertions)
+# 3. No case other than H8a/H8b/X05 has decision rc_enoent (across all responses, logs and assertions)
 for ((i=0; i<TOTAL_RESULTS; i++)); do
   cid="$(jq -r ".results[$i].id" "$MANIFEST")"
-  if [ "$cid" != "H8a" ] && [ "$cid" != "H8b" ]; then
+  if [ "$cid" != "H8a" ] && [ "$cid" != "H8b" ] && [ "$cid" != "X05" ]; then
     c_dir="$EV_DIR/$cid"
 
     # Scan all responses
@@ -460,8 +460,8 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
       if [ -n "$inv_id" ]; then
         out_stdout="$c_dir/daemon/$inv_id/stdout"
         dec="$(get_decision_from_log "$out_stdout" "$jid")"
-        if [ "$dec" = "row8" ]; then
-          echo "- **VIOLATION:** Non-H8 case \`$cid\` response \`$rf_base\` produced decision \`row8\`"
+        if [ "$dec" = "rc_enoent" ]; then
+          echo "- **VIOLATION:** Non-H8/X05 case \`$cid\` response \`$rf_base\` produced decision \`rc_enoent\`"
           regression_violations=$((regression_violations + 1))
         fi
       fi
@@ -472,35 +472,45 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
     c_stdouts=("$c_dir/daemon/"*/stdout)
     shopt -u nullglob
     for sf in "${c_stdouts[@]}"; do
-      if grep -q '"decision"[[:space:]]*:[[:space:]]*"row8"' "$sf" 2>/dev/null; then
-        echo "- **VIOLATION:** Non-H8 case \`$cid\` produced decision \`row8\` in log \`$(basename "$(dirname "$sf")")/stdout\`"
+      if grep -q '"decision"[[:space:]]*:[[:space:]]*"rc_enoent"' "$sf" 2>/dev/null; then
+        echo "- **VIOLATION:** Non-H8/X05 case \`$cid\` produced decision \`rc_enoent\` in log \`$(basename "$(dirname "$sf")")/stdout\`"
         regression_violations=$((regression_violations + 1))
       fi
     done
 
     # Check assertions.txt
     if [ -f "$c_dir/assertions.txt" ]; then
-      if grep -q ' decision actual=<row8>' "$c_dir/assertions.txt" 2>/dev/null; then
-        echo "- **VIOLATION:** Non-H8 case \`$cid\` produced decision \`row8\` in assertion log"
+      if grep -q ' decision actual=<rc_enoent>' "$c_dir/assertions.txt" 2>/dev/null; then
+        echo "- **VIOLATION:** Non-H8/X05 case \`$cid\` produced decision \`rc_enoent\` in assertion log"
         regression_violations=$((regression_violations + 1))
       fi
     fi
   fi
 done
 
-# 4. Non-race cases must not have row3b, row3c, row4b, pre_head_missing, pre_index_head_class_mismatch
-non_race_prohibited=(row3b row3c row4b pre_head_missing pre_index_head_class_mismatch)
+# 4. Prohibit legacy row* decisions everywhere; non-race cases must not have rc_canceled, pre_head_missing, pre_index_head_class_mismatch
+non_race_prohibited=(rc_canceled pre_head_missing pre_index_head_class_mismatch)
 for ((i=0; i<TOTAL_RESULTS; i++)); do
   cid="$(jq -r ".results[$i].id" "$MANIFEST")"
+  c_dir="$EV_DIR/$cid"
+
+  # Scan for any row* decision in all cases (strict regression against legacy classification)
+  shopt -s nullglob
+  c_stdouts=("$c_dir/daemon/"*/stdout)
+  shopt -u nullglob
+  for sf in "${c_stdouts[@]}"; do
+    if grep -qE '"decision"[[:space:]]*:[[:space:]]*"row[0-9]' "$sf" 2>/dev/null; then
+      echo "- **VIOLATION:** Case \`$cid\` produced legacy row* decision in log \`$(basename "$(dirname "$sf")")/stdout\`"
+      regression_violations=$((regression_violations + 1))
+    fi
+  done
+
   is_race=false
   case "$cid" in
-    R*|H8b|N2|N3|N4|A1|X05|X06) is_race=true ;;
+    R*|H8b|N2|N3|N4|A1|X05|X06|TC02|TC03|TC04) is_race=true ;;
   esac
 
   if [ "$is_race" = false ]; then
-    c_dir="$EV_DIR/$cid"
-
-    # Scan all responses
     shopt -s nullglob
     c_resp_files=()
     for rf in "$c_dir/responses/"*.json; do
@@ -649,7 +659,7 @@ with open("'"$sf"'") as f:
 done
 
 if [ $regression_violations -eq 0 ] && [ $missing_decision_count -eq 0 ]; then
-  echo "All regression checks passed. No unexpected row8 or race decisions observed."
+  echo "All regression checks passed. No unexpected rc_enoent or race decisions observed."
 fi
 
 cat <<EOF
@@ -691,18 +701,18 @@ if [ -d "$EV_DIR/H8a" ]; then
 
   main_resp="$EV_DIR/H8a/responses/main.json"
   h8a_out=""
-  h8a_err=""
+  _h8a_err=""
   if [ -f "$main_resp" ]; then
     h8a_out="$(jq -r '.outcome // empty' "$main_resp" 2>/dev/null || true)"
-    h8a_err="$(jq -r '.error_code // empty' "$main_resp" 2>/dev/null || true)"
+    _h8a_err="$(jq -r '.error_code // empty' "$main_resp" 2>/dev/null || true)"
   fi
 
   h8a_status="$(jq -r '.results[] | select(.id == "H8a") | .status' "$MANIFEST" 2>/dev/null || echo "NOT_RUN")"
 
   if [ $stat_enoent -eq 1 ] && [ $tail_proof_ok -eq 1 ]; then
-    if [ "$h8a_status" = "PASS" ] && [ "$h8a_out" = "UNKNOWN" ] && [ "$h8a_dec" = "row8" ] && [ $stderr_enoent -eq 1 ]; then
+    if [ "$h8a_status" = "PASS" ] && [ "$h8a_out" = "UNKNOWN" ] && [ "$h8a_dec" = "rc_enoent" ] && [ $stderr_enoent -eq 1 ]; then
       eval_h1a="confirmed"
-    elif [ "$h8a_out" != "UNKNOWN" ] || [ "$h8a_dec" != "row8" ]; then
+    elif [ "$h8a_out" != "UNKNOWN" ] || [ "$h8a_dec" != "rc_enoent" ]; then
       eval_h1a="refuted"
     else
       eval_h1a="inconclusive"
@@ -743,9 +753,9 @@ if [ -f "$obs_file" ]; then
 
   if [ "$prereqs_ok" = "true" ] && [ "$has_concrete_values" = "true" ]; then
     # H0
-    if [ "$m_out" = "UNKNOWN" ] && [ "$m_dec" = "row8" ] && [ "$enoent_seen" = "true" ]; then
+    if [ "$m_out" = "UNKNOWN" ] && [ "$m_dec" = "rc_enoent" ] && [ "$enoent_seen" = "true" ]; then
       eval_h0="confirmed"
-    elif [ "$m_out" = "COMPLETED" ] || [ "$m_out" = "ALREADY_IN_TARGET" ] || [ "$m_dec" = "row5" ]; then
+    elif [ "$m_out" = "COMPLETED" ] || [ "$m_out" = "ALREADY_IN_TARGET" ] || [ "$m_dec" = "rc_ok" ]; then
       eval_h0="refuted"
     else
       eval_h0="inconclusive"
@@ -753,9 +763,9 @@ if [ -f "$obs_file" ]; then
     fi
 
     # H1b
-    if [ "$m_out" = "UNKNOWN" ] && [ "$m_dec" = "row8" ] && [ "$r_out" = "COMPLETED" ] && [ "$r_dec" = "row5" ]; then
+    if [ "$m_out" = "UNKNOWN" ] && [ "$m_dec" = "rc_enoent" ] && [ "$r_out" = "COMPLETED" ] && [ "$r_dec" = "rc_ok" ]; then
       eval_h1b="confirmed"
-    elif [ "$enoent_seen" = "false" ] && [ "$m_dec" != "row8" ]; then
+    elif [ "$enoent_seen" = "false" ] && [ "$m_dec" != "rc_enoent" ]; then
       eval_h1b="refuted"
     else
       eval_h1b="inconclusive"
@@ -782,7 +792,7 @@ fi
 cat <<EOF
 | Hypothesis | Status | Evidence Path | Note |
 |---|---|---|---|
-| **H1a** (RADOS ENOENT -> row8 UNKNOWN) | \`$eval_h1a\` | [$ev_h1a]($ev_h1a) | $note_h1a |
+| **H1a** (RADOS ENOENT -> rc_enoent UNKNOWN) | \`$eval_h1a\` | [$ev_h1a]($ev_h1a) | $note_h1a |
 | **H0** (Transition prepare caches state) | \`$eval_h0\` | [$ev_h8b]($ev_h8b) | $note_h0 |
 | **H1b** (Concurrent GC tail removal yields ENOENT) | \`$eval_h1b\` | [$ev_h8b]($ev_h8b) | $note_h1b |
 

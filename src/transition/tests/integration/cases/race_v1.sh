@@ -25,20 +25,20 @@ case_R0() {
   local g1
   g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
-  hook_arm "postcheck"
+  hook_arm "post_transition"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" &
   local cli_pid=$!
   register_bg_pid "$cli_pid"
 
-  hook_wait "postcheck" 30
-  hook_release "postcheck"
+  hook_wait "post_transition" 30
+  hook_release "post_transition"
 
   wait "$cli_pid" 2>/dev/null || true
   unregister_bg_pid "$cli_pid"
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED" mtime_ns="$g1"
-  assert_decision "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
 
   assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
   daemon_stop
@@ -57,24 +57,24 @@ case_R1() {
   local g1
   g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
-  hook_arm "postcheck"
+  hook_arm "post_transition"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" || true &
   local cli_pid=$!
   register_bg_pid "$cli_pid"
 
-  hook_wait "postcheck" 30
+  hook_wait "post_transition" 30
   echo "content-r1-g2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local c2
   c2="$(md5_of "$b" "$k")"
   echo "c2 $c2" > "$CURRENT_CASE_DIR/md5.txt"
-  hook_release "postcheck"
+  hook_release "post_transition"
 
   wait "$cli_pid" 2>/dev/null || true
   unregister_bg_pid "$cli_pid"
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
-  assert_response "$resp" outcome="UNKNOWN" mtime_ns="$g1" id_tag=0
-  assert_decision "$(jq -r .job_id "$resp")" "row4b"
+  assert_response "$resp" outcome="COMPLETED" mtime_ns="$g1" id_tag=1 storage_class="$COLD_CLASS"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
   assert_s3_object "$b" "$k" version=- class="STANDARD" md5="$c2"
 
   # Retry with original expected mtime G1 -> STALE
@@ -99,24 +99,24 @@ case_R2() {
   local g1
   g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
-  hook_arm "postcheck"
+  hook_arm "post_transition"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" || true &
   local cli_pid=$!
   register_bg_pid "$cli_pid"
 
-  hook_wait "postcheck" 30
+  hook_wait "post_transition" 30
   echo "content-r2-g2" | s3 put-object --bucket "$b" --key "$k" --storage-class "$COLD_CLASS" --body /dev/stdin >/dev/null
   local c2
   c2="$(md5_of "$b" "$k")"
   echo "c2 $c2" > "$CURRENT_CASE_DIR/md5.txt"
-  hook_release "postcheck"
+  hook_release "post_transition"
 
   wait "$cli_pid" 2>/dev/null || true
   unregister_bg_pid "$cli_pid"
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
-  assert_response "$resp" outcome="UNKNOWN" mtime_ns="$g1" id_tag=0
-  assert_decision "$(jq -r .job_id "$resp")" "row4b"
+  assert_response "$resp" outcome="COMPLETED" mtime_ns="$g1" id_tag=1 storage_class="$COLD_CLASS"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
   assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c2"
 
   # Retry -> STALE pre_expected_mtime_mismatch
@@ -141,24 +141,24 @@ case_R3() {
   local g1
   g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
-  hook_arm "postcheck"
+  hook_arm "post_transition"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" || true &
   local cli_pid=$!
   register_bg_pid "$cli_pid"
 
-  hook_wait "postcheck" 30
+  hook_wait "post_transition" 30
   echo "content-r3-g2" | s3 put-object --bucket "$b" --key "$k" --storage-class "$COLD_CLASS" --body /dev/stdin >/dev/null
   local c2
   c2="$(md5_of "$b" "$k" "null")"
   echo "c2 $c2" > "$CURRENT_CASE_DIR/md5.txt"
-  hook_release "postcheck"
+  hook_release "post_transition"
 
   wait "$cli_pid" 2>/dev/null || true
   unregister_bg_pid "$cli_pid"
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
-  assert_response "$resp" outcome="UNKNOWN" mtime_ns="$g1" id_tag=0
-  assert_decision "$(jq -r .job_id "$resp")" "row4b"
+  assert_response "$resp" outcome="COMPLETED" mtime_ns="$g1" id_tag=1 storage_class="$COLD_CLASS"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
   assert_s3_object "$b" "$k" version="null" class="$COLD_CLASS" md5="$c2"
 
   # Retry -> STALE
@@ -189,26 +189,26 @@ case_R4() {
   local g1
   g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
-  hook_arm "postcheck"
+  hook_arm "post_transition"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "$g1" "main" &
   local cli_pid=$!
   register_bg_pid "$cli_pid"
 
-  hook_wait "postcheck" 30
+  hook_wait "post_transition" 30
   echo "content-r4-v2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local v2
   v2="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '((.Versions // [])[] | select(.IsLatest == true)) | .VersionId')"
   local c2
   c2="$(md5_of "$b" "$k" "$v2")"
   echo "c2 $c2" >> "$CURRENT_CASE_DIR/md5.txt"
-  hook_release "postcheck"
+  hook_release "post_transition"
 
   wait "$cli_pid" 2>/dev/null || true
   unregister_bg_pid "$cli_pid"
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED"
-  assert_decision "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
 
   assert_s3_object "$b" "$k" version="$v1" class="$COLD_CLASS" md5="$c1"
   assert_s3_object "$b" "$k" version="$v2" class="STANDARD" md5="$c2"
@@ -232,21 +232,21 @@ case_R5() {
   local g1
   g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
-  hook_arm "postcheck"
+  hook_arm "post_transition"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "$g1" "main" || true &
   local cli_pid=$!
   register_bg_pid "$cli_pid"
 
-  hook_wait "postcheck" 30
-  s3 delete-object --bucket "$b" --key "$k" --version-id "$v1" >/dev/null
-  hook_release "postcheck"
+  hook_wait "post_transition" 30
+  s3 delete-object --bucket "$b" --key "$k" --version-id="$v1" >/dev/null
+  hook_release "post_transition"
 
   wait "$cli_pid" 2>/dev/null || true
   unregister_bg_pid "$cli_pid"
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
-  assert_response "$resp" outcome="NOT_FOUND"
-  assert_decision "$(jq -r .job_id "$resp")" "row3"
+  assert_response "$resp" outcome="COMPLETED"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
 
   assert_s3_absent "$b" "$k" version="$v1"
   daemon_stop
@@ -265,21 +265,21 @@ case_R6() {
   local g1
   g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
-  hook_arm "postcheck"
+  hook_arm "post_transition"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "$g1" "main" || true &
   local cli_pid=$!
   register_bg_pid "$cli_pid"
 
-  hook_wait "postcheck" 30
+  hook_wait "post_transition" 30
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
-  hook_release "postcheck"
+  hook_release "post_transition"
 
   wait "$cli_pid" 2>/dev/null || true
   unregister_bg_pid "$cli_pid"
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
-  assert_response "$resp" outcome="NOT_FOUND"
-  assert_decision "$(jq -r .job_id "$resp")" "row3"
+  assert_response "$resp" outcome="COMPLETED"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
 
   assert_s3_absent "$b" "$k" version=-
   daemon_stop
@@ -304,26 +304,26 @@ case_R2x() {
   local g1
   g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
-  hook_arm "postcheck"
+  hook_arm "post_transition"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "$g1" "main" &
   local cli_pid=$!
   register_bg_pid "$cli_pid"
 
-  hook_wait "postcheck" 30
+  hook_wait "post_transition" 30
   echo "content-r2x-v2" | s3 put-object --bucket "$b" --key "$k" --body /dev/stdin >/dev/null
   local v2
   v2="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '((.Versions // [])[] | select(.IsLatest == true)) | .VersionId')"
   local c2
   c2="$(md5_of "$b" "$k" "$v2")"
   echo "c2 $c2" >> "$CURRENT_CASE_DIR/md5.txt"
-  hook_release "postcheck"
+  hook_release "post_transition"
 
   wait "$cli_pid" 2>/dev/null || true
   unregister_bg_pid "$cli_pid"
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED"
-  assert_decision "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
 
   assert_s3_object "$b" "$k" version="$v1" class="$COLD_CLASS" md5="$c1"
   assert_s3_object "$b" "$k" version="$v2" class="STANDARD" md5="$c2"
@@ -350,22 +350,22 @@ case_R3x() {
   local g1
   g1="$(jq -r .mtime_ns "$CURRENT_CASE_DIR/responses/disc.json")"
 
-  hook_arm "postcheck"
+  hook_arm "post_transition"
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "$g1" "main" &
   local cli_pid=$!
   register_bg_pid "$cli_pid"
 
-  hook_wait "postcheck" 30
+  hook_wait "post_transition" 30
   # Delete without version creates a delete marker as current version
   s3 delete-object --bucket "$b" --key "$k" >/dev/null
-  hook_release "postcheck"
+  hook_release "post_transition"
 
   wait "$cli_pid" 2>/dev/null || true
   unregister_bg_pid "$cli_pid"
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED"
-  assert_decision "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
 
   assert_s3_object "$b" "$k" version="$v1" class="$COLD_CLASS" md5="$c1"
   assert_current_version "$b" "$k" "delete-marker"

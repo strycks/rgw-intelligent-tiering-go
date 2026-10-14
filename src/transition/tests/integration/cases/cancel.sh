@@ -14,31 +14,6 @@ TC_PATCH_MARKER="final publication canceled"
 TC_PART_MIB=5
 TC_PARTS=3
 
-# Checks TC_VARIANT and that DAEMON_TESTHOOKS_BIN is the matching binary (the patch adds a log string).
-tc_check_variant() {
-  case "${TC_VARIANT:-}" in
-    vanilla|cancel) ;;
-    *) case_error "tc_variant_invalid:${TC_VARIANT:-unset}" ;;
-  esac
-  local has_marker=0
-  if grep -a -q -F "$TC_PATCH_MARKER" "$DAEMON_TESTHOOKS_BIN"; then
-    has_marker=1
-  fi
-  echo "variant=$TC_VARIANT binary=$DAEMON_TESTHOOKS_BIN has_marker=$has_marker" > "$CURRENT_CASE_DIR/variant.txt"
-  sha256sum "$DAEMON_TESTHOOKS_BIN" >> "$CURRENT_CASE_DIR/variant.txt"
-  if [ "$TC_VARIANT" = "cancel" ] && [ "$has_marker" != "1" ]; then
-    case_error "tc_binary_not_patched"
-  fi
-  if [ "$TC_VARIANT" = "vanilla" ] && [ "$has_marker" != "0" ]; then
-    case_error "tc_binary_patched_for_vanilla"
-  fi
-}
-
-# Picks the expected value for the current variant.
-tc_expect() {
-  if [ "$TC_VARIANT" = "cancel" ]; then echo "$2"; else echo "$1"; fi
-}
-
 # Uploads a multipart object (TC_PARTS x TC_PART_MIB MiB of random data); sets TC_C1 to its md5.
 tc_mp_put() {
   local b="$1" k="$2"
@@ -143,7 +118,9 @@ tc_assert_marker() {
 # Sets TC_B TC_BID TC_K TC_V1 TC_G1 TC_C1 TC_MARKER.
 tc_race() {
   local versioning="$1" k="$2" action="$3"
-  tc_check_variant
+  if ! grep -a -q -F "$TC_PATCH_MARKER" "$DAEMON_TESTHOOKS_BIN"; then
+    case_error "binary_not_patched"
+  fi
   local cfg="$CURRENT_CASE_DIR/config.json"
   it_config "$cfg"
   daemon_start "$DAEMON_TESTHOOKS_BIN" "$cfg"
@@ -195,7 +172,7 @@ case_TC01() {
   tc_race none "obj-tc01" tc_noop
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED" mtime_ns="$TC_G1"
-  assert_decision "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
   assert_s3_object "$TC_B" "$TC_K" version=- class="$COLD_CLASS" md5="$TC_C1"
   tc_assert_cold_grew "$TC_MARKER"
   tc_assert_marker absent
@@ -210,10 +187,10 @@ case_TC02() {
   echo "c2 $c2" >> "$CURRENT_CASE_DIR/md5.txt"
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="STALE" error_code=-125
-  assert_decision "$(jq -r .job_id "$resp")" "$(tc_expect row4 row1)"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_canceled"
   assert_s3_object "$TC_B" "$TC_K" version=- class="STANDARD" md5="$c2"
   tc_assert_cold_unchanged "$TC_MARKER"
-  tc_assert_marker "$(tc_expect absent present)"
+  tc_assert_marker present
 
   cli_transition "$TC_B" "$TC_BID" "$TC_K" "$COLD_CLASS" "" "$TC_G1" "retry" || true
   local resp_ret="$CURRENT_CASE_DIR/responses/retry.json"
@@ -226,11 +203,11 @@ case_TC02() {
 case_TC03() {
   tc_race none "obj-tc03" tc_delete_key
   local resp="$CURRENT_CASE_DIR/responses/main.json"
-  assert_response "$resp" outcome="$(tc_expect NOT_FOUND STALE)"
-  assert_decision "$(jq -r .job_id "$resp")" "$(tc_expect row3 row1)"
+  assert_response "$resp" outcome="STALE" error_code=-125
+  assert_decision "$(jq -r .job_id "$resp")" "rc_canceled"
   assert_s3_absent "$TC_B" "$TC_K" version=-
   tc_assert_cold_unchanged "$TC_MARKER"
-  tc_assert_marker "$(tc_expect absent present)"
+  tc_assert_marker present
 
   cli_discover "$TC_B" "$TC_BID" "$TC_K" "" "rediscover" || true
   assert_response "$CURRENT_CASE_DIR/responses/rediscover.json" outcome="NOT_FOUND"
@@ -241,11 +218,11 @@ case_TC03() {
 case_TC04() {
   tc_race enabled "obj-tc04" tc_delete_v1
   local resp="$CURRENT_CASE_DIR/responses/main.json"
-  assert_response "$resp" outcome="$(tc_expect NOT_FOUND STALE)"
-  assert_decision "$(jq -r .job_id "$resp")" "$(tc_expect row3 row1)"
+  assert_response "$resp" outcome="STALE" error_code=-125
+  assert_decision "$(jq -r .job_id "$resp")" "rc_canceled"
   assert_s3_absent "$TC_B" "$TC_K" version="$TC_V1"
   tc_assert_cold_unchanged "$TC_MARKER"
-  tc_assert_marker "$(tc_expect absent present)"
+  tc_assert_marker present
 
   cli_discover "$TC_B" "$TC_BID" "$TC_K" "$TC_V1" "rediscover" || true
   assert_response "$CURRENT_CASE_DIR/responses/rediscover.json" outcome="NOT_FOUND"
@@ -262,7 +239,7 @@ case_TC05() {
   echo "c2 $c2" >> "$CURRENT_CASE_DIR/md5.txt"
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED" mtime_ns="$TC_G1"
-  assert_decision "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
   assert_s3_object "$TC_B" "$TC_K" version="$TC_V1" class="$COLD_CLASS" md5="$TC_C1"
   assert_s3_object "$TC_B" "$TC_K" version="$v2" class="STANDARD" md5="$c2"
   assert_current_version "$TC_B" "$TC_K" "$v2"
