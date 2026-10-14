@@ -1,5 +1,5 @@
 // Purpose: CLI entrypoint and subcommand dispatch for rgw-tiering-agent.
-// Spec reference: PLAN_v1.md §5.1, §13, §14.1, §14.2, §15, §16; docs/PLANS/worker-v1/PLAN_v1.md §8.1; docs/PLANS/worker-v1/FIX_v1.md §2.3; docs/PLANS/agent-backoff/PLAN_v1.md §6.3.
+// Spec reference: PLAN_v1.md §5.1, §13, §14.1, §14.2, §15, §16; docs/PLANS/worker-v1/PLAN_v1.md §8.1; docs/PLANS/worker-v1/FIX_v1.md §2.3; docs/PLANS/agent-backoff/PLAN_v1.md §6.3; docs/PLANS/sched-scale/PLAN_v1.md §5.3, §6.5; docs/PLANS/sched-scale/FIX_v1.md §3.5.4.
 // Key Invariant: Strict adherence to exit codes (0=success, 1=runtime, 2=usage/config/mode); structured JSON outputs.
 // Boundary: Exposes CLI commands (run, once, eval, inspect, reconcile, mode) to external callers.
 
@@ -220,6 +220,9 @@ func newJitter() dispatch.JitterFunc {
 	}
 }
 
+// newReapLimiter builds the reaper limiter; replaced only by tests (FIX_v1 §3.5.4).
+var newReapLimiter = dispatch.NewLimiter
+
 func buildScanAndReaper(cfg *config.ResolvedConfig, newStore func() (store.ScheduleStore, error),
 	clk clock.Clock, m *observability.Metrics, l *observability.Logger) ([]store.ScheduleStore, *scheduler.Reaper, error) {
 	scanStores := make([]store.ScheduleStore, 0, cfg.SchedulerScanConcurrency)
@@ -242,7 +245,7 @@ func buildScanAndReaper(cfg *config.ResolvedConfig, newStore func() (store.Sched
 
 	var lim *dispatch.Limiter
 	if cfg.ScheduleReapOpsPerSec > 0 {
-		lim = dispatch.NewLimiter(cfg.ScheduleReapOpsPerSec, clk, dispatch.RealSleep)
+		lim = newReapLimiter(cfg.ScheduleReapOpsPerSec, clk, dispatch.RealSleep)
 	}
 	r := scheduler.NewReaper(reapStores, cfg.ScheduleReapQueueCapacity, lim, m, l)
 	return scanStores, r, nil

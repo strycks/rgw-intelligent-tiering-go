@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,9 +23,9 @@ import (
 	"github.com/strycks/rgw-tiering-agent/internal/store"
 )
 
-// U-SS-05: Shard: 6 OIDs on day D (shards 0..5, 1 key per OID), agent_shard_count 3, index 1,
-// Tick closed=D -> only pushes keys of shards 1 and 4 in order; schedule_oid_foreign=4;
-// ReadPageCalls=2; agent_shard_count 1 -> pushes all 6
+// U-SS-05: Sharding: 6 OIDs for day D (shards 0..5, 1 key each), agent_shard_count 3, index 1,
+// Tick closed=D -> pushes keys for shard 1 and 4 in order; schedule_oid_foreign=4;
+// ReadPageCalls=2; agent_shard_count 1 -> pushes all 6.
 func TestU_SS_05(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewFakeScheduleStore()
@@ -40,7 +41,7 @@ func TestU_SS_05(t *testing.T) {
 		AgentShardIndex:  1,
 		SchedulePageSize: 10,
 	}
-	clk := clock.NewRealClock()
+	clk := clock.NewFakeClock(time.Unix(2*86400+100, 0))
 	m := observability.NewMetrics()
 	q := queue.NewChannelQueue(100)
 	inf := inflight.NewSet()
@@ -94,8 +95,8 @@ func TestU_SS_05(t *testing.T) {
 	}
 }
 
-// U-SS-06: RunPass (once) with agent_shard_count 2 index 0: only pushes even shards;
-// empty OIDs of a closed day on odd shards are not removed (RemoveOIDCalls=0 for them)
+// U-SS-06: RunPass (once) with agent_shard_count 2 index 0: pushes only even shards;
+// odd shard empty closed OIDs are not removed (RemoveOIDCalls=0 for them).
 func TestU_SS_06(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewFakeScheduleStore()
@@ -157,8 +158,8 @@ func TestU_SS_06(t *testing.T) {
 	}
 }
 
-// U-SS-11: Tick with a reaper that is not started: 100 empty OIDs on day D-1 and 1 OID on day D with key k, closed=D ->
-// k is pushed in the first Tick; RemoveOIDCalls=0; reaper PendingLen=100; schedule_due_oids=1
+// U-SS-11: Tick with unstarted reaper: 100 empty OIDs for day D-1 and 1 OID for day D with key k, closed=D ->
+// k is pushed on first Tick; RemoveOIDCalls=0; reaper PendingLen=100; schedule_due_oids=1.
 func TestU_SS_11(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewFakeScheduleStore()
@@ -215,9 +216,9 @@ func TestU_SS_11(t *testing.T) {
 	}
 }
 
-// U-SS-12: Tick with a reaper of capacity 10 that is not started, 20 empty OIDs on day D-1: 10 Accepted,
-// schedule_reap_queue_full=10, schedule_due_oids=10; Start reaper, wait for schedule_oid_removed=10;
-// 2nd Tick (same closed) -> the remaining 10 OIDs are Accepted, schedule_due_oids=0
+// U-SS-12: Tick with reaper capacity 10 unstarted, 20 empty OIDs for day D-1: 10 Accepted,
+// schedule_reap_queue_full=10, schedule_due_oids=10; start reaper, wait for schedule_oid_removed=10;
+// Tick 2 (same closed) -> remaining 10 OIDs Accepted, schedule_due_oids=0.
 func TestU_SS_12(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewFakeScheduleStore()
@@ -259,16 +260,24 @@ func TestU_SS_12(t *testing.T) {
 		t.Fatalf("expected schedule_due_oids=10, got %d", snap1.ScheduleDueOids)
 	}
 
-	// Start reaper, wait for 10 removed
+	// Start reaper, wait for 10 removed via onItemDone
+	doneCh := make(chan string, 20)
+	r.onItemDone = func(oid string) {
+		doneCh <- oid
+	}
+
 	reapCtx, cancelReap := context.WithCancel(context.Background())
-	defer cancelReap()
+	t.Cleanup(func() {
+		cancelReap()
+		r.Wait()
+	})
 	r.Start(reapCtx)
 
-	for i := 0; i < 100; i++ {
-		if m.Snapshot(0, 0).ScheduleOidRemoved == 10 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	for i := 0; i < 10; i++ {
+		recvWithin(t, doneCh, fmt.Sprintf("first 10 items (%d)", i))
+	}
+	if m.Snapshot(0, 0).ScheduleOidRemoved != 10 {
+		t.Fatalf("expected schedule_oid_removed == 10 before Tick 2, got %d", m.Snapshot(0, 0).ScheduleOidRemoved)
 	}
 
 	// Tick 2 (same closed): remaining 10 OIDs accepted into reaper
@@ -281,10 +290,30 @@ func TestU_SS_12(t *testing.T) {
 	if snap2.ScheduleDueOids != 0 {
 		t.Fatalf("expected schedule_due_oids=0, got %d", snap2.ScheduleDueOids)
 	}
+
+	for i := 0; i < 10; i++ {
+		recvWithin(t, doneCh, fmt.Sprintf("second 10 items (%d)", i))
+	}
+
+	snap3 := m.Snapshot(0, 0)
+	if snap3.ScheduleOidRemoved != 20 {
+		t.Fatalf("expected schedule_oid_removed == 20, got %d", snap3.ScheduleOidRemoved)
+	}
+	if r.PendingLen() != 0 {
+		t.Fatalf("expected r.PendingLen() == 0, got %d", r.PendingLen())
+	}
+	var oidsRemaining []string
+	_ = st.ListOIDs(ctx, func(oid string) error {
+		oidsRemaining = append(oidsRemaining, oid)
+		return nil
+	})
+	if len(oidsRemaining) != 0 {
+		t.Fatalf("expected st.ListOIDs to have no OIDs remaining, found %v", oidsRemaining)
+	}
 }
 
-// U-SS-13: Relist skips OIDs waiting for the reaper: Tick 1 with 5 empty OIDs + 1 OID with keys (reaper not started);
-// Tick 2 with closed+1 (relist) -> ReadPageCalls of Tick 2 covers only the OID with keys (exactly 1 call), the 5 empty OIDs are not read again
+// U-SS-13: Relist skips OIDs pending in reaper: Tick 1 with 5 empty OIDs + 1 OID with key (reaper unstarted);
+// Tick 2 with closed+1 (relist) -> ReadPageCalls of Tick 2 only includes OID with key (exactly 1 call), 5 empty OIDs not re-read.
 func TestU_SS_13(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewFakeScheduleStore()
@@ -338,9 +367,9 @@ func TestU_SS_13(t *testing.T) {
 	}
 }
 
-// U-SS-14: No reaper (inline): an empty OID of a closed day is removed through RemoveOIDIfVersion, schedule_oid_removed=1;
-// another OID has a RemoveOIDHook that Inserts a key before removal -> ErrVersionMismatch, OID and key remain,
-// schedule_reap_version_mismatch=1, OID is still in the cache (schedule_due_oids counts it)
+// U-SS-14: No reaper (inline): empty closed OID removed via RemoveOIDIfVersion, schedule_oid_removed=1;
+// other OID has RemoveOIDHook inserting key before remove -> ErrVersionMismatch, OID and key retained,
+// schedule_reap_version_mismatch=1, OID remains in cache (counted by schedule_due_oids).
 func TestU_SS_14(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewFakeScheduleStore()
@@ -410,9 +439,9 @@ func (tq *trackingQueue) Push(ctx context.Context, j job.Job) error {
 }
 
 // U-SS-15: Pipeline K=4 (4 fake stores sharing data): 12 OIDs with 1 key each;
-// ReadPageHook blocks each call and the test releases them in reverse order within each window ->
-// push order = order of (D, OID); maximum observed concurrent reads = 4 and there is no
-// OID index >= next+4 read before OID next is processed
+// ReadPageHook blocks each call and test releases in reverse order in each window ->
+// push order strictly equals (D, OID) order; maximum observed concurrent reads = 4 and no
+// OID index >= next+4 is read before OID next is processed.
 func TestU_SS_15(t *testing.T) {
 	ctx := context.Background()
 	baseStore := store.NewFakeScheduleStore()
@@ -439,6 +468,21 @@ func TestU_SS_15(t *testing.T) {
 		releaseRead[i] = make(chan struct{})
 	}
 
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	closeStop := func() {
+		stopOnce.Do(func() {
+			close(stop)
+		})
+	}
+
+	releaseOnce := make([]sync.Once, 12)
+	closeRelease := func(idx int) {
+		releaseOnce[idx].Do(func() {
+			close(releaseRead[idx])
+		})
+	}
+
 	for w := 0; w < K; w++ {
 		fs := store.NewFakeScheduleStore()
 		fs.ShareDataFrom(baseStore)
@@ -462,8 +506,14 @@ func TestU_SS_15(t *testing.T) {
 				windowViolation.Store(true)
 			}
 
-			readStarted[idx] <- struct{}{}
-			<-releaseRead[idx]
+			select {
+			case readStarted[idx] <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseRead[idx]:
+			case <-stop:
+			}
 
 			activeReads.Add(-1)
 			return nil
@@ -490,7 +540,21 @@ func TestU_SS_15(t *testing.T) {
 	sched.SetScanStores(scanStores)
 
 	tickErrCh := make(chan error, 1)
+	goroutineExited := make(chan struct{})
+	t.Cleanup(func() {
+		closeStop()
+		for i := 0; i < 12; i++ {
+			closeRelease(i)
+		}
+		select {
+		case <-goroutineExited:
+		case <-time.After(5 * time.Second):
+			t.Errorf("goroutine leak: Tick did not return within 5s")
+		}
+	})
+
 	go func() {
+		defer close(goroutineExited)
 		tickErrCh <- sched.Tick(ctx, 1)
 	}()
 
@@ -502,15 +566,15 @@ func TestU_SS_15(t *testing.T) {
 		start := win * K
 		// Wait for all K reads in the window to start
 		for i := 0; i < K; i++ {
-			<-readStarted[start+i]
+			recvWithin(t, readStarted[start+i], fmt.Sprintf("readStarted[%d]", start+i))
 		}
 		// Release them in reverse order
 		for i := K - 1; i >= 0; i-- {
-			close(releaseRead[start+i])
+			closeRelease(start + i)
 		}
 	}
 
-	err := <-tickErrCh
+	err := recvWithin(t, tickErrCh, "tickErrCh")
 	if err != nil {
 		t.Fatalf("Tick failed: %v", err)
 	}
@@ -531,13 +595,13 @@ func TestU_SS_15(t *testing.T) {
 		j, _ := tq.Pop(ctx)
 		expectedKey := fmt.Sprintf("k%02d", i)
 		if j.Key != expectedKey {
-			t.Fatalf("job %d: expected key %s, got %s (out of order push!)", i, expectedKey, j.Key)
+			t.Fatalf("expected job %d key %s, got %s", i, expectedKey, j.Key)
 		}
 	}
 }
 
-// U-SS-16: Cancel ctx while K=4 readers are blocked in the hook -> Tick returns context.Canceled;
-// when Tick returns, number of running hooks = 0 (atomic count); cache keeps every OID, inflight.Len()=0
+// U-SS-16: Cancel context while K=4 readers blocked by hook -> Tick returns context.Canceled;
+// running hook count at moment of return = 0; cache retains all OIDs, inflight.Len()=0.
 func TestU_SS_16(t *testing.T) {
 	baseStore := store.NewFakeScheduleStore()
 
@@ -587,17 +651,28 @@ func TestU_SS_16(t *testing.T) {
 	sched.SetScanStores(scanStores)
 
 	tickErrCh := make(chan error, 1)
+	goroutineExited := make(chan struct{})
+	t.Cleanup(func() {
+		cancelTick()
+		select {
+		case <-goroutineExited:
+		case <-time.After(5 * time.Second):
+			t.Errorf("goroutine leak: Tick did not return within 5s")
+		}
+	})
+
 	go func() {
+		defer close(goroutineExited)
 		tickErrCh <- sched.Tick(tickCtx, 1)
 	}()
 
 	// Wait until all K readers are blocked in the hook
-	<-allHooksReady
+	recvWithin(t, allHooksReady, "allHooksReady")
 
 	// Cancel the context while K readers are blocked
 	cancelTick()
 
-	err := <-tickErrCh
+	err := recvWithin(t, tickErrCh, "tickErrCh")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}

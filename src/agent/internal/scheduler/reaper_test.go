@@ -21,9 +21,7 @@ import (
 	"github.com/strycks/rgw-tiering-agent/internal/store"
 )
 
-// U-SS-07: Reaper capacity 2, not started: Enqueue a -> Accepted, Enqueue a a 2nd time -> AlreadyPending,
-// Enqueue b -> Accepted, Enqueue c -> Full; schedule_reap_enqueued=2, schedule_reap_queue_full=1,
-// schedule_reap_pending=2; Pending(a)=true, Pending(c)=false
+// U-SS-07: Reaper capacity 2, unstarted: Enqueue a -> Accepted, duplicate a -> AlreadyPending, b -> Accepted, c -> Full; metrics and pending match.
 func TestU_SS_07(t *testing.T) {
 	st := store.NewFakeScheduleStore()
 	m := observability.NewMetrics()
@@ -80,10 +78,7 @@ func TestU_SS_07(t *testing.T) {
 	}
 }
 
-// U-SS-08: Reaper Start, 1 store: OID a empty with the right version -> removed, schedule_oid_removed=1;
-// OID b gets an Insert after its version is read -> ErrVersionMismatch, b still has its key, schedule_reap_version_mismatch=1;
-// OID c NextRemoveOIDError transient error -> schedule_reap_errors=1, there is 1 diag line op=remove_oid level=warn oid=c;
-// after all three Pending(...)=false, schedule_reap_pending=0
+// U-SS-08: Reaper Start with 1 store: OID a removed, OID b version mismatch retains key, OID c transient error logs diag.
 func TestU_SS_08(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewFakeScheduleStore()
@@ -110,35 +105,28 @@ func TestU_SS_08(t *testing.T) {
 	logger := observability.NewLogger(&logBuf)
 
 	r := NewReaper([]store.ScheduleStore{st}, 10, nil, m, logger)
+	doneCh := make(chan string, 3)
+	r.onItemDone = func(oid string) {
+		doneCh <- oid
+	}
+
 	reapCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(func() {
+		cancel()
+		r.Wait()
+	})
 
 	r.Start(reapCtx)
 
 	r.Enqueue("a", verA)
-	for i := 0; i < 100; i++ {
-		if m.Snapshot(0, 0).ScheduleOidRemoved == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	recvWithin(t, doneCh, "a")
 
 	r.Enqueue("b", verB)
-	for i := 0; i < 100; i++ {
-		if m.Snapshot(0, 0).ScheduleReapVersionMismatch == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	recvWithin(t, doneCh, "b")
 
 	st.NextRemoveOIDError = errors.New("simulated rados failure")
 	r.Enqueue("c", verC)
-	for i := 0; i < 100; i++ {
-		if m.Snapshot(0, 0).ScheduleReapErrors == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	recvWithin(t, doneCh, "c")
 
 	cancel()
 	r.Wait()
@@ -154,10 +142,22 @@ func TestU_SS_08(t *testing.T) {
 		t.Fatalf("expected schedule_reap_errors=1, got %d", snap.ScheduleReapErrors)
 	}
 
+	// Check a is absent from store (ver 0)
+	_, _, verAEnd, _ := st.ReadPageVersioned(ctx, "a", "", 10)
+	if verAEnd != 0 {
+		t.Fatalf("expected a to be deleted (ver 0), got ver %d", verAEnd)
+	}
+
 	// Check b still has key k2
 	hasB, _ := st.HasKey(ctx, "b", "k2")
 	if !hasB {
 		t.Fatal("expected b to retain key k2 after version mismatch")
+	}
+
+	// Check c still exists
+	_, _, verCEnd, _ := st.ReadPageVersioned(ctx, "c", "", 10)
+	if verCEnd == 0 {
+		t.Fatal("expected c to still exist after error")
 	}
 
 	// Diag log check
@@ -176,7 +176,7 @@ func TestU_SS_08(t *testing.T) {
 	}
 }
 
-// U-SS-09: Reaper with Limiter rate 2 (fake clock, fake sleep): 5 OID -> total fake sleep time 1500 ms; all 5 are removed
+// U-SS-09: Reaper with Limiter rate 2: 5 OIDs removed with 1500ms total fake sleep.
 func TestU_SS_09(t *testing.T) {
 	ctx := context.Background()
 	st := store.NewFakeScheduleStore()
@@ -206,9 +206,16 @@ func TestU_SS_09(t *testing.T) {
 	lim := dispatch.NewLimiter(2, clk, fakeSleep)
 	m := observability.NewMetrics()
 	r := NewReaper([]store.ScheduleStore{st}, 10, lim, m, nil)
+	doneCh := make(chan string, 5)
+	r.onItemDone = func(oid string) {
+		doneCh <- oid
+	}
 
 	reapCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(func() {
+		cancel()
+		r.Wait()
+	})
 
 	r.Start(reapCtx)
 
@@ -216,12 +223,8 @@ func TestU_SS_09(t *testing.T) {
 		r.Enqueue(o, vers[i])
 	}
 
-	// Wait until all 5 items have finished
-	for i := 0; i < 100; i++ {
-		if r.PendingLen() == 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	for i := 0; i < 5; i++ {
+		recvWithin(t, doneCh, fmt.Sprintf("oid%d", i+1))
 	}
 
 	cancel()
@@ -230,6 +233,12 @@ func TestU_SS_09(t *testing.T) {
 	snap := m.Snapshot(0, 0)
 	if snap.ScheduleOidRemoved != 5 {
 		t.Fatalf("expected schedule_oid_removed=5, got %d", snap.ScheduleOidRemoved)
+	}
+	if r.PendingLen() != 0 {
+		t.Fatalf("expected PendingLen()==0, got %d", r.PendingLen())
+	}
+	if snap.ScheduleReapPending != 0 {
+		t.Fatalf("expected schedule_reap_pending==0, got %d", snap.ScheduleReapPending)
 	}
 
 	mu.Lock()
@@ -242,9 +251,7 @@ func TestU_SS_09(t *testing.T) {
 	}
 }
 
-// U-SS-10: Reaper 2 store, RemoveOIDHook blocks until the test releases it: cancel ctx while 2 items are running
-// and 3 items are still in the channel -> Wait returns after the hook is released; RemoveOIDCalls=2 (items in the channel are not processed);
-// no panic; each store is used by only 1 goroutine (hook records the store id, no overlap)
+// U-SS-10: Reaper with 2 stores: RemoveOIDHook blocks until release, canceling context while items active.
 func TestU_SS_10(t *testing.T) {
 	st0 := store.NewFakeScheduleStore()
 	st1 := store.NewFakeScheduleStore()
@@ -253,6 +260,21 @@ func TestU_SS_10(t *testing.T) {
 	var overlapped atomic.Bool
 	entered := make(chan struct{}, 2)
 	release := make(chan struct{})
+	stop := make(chan struct{})
+
+	var releaseOnce sync.Once
+	closeRelease := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
+
+	var stopOnce sync.Once
+	closeStop := func() {
+		stopOnce.Do(func() {
+			close(stop)
+		})
+	}
 
 	st0.RemoveOIDHook = func(n int, oid string) error {
 		cur := atomic.AddInt32(&running0, 1)
@@ -260,7 +282,10 @@ func TestU_SS_10(t *testing.T) {
 			overlapped.Store(true)
 		}
 		entered <- struct{}{}
-		<-release
+		select {
+		case <-release:
+		case <-stop:
+		}
 		atomic.AddInt32(&running0, -1)
 		return nil
 	}
@@ -271,13 +296,23 @@ func TestU_SS_10(t *testing.T) {
 			overlapped.Store(true)
 		}
 		entered <- struct{}{}
-		<-release
+		select {
+		case <-release:
+		case <-stop:
+		}
 		atomic.AddInt32(&running1, -1)
 		return nil
 	}
 
 	r := NewReaper([]store.ScheduleStore{st0, st1}, 5, nil, nil, nil)
 	reapCtx, cancel := context.WithCancel(context.Background())
+
+	t.Cleanup(func() {
+		cancel()
+		closeStop()
+		closeRelease()
+		r.Wait()
+	})
 
 	// Enqueue 5 items
 	for i := 1; i <= 5; i++ {
@@ -287,8 +322,8 @@ func TestU_SS_10(t *testing.T) {
 	r.Start(reapCtx)
 
 	// Wait until 2 items are running in the hooks (one per store)
-	<-entered
-	<-entered
+	recvWithin(t, entered, "st0 entered")
+	recvWithin(t, entered, "st1 entered")
 
 	// Cancel context while 2 items are active and 3 items remain in the channel
 	cancel()
@@ -307,13 +342,13 @@ func TestU_SS_10(t *testing.T) {
 	}
 
 	// Release the hooks
-	close(release)
+	closeRelease()
 
 	// Wait should now return promptly
 	select {
 	case <-waitDone:
 		// OK
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("Wait timed out after releasing hooks")
 	}
 

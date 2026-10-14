@@ -1,7 +1,7 @@
-// Purpose: Unit tests for lifecycle coordination (U-LC-01..U-LC-04) and the dropped-log summary (U-AB-26..U-AB-28).
-// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.1, section 5.2, section 6.4; docs/PLANS/agent/FIX_v3.md §7.1; docs/PLANS/worker-v1/FIX_v2.md §2.2; docs/PLANS/agent-backoff/PLAN_v1.md §7.3, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.4; docs/PLANS/agent-backoff/FIX_v3.md §3.2
-// Key Invariant: Verifies graceful shutdown, queue draining under grace, and Once single-pass execution.
-// Boundary: In-memory tests using fake stores, transitioner, and clock.
+// Purpose: Unit tests for lifecycle coordination (U-LC-01..U-LC-04), the dropped-log summary (U-AB-26..U-AB-28), and reaper shutdown (U-SS-17).
+// Spec reference: docs/PLANS/agent/FIX_v1.md section 5.1, section 5.2, section 6.4; docs/PLANS/agent/FIX_v3.md §7.1; docs/PLANS/worker-v1/FIX_v2.md §2.2; docs/PLANS/agent-backoff/PLAN_v1.md §7.3, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.4; docs/PLANS/agent-backoff/FIX_v3.md §3.2; docs/PLANS/sched-scale/PLAN_v1.md §6.4; docs/PLANS/sched-scale/FIX_v1.md §3.5.
+// Key Invariant: Verifies graceful shutdown, queue draining under grace, Once single-pass execution, and SSI6: Lifecycle integration and clean shutdown.
+// Boundary: In-memory tests using fake stores, transitioner, and clock; full-stack lifecycle harness test with store, queue, scheduler, and worker.
 
 package lifecycle
 
@@ -1524,18 +1524,23 @@ func TestU_AB_28(t *testing.T) {
 }
 
 // U-SS-17: Run with Reaper (fake store, RemoveOIDHook blocks): shutdown -> scheduler stops first,
-// reaper ctx is canceled afterwards; Run returns after the hook is released; items left in the channel are not processed;
-// the last metrics line has the correct schedule_reap_pending
+// reaper ctx is canceled afterwards; Run returns after hook is released; items remaining in channel are not processed;
+// final metrics line reflects schedule_reap_pending accurately.
 func TestU_SS_17(t *testing.T) {
 	sigCtx, cancelSig := context.WithCancel(context.Background())
-	defer cancelSig()
 
 	schedStore := store.NewFakeScheduleStore()
 	reapStore := store.NewFakeScheduleStore()
 
 	var runningOps atomic.Int32
-	hookEntered := make(chan struct{})
+	hookEntered := make(chan struct{}, 1)
 	releaseHook := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() {
+		releaseOnce.Do(func() {
+			close(releaseHook)
+		})
+	}
 
 	reapStore.RemoveOIDHook = func(n int, oid string) error {
 		runningOps.Add(1)
@@ -1581,12 +1586,28 @@ func TestU_SS_17(t *testing.T) {
 	}
 
 	runDone := make(chan error, 1)
+	goroutineExited := make(chan struct{})
+	t.Cleanup(func() {
+		cancelSig()
+		closeRelease()
+		select {
+		case <-goroutineExited:
+		case <-time.After(5 * time.Second):
+			t.Errorf("goroutine leak: Run did not return within 5s")
+		}
+	})
+
 	go func() {
+		defer close(goroutineExited)
 		runDone <- Run(sigCtx, d)
 	}()
 
 	// Wait until 1 item is running inside RemoveOIDHook
-	<-hookEntered
+	select {
+	case <-hookEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for hookEntered")
+	}
 
 	// Trigger shutdown: scheduler stops first, reaper context canceled after
 	cancelSig()
@@ -1599,14 +1620,14 @@ func TestU_SS_17(t *testing.T) {
 	}
 
 	// Release hook
-	close(releaseHook)
+	closeRelease()
 
 	select {
 	case err := <-runDone:
 		if err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
-	case <-time.After(1 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("Run timed out after releasing hook")
 	}
 
