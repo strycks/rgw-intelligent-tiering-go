@@ -131,12 +131,12 @@ Example configuration (`config.example.json`):
   "holdoff_max_entries": 100000,
   "drop_log_interval_ms": 60000,
   "drop_log_full_per_interval": 20,
+  "scheduler_scan_concurrency": 8,
+  "schedule_reap_workers": 4,
+  "schedule_reap_ops_per_sec": 100,
+  "schedule_reap_queue_capacity": 262144,
   "agent_shard_count": 1,
   "agent_shard_index": 0,
-  "scheduler_scan_concurrency": 8,
-  "schedule_reap_workers": 2,
-  "schedule_reap_queue_capacity": 4096,
-  "schedule_reap_ops_per_sec": 20,
   "policy": {
     "ewma_alpha": 0.5,
     "tiers": [
@@ -185,12 +185,12 @@ Set `transition_lane_size` to at most the transitiond `worker_threads` minus one
 
 | Field | Default | Valid range | Meaning |
 |---|---:|---|---|
-| `agent_shard_count` | 1 | 1..65536 | Total number of static agent shards dividing the schedule workload by `S mod agent_shard_count` |
-| `agent_shard_index` | 0 | 0..`agent_shard_count - 1` | Shard index for this agent instance; must be strictly less than `agent_shard_count` |
-| `scheduler_scan_concurrency` | 8 | 1..64 | Sliding window size $K$ of concurrent OID first-page reads during scheduler tick |
-| `schedule_reap_workers` | 2 | 1..32 | Number of dedicated background worker goroutines (and RADOS I/O contexts) draining the empty schedule OID reap queue |
-| `schedule_reap_queue_capacity` | 4096 | 1..65536 | Capacity of the in-memory queue of empty schedule OIDs pending removal |
-| `schedule_reap_ops_per_sec` | 20 | 0..1000 | Rate limit for empty schedule OID removals across all reap workers; setting `0` disables rate limiting |
+| `scheduler_scan_concurrency` | 8 | 1..256 | Window size `K` of a `run` tick: at most `K` first-page reads of due schedule OIDs are in flight, each on its own RADOS I/O context |
+| `schedule_reap_workers` | 4 | 1..256 | Number of background reaper goroutines, each with its own RADOS I/O context |
+| `schedule_reap_ops_per_sec` | 100 | 0..100000 | Rate limit for reaper removals across all reaper goroutines; setting `0` disables the limit |
+| `schedule_reap_queue_capacity` | 262144 | 1..4194304 | Capacity of the in-memory reaper queue |
+| `agent_shard_count` | 1 | 1..65536 | Number of static agent shards; `1` disables shard filtering |
+| `agent_shard_index` | 0 | 0..`agent_shard_count - 1` | Shard handled by this agent: schedule OIDs with `S mod agent_shard_count == agent_shard_index` |
 
 ## 5. Operation Modes and Subcommands
 
@@ -240,8 +240,8 @@ In `run` mode, three in-memory guards limit how fast jobs are dispatched and ret
 
 In `run` mode, two mechanisms scale the scheduler across large numbers of schedule OIDs:
 
-- **Background Reaper (B).** When the scheduler scans a closed-day schedule OID that is empty, the OID is enqueued into an in-memory background reap queue (`schedule_reap_queue_capacity`) rather than removed inline. Dedicated worker goroutines (`schedule_reap_workers`, each using its own RADOS I/O context) drain this queue and delete empty OIDs using conditional version guards (`RemoveOIDIfVersion`, combining `assert_version` and `remove` in a single write operation). If concurrent hint insertions change the OID version, removal is aborted with `schedule_reap_version_mismatch`, keeping the new keys. If the reap queue is full, the OID is rejected (`schedule_reap_queue_full`) and retained in the scheduler's cached due set to be retried on a subsequent tick. Removals are throttled by a shared token-bucket rate limiter (`schedule_reap_ops_per_sec`; `0` disables rate limiting). On daemon shutdown, the reaper stops immediately without draining remaining items; in-flight RADOS operations are waited for completion.
-- **Pipelined Scan Window (C).** During `Tick`, the scheduler reads the first page of due OIDs concurrently using a sliding window of size $K$ (`scheduler_scan_concurrency`), with each window slot backed by a dedicated RADOS I/O context. Results are processed and pushed into the worker queue in strict `(D, OID)` order (SSI2). When an OID contains more keys than fit in a single page, continuation pages are read sequentially using the slot's store.
+- **Background Reaper (B).** When the scheduler scans a closed-day schedule OID that is empty, the OID is enqueued into an in-memory background reap queue (`schedule_reap_queue_capacity`) rather than removed inline. Dedicated worker goroutines (`schedule_reap_workers`, each using its own RADOS I/O context) drain this queue and delete empty OIDs using conditional version guards (`RemoveOIDIfVersion`, combining `assert_version` and `remove` in a single write operation). If concurrent hint insertions change the OID version, removal is aborted with `schedule_reap_version_mismatch`, keeping the new keys. An OID accepted by the reaper, or already pending in it, leaves the scheduler's cached due set; while it is still pending, a later listing skips it instead of reading it again. If the reap queue is full, the OID is rejected (`schedule_reap_queue_full`) and retained in the scheduler's cached due set to be retried on a subsequent tick. Removals are throttled by a shared token-bucket rate limiter (`schedule_reap_ops_per_sec`; `0` disables rate limiting). On daemon shutdown, the reaper stops immediately without draining remaining items; in-flight RADOS operations are waited for completion.
+- **Pipelined Scan Window (C).** During `Tick`, the scheduler reads the first page of due OIDs concurrently using a sliding window of size $K$ (`scheduler_scan_concurrency`), with each window slot backed by a dedicated RADOS I/O context. Results are processed and pushed into the worker queue in strict `(D, OID)` order (SSI2). When an OID contains more keys than fit in a single page, the scheduler goroutine reads the continuation pages sequentially with the scheduler's own store.
 
 `once` scans sequentially and removes empty closed OIDs inline with the same version guard.
 
@@ -253,6 +253,8 @@ Static sharding divides the schedule pool workload across multiple agent instanc
 - An agent configured with `agent_shard_count = N` and `agent_shard_index = i` evaluates and dispatches only OIDs where `S mod N == i` (SSI3).
 - OIDs belonging to other shards are skipped and increment `schedule_oid_foreign`. Foreign empty OIDs are not reaped or deleted.
 - Each agent shard is paired 1:1 with a local `rgw-tier-transitiond` sidecar.
+- Sharding is static. Changing the number of shards `N` requires stopping every agent, updating every configuration and starting them again; there is no dynamic rebalancing. A temporary configuration mismatch does not run a transition twice because the `state_generation` CAS and the lease reject duplicate jobs.
+- `reconcile` is not sharded: purging a deleted bucket removes all of its schedule OIDs before marking it purged, so it runs as a single instance.
 - `reconcile`, `inspect` and `eval` ignore `agent_shard_count` and `agent_shard_index`.
 
 ```bash
