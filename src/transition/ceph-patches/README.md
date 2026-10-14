@@ -1,15 +1,32 @@
 # Ceph patches for experimental transitiond builds
 
-Spec: `docs/PLANS/transition-cancel/PLAN_v1.md`. Background: `docs/notes/2026-10-11_transition-postcheck-patch.md`.
+Spec: `docs/PLANS/transition-cancel/PLAN_v1.md`, `FIX_v1.md`. Background:
+`docs/notes/2026-10-11_transition-postcheck-patch.md`.
 
 These patches are **experimental**. Never apply them to a shared Ceph checkout or build tree. Copy the Ceph source to
-a separate directory, apply the patch there and build transitiond in a separate build directory:
+a separate directory and build there with the procedure of the Ceph README (`install-deps.sh` → `do_cmake.sh` →
+`ninja`). The first option line is `scripts/rgw-tier-helper/docs/02-BUILD.md` §6; the other two lines are options the
+original build-host tree also has OFF (its `CMakeCache.txt`), so the binaries match it (FIX_v1 §2.3):
 
 ```sh
 rsync -a "$CEPH_SOURCE/" "$PATCHED_SRC/"
-sha256sum "$PATCHED_SRC/src/rgw/driver/rados/rgw_rados.cc"   # must match the hash below
-patch -d "$PATCHED_SRC" -p1 --forward < 0001-transition-obj-report-canceled.patch
+cd "$PATCHED_SRC"
+DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NO_BOOST_PKGS=1 ./install-deps.sh
+./do_cmake.sh -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_PROJECT_INCLUDE="$TRANSITION_SRC/cmake/InjectIntoCeph.cmake" \
+  -DWITH_TESTS=OFF -DWITH_MGR=OFF -DWITH_CEPHFS=OFF -DWITH_RADOSGW=ON -DWITH_RDMA=OFF -DWITH_SYSTEM_BOOST=OFF \
+  -DWITH_BABELTRACE=OFF -DWITH_DOC=OFF -DWITH_JAEGER=OFF -DWITH_KRBD=OFF -DWITH_LTTNG=OFF -DWITH_MANPAGE=OFF \
+  -DWITH_RADOSGW_AMQP_ENDPOINT=OFF -DWITH_RADOSGW_KAFKA_ENDPOINT=OFF -DWITH_SYSTEMD=OFF
+(cd build && ninja rgw-tier-transitiond rgw-tier-transitiond-testhooks)    # vanilla; copy the binaries out
+sha256sum src/rgw/driver/rados/rgw_rados.cc   # must match the hash below
+git apply --check "$TRANSITION_SRC/ceph-patches/0001-transition-obj-report-canceled.patch"
+git apply "$TRANSITION_SRC/ceph-patches/0001-transition-obj-report-canceled.patch"
+(cd build && ninja rgw-tier-transitiond rgw-tier-transitiond-testhooks)    # patched: only rgw_rados.cc recompiles
 ```
+
+`install-deps.sh` installs the build dependencies through the `ceph-build-deps` metapackage and removes it right away,
+so every dependency is marked automatically installed: a later `apt-get autoremove` deletes them (`gperf`,
+`libcap-ng-dev`, `python3-sphinx`, …) and a fresh configure then fails.
 
 The patched code only runs inside transitiond (`transition_obj()` executes in the daemon process, which links
 `rgw_a`/`rgw_common` statically). `radosgw` of the cluster stays unpatched.

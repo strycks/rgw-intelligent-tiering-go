@@ -124,7 +124,7 @@ IT_REGISTRY_FILE=registry_cancel.txt TC_VARIANT=vanilla DAEMON_TESTHOOKS_BIN=<va
 IT_REGISTRY_FILE=registry_cancel.txt TC_VARIANT=cancel DAEMON_TESTHOOKS_BIN=<patched testhooks> ./run.sh
 python3 cancel_report.py "$IT_WS/evidence/<vanilla RUN_ID>" "$IT_WS/evidence/<cancel RUN_ID>" > cancel_report.md
 ```
-The patched binaries are built by `../../ceph-patches/build_cancel.py` from a separate Ceph source copy.
+The vanilla and patched binaries are built in one separate Ceph source copy, following `../../ceph-patches/README.md`.
 
 ## Special Test Considerations & Operational Warnings
 
