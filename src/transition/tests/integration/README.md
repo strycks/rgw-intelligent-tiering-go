@@ -117,6 +117,15 @@ Run harness self-test (33 verification assertions without Ceph/S3):
 ./selftest.sh
 ```
 
+Run the canceled publication experiment (TC01–TC05, `registry_cancel.txt`; spec
+`docs/PLANS/transition-cancel/PLAN_v1.md`) once per binary, then compare both runs:
+```bash
+IT_REGISTRY_FILE=registry_cancel.txt TC_VARIANT=vanilla DAEMON_TESTHOOKS_BIN=<vanilla testhooks> ./run.sh
+IT_REGISTRY_FILE=registry_cancel.txt TC_VARIANT=cancel DAEMON_TESTHOOKS_BIN=<patched testhooks> ./run.sh
+python3 cancel_report.py "$IT_WS/evidence/<vanilla RUN_ID>" "$IT_WS/evidence/<cancel RUN_ID>" > cancel_report.md
+```
+The patched binaries are built by `../../ceph-patches/build_cancel.py` from a separate Ceph source copy.
+
 ## Special Test Considerations & Operational Warnings
 
 - **H8a RADOS Deletion Warning**: Case `H8a` intentionally deletes a secondary tail data chunk from the RADOS pool via `rados -c "$CEPH_CONF" -p <pool> rm` to simulate missing tail corruption (Row 8). **NEVER execute H8a on a production, staging, or shared Ceph cluster**. It is strictly confined to dedicated, disposable vstart test clusters.

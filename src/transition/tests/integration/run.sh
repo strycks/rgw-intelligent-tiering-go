@@ -23,7 +23,7 @@ if [ "${1:-}" = "--list" ]; then
       echo "$c"
     done
   else
-    REGISTRY_FILE="$SCRIPT_DIR/registry.txt"
+    REGISTRY_FILE="${IT_REGISTRY_FILE:-$SCRIPT_DIR/registry.txt}"
     if [ ! -f "$REGISTRY_FILE" ]; then
       echo "ERROR: registry file '$REGISTRY_FILE' not found" >&2
       exit 2
@@ -39,7 +39,7 @@ if [ "${IT_SELFTEST:-0}" = "1" ]; then
   source "$SCRIPT_DIR/selftest_cases.sh"
   ALL_CASES=("${SELFTEST_CASES[@]}")
 else
-  REGISTRY_FILE="$SCRIPT_DIR/registry.txt"
+  REGISTRY_FILE="${IT_REGISTRY_FILE:-$SCRIPT_DIR/registry.txt}"
   if [ ! -f "$REGISTRY_FILE" ]; then
     echo "ERROR: registry file '$REGISTRY_FILE' not found" >&2
     exit 2
