@@ -110,6 +110,5 @@ U-REC-01	internal/recency	TestU_REC_01	Hand-computed replay with demotion at idl
 U-REC-02	internal/recency	TestU_REC_02	Objects below min_object_size_bytes never move	active
 U-REC-03	internal/recency	TestU_REC_03	Config validation of idle_days and min_object_size_bytes	active
 U-ART-02	internal/artifact	TestU_ART_02	recency/v1 fail-closed read and Validate	active
-U-RPT-10	internal/report	TestU_RPT_10	Report rendering and cross-checking of recency baseline artifacts	active
-U-CLI-03	cmd/rgw-tiering-sim	TestU_CLI_03	CLI recency subcommand and run recency baseline integration	active
-
+U-RPT-10	internal/report	TestU_RPT_10	Section 4a rendered when every category has recency.json, absent when none, error when partial or mismatched	active
+U-CLI-03	cmd/rgw-tiering-sim	TestU_CLI_03	run writes recency.json per category and the recency subcommand reproduces it byte for byte	active
