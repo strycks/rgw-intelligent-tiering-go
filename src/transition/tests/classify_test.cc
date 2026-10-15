@@ -2,7 +2,7 @@
 // Inputs/Outputs: Runs test cases and returns 0 if all pass.
 // Ownership: Test program.
 // What it does NOT do: Does not make Ceph calls.
-// Spec: docs/PLANS/transition-nopostcheck/PLAN_v1.md §4, §12.1
+// Spec: docs/PLANS/transition-nopostcheck/PLAN_v1.md §4, §12.1, docs/PLANS/transition-nopostcheck/FIX_v2.md §3.1
 
 #include "daemon/classify.h"
 #include "tests/test_main.h"
@@ -130,6 +130,27 @@ void test_U_NP_07() {
   }
 }
 
+void test_U_NP_10() {
+  std::cout << "U-NP-10: positive native codes are never retryable -> INTERNAL_ERROR, r, rc_error\n";
+  const int retryables[] = {EINTR, EAGAIN, EBUSY, ENOTCONN, ESHUTDOWN, ETIMEDOUT, ECONNREFUSED, kErrBusyResharding};
+  for (int r : retryables) {
+    for (bool tag : {true, false}) {
+      auto res = classify_native_result(r, tag);
+      ASSERT_EQ(static_cast<int>(res.outcome), static_cast<int>(Outcome::InternalError));
+      ASSERT_EQ(res.error_code, r);
+      ASSERT_EQ(static_cast<int>(res.decision), static_cast<int>(NativeDecision::Error));
+      ASSERT_EQ(native_decision_to_string(res.decision), "rc_error");
+    }
+    for (bool tag : {true, false}) {
+      auto res = classify_native_result(-r, tag);
+      ASSERT_EQ(static_cast<int>(res.outcome), static_cast<int>(Outcome::Retryable));
+      ASSERT_EQ(res.error_code, -r);
+      ASSERT_EQ(static_cast<int>(res.decision), static_cast<int>(NativeDecision::Retryable));
+      ASSERT_EQ(native_decision_to_string(res.decision), "rc_retryable");
+    }
+  }
+}
+
 }  // namespace rgw::tier::transition
 
 int main() {
@@ -142,6 +163,7 @@ int main() {
   rgw::tier::transition::test_U_NP_05();
   rgw::tier::transition::test_U_NP_06();
   rgw::tier::transition::test_U_NP_07();
+  rgw::tier::transition::test_U_NP_10();
 
   if (rgw::tier::transition::test::g_failures == 0) {
     std::cout << "[  PASSED  ] All classify tests passed successfully.\n";

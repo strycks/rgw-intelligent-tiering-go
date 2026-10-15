@@ -2,7 +2,7 @@
 // Inputs/Outputs: Evaluates transition return code strictly in order.
 // Ownership: Pure decision logic.
 // What it does NOT do: Does not alter object state, does not perform I/O.
-// Spec: docs/PLANS/transition-nopostcheck/PLAN_v1.md §4
+// Spec: docs/PLANS/transition-nopostcheck/PLAN_v1.md §4, docs/PLANS/transition-nopostcheck/FIX_v2.md §3.1
 
 #include "classify.h"
 
@@ -70,8 +70,9 @@ NativeClassification classify_native_result(int r, bool id_tag_real) noexcept {
     return {Outcome::Unknown, -ENOENT, NativeDecision::Enoent};
   }
 
-  // 5: is_retryable(r) -> RETRYABLE, r, rc_retryable
-  if (is_retryable(r)) {
+  // 5: r < 0 && is_retryable(r) -> RETRYABLE, r, rc_retryable.
+  // is_retryable() normalizes positive codes, so the sign check keeps r > 0 out of this row (row 7).
+  if (r < 0 && is_retryable(r)) {
     return {Outcome::Retryable, r, NativeDecision::Retryable};
   }
 
