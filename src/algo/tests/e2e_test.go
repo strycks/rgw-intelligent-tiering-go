@@ -182,20 +182,24 @@ func TestU_E2E_01(t *testing.T) {
 		"categories/4KiB/sweep.json",
 		"categories/4KiB/full.json",
 		"categories/4KiB/proposal.json",
+		"categories/4KiB/recency.json",
 		"categories/1GiB/opt.json",
 		"categories/1GiB/sweep.json",
 		"categories/1GiB/full.json",
 		"categories/1GiB/proposal.json",
+		"categories/1GiB/recency.json",
 		"report.md",
 		"logs/gen.log",
 		"logs/4KiB/opt.log",
 		"logs/4KiB/sweep.log",
 		"logs/4KiB/simulate.log",
 		"logs/4KiB/propose.log",
+		"logs/4KiB/recency.log",
 		"logs/1GiB/opt.log",
 		"logs/1GiB/sweep.log",
 		"logs/1GiB/simulate.log",
 		"logs/1GiB/propose.log",
+		"logs/1GiB/recency.log",
 		"logs/report.log",
 	}
 	if prop4K_1.Status == "FEASIBLE" {
@@ -257,6 +261,14 @@ func TestU_E2E_01(t *testing.T) {
 	}
 	if err := artifact.ReadJSON(filepath.Join(outDir1, "categories", "1GiB", "full.json"), &full1G_1, artifact.SchemaFullV3); err != nil {
 		t.Errorf("read 1GiB full.json failed: %v", err)
+	}
+
+	var rec4K_1, rec1G_1 artifact.RecencyData
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "categories", "4KiB", "recency.json"), &rec4K_1, artifact.SchemaRecencyV1); err != nil {
+		t.Errorf("read 4KiB recency.json failed: %v", err)
+	}
+	if err := artifact.ReadJSON(filepath.Join(outDir1, "categories", "1GiB", "recency.json"), &rec1G_1, artifact.SchemaRecencyV1); err != nil {
+		t.Errorf("read 1GiB recency.json failed: %v", err)
 	}
 
 	// 3. Byte-identical check per A9

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/strycks/rgw-tiering-algo/internal/fast"
 	"github.com/strycks/rgw-tiering-algo/internal/fullsim"
 	"github.com/strycks/rgw-tiering-algo/internal/gen"
+	"github.com/strycks/rgw-tiering-algo/internal/recency"
 	"github.com/strycks/rgw-tiering-algo/internal/report"
 	"github.com/strycks/rgw-tiering-algo/internal/trace"
 	"github.com/strycks/rgw-tiering-algo/internal/viterbi"
@@ -51,6 +53,8 @@ func main() {
 		err = handleSimulate(args)
 	case "propose":
 		err = handlePropose(args)
+	case "recency":
+		err = handleRecency(args)
 	case "report":
 		err = handleReport(args)
 	case "run":
@@ -79,8 +83,9 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, "  sweep    --experiment <exp.json> --category <name> --opt <opt.json> --out <sweep.json> [--trace <trace>]\n")
 	fmt.Fprintf(os.Stderr, "  simulate --experiment <exp.json> --category <name> --sweep <sweep.json> --opt <opt.json> --out <full.json> [--trace <trace>]\n")
 	fmt.Fprintf(os.Stderr, "  propose  --experiment <exp.json> --category <name> --full <full.json> --out-dir <dir>\n")
+	fmt.Fprintf(os.Stderr, "  recency  --experiment <exp.json> --category <name> --opt <opt.json> --out <recency.json> [--trace <trace>] [--idle-days 30,90] [--min-size-bytes 131072]\n")
 	fmt.Fprintf(os.Stderr, "  report   --run-dir <dir> --out <report.md>\n")
-	fmt.Fprintf(os.Stderr, "  run      --experiment <exp.json> --out-dir <dir> [--run-id <id>]\n")
+	fmt.Fprintf(os.Stderr, "  run      --experiment <exp.json> --out-dir <dir> [--run-id <id>] [--recency-idle-days 30,90] [--recency-min-size-bytes 131072]\n")
 }
 
 func writeAtomicFile(path string, data []byte) error {
@@ -532,16 +537,236 @@ func handleReport(args []string) error {
 	return nil
 }
 
+func parseIdleDays(s string) ([]int64, error) {
+	if s == "" {
+		return nil, fmt.Errorf("cannot be empty")
+	}
+	parts := strings.Split(s, ",")
+	res := make([]int64, len(parts))
+	for i, p := range parts {
+		if strings.ContainsAny(p, " \t\r\n") {
+			return nil, fmt.Errorf("contains whitespace: %q", p)
+		}
+		val, err := strconv.ParseInt(p, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid integer %q: %w", p, err)
+		}
+		res[i] = val
+	}
+	return res, nil
+}
+
+func buildRecencyData(
+	exp *config.Experiment,
+	cat config.SizeCategory,
+	optData *artifact.OPTData,
+	ds *aggregate.Dataset,
+	cm *cost.Model,
+	basePol policy.Policy,
+	windows config.Windows,
+	idleDays []int64,
+	minSizeBytes int64,
+) (*artifact.RecencyData, error) {
+	tiers := make([]string, len(basePol.Tiers))
+	for i, t := range basePol.Tiers {
+		tiers[i] = t.StorageClass
+	}
+	initialTier := tiers[0]
+
+	// Cross-check with optData: tiers, initial_tier, windows, category must match
+	if optData.Category.Name != cat.Name || optData.Category.SizeBytes != cat.SizeBytes {
+		return nil, fmt.Errorf("opt.json category mismatch: got %s (%d), want %s (%d)",
+			optData.Category.Name, optData.Category.SizeBytes, cat.Name, cat.SizeBytes)
+	}
+	if len(tiers) != len(optData.Tiers) {
+		return nil, fmt.Errorf("opt.json tiers count mismatch: got %d, want %d", len(optData.Tiers), len(tiers))
+	}
+	for i := range tiers {
+		if tiers[i] != optData.Tiers[i] {
+			return nil, fmt.Errorf("opt.json tier mismatch at %d: got %s, want %s", i, optData.Tiers[i], tiers[i])
+		}
+	}
+	if initialTier != optData.InitialTier {
+		return nil, fmt.Errorf("opt.json initial_tier mismatch: got %s, want %s", optData.InitialTier, initialTier)
+	}
+	if windows.TrainStart != optData.Windows.TrainStart || windows.Split != optData.Windows.Split || windows.End != optData.Windows.End {
+		return nil, fmt.Errorf("opt.json windows mismatch: got [%d,%d,%d), want [%d,%d,%d)",
+			optData.Windows.TrainStart, optData.Windows.Split, optData.Windows.End,
+			windows.TrainStart, windows.Split, windows.End)
+	}
+
+	cfg := recency.Config{
+		IdleDays:           idleDays,
+		MinObjectSizeBytes: minSizeBytes,
+	}
+
+	res, err := recency.Run(ds, cm, tiers, 0, cfg, windows)
+	if err != nil {
+		return nil, fmt.Errorf("run recency replay: %w", err)
+	}
+
+	resolvedObj, err := config.ResolveObjective(exp, basePol)
+	if err != nil {
+		return nil, fmt.Errorf("resolve objective: %w", err)
+	}
+
+	train := res.Train
+	test := res.Test
+
+	feas, viol := fast.CheckFeasibility(resolvedObj, train)
+	feasTest, _ := fast.CheckFeasibility(resolvedObj, test)
+
+	if optData.Train.Total > 0 {
+		r := train.Total / optData.Train.Total
+		train.RatioToOpt = &r
+	}
+	if optData.Test.Total > 0 {
+		r := test.Total / optData.Test.Total
+		test.RatioToOpt = &r
+	}
+
+	recData := &artifact.RecencyData{
+		Schema: artifact.SchemaRecencyV1,
+		Category: artifact.Category{
+			Name:      cat.Name,
+			SizeBytes: cat.SizeBytes,
+		},
+		Tiers:              tiers,
+		InitialTier:        initialTier,
+		Windows:            optData.Windows,
+		IdleDays:           idleDays,
+		MinObjectSizeBytes: minSizeBytes,
+		Feasible:           feas,
+		Violation:          viol,
+		FeasibleTest:       feasTest,
+		Train:              train,
+		Test:               test,
+		Transitions:        res.Transitions,
+		FinalTierFraction:  res.FinalTierFraction,
+		ByClass:            res.ByClass,
+	}
+
+	if err := recData.Validate(); err != nil {
+		return nil, fmt.Errorf("validate recency data: %w", err)
+	}
+
+	return recData, nil
+}
+
+func handleRecency(args []string) error {
+	fs := flag.NewFlagSet("recency", flag.ContinueOnError)
+	expPath := fs.String("experiment", "", "path to experiment.json")
+	catName := fs.String("category", "", "size category name")
+	optPath := fs.String("opt", "", "path to opt.json")
+	traceOverride := fs.String("trace", "", "optional path to trace file override")
+	outPath := fs.String("out", "", "output path for recency.json")
+	idleDaysFlag := fs.String("idle-days", "30,90", "comma-separated idle days")
+	minSizeFlag := fs.Int64("min-size-bytes", 131072, "min object size in bytes")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *expPath == "" || *catName == "" || *optPath == "" || *outPath == "" {
+		return fmt.Errorf("all of --experiment, --category, --opt, and --out must be specified")
+	}
+
+	idleDays, err := parseIdleDays(*idleDaysFlag)
+	if err != nil {
+		return fmt.Errorf("recency: invalid --idle-days: %w", err)
+	}
+
+	exp, err := config.Load(*expPath)
+	if err != nil {
+		return fmt.Errorf("recency: load experiment: %w", err)
+	}
+	cat, err := findCategory(exp, *catName)
+	if err != nil {
+		return fmt.Errorf("recency: %w", err)
+	}
+	if *traceOverride != "" {
+		exp.ResolvedTrace = *traceOverride
+	}
+
+	var optData artifact.OPTData
+	if err := artifact.ReadJSON(*optPath, &optData, artifact.SchemaOptV3); err != nil {
+		return fmt.Errorf("recency: read opt.json: %w", err)
+	}
+
+	cm, err := cost.Load(exp.ResolvedCost)
+	if err != nil {
+		return fmt.Errorf("recency: load cost model: %w", err)
+	}
+
+	basePol, err := loadPolicy(exp.ResolvedBasePol)
+	if err != nil {
+		return fmt.Errorf("recency: load base policy: %w", err)
+	}
+
+	if err := cost.ValidateAgainstPolicy(cm, basePol); err != nil {
+		return fmt.Errorf("recency: cost model mismatch with policy: %w", err)
+	}
+
+	ds, err := loadAndAggregateDataset(exp, cat.SizeBytes)
+	if err != nil {
+		return fmt.Errorf("recency: %w", err)
+	}
+
+	windows, err := exp.Windows(ds.TraceMeta)
+	if err != nil {
+		return fmt.Errorf("recency: resolve windows: %w", err)
+	}
+
+	recData, err := buildRecencyData(exp, cat, &optData, ds, cm, basePol, windows, idleDays, *minSizeFlag)
+	if err != nil {
+		return fmt.Errorf("recency: %w", err)
+	}
+
+	if err := artifact.WriteJSON(*outPath, recData); err != nil {
+		return fmt.Errorf("recency: write %s: %w", *outPath, err)
+	}
+
+	fmt.Fprintf(os.Stderr, "recency: category=%s train_total=%.6g test_total=%.6g\n",
+		cat.Name, recData.Train.Total, recData.Test.Total)
+	return nil
+}
+
 func handleRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	expPath := fs.String("experiment", "", "path to experiment.json")
 	outDir := fs.String("out-dir", "", "output directory for run artifacts")
 	runIDFlag := fs.String("run-id", "", "optional deterministic run ID")
+	recencyIdleDaysFlag := fs.String("recency-idle-days", "30,90", "comma-separated idle days for recency baseline")
+	recencyMinSizeFlag := fs.Int64("recency-min-size-bytes", 131072, "min object size in bytes for recency baseline")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *expPath == "" || *outDir == "" {
 		return fmt.Errorf("both --experiment and --out-dir must be specified")
+	}
+
+	idleDays, err := parseIdleDays(*recencyIdleDaysFlag)
+	if err != nil {
+		return fmt.Errorf("run: invalid --recency-idle-days: %w", err)
+	}
+	if *recencyMinSizeFlag < 0 {
+		return fmt.Errorf("run: --recency-min-size-bytes cannot be negative (%d)", *recencyMinSizeFlag)
+	}
+
+	exp, err := config.Load(*expPath)
+	if err != nil {
+		return fmt.Errorf("run: load experiment: %w", err)
+	}
+
+	basePol, err := loadPolicy(exp.ResolvedBasePol)
+	if err != nil {
+		return fmt.Errorf("run: load base policy: %w", err)
+	}
+
+	recCfg := recency.Config{
+		IdleDays:           idleDays,
+		MinObjectSizeBytes: *recencyMinSizeFlag,
+	}
+	if err := recCfg.Validate(len(basePol.Tiers)); err != nil {
+		return fmt.Errorf("run: invalid recency config: %w", err)
 	}
 
 	if err := checkOutDirEmpty(*outDir); err != nil {
@@ -562,11 +787,6 @@ func handleRun(args []string) error {
 	logsDir := filepath.Join(*outDir, "logs")
 	if err := os.MkdirAll(logsDir, 0755); err != nil {
 		return fmt.Errorf("run: create logs dir: %w", err)
-	}
-
-	exp, err := config.Load(*expPath)
-	if err != nil {
-		return fmt.Errorf("run: load experiment: %w", err)
 	}
 
 	// Step 1: Generate trace if synthetic
@@ -595,11 +815,6 @@ func handleRun(args []string) error {
 	cm, err := cost.Load(exp.ResolvedCost)
 	if err != nil {
 		return fmt.Errorf("run: load cost model: %w", err)
-	}
-
-	basePol, err := loadPolicy(exp.ResolvedBasePol)
-	if err != nil {
-		return fmt.Errorf("run: load base policy: %w", err)
 	}
 
 	if err := cost.ValidateAgainstPolicy(cm, basePol); err != nil {
@@ -741,6 +956,25 @@ func handleRun(args []string) error {
 			cat.Name, propData.Status, chosenIDStr, len(propData.Pareto))
 		if err := os.WriteFile(filepath.Join(catLogsDir, "propose.log"), []byte(propLog), 0644); err != nil {
 			return fmt.Errorf("run [%s]: write propose.log: %w", cat.Name, err)
+		}
+
+		// Recency
+		recData, err := buildRecencyData(exp, cat, optData, ds, cm, basePol, windows, idleDays, *recencyMinSizeFlag)
+		if err != nil {
+			return fmt.Errorf("run [%s]: recency: %w", cat.Name, err)
+		}
+		recPath := filepath.Join(catDir, "recency.json")
+		if err := artifact.WriteJSON(recPath, recData); err != nil {
+			return fmt.Errorf("run [%s]: write recency.json: %w", cat.Name, err)
+		}
+		var idleStrs []string
+		for _, d := range idleDays {
+			idleStrs = append(idleStrs, strconv.FormatInt(d, 10))
+		}
+		recLog := fmt.Sprintf("step: recency\ncategory: %s\nidle_days: %s\nmin_object_size_bytes: %d\ntrain_total: %.6g\ntest_total: %.6g\n",
+			cat.Name, strings.Join(idleStrs, ","), *recencyMinSizeFlag, recData.Train.Total, recData.Test.Total)
+		if err := os.WriteFile(filepath.Join(catLogsDir, "recency.log"), []byte(recLog), 0644); err != nil {
+			return fmt.Errorf("run [%s]: write recency.log: %w", cat.Name, err)
 		}
 	}
 

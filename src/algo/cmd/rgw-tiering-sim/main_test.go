@@ -562,6 +562,14 @@ func TestU_CLI_02(t *testing.T) {
 			},
 		},
 		{
+			name:    "recency",
+			outPath: filepath.Join(setup.rootDir, "target_recency.json"),
+			isDir:   false,
+			args: func(out string) []string {
+				return []string{"recency", "--experiment", setup.expPath, "--category", "4KiB", "--opt", setup.optPath, "--out", out}
+			},
+		},
+		{
 			name:    "report",
 			outPath: filepath.Join(setup.rootDir, "target_report.md"),
 			isDir:   false,
@@ -1109,5 +1117,64 @@ func TestU_LOG_01(t *testing.T) {
 	}
 	if !hasPositivePairsTrain {
 		t.Errorf("expected at least one alpha with pairs_train > 0")
+	}
+}
+
+// TestU_CLI_03 tests recency CLI subcommand and run flag per PLAN_v1 §3.2, §3.3, §3.5:
+// 1. run with default flags produces recency.json
+// 2. recency subcommand with same experiment/opt produces byte-identical output
+// 3. invalid --recency-idle-days length fails run before creating any files in out-dir
+func TestU_CLI_03(t *testing.T) {
+	expPath, _, _ := createMinimalValidSetup(t)
+	outDir := filepath.Join(t.TempDir(), "run_rec")
+
+	if err := handleRun([]string{"--experiment", expPath, "--out-dir", outDir, "--run-id", "RUN_REC_01"}); err != nil {
+		t.Fatalf("handleRun failed: %v", err)
+	}
+
+	runRecPath := filepath.Join(outDir, "categories", "4KiB", "recency.json")
+	runRecBytes, err := os.ReadFile(runRecPath)
+	if err != nil {
+		t.Fatalf("read run recency.json: %v", err)
+	}
+
+	// Subcommand recency with matching parameters
+	optPath := filepath.Join(outDir, "categories", "4KiB", "opt.json")
+	tracePath := filepath.Join(outDir, "trace", "trace.csv.gz")
+	cmdRecPath := filepath.Join(t.TempDir(), "cmd_recency.json")
+
+	if err := handleRecency([]string{
+		"--experiment", expPath,
+		"--category", "4KiB",
+		"--opt", optPath,
+		"--trace", tracePath,
+		"--out", cmdRecPath,
+	}); err != nil {
+		t.Fatalf("handleRecency failed: %v", err)
+	}
+
+	cmdRecBytes, err := os.ReadFile(cmdRecPath)
+	if err != nil {
+		t.Fatalf("read cmd recency.json: %v", err)
+	}
+
+	if !bytes.Equal(runRecBytes, cmdRecBytes) {
+		t.Errorf("byte mismatch between run recency.json and subcommand recency.json")
+	}
+
+	// Test invalid --recency-idle-days 30 (wrong length: policy has 3 tiers so requires 2 idle days)
+	badOutDir := filepath.Join(t.TempDir(), "bad_rec_run")
+	err = handleRun([]string{
+		"--experiment", expPath,
+		"--out-dir", badOutDir,
+		"--recency-idle-days", "30",
+	})
+	if err == nil {
+		t.Fatalf("expected handleRun to fail with wrong idle-days length, got nil")
+	}
+
+	// Verify out-dir was not created
+	if _, statErr := os.Stat(badOutDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected badOutDir not to exist, statErr=%v", statErr)
 	}
 }

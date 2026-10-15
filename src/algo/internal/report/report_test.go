@@ -1831,3 +1831,109 @@ func TestU_PROP_05(t *testing.T) {
 		t.Fatalf("expected train_ties_with_chosen 2, got %v", prop.TrainTiesWithChosen)
 	}
 }
+
+// TestU_RPT_10 tests recency baseline rendering in report per PLAN_v1 §3.4, §3.5:
+// (a) no recency.json -> report does not contain "## 4a."
+// (b) valid recency.json for all categories -> contains heading and both tables with all categories
+// (c) missing recency.json in one category -> error
+// (d) idle_days mismatch between categories -> error
+func TestU_RPT_10(t *testing.T) {
+	// (a) unmodified fixture has no recency.json -> no "## 4a."
+	dir := createRunDirFixture(t, false)
+	md, err := report.GenerateMarkdownReport(dir)
+	if err != nil {
+		t.Fatalf("GenerateMarkdownReport failed: %v", err)
+	}
+	if strings.Contains(md, "## 4a.") {
+		t.Fatalf("expected report not to contain '## 4a.' when recency.json absent")
+	}
+
+	var opt4K artifact.OPTData
+	if err := artifact.ReadJSON(filepath.Join(dir, "categories", "4KiB", "opt.json"), &opt4K, artifact.SchemaOptV3); err != nil {
+		t.Fatalf("read opt4K: %v", err)
+	}
+	optWin := opt4K.Windows
+	r4kTrain := 100.0 / 125.75
+	r4kTest := 50.0 / 62.875
+	rec4K := artifact.RecencyData{
+		Schema: artifact.SchemaRecencyV1,
+		Category: artifact.Category{
+			Name:      "4KiB",
+			SizeBytes: 4096,
+		},
+		Tiers:              []string{"STANDARD", "COLD"},
+		InitialTier:        "STANDARD",
+		Windows:            optWin,
+		IdleDays:           []int64{30},
+		MinObjectSizeBytes: 131072,
+		Feasible:           true,
+		Violation:          0,
+		FeasibleTest:       true,
+		Train: artifact.WindowMetrics{
+			Total:           100.0,
+			RatioToOpt:      &r4kTrain,
+			ColdAccessRatio: []float64{0.05},
+			Transitions:     map[string]int64{"COLD": 3},
+		},
+		Test: artifact.WindowMetrics{
+			Total:           50.0,
+			RatioToOpt:      &r4kTest,
+			ColdAccessRatio: []float64{0.02},
+			Transitions:     map[string]int64{"COLD": 1},
+		},
+		Transitions:       map[string]int64{"COLD": 4},
+		FinalTierFraction: []float64{0.8, 0.2},
+		ByClass:           map[string]artifact.ClassWindowMetrics{},
+	}
+	if err := rec4K.Validate(); err != nil {
+		t.Fatalf("rec4K.Validate: %v", err)
+	}
+
+	r1gTrain := 1000.0 / 1257.5
+	r1gTest := 500.0 / 628.75
+	rec1G := rec4K
+	rec1G.Category = artifact.Category{Name: "1GiB", SizeBytes: 1073741824}
+	rec1G.Train.Total = 1000.0
+	rec1G.Train.RatioToOpt = &r1gTrain
+	rec1G.Test.Total = 500.0
+	rec1G.Test.RatioToOpt = &r1gTest
+
+	// (c) only 4KiB has recency.json (partial) -> error
+	writeJSONFile(t, filepath.Join(dir, "categories", "4KiB", "recency.json"), &rec4K)
+	if _, err := report.GenerateMarkdownReport(dir); err == nil {
+		t.Fatalf("expected error when only 1 of 2 categories has recency.json, got nil")
+	}
+
+	// (b) both categories have recency.json -> success, contains "## 4a.", test/train tables, all categories
+	writeJSONFile(t, filepath.Join(dir, "categories", "1GiB", "recency.json"), &rec1G)
+	mdRec, err := report.GenerateMarkdownReport(dir)
+	if err != nil {
+		t.Fatalf("GenerateMarkdownReport with recency failed: %v", err)
+	}
+	heading := "## 4a. EWMA vs Recency Baseline (AWS Intelligent-Tiering)"
+	if !strings.Contains(mdRec, heading) {
+		t.Fatalf("expected report to contain heading %q", heading)
+	}
+	if !strings.Contains(mdRec, "#### Test window") {
+		t.Fatalf("expected report to contain '#### Test window'")
+	}
+	if !strings.Contains(mdRec, "#### Train window") {
+		t.Fatalf("expected report to contain '#### Train window'")
+	}
+	sec4aIdx := strings.Index(mdRec, heading)
+	sec4aText := mdRec[sec4aIdx:]
+	if !strings.Contains(sec4aText, "| 4KiB |") {
+		t.Fatalf("expected section 4a to contain row for 4KiB")
+	}
+	if !strings.Contains(sec4aText, "| 1GiB |") {
+		t.Fatalf("expected section 4a to contain row for 1GiB")
+	}
+
+	// (d) idle_days mismatch between categories -> error
+	rec1GDiff := rec1G
+	rec1GDiff.IdleDays = []int64{60}
+	writeJSONFile(t, filepath.Join(dir, "categories", "1GiB", "recency.json"), &rec1GDiff)
+	if _, err := report.GenerateMarkdownReport(dir); err == nil {
+		t.Fatalf("expected error when idle_days mismatch between categories, got nil")
+	}
+}
