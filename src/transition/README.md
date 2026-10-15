@@ -1,5 +1,7 @@
 # Ceph RGW Intelligent Tiering Transition Daemon (`rgw-tier-transitiond`)
 
+<!-- Spec: docs/PLANS/transition-nopostcheck/FIX_v2.md §3.3, §4.2 -->
+
 `rgw-tier-transitiond` is a dedicated transition daemon for Ceph Object Gateway (RGW) Reef v18.2.5 (commit `a5b0e13f9c96f3b45f596a95ad098f51ca0ccce1`). It serves as the native transition execution engine for the upcoming Intelligent Tiering Scheduler and Worker services.
 
 ## Architecture and Scope
@@ -27,13 +29,7 @@ State management and fencing in the daemon:
    - `ALREADY_IN_TARGET` (`pre_already_in_target`): Only returned after verifying that both index entry and head state match expected generation and reside in the target storage class.
    - If index and head storage class disagree, returns `UNKNOWN` (`pre_index_head_class_mismatch`).
 3. **Execution**: Invokes native `SAL Object::transition` with observed mtime and passing `olh_epoch` to the native call (the daemon itself does not compare epoch).
-4. **Direct Return Code Classification**: Classifies outcome directly from the return code `ret` of the patched Ceph `transition_obj` (incorporating patch 0002 which reports `-ECANCELED` on canceled publication):
-   - `ret == 0` -> `COMPLETED` (`rc_ok`).
-   - `ret == -ECANCELED` -> `STALE` (`rc_canceled`).
-   - `ret == -ENOENT` -> `UNKNOWN` (`rc_enoent`).
-   - `is_retryable_errno(ret)` -> `RETRYABLE` (`rc_retryable`).
-   - Otherwise -> `INTERNAL_ERROR` (`rc_internal`).
-   No post-check read is performed; see `protocol.md` §3.3.
+4. **Classification by Return Code**: Classifies the native return code only, without re-reading the index or the head; the decision table (`rc_*`) is in `protocol.md` §3.3. `r == 0` counts as publication only because the daemon links Ceph patch 0001 (`transition_obj()` returns `-ECANCELED` when the final publication loses the ID-tag compare); patch 0002 makes the link fail without it.
 5. **In-Flight Guard**: Ensures per-object mutual exclusion within the daemon instance, returning `BUSY` on concurrent overlapping requests for the same object identity.
 
 ---
@@ -247,16 +243,20 @@ Test harness supporting deterministic dispatching, per-case subshell isolation, 
 
 ### 3. Ceph Injection Build (`build-host`)
 
-The daemon integrates with the pinned Ceph Reef build tree using CMake injection:
+rgw-tier-transitiond builds only in a separate Ceph tree with `ceph-patches/0001` and `0002` applied, following
+[`ceph-patches/README.md`](ceph-patches/README.md). Linking against the shared unpatched build tree fails by design.
+On build-host the patched tree is `/work/rgw-tier-helper-patched/`; its build directory injects the transition
+source from `/work/rgw-tier-helper-patched/transition`.
 
 ```bash
-# On build-host:
-cd /work/rgw-tier-helper/ceph-build
-cmake --build . --target rebuild_cache
+# On build-host, after syncing src/transition/ into /work/rgw-tier-helper-patched/transition/:
+cd /work/rgw-tier-helper-patched/ceph-build
 ninja rgw-tier-transitiond
 ```
 
-Binary location: `$CEPH_BUILD/rgw-tier-transitiond/rgw-tier-transitiond`.
+Binary location: `$CEPH_BUILD/rgw-tier-transitiond/rgw-tier-transitiond`, where `$CEPH_BUILD` is the patched build
+directory. `src/bench/container/build-images.sh` defaults to the shared unpatched tree; pass
+`--ceph-build /work/rgw-tier-helper-patched/ceph-build`.
 
 Verification check:
 ```bash
@@ -448,7 +448,7 @@ Key observations:
 4. **No Multi-Daemon Coordination**: Separate daemon instances do not share in-flight sets. Concurrent transitions of the same object across different daemons are safe due to Ceph's native atomic fencing, but cause redundant tail object copy I/O.
 5. **No Mid-Flight Cancellation**: A transition requested over the socket cannot be aborted mid-flight. A client timeout leaves the final transition state ambiguous until re-verified via `DISCOVER`.
 6. **Non-Current Null Versions**: In versioned/suspended buckets where a null version is shadowed by newer versions, Reef's internal `transition_obj` follows OLH to the current version's head (`rgw_rados.cc:5717, 6323`), causing head/index mtime divergence. The daemon rejects such requests with `UNSUPPORTED` (`pre_null_noncurrent`), even if the index is already at the target class.
-7. **Atomic Fencing**: Native transition relies on Ceph's internal ID tag fencing inside `transition_obj` (with patch 0002 reporting `-ECANCELED` upon conflict); post-check is eliminated.
+7. **Ambiguous Native Errors**: Ambiguous errors after the native call (timeouts, lost connections) are classified from the return code only; the caller must revalidate. No integration case reproduces a timeout inside the native call yet (unit tests only).
 8. **Compression During Transition**: `DEEPARCHIVE_*` transition compression features remain unbenchmarked.
 9. **Ceph Release Pinning**: Built against private RGW SAL headers of Ceph Reef v18.2.5 (`a5b0e13f9c96f3b45f596a95ad098f51ca0ccce1`). Binary compatibility across other Ceph releases is not guaranteed.
 10. **Stderr / Ceph Log Blocking**: Stderr and internal Ceph logs are output directly to stderr. If the process reading stderr stops reading, the daemon may block (behavior of `ceph::logging::Log` under blocked stderr pipe is not verified).
@@ -458,4 +458,5 @@ Key observations:
 14. **Re-list Uses Ordered Listing**: The re-list after a pre-check head miss uses ordered listing across all index shards.
 15. **NOT_FOUND Costs Two Reads**: A request for an absent key pays one point read plus one ordered listing before `NOT_FOUND`.
 16. **Bucket Info Read Per Request**: `get_bucket` still reads the bucket instance from RADOS on every request because `rgw_cache_enabled = false`.
-17. **Reshard Window**: A reshard commit between `get_bucket` and the index read can return `NOT_FOUND` for a live object, as on the previous listing path (known bug, `docs/notes/2026-10-11_transition-shard-enoent.md`).
+17. **Reshard Window**: A listing I/O `-ENOENT` (index shard object removed by a reshard committed after `get_bucket`) is returned as `RETRYABLE` (`-EAGAIN`), never `NOT_FOUND` (TNP4). No integration case reproduces this window yet (unit tests only).
+18. **Ceph Upgrade**: The canceled-publication invariant (patch 0001) is specific to Ceph Reef v18.2.5 and must be re-checked on upgrade.

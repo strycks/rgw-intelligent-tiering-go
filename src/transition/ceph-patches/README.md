@@ -1,6 +1,7 @@
 # Ceph patches for experimental transitiond builds
 
-Spec: `docs/PLANS/transition-cancel/PLAN_v1.md`, `FIX_v1.md`, `docs/PLANS/transition-nopostcheck/PLAN_v1.md §3`. Background:
+Spec: `docs/PLANS/transition-cancel/PLAN_v1.md`, `FIX_v1.md`, `docs/PLANS/transition-nopostcheck/PLAN_v1.md §3`,
+`docs/PLANS/transition-nopostcheck/FIX_v2.md §3.3, §4.3`. Background:
 `docs/notes/2026-10-11_transition-postcheck-patch.md`.
 
 These patches are **experimental**. Never apply them to a shared Ceph checkout or build tree. Copy the Ceph source to
@@ -17,14 +18,15 @@ DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NO_BOOST_PKGS=1 ./install-deps
   -DWITH_TESTS=OFF -DWITH_MGR=OFF -DWITH_CEPHFS=OFF -DWITH_RADOSGW=ON -DWITH_RDMA=OFF -DWITH_SYSTEM_BOOST=OFF \
   -DWITH_BABELTRACE=OFF -DWITH_DOC=OFF -DWITH_JAEGER=OFF -DWITH_KRBD=OFF -DWITH_LTTNG=OFF -DWITH_MANPAGE=OFF \
   -DWITH_RADOSGW_AMQP_ENDPOINT=OFF -DWITH_RADOSGW_KAFKA_ENDPOINT=OFF -DWITH_SYSTEMD=OFF
-(cd build && ninja rgw-tier-transitiond rgw-tier-transitiond-testhooks)    # vanilla; copy the binaries out
 sha256sum src/rgw/driver/rados/rgw_rados.cc   # must match the hash below (ebe8ea77...)
 git apply --check "$TRANSITION_SRC/ceph-patches/0001-transition-obj-report-canceled.patch"
 git apply "$TRANSITION_SRC/ceph-patches/0001-transition-obj-report-canceled.patch"
 git apply --check "$TRANSITION_SRC/ceph-patches/0002-transition-obj-cancel-marker.patch"
 git apply "$TRANSITION_SRC/ceph-patches/0002-transition-obj-cancel-marker.patch"
-(cd build && ninja rgw-tier-transitiond rgw-tier-transitiond-testhooks)    # patched: only rgw_rados.cc recompiles
+(cd build && ninja rgw-tier-transitiond rgw-tier-transitiond-testhooks)    # first build: both patches applied
 ```
+
+Apply both patches before the first ninja run: the current daemon source does not link without patch 0002, so a vanilla build of rgw-tier-transitiond in this tree fails by design.
 
 rgw-tier-transitiond requires both patches; linking against an unpatched Ceph fails with an undefined reference to `rgw_tier_transition_obj_reports_canceled`.
 

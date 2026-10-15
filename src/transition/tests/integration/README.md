@@ -1,5 +1,7 @@
 # Integration and Concurrency Verification Harness
 
+<!-- Spec: docs/PLANS/transition-nopostcheck/FIX_v2.md §3.3, §4.4 -->
+
 This directory contains the integration test harness for `rgw-tier-transitiond`, implementing the verification test suites defined in `docs/PLANS/transition/FIX_v2.md` and updated in `FIX_v5.md`.
 
 ## Overview and Boundaries
@@ -90,7 +92,7 @@ Run specific test cases:
 ./run.sh C1 C2 G1 H8a H8b L1 T1
 ```
 
-Run full integration suite (75 cases from `registry.txt`):
+Run full integration suite (83 cases from `registry.txt` covering primary suite, lookup LK01–LK14, and no-postcheck NP01–NP03):
 ```bash
 # on the host, from the repository root
 export IT_SOURCE_REV="$(git rev-parse HEAD) dirty=$(test -n "$(git status --porcelain -- src/transition)" && echo 1 || echo 0) diff_sha256=$(git diff -- src/transition | sha256sum | cut -d' ' -f1)"
@@ -114,7 +116,7 @@ Package run evidence into a standalone, sanitized archive:
 
 Run harness self-test (33 verification assertions without Ceph/S3):
 ```bash
-./selftest.sh
+(cd src/transition/tests/integration && IT_SELFTEST=1 ./selftest.sh)
 ```
 
 Run native transition no-postcheck tests (NP01–NP03):
@@ -145,6 +147,7 @@ Run native transition no-postcheck tests (NP01–NP03):
   - `LK13`: invalid `index_lookup` rejected at startup; default config uses point lookup without discover logs
   - `LK14`: 200-object ramp per mode on vstart; descriptive numbers only, no performance conclusion
 - **Native Transition No-Postcheck Cases (NP01–NP03)**:
+  - Note: these three cases are not the PLAN_v1 §8.1 scenarios (timeout inside the native call, reshard after `get_bucket`). Those scenarios are not implemented; the timeout and reshard `-ENOENT` paths have unit tests only (FIX_v2).
   - `NP01`: happy path unversioned transition across both index lookup modes (`point` and `list`), verifying no postcheck phase in transition log and clean classification.
   - `NP02`: happy path versioned transition across both index lookup modes (`point` and `list`), verifying object version integrity and cold class transition.
   - `NP03`: raced cancel classification with patch marker verification, asserting `rc_canceled`, `outcome=STALE`, `error_code=-125`, and preserving uncommitted cold tails without publication.
