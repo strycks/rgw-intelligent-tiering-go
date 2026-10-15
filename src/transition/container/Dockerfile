@@ -14,7 +14,7 @@ RUN apt-get update \
        libfmt8 \
        libicu70 \
        libldap-2.5-0 \
-       liblua5.3-0 \
+       liblua5.4-0 \
        liblz4-1 \
        libsnappy1v5 \
        libsqlite3-0 \
