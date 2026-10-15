@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"sync"
 	"time"
@@ -1046,6 +1047,12 @@ func (w *Worker) evaluateDiscovered(
 		jlog.DropReason = "score_invalid"
 		jlog.Result = "dropped"
 		return w.finish(j, *jlog, start, *deleteKeyErr, nil, emit)
+	}
+	// First evaluation without live state: decay from the schedule day, not from today.
+	if baseLastEvalDay < 0 && j.Day >= 0 {
+		if lag := today - 1 - j.Day; lag > 0 {
+			S *= math.Pow(1.0-w.cfg.Policy.EWMAAlpha, float64(lag))
+		}
 	}
 	jlog.ScoreAfter = &S
 
