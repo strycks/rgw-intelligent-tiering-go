@@ -1831,3 +1831,246 @@ func TestU_PROP_05(t *testing.T) {
 		t.Fatalf("expected train_ties_with_chosen 2, got %v", prop.TrainTiesWithChosen)
 	}
 }
+
+// TestU_RPT_10 tests recency baseline rendering in report per PLAN_v1 §3.4, §3.5 and FIX_v1 §2.3:
+// (a) no recency.json -> report does not contain "## 4a."
+// (b) valid recency.json for all categories -> verifies section 4a heading, intro, baseline and row-by-row table values
+// (c) missing recency.json in one category -> error
+// (d) idle_days mismatch between categories -> error
+func TestU_RPT_10(t *testing.T) {
+	// (a) unmodified fixture has no recency.json -> no "## 4a."
+	dir := createRunDirFixture(t, false)
+	md, err := report.GenerateMarkdownReport(dir)
+	if err != nil {
+		t.Fatalf("GenerateMarkdownReport failed: %v", err)
+	}
+	if strings.Contains(md, "## 4a.") {
+		t.Fatalf("expected report not to contain '## 4a.' when recency.json absent")
+	}
+
+	var opt4K, opt1G artifact.OPTData
+	if err := artifact.ReadJSON(filepath.Join(dir, "categories", "4KiB", "opt.json"), &opt4K, artifact.SchemaOptV3); err != nil {
+		t.Fatalf("read opt4K: %v", err)
+	}
+	if err := artifact.ReadJSON(filepath.Join(dir, "categories", "1GiB", "opt.json"), &opt1G, artifact.SchemaOptV3); err != nil {
+		t.Fatalf("read opt1G: %v", err)
+	}
+	optWin := opt4K.Windows
+	r4kTrain := 100.0 / 125.75
+	r4kTest := 50.0 / 62.875
+	rec4K := artifact.RecencyData{
+		Schema: artifact.SchemaRecencyV1,
+		Category: artifact.Category{
+			Name:      "4KiB",
+			SizeBytes: 4096,
+		},
+		Tiers:              []string{"STANDARD", "COLD"},
+		InitialTier:        "STANDARD",
+		Windows:            optWin,
+		IdleDays:           []int64{30},
+		MinObjectSizeBytes: 131072,
+		Feasible:           true,
+		Violation:          0,
+		FeasibleTest:       true,
+		Train: artifact.WindowMetrics{
+			Total:           100.0,
+			RatioToOpt:      &r4kTrain,
+			ColdAccessRatio: []float64{0.05},
+			Transitions:     map[string]int64{"STANDARD->COLD": 3},
+		},
+		Test: artifact.WindowMetrics{
+			Total:           50.0,
+			RatioToOpt:      &r4kTest,
+			ColdAccessRatio: []float64{0.02},
+			Transitions:     map[string]int64{"STANDARD->COLD": 1},
+		},
+		Transitions:       map[string]int64{"STANDARD->COLD": 4},
+		FinalTierFraction: []float64{0.8, 0.2},
+		ByClass:           map[string]artifact.ClassWindowMetrics{},
+	}
+	if err := rec4K.Validate(); err != nil {
+		t.Fatalf("rec4K.Validate: %v", err)
+	}
+
+	r1gTrain := 1000.0 / 1257.5
+	r1gTest := 500.0 / 628.75
+	rec1G := rec4K
+	rec1G.Category = artifact.Category{Name: "1GiB", SizeBytes: 1073741824}
+	rec1G.Train.Total = 1000.0
+	rec1G.Train.RatioToOpt = &r1gTrain
+	rec1G.Test.Total = 500.0
+	rec1G.Test.RatioToOpt = &r1gTest
+
+	// (c) only 4KiB has recency.json (partial) -> error
+	writeJSONFile(t, filepath.Join(dir, "categories", "4KiB", "recency.json"), &rec4K)
+	if _, err := report.GenerateMarkdownReport(dir); err == nil {
+		t.Fatalf("expected error when only 1 of 2 categories has recency.json, got nil")
+	}
+
+	// (b) both categories have recency.json -> success, contains "## 4a.", test/train tables, all categories
+	writeJSONFile(t, filepath.Join(dir, "categories", "1GiB", "recency.json"), &rec1G)
+	mdRec, err := report.GenerateMarkdownReport(dir)
+	if err != nil {
+		t.Fatalf("GenerateMarkdownReport with recency failed: %v", err)
+	}
+
+	heading := "## 4a. EWMA vs Recency Baseline (AWS Intelligent-Tiering)"
+	sec4aStart := strings.Index(mdRec, heading)
+	if sec4aStart < 0 {
+		t.Fatalf("expected report to contain heading %q", heading)
+	}
+	nextSecRel := strings.Index(mdRec[sec4aStart:], "\n## Category ")
+	if nextSecRel < 0 {
+		t.Fatalf("expected next '\\n## Category ' heading after section 4a")
+	}
+	sec4a := mdRec[sec4aStart : sec4aStart+nextSecRel]
+
+	const intro = "Recency moves an object to tier j once it has not been accessed for `idle_days[j-1]` consecutive days and returns it to the first tier the day after any access; objects smaller than `min_object_size_bytes` never move. Move costs come from the cost model; the Intelligent-Tiering monitoring fee and its free tier moves are not modelled. The Archive Access and Deep Archive Access tiers, which do not give instant access, are not simulated, and the simulator simplifications in README §7 apply to both policies. EWMA is the candidate chosen on the train window (`proposal.json`); its test numbers are out-of-sample, while recency has no fitted parameters."
+	if !strings.Contains(sec4a, "\n"+intro+"\n") {
+		t.Fatalf("expected section 4a to contain intact intro line %q", intro)
+	}
+
+	const expectedBaseline = "Recency baseline: `idle_days` = [30], `min_object_size_bytes` = 131072."
+	if !strings.Contains(sec4a, expectedBaseline) {
+		t.Fatalf("expected section 4a to contain baseline line %q", expectedBaseline)
+	}
+
+	if strings.Count(sec4a, "#### Test window") != 1 {
+		t.Fatalf("expected exactly one '#### Test window' in section 4a")
+	}
+	if strings.Count(sec4a, "#### Train window") != 1 {
+		t.Fatalf("expected exactly one '#### Train window' in section 4a")
+	}
+	testPos := strings.Index(sec4a, "#### Test window")
+	trainPos := strings.Index(sec4a, "#### Train window")
+	if testPos >= trainPos {
+		t.Fatalf("expected Test window to appear before Train window")
+	}
+	testRegion := sec4a[testPos:trainPos]
+	trainRegion := sec4a[trainPos:]
+
+	const expectedHeader = "| Category | OPT | EWMA | Recency | Recency / EWMA | EWMA ratio to OPT | Recency ratio to OPT | EWMA moves | Recency moves | EWMA feasible | Recency feasible | Recency cold ratio |"
+	const expectedSep = "|---|---|---|---|---|---|---|---|---|---|---|---|"
+
+	parseTableLines := func(regionName, regionText string) []string {
+		var nonBlank []string
+		for _, rawLine := range strings.Split(regionText, "\n") {
+			trimmed := strings.TrimSpace(rawLine)
+			if trimmed != "" {
+				nonBlank = append(nonBlank, trimmed)
+			}
+		}
+		if len(nonBlank) != 5 {
+			t.Fatalf("%s region expected exactly 5 non-blank lines (title, header, sep, 2 data rows), got %d: %v", regionName, len(nonBlank), nonBlank)
+		}
+		expectedTitle := "#### " + regionName + " window"
+		if nonBlank[0] != expectedTitle {
+			t.Fatalf("%s title mismatch: got %q, want %q", regionName, nonBlank[0], expectedTitle)
+		}
+		if nonBlank[1] != expectedHeader {
+			t.Fatalf("%s table header mismatch: got %q, want %q", regionName, nonBlank[1], expectedHeader)
+		}
+		if nonBlank[2] != expectedSep {
+			t.Fatalf("%s table separator mismatch: got %q, want %q", regionName, nonBlank[2], expectedSep)
+		}
+		return nonBlank[3:]
+	}
+
+	splitCells := func(line string) []string {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "|") || !strings.HasSuffix(trimmed, "|") {
+			t.Fatalf("expected line to start and end with '|', got %q", line)
+		}
+		inner := trimmed[1 : len(trimmed)-1]
+		parts := strings.Split(inner, "|")
+		if len(parts) != 12 {
+			t.Fatalf("expected 12 cells, got %d in %q", len(parts), line)
+		}
+		cells := make([]string, len(parts))
+		for i, p := range parts {
+			cells[i] = strings.TrimSpace(p)
+		}
+		return cells
+	}
+
+	type expectedRow struct {
+		category     string
+		opt          string
+		recency      string
+		ratioToOpt   string
+		recencyMoves string
+		feasible     string
+	}
+
+	checkRegionRows := func(regionName string, dataLines []string, expected [2]expectedRow) {
+		for i, want := range expected {
+			cells := splitCells(dataLines[i])
+			if cells[0] != want.category {
+				t.Fatalf("%s row %d category: got %q, want %q", regionName, i, cells[0], want.category)
+			}
+			if cells[1] != want.opt {
+				t.Fatalf("%s row %d OPT: got %q, want %q", regionName, i, cells[1], want.opt)
+			}
+			if cells[3] != want.recency {
+				t.Fatalf("%s row %d Recency: got %q, want %q", regionName, i, cells[3], want.recency)
+			}
+			if cells[6] != want.ratioToOpt {
+				t.Fatalf("%s row %d Recency ratio to OPT: got %q, want %q", regionName, i, cells[6], want.ratioToOpt)
+			}
+			if cells[8] != want.recencyMoves {
+				t.Fatalf("%s row %d Recency moves: got %q, want %q", regionName, i, cells[8], want.recencyMoves)
+			}
+			if cells[10] != want.feasible {
+				t.Fatalf("%s row %d Recency feasible: got %q, want %q", regionName, i, cells[10], want.feasible)
+			}
+		}
+	}
+
+	testDataLines := parseTableLines("Test", testRegion)
+	checkRegionRows("Test", testDataLines, [2]expectedRow{
+		{
+			category:     "4KiB",
+			opt:          fmt.Sprintf("%.6g", opt4K.Test.Total),
+			recency:      "50",
+			ratioToOpt:   fmt.Sprintf("%.6g", rec4K.Test.Total/opt4K.Test.Total),
+			recencyMoves: "1",
+			feasible:     "true",
+		},
+		{
+			category:     "1GiB",
+			opt:          fmt.Sprintf("%.6g", opt1G.Test.Total),
+			recency:      "500",
+			ratioToOpt:   fmt.Sprintf("%.6g", rec1G.Test.Total/opt1G.Test.Total),
+			recencyMoves: "1",
+			feasible:     "true",
+		},
+	})
+
+	trainDataLines := parseTableLines("Train", trainRegion)
+	checkRegionRows("Train", trainDataLines, [2]expectedRow{
+		{
+			category:     "4KiB",
+			opt:          fmt.Sprintf("%.6g", opt4K.Train.Total),
+			recency:      "100",
+			ratioToOpt:   fmt.Sprintf("%.6g", rec4K.Train.Total/opt4K.Train.Total),
+			recencyMoves: "3",
+			feasible:     "true",
+		},
+		{
+			category:     "1GiB",
+			opt:          fmt.Sprintf("%.6g", opt1G.Train.Total),
+			recency:      "1000",
+			ratioToOpt:   fmt.Sprintf("%.6g", rec1G.Train.Total/opt1G.Train.Total),
+			recencyMoves: "3",
+			feasible:     "true",
+		},
+	})
+
+	// (d) idle_days mismatch between categories -> error
+	rec1GDiff := rec1G
+	rec1GDiff.IdleDays = []int64{60}
+	writeJSONFile(t, filepath.Join(dir, "categories", "1GiB", "recency.json"), &rec1GDiff)
+	if _, err := report.GenerateMarkdownReport(dir); err == nil {
+		t.Fatalf("expected error when idle_days mismatch between categories, got nil")
+	}
+}

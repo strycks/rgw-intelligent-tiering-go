@@ -69,11 +69,14 @@ rgw-tiering-sim simulate --experiment <exp> --category <name> --sweep <sweep.jso
 # Propose optimal policy for a category
 rgw-tiering-sim propose --experiment <exp> --category <name> --full <full.json> --out-dir <dir>
 
+# Replay recency baseline (AWS S3 Intelligent-Tiering style) for a category
+rgw-tiering-sim recency --experiment <exp> --category <name> --opt <opt.json> --out <recency.json> [--trace <path>] [--idle-days 30,90] [--min-size-bytes 131072]
+
 # Cross-check artifacts and generate summary report
 rgw-tiering-sim report --run-dir <dir> --out <report.md>
 
 # End-to-end multi-category pipeline execution
-rgw-tiering-sim run --experiment <exp> --out-dir <dir> [--run-id <id>]
+rgw-tiering-sim run --experiment <exp> --out-dir <dir> [--run-id <id>] [--recency-idle-days 30,90] [--recency-min-size-bytes 131072]
 ```
 
 ### 4.2. Run Directory Layout
@@ -81,9 +84,9 @@ rgw-tiering-sim run --experiment <exp> --out-dir <dir> [--run-id <id>]
 manifest.json
 trace/trace.csv.gz  trace/trace.meta.json    (when generated via generator_config)
 trace_summary.json  payback.json
-categories/<name>/opt.json sweep.json full.json proposal.json [proposed_policy.json]
-report.md
-logs/gen.log  logs/<name>/{opt,sweep,simulate,propose}.log  logs/report.log
+categories/<name>/opt.json sweep.json full.json proposal.json recency.json [proposed_policy.json]
+report.md (includes section 4a when recency artifacts are present)
+logs/gen.log  logs/<name>/{opt,sweep,simulate,propose,recency}.log  logs/report.log
 ```
 
 ---
@@ -111,6 +114,22 @@ only; test metrics are reported, never used to choose.
 
 ---
 
+## 5b. Recency Baseline (AWS S3 Intelligent-Tiering)
+
+`run` also replays a fixed recency policy per category and writes `categories/<name>/recency.json`
+(`rgw-tiering-algo/recency/v1`). It is a reference point for EWMA, not a tuned policy:
+
+- an object moves to tier j once it has not been accessed for `idle_days[j-1]` consecutive days (default `30,90`);
+- the day after any access it returns to the first tier;
+- objects smaller than `min_object_size_bytes` (default 131072, as in Intelligent-Tiering) never move;
+- costs use the same cost model, trace and windows as EWMA; the Intelligent-Tiering monitoring fee and its free tier
+  moves are not modelled, and archive tiers without instant access are not simulated.
+
+`report.md` section 4a compares OPT, the chosen EWMA candidate and recency on both windows. The defaults can be changed
+with `run --recency-idle-days` and `--recency-min-size-bytes`.
+
+---
+
 ## 6. Typed Artifacts and Fail-Closed Validation
 
 All artifacts enforce fail-closed presence checking (`ReadJSON` checks raw JSON tree presence and rejects null on non-nullable fields and unknown keys) and call semantic `Validate()`:
@@ -121,7 +140,8 @@ All artifacts enforce fail-closed presence checking (`ReadJSON` checks raw JSON 
 - `sweep/v3`: Shared theta grid, per-alpha statistics, out-of-range counts, `CDStats`, transition pair counts (`pairs_train`, `pairs_test`), and Top-K candidates ($m = 0$).
 - `full/v3`: Candidate list (baseline preserving base $m$, candidate entries with $m = 0$), Layer A vs Layer B deltas, `ratio_to_opt`, and `by_class` breakdowns.
 - `proposal/v2`: Selection status (`FEASIBLE` or `NO_FEASIBLE_CANDIDATE`), chosen candidate, baseline ID, Pareto front, stability (`k`, nullable `spearman`), and ties with chosen.
-- `report.md`: Complete audit report rendering Alpha Summary, Layer B vs Layer A comparison, Pareto front, and policy proposal metadata across FEASIBLE and NO_FEASIBLE_CANDIDATE states.
+- `recency/v1`: Fixed recency baseline metrics per window, transitions, final tier fraction and `by_class`; cross-checked against `opt.json` by `report`.
+- `report.md`: Complete audit report rendering Alpha Summary, Layer B vs Layer A comparison, Section 4a EWMA vs Recency Baseline comparison (when present), Pareto front, and policy proposal metadata across FEASIBLE and NO_FEASIBLE_CANDIDATE states.
 - `proposed_policy.json`: Validated agent policy block for Ceph deployment.
 
 ---

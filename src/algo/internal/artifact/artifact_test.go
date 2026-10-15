@@ -864,3 +864,225 @@ func TestU_ART_01(t *testing.T) {
 		}
 	})
 }
+
+// TestU_ART_02 verifies recency/v1 fail-closed read and Validate per PLAN_v1 §3.5.
+func TestU_ART_02(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	validRecency := func() artifact.RecencyData {
+		ratioTrain := 1.05
+		ratioTest := 1.10
+		return artifact.RecencyData{
+			Schema: artifact.SchemaRecencyV1,
+			Category: artifact.Category{
+				Name:      "1MiB",
+				SizeBytes: 1048576,
+			},
+			Tiers:       []string{"STANDARD", "COLD", "GLACIER"},
+			InitialTier: "STANDARD",
+			Windows: artifact.OPTWindows{
+				TrainStart: 0,
+				Split:      108,
+				End:        180,
+			},
+			IdleDays:           []int64{30, 90},
+			MinObjectSizeBytes: 131072,
+			Feasible:           true,
+			Violation:          0,
+			FeasibleTest:       true,
+			Train: artifact.WindowMetrics{
+				Total:           100.0,
+				Storage:         60.0,
+				Access:          30.0,
+				Move:            10.0,
+				Eval:            0.0,
+				ColdAccessRatio: []float64{0.1, 0.05},
+				MeanLatencyMs:   15.0,
+				Transitions:     map[string]int64{"STANDARD->COLD": 1},
+				EvalJobs:        0,
+				TierFraction:    nil,
+				RatioToOpt:      &ratioTrain,
+			},
+			Test: artifact.WindowMetrics{
+				Total:           80.0,
+				Storage:         50.0,
+				Access:          20.0,
+				Move:            10.0,
+				Eval:            0.0,
+				ColdAccessRatio: []float64{0.1, 0.05},
+				MeanLatencyMs:   15.0,
+				Transitions:     map[string]int64{"COLD->STANDARD": 1},
+				EvalJobs:        0,
+				TierFraction:    nil,
+				RatioToOpt:      &ratioTest,
+			},
+			Transitions:       map[string]int64{"STANDARD->COLD": 1, "COLD->STANDARD": 1},
+			FinalTierFraction: []float64{0.8, 0.15, 0.05},
+			ByClass: map[string]artifact.ClassWindowMetrics{
+				"decay": {
+					Train: artifact.WindowMetrics{
+						Total:           100.0,
+						Storage:         60.0,
+						Access:          30.0,
+						Move:            10.0,
+						Eval:            0.0,
+						ColdAccessRatio: []float64{0.1, 0.05},
+						MeanLatencyMs:   15.0,
+						Transitions:     map[string]int64{"STANDARD->COLD": 1},
+						EvalJobs:        0,
+						TierFraction:    nil,
+						RatioToOpt:      nil,
+					},
+					Test: artifact.WindowMetrics{
+						Total:           80.0,
+						Storage:         50.0,
+						Access:          20.0,
+						Move:            10.0,
+						Eval:            0.0,
+						ColdAccessRatio: []float64{0.1, 0.05},
+						MeanLatencyMs:   15.0,
+						Transitions:     map[string]int64{"COLD->STANDARD": 1},
+						EvalJobs:        0,
+						TierFraction:    nil,
+						RatioToOpt:      nil,
+					},
+				},
+			},
+		}
+	}
+
+	// 1. Valid recency passes ReadJSON and Validate
+	t.Run("valid", func(t *testing.T) {
+		r := validRecency()
+		p := filepath.Join(tmpDir, "valid.json")
+		writeJSONFile(t, p, &r)
+		var readR artifact.RecencyData
+		if err := artifact.ReadJSON(p, &readR, artifact.SchemaRecencyV1); err != nil {
+			t.Fatalf("unexpected error on valid recency: %v", err)
+		}
+	})
+
+	// 2. Unknown key rejected
+	t.Run("unknown_key", func(t *testing.T) {
+		r := validRecency()
+		data, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(data, &raw); err != nil {
+			t.Fatal(err)
+		}
+		raw["unexpected_extra_field"] = "bad"
+		modData, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(tmpDir, "unknown_key.json")
+		if err := os.WriteFile(p, modData, 0644); err != nil {
+			t.Fatal(err)
+		}
+		var readR artifact.RecencyData
+		err = artifact.ReadJSON(p, &readR, artifact.SchemaRecencyV1)
+		if err == nil || !strings.Contains(err.Error(), "unknown field") {
+			t.Fatalf("expected unknown field error, got: %v", err)
+		}
+	})
+
+	// 3. Missing field rejected
+	t.Run("missing_field", func(t *testing.T) {
+		r := validRecency()
+		data, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(data, &raw); err != nil {
+			t.Fatal(err)
+		}
+		delete(raw, "min_object_size_bytes")
+		modData, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(tmpDir, "missing_field.json")
+		if err := os.WriteFile(p, modData, 0644); err != nil {
+			t.Fatal(err)
+		}
+		var readR artifact.RecencyData
+		err = artifact.ReadJSON(p, &readR, artifact.SchemaRecencyV1)
+		if err == nil || !strings.Contains(err.Error(), "missing required field") {
+			t.Fatalf("expected missing required field error, got: %v", err)
+		}
+	})
+
+	// 4. Null at idle_days rejected
+	t.Run("null_idle_days", func(t *testing.T) {
+		r := validRecency()
+		data, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(data, &raw); err != nil {
+			t.Fatal(err)
+		}
+		raw["idle_days"] = nil
+		modData, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(tmpDir, "null_idle_days.json")
+		if err := os.WriteFile(p, modData, 0644); err != nil {
+			t.Fatal(err)
+		}
+		var readR artifact.RecencyData
+		err = artifact.ReadJSON(p, &readR, artifact.SchemaRecencyV1)
+		if err == nil || !strings.Contains(err.Error(), "cannot be null") {
+			t.Fatalf("expected cannot be null error, got: %v", err)
+		}
+	})
+
+	// 5. Wrong schema rejected
+	t.Run("wrong_schema", func(t *testing.T) {
+		r := validRecency()
+		r.Schema = "rgw-tiering-algo/recency/v2"
+		p := filepath.Join(tmpDir, "wrong_schema.json")
+		writeJSONFile(t, p, &r)
+		var readR artifact.RecencyData
+		err := artifact.ReadJSON(p, &readR, artifact.SchemaRecencyV1)
+		if err == nil || !strings.Contains(err.Error(), "schema mismatch") {
+			t.Fatalf("expected schema mismatch error, got: %v", err)
+		}
+	})
+
+	// 6. Validate rejects len(idle_days) != T-1
+	t.Run("validate_idle_days_len", func(t *testing.T) {
+		r := validRecency()
+		r.IdleDays = []int64{30} // T=3 requires 2 idle_days
+		err := r.Validate()
+		if err == nil || !strings.Contains(err.Error(), "idle_days length") {
+			t.Fatalf("expected error for idle_days length, got: %v", err)
+		}
+	})
+
+	// 7. Validate rejects len(final_tier_fraction) != T
+	t.Run("validate_final_tier_fraction_len", func(t *testing.T) {
+		r := validRecency()
+		r.FinalTierFraction = []float64{0.5, 0.5} // T=3 requires 3 elements
+		err := r.Validate()
+		if err == nil || !strings.Contains(err.Error(), "final_tier_fraction length") {
+			t.Fatalf("expected error for final_tier_fraction length, got: %v", err)
+		}
+	})
+
+	// 8. Validate rejects eval_jobs != 0
+	t.Run("validate_eval_jobs_non_zero", func(t *testing.T) {
+		r := validRecency()
+		r.Train.EvalJobs = 1
+		err := r.Validate()
+		if err == nil || !strings.Contains(err.Error(), "eval_jobs: must be 0 for recency") {
+			t.Fatalf("expected error for eval_jobs != 0, got: %v", err)
+		}
+	})
+}

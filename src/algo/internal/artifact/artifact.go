@@ -48,6 +48,7 @@ const (
 	SchemaTraceSummaryV2 = "rgw-tiering-algo/trace_summary/v2"
 	SchemaManifestV2     = "rgw-tiering-algo/manifest/v2"
 	SchemaManifestV3     = "rgw-tiering-algo/manifest/v3"
+	SchemaRecencyV1      = "rgw-tiering-algo/recency/v1"
 )
 
 // Category describes a fixed size evaluation tier per FIX_v2 §7.2.
@@ -218,6 +219,28 @@ type OPTData struct {
 
 func (o *OPTData) GetSchema() string {
 	return o.Schema
+}
+
+type RecencyData struct {
+	Schema             string                        `json:"schema"`
+	Category           Category                      `json:"category"`
+	Tiers              []string                      `json:"tiers"`
+	InitialTier        string                        `json:"initial_tier"`
+	Windows            OPTWindows                    `json:"windows"`
+	IdleDays           []int64                       `json:"idle_days"`
+	MinObjectSizeBytes int64                         `json:"min_object_size_bytes"`
+	Feasible           bool                          `json:"feasible"`
+	Violation          float64                       `json:"violation"`
+	FeasibleTest       bool                          `json:"feasible_test"`
+	Train              WindowMetrics                 `json:"train"`
+	Test               WindowMetrics                 `json:"test"`
+	Transitions        map[string]int64              `json:"transitions"`
+	FinalTierFraction  []float64                     `json:"final_tier_fraction"`
+	ByClass            map[string]ClassWindowMetrics `json:"by_class"`
+}
+
+func (r *RecencyData) GetSchema() string {
+	return r.Schema
 }
 
 // WriteJSON marshals v with indentation, writes to a temporary file in the same directory, and renames atomically.
@@ -794,6 +817,76 @@ func (f *FullData) Validate() error {
 		if err := validateCandidateB(c, T, prefix); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (r *RecencyData) Validate() error {
+	if r.Schema != SchemaRecencyV1 {
+		return fmt.Errorf("schema mismatch: got %q, expected %q", r.Schema, SchemaRecencyV1)
+	}
+	if err := validateCategory(r.Category, "category"); err != nil {
+		return err
+	}
+	T, err := validateTiersAndInitial(r.Tiers, r.InitialTier, "root")
+	if err != nil {
+		return err
+	}
+	if err := validateWindows(r.Windows, "windows"); err != nil {
+		return err
+	}
+	if len(r.IdleDays) != T-1 {
+		return fmt.Errorf("idle_days length %d != T-1 (%d)", len(r.IdleDays), T-1)
+	}
+	for i, d := range r.IdleDays {
+		if d < 2 || d > 36500 {
+			return fmt.Errorf("idle_days[%d] = %d out of valid range [2, 36500]", i, d)
+		}
+		if i > 0 && d <= r.IdleDays[i-1] {
+			return fmt.Errorf("idle_days not strictly increasing at index %d: %d <= %d", i, d, r.IdleDays[i-1])
+		}
+	}
+	if r.MinObjectSizeBytes < 0 {
+		return fmt.Errorf("min_object_size_bytes cannot be negative (%d)", r.MinObjectSizeBytes)
+	}
+	if len(r.FinalTierFraction) != T {
+		return fmt.Errorf("final_tier_fraction length %d != T (%d)", len(r.FinalTierFraction), T)
+	}
+	if err := validateRecencyWindowMetrics(r.Train, T, "train"); err != nil {
+		return err
+	}
+	if err := validateRecencyWindowMetrics(r.Test, T, "test"); err != nil {
+		return err
+	}
+	var classes []string
+	for cls := range r.ByClass {
+		classes = append(classes, cls)
+	}
+	sort.Strings(classes)
+	for _, cls := range classes {
+		cw := r.ByClass[cls]
+		if err := validateRecencyWindowMetrics(cw.Train, T, fmt.Sprintf("by_class[%s].train", cls)); err != nil {
+			return err
+		}
+		if err := validateRecencyWindowMetrics(cw.Test, T, fmt.Sprintf("by_class[%s].test", cls)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateRecencyWindowMetrics(w WindowMetrics, T int, path string) error {
+	if len(w.ColdAccessRatio) != T-1 {
+		return fmt.Errorf("%s.cold_access_ratio: length %d != T-1 (%d)", path, len(w.ColdAccessRatio), T-1)
+	}
+	if w.TierFraction != nil {
+		return fmt.Errorf("%s.tier_fraction: must be null for recency", path)
+	}
+	if w.Eval != 0 {
+		return fmt.Errorf("%s.eval: must be 0 for recency, got %g", path, w.Eval)
+	}
+	if w.EvalJobs != 0 {
+		return fmt.Errorf("%s.eval_jobs: must be 0 for recency, got %d", path, w.EvalJobs)
 	}
 	return nil
 }

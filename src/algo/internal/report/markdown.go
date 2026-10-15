@@ -64,6 +64,7 @@ type categoryArtifacts struct {
 	sweep    artifact.SweepData
 	full     artifact.FullData
 	proposal artifact.ProposalData
+	recency  *artifact.RecencyData
 	polBytes []byte
 }
 
@@ -331,14 +332,71 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 			return "", fmt.Errorf("category %s: invalid proposal status %q", cat.Name, proposal.Status)
 		}
 
+		var recData *artifact.RecencyData
+		recPath := filepath.Join(cDir, "recency.json")
+		existsRec, statErr := statOptional(recPath)
+		if statErr != nil {
+			return "", fmt.Errorf("category %s: stat recency.json: %w", cat.Name, statErr)
+		}
+		if existsRec {
+			var rec artifact.RecencyData
+			if err := artifact.ReadJSON(recPath, &rec, artifact.SchemaRecencyV1); err != nil {
+				return "", fmt.Errorf("category %s: read recency.json: %w", cat.Name, err)
+			}
+			if rec.Category.Name != opt.Category.Name || rec.Category.SizeBytes != opt.Category.SizeBytes {
+				return "", fmt.Errorf("category %s: recency category mismatch: got %s (%d), opt %s (%d)",
+					cat.Name, rec.Category.Name, rec.Category.SizeBytes, opt.Category.Name, opt.Category.SizeBytes)
+			}
+			if len(rec.Tiers) != len(opt.Tiers) {
+				return "", fmt.Errorf("category %s: recency tier count %d != opt %d", cat.Name, len(rec.Tiers), len(opt.Tiers))
+			}
+			for j := range rec.Tiers {
+				if rec.Tiers[j] != opt.Tiers[j] {
+					return "", fmt.Errorf("category %s: recency tier %d %q != opt %q", cat.Name, j, rec.Tiers[j], opt.Tiers[j])
+				}
+			}
+			if rec.InitialTier != opt.InitialTier {
+				return "", fmt.Errorf("category %s: recency initial_tier %q != opt %q", cat.Name, rec.InitialTier, opt.InitialTier)
+			}
+			if rec.Windows.TrainStart != opt.Windows.TrainStart || rec.Windows.Split != opt.Windows.Split || rec.Windows.End != opt.Windows.End {
+				return "", fmt.Errorf("category %s: recency windows mismatch with opt", cat.Name)
+			}
+			recData = &rec
+		}
+
 		catArtifacts = append(catArtifacts, categoryArtifacts{
 			cat:      cat,
 			opt:      opt,
 			sweep:    sweep,
 			full:     full,
 			proposal: proposal,
+			recency:  recData,
 			polBytes: polBytes,
 		})
+	}
+
+	recCount := 0
+	for _, ca := range catArtifacts {
+		if ca.recency != nil {
+			recCount++
+		}
+	}
+	if recCount > 0 && recCount < len(catArtifacts) {
+		return "", fmt.Errorf("partial recency artifacts: %d of %d categories have recency.json", recCount, len(catArtifacts))
+	}
+	if recCount == len(catArtifacts) {
+		first := catArtifacts[0].recency
+		for i := 1; i < len(catArtifacts); i++ {
+			cur := catArtifacts[i].recency
+			if !reflect.DeepEqual(cur.IdleDays, first.IdleDays) {
+				return "", fmt.Errorf("idle_days mismatch between category %s (%v) and %s (%v)",
+					first.Category.Name, first.IdleDays, cur.Category.Name, cur.IdleDays)
+			}
+			if cur.MinObjectSizeBytes != first.MinObjectSizeBytes {
+				return "", fmt.Errorf("min_object_size_bytes mismatch between category %s (%d) and %s (%d)",
+					first.Category.Name, first.MinObjectSizeBytes, cur.Category.Name, cur.MinObjectSizeBytes)
+			}
+		}
 	}
 
 	// Format report per FIX_v2 §7.6
@@ -462,6 +520,102 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 			chosenRatioTrain, chosenRatioTest, trainTies))
 	}
 	sb.WriteString("\n")
+
+	if recCount == len(catArtifacts) {
+		firstRec := catArtifacts[0].recency
+		sb.WriteString("## 4a. EWMA vs Recency Baseline (AWS Intelligent-Tiering)\n\n")
+		sb.WriteString(fmt.Sprintf("Recency baseline: `idle_days` = %v, `min_object_size_bytes` = %d.\n\n",
+			firstRec.IdleDays, firstRec.MinObjectSizeBytes))
+		sb.WriteString("Recency moves an object to tier j once it has not been accessed for `idle_days[j-1]` consecutive days and returns it to the first tier the day after any access; objects smaller than `min_object_size_bytes` never move. Move costs come from the cost model; the Intelligent-Tiering monitoring fee and its free tier moves are not modelled. The Archive Access and Deep Archive Access tiers, which do not give instant access, are not simulated, and the simulator simplifications in README §7 apply to both policies. EWMA is the candidate chosen on the train window (`proposal.json`); its test numbers are out-of-sample, while recency has no fitted parameters.\n\n")
+
+		// Test window
+		sb.WriteString("#### Test window\n\n")
+		sb.WriteString("| Category | OPT | EWMA | Recency | Recency / EWMA | EWMA ratio to OPT | Recency ratio to OPT | EWMA moves | Recency moves | EWMA feasible | Recency feasible | Recency cold ratio |\n")
+		sb.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+		for _, ca := range catArtifacts {
+			rec := ca.recency
+			optTotal := ca.opt.Test.Total
+			recTotal := rec.Test.Total
+
+			ewmaStr := "-"
+			recOverEwmaStr := "-"
+			ewmaRatioStr := "-"
+			ewmaMovesStr := "-"
+			ewmaFeasStr := "-"
+
+			if ca.proposal.Chosen != nil {
+				ch := ca.proposal.Chosen
+				ewmaTotal := ch.Test.Total
+				ewmaStr = fmtFloatVal(ewmaTotal)
+				if ewmaTotal > 0 {
+					recOverEwmaStr = fmtFloatVal(recTotal / ewmaTotal)
+				}
+				if optTotal > 0 {
+					ewmaRatioStr = fmtFloatVal(ewmaTotal / optTotal)
+				}
+				ewmaMovesStr = sumTransitions(ch.Test.Transitions)
+				ewmaFeasStr = fmt.Sprintf("%t", ch.FeasibleTest)
+			}
+
+			recRatioStr := "-"
+			if optTotal > 0 {
+				recRatioStr = fmtFloatVal(recTotal / optTotal)
+			}
+			recMovesStr := sumTransitions(rec.Test.Transitions)
+			recFeasStr := fmt.Sprintf("%t", rec.FeasibleTest)
+			recColdRatioStr := fmtFloatSlice(rec.Test.ColdAccessRatio)
+
+			sb.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+				ca.cat.Name, fmtFloatVal(optTotal), ewmaStr, fmtFloatVal(recTotal),
+				recOverEwmaStr, ewmaRatioStr, recRatioStr,
+				ewmaMovesStr, recMovesStr, ewmaFeasStr, recFeasStr, recColdRatioStr))
+		}
+		sb.WriteString("\n")
+
+		// Train window
+		sb.WriteString("#### Train window\n\n")
+		sb.WriteString("| Category | OPT | EWMA | Recency | Recency / EWMA | EWMA ratio to OPT | Recency ratio to OPT | EWMA moves | Recency moves | EWMA feasible | Recency feasible | Recency cold ratio |\n")
+		sb.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+		for _, ca := range catArtifacts {
+			rec := ca.recency
+			optTotal := ca.opt.Train.Total
+			recTotal := rec.Train.Total
+
+			ewmaStr := "-"
+			recOverEwmaStr := "-"
+			ewmaRatioStr := "-"
+			ewmaMovesStr := "-"
+			ewmaFeasStr := "-"
+
+			if ca.proposal.Chosen != nil {
+				ch := ca.proposal.Chosen
+				ewmaTotal := ch.Train.Total
+				ewmaStr = fmtFloatVal(ewmaTotal)
+				if ewmaTotal > 0 {
+					recOverEwmaStr = fmtFloatVal(recTotal / ewmaTotal)
+				}
+				if optTotal > 0 {
+					ewmaRatioStr = fmtFloatVal(ewmaTotal / optTotal)
+				}
+				ewmaMovesStr = sumTransitions(ch.Train.Transitions)
+				ewmaFeasStr = fmt.Sprintf("%t", ch.Feasible)
+			}
+
+			recRatioStr := "-"
+			if optTotal > 0 {
+				recRatioStr = fmtFloatVal(recTotal / optTotal)
+			}
+			recMovesStr := sumTransitions(rec.Train.Transitions)
+			recFeasStr := fmt.Sprintf("%t", rec.Feasible)
+			recColdRatioStr := fmtFloatSlice(rec.Train.ColdAccessRatio)
+
+			sb.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+				ca.cat.Name, fmtFloatVal(optTotal), ewmaStr, fmtFloatVal(recTotal),
+				recOverEwmaStr, ewmaRatioStr, recRatioStr,
+				ewmaMovesStr, recMovesStr, ewmaFeasStr, recFeasStr, recColdRatioStr))
+		}
+		sb.WriteString("\n")
+	}
 
 	// 5. Detailed sections per category
 	for _, ca := range catArtifacts {

@@ -106,3 +106,9 @@ U-LOG-01	cmd/rgw-tiering-sim	TestU_LOG_01	Run logs report the full window from t
 U-SW-23	internal/fast	TestU_SW_23	Better orders train-cost ties by smaller alpha then smaller theta	active
 U-SW-24	internal/fast	TestU_SW_24	Sweep keeps the most conservative candidate first on a train-cost plateau	active
 U-PROP-05	internal/report	TestU_PROP_05	Propose breaks train-cost ties toward smaller alpha and theta	active
+U-REC-01	internal/recency	TestU_REC_01	Hand-computed replay with demotion at idle_days and promotion the day after an access	active
+U-REC-02	internal/recency	TestU_REC_02	Objects below min_object_size_bytes never move	active
+U-REC-03	internal/recency	TestU_REC_03	Config validation of idle_days and min_object_size_bytes	active
+U-ART-02	internal/artifact	TestU_ART_02	recency/v1 fail-closed read and Validate	active
+U-RPT-10	internal/report	TestU_RPT_10	Section 4a rendered when every category has recency.json, absent when none, error when partial or mismatched	active
+U-CLI-03	cmd/rgw-tiering-sim	TestU_CLI_03	run writes recency.json per category and the recency subcommand reproduces it byte for byte	active
