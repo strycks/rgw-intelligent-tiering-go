@@ -1914,6 +1914,10 @@ func TestU_RPT_10(t *testing.T) {
 	if !strings.Contains(mdRec, heading) {
 		t.Fatalf("expected report to contain heading %q", heading)
 	}
+	const intro = "Recency moves an object to tier j once it has not been accessed for `idle_days[j-1]` consecutive days and returns it to the first tier the day after any access; objects smaller than `min_object_size_bytes` never move. Move costs come from the cost model; the Intelligent-Tiering monitoring fee and its free tier moves are not modelled. The Archive Access and Deep Archive Access tiers, which do not give instant access, are not simulated, and the simulator simplifications in README §7 apply to both policies. EWMA is the candidate chosen on the train window (`proposal.json`); its test numbers are out-of-sample, while recency has no fitted parameters."
+	if !strings.Contains(mdRec, "\n"+intro+"\n") {
+		t.Fatalf("expected report to contain intact intro line %q", intro)
+	}
 	if !strings.Contains(mdRec, "#### Test window") {
 		t.Fatalf("expected report to contain '#### Test window'")
 	}

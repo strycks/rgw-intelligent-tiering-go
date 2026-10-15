@@ -526,7 +526,7 @@ func GenerateMarkdownReport(runDir string) (string, error) {
 		sb.WriteString("## 4a. EWMA vs Recency Baseline (AWS Intelligent-Tiering)\n\n")
 		sb.WriteString(fmt.Sprintf("Recency baseline: `idle_days` = %v, `min_object_size_bytes` = %d.\n\n",
 			firstRec.IdleDays, firstRec.MinObjectSizeBytes))
-		sb.WriteString("Recency moves an object to tier j once it has not been accessed for `idle_days[j-1]` consecutive days and returns it to the first tier the day after any access; objects smaller than `min_object_size_bytes` never move. Move costs come from the cost model; the Intelligent-Tiering monitoring fee and its free tier moves are not modelled. EWMA is the candidate chosen on the train window (`proposal.json`); its test numbers are out-of-sample, while recency has no fitted parameters.\n\n")
+		sb.WriteString("Recency moves an object to tier j once it has not been accessed for `idle_days[j-1]` consecutive days and returns it to the first tier the day after any access; objects smaller than `min_object_size_bytes` never move. Move costs come from the cost model; the Intelligent-Tiering monitoring fee and its free tier moves are not modelled. The Archive Access and Deep Archive Access tiers, which do not give instant access, are not simulated, and the simulator simplifications in README §7 apply to both policies. EWMA is the candidate chosen on the train window (`proposal.json`); its test numbers are out-of-sample, while recency has no fitted parameters.\n\n")
 
 		// Test window
 		sb.WriteString("#### Test window\n\n")
