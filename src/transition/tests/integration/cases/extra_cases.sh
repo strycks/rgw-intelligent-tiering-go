@@ -205,7 +205,7 @@ case_X03() {
   local rc1=0
   local err1="$CURRENT_CASE_DIR/x03_missing.err"
   record_cmd "x03_missing" -- "$bin" --config "$CURRENT_CASE_DIR/nonexistent.json" || rc1=$?
-  [ -f "${CURRENT_CASE_DIR}/commands"/*-x03_missing.err ] && cp "$(ls -t "${CURRENT_CASE_DIR}/commands"/*-x03_missing.err | head -n1)" "$err1" 2>/dev/null || true
+  local f1; f1="$(ls -t "${CURRENT_CASE_DIR}/commands"/*-x03_missing.err 2>/dev/null | head -n1 || true)"; [ -f "$f1" ] && cp "$f1" "$err1" 2>/dev/null || true
   assert_cli_exit "$rc1" "2"
   if grep -q "failed to open config file" "$err1"; then
     record_assertion "PASS" "x03_missing_stderr_matched" "matched" "failed to open config file" "$err1"
@@ -224,7 +224,7 @@ case_X03() {
   local rc2=0
   local err2="$CURRENT_CASE_DIR/x03_badjson.err"
   record_cmd "x03_badjson" -- "$bin" --config "$bad_json" || rc2=$?
-  [ -f "${CURRENT_CASE_DIR}/commands"/*-x03_badjson.err ] && cp "$(ls -t "${CURRENT_CASE_DIR}/commands"/*-x03_badjson.err | head -n1)" "$err2" 2>/dev/null || true
+  local f2; f2="$(ls -t "${CURRENT_CASE_DIR}/commands"/*-x03_badjson.err 2>/dev/null | head -n1 || true)"; [ -f "$f2" ] && cp "$f2" "$err2" 2>/dev/null || true
   assert_cli_exit "$rc2" "2"
   if grep -q "expected '{' at start of JSON object" "$err2"; then
     record_assertion "PASS" "x03_badjson_stderr_matched" "matched" "expected '{' at start of JSON object" "$err2"
@@ -241,7 +241,7 @@ case_X03() {
   local rc3=0
   local err3="$CURRENT_CASE_DIR/x03_flag.err"
   record_cmd "x03_flag" -- "$bin" --invalid-flag-xyz || rc3=$?
-  [ -f "${CURRENT_CASE_DIR}/commands"/*-x03_flag.err ] && cp "$(ls -t "${CURRENT_CASE_DIR}/commands"/*-x03_flag.err | head -n1)" "$err3" 2>/dev/null || true
+  local f3; f3="$(ls -t "${CURRENT_CASE_DIR}/commands"/*-x03_flag.err 2>/dev/null | head -n1 || true)"; [ -f "$f3" ] && cp "$f3" "$err3" 2>/dev/null || true
   assert_cli_exit "$rc3" "2"
   if grep -q "Usage: rgw-tier-transitiond --config <absolute-path-to-config.json>" "$err3"; then
     record_assertion "PASS" "x03_flag_stderr_matched" "matched" "Usage: rgw-tier-transitiond" "$err3"
@@ -263,7 +263,7 @@ case_X03() {
   local rc4=0
   local err4="$CURRENT_CASE_DIR/x03_range.err"
   record_cmd "x03_range" -- "$bin" --config "$cfg_range" || rc4=$?
-  [ -f "${CURRENT_CASE_DIR}/commands"/*-x03_range.err ] && cp "$(ls -t "${CURRENT_CASE_DIR}/commands"/*-x03_range.err | head -n1)" "$err4" 2>/dev/null || true
+  local f4; f4="$(ls -t "${CURRENT_CASE_DIR}/commands"/*-x03_range.err 2>/dev/null | head -n1 || true)"; [ -f "$f4" ] && cp "$f4" "$err4" 2>/dev/null || true
   assert_cli_exit "$rc4" "2"
   if grep -q "invalid request_read_timeout_ms: must be between 100 and 600000" "$err4"; then
     record_assertion "PASS" "x03_range_stderr_matched" "matched" "invalid request_read_timeout_ms" "$err4"
@@ -366,8 +366,8 @@ case_X05() {
   unregister_bg_pid "$cli_pid"
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
-  assert_response "$resp" outcome="NOT_FOUND"
-  assert_decision "$(jq -r .job_id "$resp")" "row3"
+  assert_response "$resp" outcome="UNKNOWN" error_code=-2
+  assert_decision "$(jq -r .job_id "$resp")" "rc_enoent"
 
   assert_s3_absent "$b" "$k" version=-
   daemon_stop

@@ -1,7 +1,7 @@
 // Responsibility: Test hook pause points for deterministic concurrency race tests.
 // Inputs/Outputs: Environment variable configuration -> synchronized pause/release via marker files.
 // Ownership: Test instrumentation; completely compiled out in production builds.
-// What it does NOT do: Does not log keys, tenants, or bucket names; does not run in production.
+// Spec: docs/PLANS/transition-nopostcheck/PLAN_v1.md §5.2
 
 #ifndef RGW_TIER_TRANSITION_DAEMON_TEST_HOOKS_H_
 #define RGW_TIER_TRANSITION_DAEMON_TEST_HOOKS_H_
@@ -32,10 +32,11 @@ inline bool null_raw_head_probe_enabled() noexcept { return false; }
 #endif
 
 // Named pause points (keep as inline wrappers so call sites stay readable).
+inline void after_get_bucket() { pause_point("after_get_bucket"); }
 inline void discover_after_index_read() { pause_point("discover"); }
 inline void precheck_after_index_read() { pause_point("precheck"); }
 inline void before_native_transition() { pause_point("pretransition"); }
-inline void postcheck_after_index_read() { pause_point("postcheck"); }
+inline void after_native_transition() { pause_point("post_transition"); }
 
 }  // namespace rgw::tier::transition::test_hooks
 

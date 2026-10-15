@@ -594,25 +594,21 @@ case_LK12() {
   done
 
   for m in point list; do
-    local pre copy post ok="false"
+    local pre copy ok="false"
     pre="$(lk_log_field ${m}-t1 transition precheck_us)"
     copy="$(lk_log_field ${m}-t1 transition copy_us)"
-    post="$(lk_log_field ${m}-t1 transition postcheck_us)"
     if lk_is_uint "$pre" && [ "$pre" -gt 0 ] && \
-       lk_is_uint "$copy" && [ "$copy" -gt 0 ] && \
-       lk_is_uint "$post" && [ "$post" -gt 0 ]; then
+       lk_is_uint "$copy" && [ "$copy" -gt 0 ]; then
       ok="true"
     fi
-    assert_eq "phases_completed_${m}_t1" "$ok" "true" "precheck=$pre copy=$copy postcheck=$post"
+    assert_eq "phases_completed_${m}_t1" "$ok" "true" "precheck=$pre copy=$copy"
 
-    local c_st po_st ok_st="false"
+    local c_st ok_st="false"
     c_st="$(lk_log_field ${m}-t4 transition copy_us)"
-    po_st="$(lk_log_field ${m}-t4 transition postcheck_us)"
-    if lk_is_uint "$c_st" && [ "$c_st" -eq 0 ] && \
-       lk_is_uint "$po_st" && [ "$po_st" -eq 0 ]; then
+    if lk_is_uint "$c_st" && [ "$c_st" -eq 0 ]; then
       ok_st="true"
     fi
-    assert_eq "phases_stale_${m}_t4" "$ok_st" "true" "copy=$c_st postcheck=$po_st"
+    assert_eq "phases_stale_${m}_t4" "$ok_st" "true" "copy=$c_st"
   done
 
   assert_s3_object "$bp" "lk12-a" version="$v_a_p" class="$COLD_CLASS"

@@ -1,8 +1,8 @@
-// Responsibility: Ceph SAL backend interface for discovery, native transition, and post-check.
+// Responsibility: Ceph SAL backend interface for discovery and native transition.
 // Inputs/Outputs: Config -> SalContext; Request -> Response via Ceph SAL.
 // Ownership: Manages Driver lifecycle and invokes native RGW transitions.
 // What it does NOT do: Does not bind Unix sockets or manage worker concurrency queues.
-// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §6.3
+// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §6.3, docs/PLANS/transition-nopostcheck/PLAN_v1.md §5
 
 #ifndef RGW_TIER_TRANSITION_DAEMON_SAL_BACKEND_H_
 #define RGW_TIER_TRANSITION_DAEMON_SAL_BACKEND_H_
@@ -58,7 +58,7 @@ struct TransitionResult {
 // Executes DISCOVER operation and returns snapshot and lookup trace.
 DiscoverResult execute_discover(SalContext* ctx, const Request& req, int worker_id);
 
-// Executes TRANSITION operation, runs post-check, and returns classified Outcome, decision, trace, and phases.
+// Executes TRANSITION operation and returns classified Outcome, decision, trace, and phases.
 TransitionResult execute_transition(SalContext* ctx, const Request& req, int worker_id,
                                     InflightSet& inflight, std::atomic<bool>& shutting_down);
 

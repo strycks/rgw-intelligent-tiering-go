@@ -1,5 +1,7 @@
 # Ceph RGW Intelligent Tiering Transition Daemon (`rgw-tier-transitiond`)
 
+<!-- Spec: docs/PLANS/transition-nopostcheck/FIX_v2.md §3.3, §4.2 -->
+
 `rgw-tier-transitiond` is a dedicated transition daemon for Ceph Object Gateway (RGW) Reef v18.2.5 (commit `a5b0e13f9c96f3b45f596a95ad098f51ca0ccce1`). It serves as the native transition execution engine for the upcoming Intelligent Tiering Scheduler and Worker services.
 
 ## Architecture and Scope
@@ -27,12 +29,7 @@ State management and fencing in the daemon:
    - `ALREADY_IN_TARGET` (`pre_already_in_target`): Only returned after verifying that both index entry and head state match expected generation and reside in the target storage class.
    - If index and head storage class disagree, returns `UNKNOWN` (`pre_index_head_class_mismatch`).
 3. **Execution**: Invokes native `SAL Object::transition` with observed mtime and passing `olh_epoch` to the native call (the daemon itself does not compare epoch).
-4. **Post-check & Classification**: Re-reads both bucket index entry and head state via `lookup_head()`:
-   - If native transition returns `-ENOENT` but post-check confirms the index entry is still present, returns `UNKNOWN` with `-ENOENT` (Row 8) instructing the caller to revalidate.
-   - If head is missing while index entry still exists, returns `UNKNOWN` (Row 3b).
-   - If null version became non-current during transition, returns `UNKNOWN` (Row 3c).
-   - If `head_mtime_ns != discovered.mtime_ns`, returns `UNKNOWN` (Row 4b).
-   - Requires both index and head to match the discovered generation and target storage class to return `COMPLETED` (Row 5). For full details see `protocol.md` §3.3.
+4. **Classification by Return Code**: Classifies the native return code only, without re-reading the index or the head; the decision table (`rc_*`) is in `protocol.md` §3.3. `r == 0` counts as publication only because the daemon links Ceph patch 0001 (`transition_obj()` returns `-ECANCELED` when the final publication loses the ID-tag compare); patch 0002 makes the link fail without it.
 5. **In-Flight Guard**: Ensures per-object mutual exclusion within the daemon instance, returning `BUSY` on concurrent overlapping requests for the same object identity.
 
 ---
@@ -53,7 +50,7 @@ src/transition/
 │   ├── config.h / .cc          # Strict flat-JSON configuration parser (22 keys)
 │   ├── inflight.h / .cc        # Thread-safe in-flight key registry with RAII guards
 │   ├── bounded_queue.h         # Blocking bounded queue for worker thread pool
-│   ├── classify.h / .cc        # Error mapping and post-check classification matrix (Rows 1-10, 3b, 3c, 4b)
+│   ├── classify.h / .cc        # Error mapping and native transition return code classification
 │   ├── socket_io.h / .cc       # Deadline-bounded socket I/O, timeouts, inode cleanup
 │   ├── log_sink.h / .cc        # Best-effort bounded asynchronous JSON log sink
 │   ├── metrics.h / .cc         # Lock-free atomic operational counters
@@ -133,7 +130,7 @@ DISCOVER and the TRANSITION pre-check locate the bucket index entry with `find_e
 2. `index_lookup: point`: if the bucket index layout is not `Normal`, fall back without reading. Otherwise build the OMAP keys of the object (one key for a non-empty instance; the plain, null-data and null-delete-marker keys for an empty instance), select the shard with `RGWRados::BucketShard::init` using the bucket info read by the same request, and read the keys with one `omap_get_vals_by_keys`.
 3. A clean entry (matching name and instance, no pending operation, `exists` or a delete marker) is used directly, and a clean delete marker returns `NOT_FOUND`. Every other result falls back to ordered listing exactly once, without retry or sleep. An absent key never returns `NOT_FOUND` directly.
 
-Post-check and the re-list after a head miss still use ordered listing.
+The re-list after a head miss still uses ordered listing.
 
 | `lookup` value | Meaning |
 |---|---|
@@ -165,10 +162,10 @@ The point read depends on the internal cls_rgw OMAP key encoding of Ceph Reef v1
   - `requests_timed_out` (incoming requests where the client exceeded `request_read_timeout_ms`)
   - `lookup_point`, `lookup_point_not_found`, `lookup_fallback_absent`, `lookup_fallback_pending`, `lookup_fallback_mismatch`, `lookup_fallback_error`, `lookup_list` (index lookups of DISCOVER and TRANSITION pre-check, by path)
   - `index_lookup_us_sum`, `index_lookup_us_max` (duration of the whole index lookup, including any fallback listing)
-  - `transition_precheck_us_sum`, `transition_precheck_us_max`, `transition_copy_us_sum`, `transition_copy_us_max`, `transition_postcheck_us_sum`, `transition_postcheck_us_max` (TRANSITION phase durations; a phase that was not reached is not added)
+  - `transition_precheck_us_sum`, `transition_precheck_us_max`, `transition_copy_us_sum`, `transition_copy_us_max` (TRANSITION phase durations; a phase that was not reached is not added)
   *(Note: The Ceph admin socket exposes only standard Ceph/RGW internal counters, not daemon-level operational metrics).*
 - **Response Ordering**: For every TRANSITION request, the binary response frame is fully transmitted over the socket *before* emitting the transition log record to the log sink.
-- **Transition Log Fields**: each `transition` log line ends with `lookup`, `lookup_us`, `precheck_us`, `copy_us`, `postcheck_us`. `precheck_us` runs from request start until just before the test-only `before_native_transition` hook (a no-op outside the testhooks binary), or until an early return; `copy_us` covers the native transition call; `postcheck_us` covers post-check; phases that were not reached are `0`.
+- **Transition Log Fields**: each `transition` log line ends with `lookup`, `lookup_us`, `precheck_us`, `copy_us`. `precheck_us` runs from request start until just before the test-only `before_native_transition` hook (a no-op outside the testhooks binary), or until an early return; `copy_us` covers the native transition call; phases that were not reached are `0`.
 - **Discover Log**: with `log_discover: true`, each DISCOVER request emits `{"event":"discover","job_id":"..","outcome":"..","error_code":N,"duration_us":N,"lookup":"..","lookup_us":N}` after the response is written. Disabled by default.
 - **Shutdown Watchdog**: On SIGTERM/SIGINT, an unblockable watchdog thread terminates the process via `_Exit(3)` after `shutdown_grace_ms + 10s` if worker draining or Ceph SAL teardown hangs.
 
@@ -246,16 +243,20 @@ Test harness supporting deterministic dispatching, per-case subshell isolation, 
 
 ### 3. Ceph Injection Build (`build-host`)
 
-The daemon integrates with the pinned Ceph Reef build tree using CMake injection:
+rgw-tier-transitiond builds only in a separate Ceph tree with `ceph-patches/0001` and `0002` applied, following
+[`ceph-patches/README.md`](ceph-patches/README.md). Linking against the shared unpatched build tree fails by design.
+On build-host the patched tree is `/work/rgw-tier-helper-patched/`; its build directory injects the transition
+source from `/work/rgw-tier-helper-patched/transition`.
 
 ```bash
-# On build-host:
-cd /work/rgw-tier-helper/ceph-build
-cmake --build . --target rebuild_cache
+# On build-host, after syncing src/transition/ into /work/rgw-tier-helper-patched/transition/:
+cd /work/rgw-tier-helper-patched/ceph-build
 ninja rgw-tier-transitiond
 ```
 
-Binary location: `$CEPH_BUILD/rgw-tier-transitiond/rgw-tier-transitiond`.
+Binary location: `$CEPH_BUILD/rgw-tier-transitiond/rgw-tier-transitiond`, where `$CEPH_BUILD` is the patched build
+directory. `src/bench/container/build-images.sh` defaults to the shared unpatched tree; pass
+`--ceph-build /work/rgw-tier-helper-patched/ceph-build`.
 
 Verification check:
 ```bash
@@ -447,14 +448,15 @@ Key observations:
 4. **No Multi-Daemon Coordination**: Separate daemon instances do not share in-flight sets. Concurrent transitions of the same object across different daemons are safe due to Ceph's native atomic fencing, but cause redundant tail object copy I/O.
 5. **No Mid-Flight Cancellation**: A transition requested over the socket cannot be aborted mid-flight. A client timeout leaves the final transition state ambiguous until re-verified via `DISCOVER`.
 6. **Non-Current Null Versions**: In versioned/suspended buckets where a null version is shadowed by newer versions, Reef's internal `transition_obj` follows OLH to the current version's head (`rgw_rados.cc:5717, 6323`), causing head/index mtime divergence. The daemon rejects such requests with `UNSUPPORTED` (`pre_null_noncurrent`), even if the index is already at the target class.
-7. **Post-Check Fencing Boundary**: Post-check verifies generation consistency between index and head at the moments they are read, but cannot fence client PUT operations that occur after the head read completes.
+7. **Ambiguous Native Errors**: Ambiguous errors after the native call (timeouts, lost connections) are classified from the return code only; the caller must revalidate. No integration case reproduces a timeout inside the native call yet (unit tests only).
 8. **Compression During Transition**: `DEEPARCHIVE_*` transition compression features remain unbenchmarked.
 9. **Ceph Release Pinning**: Built against private RGW SAL headers of Ceph Reef v18.2.5 (`a5b0e13f9c96f3b45f596a95ad098f51ca0ccce1`). Binary compatibility across other Ceph releases is not guaranteed.
 10. **Stderr / Ceph Log Blocking**: Stderr and internal Ceph logs are output directly to stderr. If the process reading stderr stops reading, the daemon may block (behavior of `ceph::logging::Log` under blocked stderr pipe is not verified).
 11. **Stdout Log is Best Effort**: JSON event logging to stdout is asynchronous and best-effort. Under heavy load or when the downstream consumer pauses, log records are discarded and counted in `log_records_dropped`.
 12. **Index-Head Storage Class Mismatch**: `pre_index_head_class_mismatch` returns `UNKNOWN` when index and head disagree on storage class, but cannot be deterministically reproduced on vstart without code injection or artificial delays.
-13. **Row 8 Classification (ENOENT from Missing Tail Object)**: When a native transition fails with `-ENOENT` during tail read (e.g. damaged or prematurely deleted tail chunk) while the logical index entry and head persist at the discovered generation, the daemon classifies this as `UNKNOWN` (Row 8, error code `-2`) rather than `NOT_FOUND`, signaling that the logical identity remains valid and must be revalidated. Deterministic validation results from H8a/H8b are referenced from `VALIDATION_v4.md` / `report.md`.
-14. **Post-Check Still Lists**: Post-check and the re-list after a head miss still use ordered listing across all index shards.
+13. **ENOENT Classification (Missing Tail Object / Late Deletion)**: When a native transition fails with `-ENOENT` during tail read (e.g. damaged or prematurely deleted tail chunk), the daemon classifies this as `UNKNOWN` (`rc_enoent`, error code `-2`) rather than `NOT_FOUND`, signaling that the logical identity was verified in pre-check and must be revalidated via `DISCOVER` or S3 `HEAD`.
+14. **Re-list Uses Ordered Listing**: The re-list after a pre-check head miss uses ordered listing across all index shards.
 15. **NOT_FOUND Costs Two Reads**: A request for an absent key pays one point read plus one ordered listing before `NOT_FOUND`.
 16. **Bucket Info Read Per Request**: `get_bucket` still reads the bucket instance from RADOS on every request because `rgw_cache_enabled = false`.
-17. **Reshard Window**: A reshard commit between `get_bucket` and the index read can return `NOT_FOUND` for a live object, as on the previous listing path (known bug, `docs/notes/2026-10-11_transition-shard-enoent.md`).
+17. **Reshard Window**: A listing I/O `-ENOENT` (index shard object removed by a reshard committed after `get_bucket`) is returned as `RETRYABLE` (`-EAGAIN`), never `NOT_FOUND` (TNP4). No integration case reproduces this window yet (unit tests only).
+18. **Ceph Upgrade**: The canceled-publication invariant (patch 0001) is specific to Ceph Reef v18.2.5 and must be re-checked on upgrade.

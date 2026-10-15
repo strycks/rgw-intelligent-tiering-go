@@ -1,6 +1,7 @@
 # Ceph patches for experimental transitiond builds
 
-Spec: `docs/PLANS/transition-cancel/PLAN_v1.md`, `FIX_v1.md`. Background:
+Spec: `docs/PLANS/transition-cancel/PLAN_v1.md`, `FIX_v1.md`, `docs/PLANS/transition-nopostcheck/PLAN_v1.md §3`,
+`docs/PLANS/transition-nopostcheck/FIX_v2.md §3.3, §4.3`. Background:
 `docs/notes/2026-10-11_transition-postcheck-patch.md`.
 
 These patches are **experimental**. Never apply them to a shared Ceph checkout or build tree. Copy the Ceph source to
@@ -17,12 +18,17 @@ DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NO_BOOST_PKGS=1 ./install-deps
   -DWITH_TESTS=OFF -DWITH_MGR=OFF -DWITH_CEPHFS=OFF -DWITH_RADOSGW=ON -DWITH_RDMA=OFF -DWITH_SYSTEM_BOOST=OFF \
   -DWITH_BABELTRACE=OFF -DWITH_DOC=OFF -DWITH_JAEGER=OFF -DWITH_KRBD=OFF -DWITH_LTTNG=OFF -DWITH_MANPAGE=OFF \
   -DWITH_RADOSGW_AMQP_ENDPOINT=OFF -DWITH_RADOSGW_KAFKA_ENDPOINT=OFF -DWITH_SYSTEMD=OFF
-(cd build && ninja rgw-tier-transitiond rgw-tier-transitiond-testhooks)    # vanilla; copy the binaries out
-sha256sum src/rgw/driver/rados/rgw_rados.cc   # must match the hash below
+sha256sum src/rgw/driver/rados/rgw_rados.cc   # must match the hash below (ebe8ea77...)
 git apply --check "$TRANSITION_SRC/ceph-patches/0001-transition-obj-report-canceled.patch"
 git apply "$TRANSITION_SRC/ceph-patches/0001-transition-obj-report-canceled.patch"
-(cd build && ninja rgw-tier-transitiond rgw-tier-transitiond-testhooks)    # patched: only rgw_rados.cc recompiles
+git apply --check "$TRANSITION_SRC/ceph-patches/0002-transition-obj-cancel-marker.patch"
+git apply "$TRANSITION_SRC/ceph-patches/0002-transition-obj-cancel-marker.patch"
+(cd build && ninja rgw-tier-transitiond rgw-tier-transitiond-testhooks)    # first build: both patches applied
 ```
+
+Apply both patches before the first ninja run: the current daemon source does not link without patch 0002, so a vanilla build of rgw-tier-transitiond in this tree fails by design.
+
+rgw-tier-transitiond requires both patches; linking against an unpatched Ceph fails with an undefined reference to `rgw_tier_transition_obj_reports_canceled`.
 
 `install-deps.sh` installs the build dependencies through the `ceph-build-deps` metapackage and removes it right away,
 so every dependency is marked automatically installed: a later `apt-get autoremove` deletes them (`gperf`,
@@ -51,3 +57,13 @@ Invariant (Reef v18.2.5; re-check on any Ceph upgrade): `meta.canceled` with a `
 head `operate`, i.e. the head was not published. The other path into `done_cancel`, a failed
 `UpdateIndex::complete()`, cannot return the three swallowed codes: `get_bucket_shard()` returns the shard cached by
 `prepare()`, and `aio_operate()` only fails synchronously with `-EROFS` on a snapshot io context.
+
+## `0002-transition-obj-cancel-marker.patch`
+
+Base: after `0001-transition-obj-report-canceled.patch`,
+`src/rgw/driver/rados/rgw_rados.cc` sha256 `11c86633e265af786073469d82c92c45b2c2a381305f0af7b7ae37bb3577032b`.
+After applying: sha256 `033985225212a7379b2c8bc53a9e11a20f3e39d044303c40938a37123cec2c37`.
+Apply order: `0001` → `0002`.
+
+Purpose: defines the link-time marker symbol `rgw_tier_transition_obj_reports_canceled` at global scope in
+`rgw_rados.cc`. `rgw-tier-transitiond` references this symbol so it cannot be linked against an unpatched Ceph build.

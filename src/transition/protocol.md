@@ -1,5 +1,7 @@
 # RGW Tier Transition Protocol Specification (v1)
 
+<!-- Spec: docs/PLANS/transition-nopostcheck/FIX_v2.md §3.3, §4.1 -->
+
 This document defines the wire protocol v1, framing, storage key contract, snapshot semantics,
 and golden test vectors for the Ceph Reef v18.2.5 native transition daemon (`rgw-tier-transitiond`).
 
@@ -109,14 +111,14 @@ If bit 0 (`SNAPSHOT_PRESENT`) is 0, then `mtime_ns`, `olh_epoch`, and `size` mus
 | Code | Name | Description |
 |---:|---|---|
 | 1 | `DISCOVERED` | DISCOVER completed successfully. Snapshot populated. |
-| 2 | `COMPLETED` | TRANSITION completed and post-check verified the object is in target class. |
+| 2 | `COMPLETED` | TRANSITION completed: the native call returned 0 with the real ID-tag fence (requires Ceph patches 0001 and 0002). |
 | 3 | `ALREADY_IN_TARGET` | Object (verified on both index and head) is already in target class. No copy performed. |
 | 4 | `STALE` | Object generation changed or publication fenced (mtime or ID tag mismatch). |
 | 5 | `NOT_FOUND` | Confirmed by bucket index that the bucket instance, object, or version does not exist, or is a delete marker. |
 | 6 | `BUSY` | Object identity is currently undergoing TRANSITION in this daemon. |
 | 7 | `OVERLOADED` | Daemon accept queue is full. |
 | 8 | `RETRYABLE` | Transient error (e.g. timeout, resharding lock). Target not yet reached. |
-| 9 | `UNKNOWN` | Result indeterminate (head missing with index entry present, or post-check consistency cannot be confirmed). Caller must revalidate. |
+| 9 | `UNKNOWN` | Result indeterminate (head missing with index entry present, native call returned ENOENT, or returned 0 without an ID-tag fence). Caller must revalidate. |
 | 10 | `INVALID_REQUEST` | Protocol/field violation, unknown placement rule, or disallowed storage class. |
 | 11 | `UNSUPPORTED` | Non-current null version (temporarily suspended transition capability), missing/fake ID tag, or cloud tier. |
 | 12 | `INTERNAL_ERROR` | Unclassified internal failure. |
@@ -134,33 +136,28 @@ Callers distinguish a deleted bucket from a deleted object only by `error_code`;
 
 ### 3.3. TRANSITION classification
 
-Pre-check decisions (`pre_*`) are returned before the native call; see §3.2 and the daemon
-README. After the native call returns `r`, the post-check result is classified strictly in
-this order (`daemon/classify.cc`). The decision logged is `row<N>`.
+Pre-check decisions (`pre_*`) are returned before the native call; see §3.2 and the daemon README.
+After the native call returns `r`, the daemon classifies `r` only; it does not re-read the bucket index or the head.
+The decision logged is `rc_*` (`daemon/classify.cc`).
 
-| Row | Condition (first match wins) | Outcome | `error_code` |
-|:---:|---|---|---|
-| 1 | `r == -ECANCELED` | `STALE` | `-125` |
-| 2 | post-check read error (index read or confirming re-list failed) | `UNKNOWN` | the read error |
-| 3 | exact index entry not found | `NOT_FOUND` | `r` if `r < 0`, else `-2` |
-| 3b | index entry present, head missing | `UNKNOWN` | `r` if `r < 0`, else `-2` |
-| 3c | null entry became non-current | `UNKNOWN` | `r` |
-| 4 | index mtime != discovered mtime | `STALE` | `-125` |
-| 4b | head mtime != discovered mtime | `UNKNOWN` | `r` |
-| 5 | index class == target and head class == target | `COMPLETED` | `r` |
-| 6 | index class != head class | `UNKNOWN` | `r` |
-| 7 | `r == 0` (not at target) | `UNKNOWN` | `0` |
-| 8 | `r == -ENOENT` (entry and head still at the discovered generation) | `UNKNOWN` | `-2` |
-| 9 | `r` maps to a retryable errno | `RETRYABLE` | `r` |
-| 10 | otherwise | `INTERNAL_ERROR` | `r` |
+| Condition (first match wins) | Outcome | `error_code` | Decision |
+|---|---|---|---|
+| `r == 0` and pre-check saw a real ID tag | `COMPLETED` | `0` | `rc_ok` |
+| `r == 0` without a real ID tag (unreachable: pre-check rejects such objects) | `UNKNOWN` | `0` | `rc_ok_unfenced` |
+| `r == -ECANCELED` | `STALE` | `-125` | `rc_canceled` |
+| `r == -ENOENT` | `UNKNOWN` | `-2` | `rc_enoent` |
+| `r < 0` and retryable (`-EAGAIN`, `-EBUSY`, `-ETIMEDOUT`, `-EINTR`, `-ENOTCONN`, `-ECONNREFUSED`, `-ESHUTDOWN`, `-2300`) | `RETRYABLE` | `r` | `rc_retryable` |
+| `r == -ENOTSUP` or `r == -EOPNOTSUPP` | `UNSUPPORTED` | `r` | `rc_error` |
+| any other value, including `r > 0` | `INTERNAL_ERROR` | `r` | `rc_error` |
 
-`COMPLETED` is only produced by row 5; `r == 0` alone never yields `COMPLETED` (Reef can report
-a late final-compare failure as success). After the native call, `NOT_FOUND` only comes from
-row 3. The daemon does not compare ETag or the RGW ID tag in this table; the ID-tag fence is
-inside RGW's native final publication.
+`r == 0` is proof of publication only because the daemon is linked with Ceph patch 0001, which makes
+`transition_obj()` return `-ECANCELED` when the final head write loses the ID-tag compare; patch 0002 only adds a
+marker symbol so that linking fails without patch 0001. After the native call, the daemon never returns
+`NOT_FOUND`. Timeouts and other ambiguous errors are not verified by the daemon; the caller revalidates on a later
+attempt.
 
 #### Semantic of `UNKNOWN`:
-When `UNKNOWN` is returned (notably Row 8 or missing head data with an index entry), the result is indeterminate. The caller (Worker service or client) **MUST revalidate** the object state (via `DISCOVER` or S3 `HEAD`) before deciding whether to retry or fail. The scheduler must NOT mark the transition as failed or completed without revalidation.
+When `UNKNOWN` is returned (notably `rc_enoent` from a failed tail read), the result is indeterminate. The caller (Worker service or client) **MUST revalidate** the object state (via `DISCOVER` or S3 `HEAD`) before deciding whether to retry or fail. The scheduler must NOT mark the transition as failed or completed without revalidation.
 
 ---
 

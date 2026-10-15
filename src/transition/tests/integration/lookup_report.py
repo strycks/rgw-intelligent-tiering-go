@@ -210,14 +210,12 @@ def report_lk12_table(evidence_dir):
                 lookup_us = format_field_val(log_rec, "lookup_us")
                 precheck_us = format_field_val(log_rec, "precheck_us")
                 copy_us = format_field_val(log_rec, "copy_us")
-                postcheck_us = format_field_val(log_rec, "postcheck_us")
             else:
                 decision_val = "not evidenced"
                 lookup_val = "not evidenced"
                 lookup_us = "not evidenced"
                 precheck_us = "not evidenced"
                 copy_us = "not evidenced"
-                postcheck_us = "not evidenced"
 
             rows.append({
                 "request": step,
@@ -228,13 +226,12 @@ def report_lk12_table(evidence_dir):
                 "lookup_us": lookup_us,
                 "precheck_us": precheck_us,
                 "copy_us": copy_us,
-                "postcheck_us": postcheck_us,
             })
 
-    print("| Request | Mode | Outcome | Decision | Lookup | Lookup (µs) | Precheck (µs) | Copy (µs) | Postcheck (µs) |")
-    print("|---|---|---|---|---|---|---|---|---|")
+    print("| Request | Mode | Outcome | Decision | Lookup | Lookup (µs) | Precheck (µs) | Copy (µs) |")
+    print("|---|---|---|---|---|---|---|---|")
     for r in rows:
-        print(f"| {r['request']} | {r['mode']} | {r['outcome']} | {r['decision']} | {r['lookup']} | {r['lookup_us']} | {r['precheck_us']} | {r['copy_us']} | {r['postcheck_us']} |")
+        print(f"| {r['request']} | {r['mode']} | {r['outcome']} | {r['decision']} | {r['lookup']} | {r['lookup_us']} | {r['precheck_us']} | {r['copy_us']} |")
     print()
 
 
@@ -336,7 +333,6 @@ def report_lk14_metrics_table(evidence_dir):
         "index_lookup_us_max",
         "transition_precheck_us_sum",
         "transition_copy_us_sum",
-        "transition_postcheck_us_sum",
     ]
 
     print("| " + " | ".join(metrics_cols) + " |")

@@ -1,8 +1,8 @@
-// Responsibility: Ceph SAL backend implementation for discovery, native transition, and post-check.
+// Responsibility: Ceph SAL backend implementation for discovery and native transition.
 // Inputs/Outputs: Requests -> SAL Driver calls -> Response with structured outcomes and snapshots.
 // Ownership: Manages Ceph Driver lifecycle and native RGW transition calls.
 // What it does NOT do: Does not bind Unix domain sockets, does not manage Worker queues.
-// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §6, FIX_v1.md §3.6
+// Spec: docs/PLANS/transition-lookup/PLAN_v1.md §6, FIX_v1.md §3.6, docs/PLANS/transition-nopostcheck/PLAN_v1.md §3, §5
 
 #include "sal_backend.h"
 
@@ -31,6 +31,9 @@
 #include "index_lookup.h"
 #include "protocol.h"
 #include "test_hooks.h"
+
+// Invariant: TNP2: defined by ceph-patches/0002; an unpatched Ceph build fails to link here.
+extern "C" const int rgw_tier_transition_obj_reports_canceled;
 
 #define dout_subsys ceph_subsys_rgw
 
@@ -153,7 +156,9 @@ int find_exact_entry(const DoutPrefixProvider* dpp,
     rgw::sal::Bucket::ListResults results;
     int r = bucket->list(dpp, params, kListPageEntries, results, null_yield);
     if (r < 0) {
-      return r;
+      // Invariant: TNP4: a listing I/O ENOENT (index shard object gone, e.g. reshard committed after get_bucket)
+      // is not evidence that the entry is gone.
+      return normalize_index_read_error(r);
     }
 
     for (const auto& candidate : results.objs) {
@@ -380,88 +385,6 @@ HeadLookup lookup_head(const DoutPrefixProvider* dpp,
   return out;
 }
 
-// Runs a post-check after transition() has returned.
-//
-// Invariant comment:
-// A brand new rgw::sal::Object instance must be created for post-check.
-// Reusing the previous object instance would read cached RGWObjState attributes
-// (such as old obj_tag or old storage class) from the previous operation context.
-// The two reads (bucket index entry and head state) are NOT atomic with each other.
-// Creating a fresh Object instance avoids reading cached RGWObjState from previous
-// calls, but does not provide an atomic snapshot across index and head.
-// Consistency across generations is guaranteed by comparing index and head mtimes
-// during classification (Row 4 and Row 4b), not by the order of reads.
-PostCheckResult run_post_check(const DoutPrefixProvider* dpp,
-                               rgw::sal::Bucket* bucket,
-                               const std::string& object_name,
-                               const std::string& listed_instance) {
-  PostCheckResult post;
-  rgw_bucket_dir_entry entry2;
-  // Invariant: TLI4: post-check stays on find_exact_entry (ordered listing).
-  int r = find_exact_entry(dpp, bucket, object_name, listed_instance, &entry2);
-  if (r < 0) {
-    if (r == -ENOENT) {
-      post.found = false;
-    } else {
-      post.read_error = r;
-    }
-    return post;
-  }
-
-  // Test hook point between index read and head read (Section 5.3)
-  test_hooks::postcheck_after_index_read();
-
-  HeadLookup hl = lookup_head(dpp, bucket, object_name, listed_instance, entry2);
-  if (hl.status == HeadLookupStatus::EntryGone) {
-    post.found = false;
-    return post;
-  }
-  if (hl.status == HeadLookupStatus::ReadError || hl.status == HeadLookupStatus::RelistError) {
-    post.found = false;
-    post.read_error = hl.error;
-    return post;
-  }
-  if (hl.status == HeadLookupStatus::NullNoncurrent) {
-    post.found = true;
-    post.head_status = PostHeadStatus::NullNoncurrent;
-    post.index_mtime_ns = to_ns(hl.entry.meta.mtime);
-    post.head_mtime_ns = 0;
-    post.olh_epoch = hl.entry.versioned_epoch;
-    post.size = hl.entry.meta.size;
-    post.index_class = canonical_storage_class(hl.entry.meta.storage_class);
-    post.head_class = "";
-    post.id_tag_real = false;
-    post.is_current = hl.entry.is_current();
-    return post;
-  }
-  if (hl.status == HeadLookupStatus::HeadMissing) {
-    post.found = true;
-    post.head_status = PostHeadStatus::MissingEntryPresent;
-    post.index_mtime_ns = to_ns(hl.entry.meta.mtime);
-    post.head_mtime_ns = 0;
-    post.olh_epoch = hl.entry.versioned_epoch;
-    post.size = hl.entry.meta.size;
-    post.index_class = canonical_storage_class(hl.entry.meta.storage_class);
-    post.head_class = "";
-    post.id_tag_real = false;
-    post.is_current = hl.entry.is_current();
-    return post;
-  }
-
-  // HeadLookupStatus::Ok:
-  post.found = true;
-  post.head_status = PostHeadStatus::Read;
-  post.index_mtime_ns = to_ns(hl.entry.meta.mtime);
-  post.head_mtime_ns = to_ns(hl.state->mtime);
-  post.olh_epoch = hl.entry.versioned_epoch;
-  post.size = hl.entry.meta.size;
-  post.index_class = canonical_storage_class(hl.entry.meta.storage_class);
-  post.head_class = head_storage_class(hl.state);
-  post.id_tag_real = head_id_tag_real(hl.state);
-  post.is_current = hl.entry.is_current();
-  return post;
-}
-
 }  // namespace
 
 int init_sal(const Config& cfg, SalContext* out_ctx, std::string* err_msg) {
@@ -533,6 +456,12 @@ int init_sal(const Config& cfg, SalContext* out_ctx, std::string* err_msg) {
             << " rados_osd_op_timeout=" << g_conf().get_val<std::chrono::seconds>("rados_osd_op_timeout").count()
             << " rados_mon_op_timeout=" << g_conf().get_val<std::chrono::seconds>("rados_mon_op_timeout").count()
             << std::endl;
+
+  // Invariant: TNP2: verify link-time marker symbol value before driver initialization
+  if (rgw_tier_transition_obj_reports_canceled != 1) {
+    if (err_msg) *err_msg = "ceph build lacks transitiond patch 0001 (transition_obj canceled reporting)";
+    return -EINVAL;
+  }
 
   // Initialize prefix provider for logging
   DoutPrefix dpp(out_ctx->cct.get(), dout_subsys, "rgw-tier-transitiond: ");
@@ -621,6 +550,8 @@ DiscoverResult execute_discover(SalContext* ctx, const Request& req, int worker_
     resp.message = "get_bucket error: " + std::string(cpp_strerror(r));
     return make_result(std::move(resp));
   }
+
+  test_hooks::after_get_bucket();
 
   rgw_bucket_dir_entry entry;
   r = find_entry(&dpp, ctx, bucket.get(), split, &entry, &trace);
@@ -812,6 +743,8 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.message = "get_bucket error: " + std::string(cpp_strerror(r));
     return make_result(std::move(resp), "pre_bucket_error");
   }
+
+  test_hooks::after_get_bucket();
 
   const std::string placement_id = bucket->get_placement_rule().name;
   const auto& allowed_placements = ctx->config->allowed_placement_ids;
@@ -1039,34 +972,23 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
   phases.copy_us = std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now() - t_copy_start).count();
 
-  // Always execute post-check regardless of transition return value
-  const auto t_post_start = std::chrono::steady_clock::now();
-  PostCheckResult post = run_post_check(&dpp, bucket.get(), split.object_name, split.instance);
-  phases.postcheck_us = std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::steady_clock::now() - t_post_start).count();
-
-  // Classify outcome using Section 9.3 decision table
-  ClassificationResult cres = classify_transition(r, discovered, post, target.storage_class);
+  test_hooks::after_native_transition();
+  // Invariant: TNP1 / TNP3: classify by r only; no index or head re-read after the native call.
+  const NativeClassification nc = classify_native_result(r, discovered.id_tag_real);
 
   Response resp;
-  resp.outcome = cres.outcome;
-  resp.error_code = cres.error_code;
+  resp.outcome = nc.outcome;
+  resp.error_code = nc.error_code;
   resp.job_id = req.job_id;
   resp.duration_us = std::chrono::duration_cast<std::chrono::microseconds>(
       std::chrono::steady_clock::now() - t0).count();
 
-  // Invariant comment: Do not set SNAPSHOT_PRESENT from post unless index fields were filled (post.found == true).
-  // If post.found is false (e.g. read error or entry gone), fallback to discovered snapshot data.
-  if (post.found) {
-    resp.snapshot_flags = kSnapshotPresent;
-    if (post.id_tag_real && post.head_mtime_ns == post.index_mtime_ns) {
-      resp.snapshot_flags |= kSnapshotIdTagReal;
-    }
-    if (post.is_current) resp.snapshot_flags |= kSnapshotIsCurrent;
-    resp.mtime_ns = post.index_mtime_ns;
-    resp.olh_epoch = post.olh_epoch;
-    resp.size = post.size;
-    resp.storage_class = post.index_class;
+  if (nc.decision == NativeDecision::Ok) {
+    resp.snapshot_flags = kSnapshotPresent | kSnapshotIdTagReal | (discovered.is_current ? kSnapshotIsCurrent : 0);
+    resp.mtime_ns = discovered.mtime_ns;
+    resp.olh_epoch = discovered.olh_epoch;
+    resp.size = discovered.size;
+    resp.storage_class = canonical_storage_class(target.storage_class);
   } else {
     resp.snapshot_flags = kSnapshotPresent;
     if (discovered.id_tag_real) resp.snapshot_flags |= kSnapshotIdTagReal;
@@ -1077,48 +999,26 @@ TransitionResult execute_transition(SalContext* ctx, const Request& req, int wor
     resp.storage_class = discovered.storage_class;
   }
 
-  std::string_view decision;
-  if (cres.row == "1") {
-    resp.message = "generation stale or publication fenced";
-    decision = "row1";
-  } else if (cres.row == "2") {
-    resp.message = "post-check read error: " + std::string(cpp_strerror(cres.error_code));
-    decision = "row2";
-  } else if (cres.row == "3") {
-    resp.message = "object not found after transition";
-    decision = "row3";
-  } else if (cres.row == "3b") {
-    resp.message = "head not found after transition while index entry exists; revalidate";
-    decision = "row3b";
-  } else if (cres.row == "3c") {
-    resp.message = "null version became non-current; head not verified";
-    decision = "row3c";
-  } else if (cres.row == "4") {
-    resp.message = "generation changed (index mtime differs)";
-    decision = "row4";
-  } else if (cres.row == "4b") {
-    resp.message = "head generation differs from discovered; revalidate";
-    decision = "row4b";
-  } else if (cres.row == "5") {
-    resp.message = "transition completed";
-    decision = "row5";
-  } else if (cres.row == "6") {
-    resp.message = "index and head storage class disagree";
-    decision = "row6";
-  } else if (cres.row == "7") {
-    resp.message = "transition returned 0 but post-check not in target";
-    decision = "row7";
-  } else if (cres.row == "8") {
-    resp.message = "native transition returned ENOENT but post-check found the entry; revalidate";
-    decision = "row8";
-  } else if (cres.row == "9") {
-    resp.message = std::string(cpp_strerror(cres.error_code));
-    decision = "row9";
-  } else {
-    resp.message = std::string(cpp_strerror(cres.error_code));
-    decision = "row10";
+  switch (nc.decision) {
+    case NativeDecision::Ok:
+      resp.message = "transition completed";
+      break;
+    case NativeDecision::OkUnfenced:
+      resp.message = "transition returned 0 without a real ID tag fence; revalidate";
+      break;
+    case NativeDecision::Canceled:
+      resp.message = "generation stale or final publication canceled";
+      break;
+    case NativeDecision::Enoent:
+      resp.message = "native transition returned ENOENT; revalidate";
+      break;
+    case NativeDecision::Retryable:
+    case NativeDecision::Error:
+      resp.message = std::string(cpp_strerror(nc.error_code));
+      break;
   }
 
+  std::string_view decision = native_decision_to_string(nc.decision);
   return make_result(std::move(resp), decision);
 }
 

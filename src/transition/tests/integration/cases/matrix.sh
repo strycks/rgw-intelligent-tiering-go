@@ -55,7 +55,7 @@ case_F02() {
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "" "" "main"
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED" error_code=0 present=1 id_tag=1 current=1 storage_class="$COLD_CLASS" mtime_ns="$g1"
-  assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "rc_ok"
 
   assert_s3_object "$b" "$k" version=- class="$COLD_CLASS" md5="$c1"
   obj_stat "$b" "$k" "-" "after"
@@ -146,7 +146,7 @@ case_F05() {
   cli_transition "$b" "$bid" "$k" "STANDARD" "" "" "main"
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED" error_code=0
-  assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "rc_ok"
   assert_s3_object "$b" "$k" version=- class="STANDARD" md5="$c1"
   obj_stat "$b" "$k" "-" "after"
   daemon_stop
@@ -177,7 +177,7 @@ case_F06() {
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "" "main"
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED" error_code=0
-  assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "rc_ok"
 
   assert_s3_object "$b" "$k" version="$v1" class="$COLD_CLASS" md5="$c1"
   assert_s3_object "$b" "$k" version="$v2" class="STANDARD" md5="$c2"
@@ -202,7 +202,7 @@ case_F07() {
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "null" "" "main"
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED" error_code=0
-  assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "rc_ok"
 
   assert_s3_object "$b" "$k" version="null" class="$COLD_CLASS" md5="$c1"
   assert_current_version "$b" "$k" "null"
@@ -300,7 +300,7 @@ case_F10() {
   local v1
   v1="$(s3 list-object-versions --bucket "$b" --prefix "$k" | jq -r '(.Versions // [])[0].VersionId')"
 
-  s3 delete-object --bucket "$b" --key "$k" --version-id "$v1" >/dev/null
+  s3 delete-object --bucket "$b" --key "$k" --version-id="$v1" >/dev/null
 
   cli_transition "$b" "$bid" "$k" "$COLD_CLASS" "$v1" "" "main" || true
   local resp="$CURRENT_CASE_DIR/responses/main.json"
@@ -393,7 +393,7 @@ case_F14() {
   assert_s3_object "$b" "$k" version=- class="$(head_json "$b" "$k" | jq -r '.StorageClass // "STANDARD"')" md5="d41d8cd98f00b204e9800998ecf8427e"
 
   if [ "$out" = "COMPLETED" ]; then
-    assert_decision "$(jq -r .job_id "$resp")" "row5"
+    assert_decision "$(jq -r .job_id "$resp")" "rc_ok"
     assert_eq "f14_s3_class" "$(head_json "$b" "$k" | jq -r '.StorageClass // "STANDARD"')" "$COLD_CLASS"
   fi
   daemon_stop
@@ -551,7 +551,7 @@ case_F16() {
   local resp_b="$CURRENT_CASE_DIR/responses/main_b.json"
 
   assert_response "$resp_a" outcome="COMPLETED"
-  assert_decision "main" "$(jq -r .job_id "$resp_a")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp_a")" "rc_ok"
 
   assert_response "$resp_b" outcome="BUSY"
   assert_decision "main" "$(jq -r .job_id "$resp_b")" "pre_busy"
@@ -667,7 +667,7 @@ print(last_line)
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED"
-  assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "rc_ok"
 
   local t_recv_main
   t_recv_main="$(jq -r .t_recv_ns "$CURRENT_CASE_DIR/responses/main.meta.json" 2>/dev/null || echo 0)"
@@ -776,7 +776,7 @@ case_F19() {
 
   local resp="$CURRENT_CASE_DIR/responses/main.json"
   assert_response "$resp" outcome="COMPLETED"
-  assert_decision "main" "$(jq -r .job_id "$resp")" "row5"
+  assert_decision "main" "$(jq -r .job_id "$resp")" "rc_ok"
 
   local exit_code=""
   exit_code="$(daemon_exit_code "$inv_id")" || case_error "daemon_exit_code_missing"
@@ -908,7 +908,7 @@ case_F21() {
   local b_code=0
   local b_err="$CURRENT_CASE_DIR/daemon_b.stderr"
   record_cmd "daemon_b" -- "$DAEMON_BIN" --config "$cfg" || b_code=$?
-  [ -f "${CURRENT_CASE_DIR}/commands"/*-daemon_b.err ] && cp "$(ls -t "${CURRENT_CASE_DIR}/commands"/*-daemon_b.err | head -n1)" "$b_err" 2>/dev/null || true
+  local fb; fb="$(ls -t "${CURRENT_CASE_DIR}/commands"/*-daemon_b.err 2>/dev/null | head -n1 || true)"; [ -f "$fb" ] && cp "$fb" "$b_err" 2>/dev/null || true
 
   assert_cli_exit "$b_code" "1"
 
