@@ -3,7 +3,7 @@
 #
 # Responsibility: Reads manifest.json and per-case evidence files to produce
 # a comprehensive markdown report covering case outcomes, regression checks,
-# hypotheses, spike probes, and binary/harness SHA256 hashes per FIX_v5 §8.
+# hypotheses, spike probes, and binary/harness SHA256 hashes per FIX_v5 §8, docs/PLANS/transition-nopostcheck/FIX_v2.md §3.2.
 # Inputs/Outputs: <evidence_run_dir> -> stdout Markdown.
 # Ownership: Integration harness report generator.
 # What it does NOT do: Does not run test cases or mutate evidence.
@@ -488,8 +488,8 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
   fi
 done
 
-# 4. Prohibit legacy row* decisions everywhere; non-race cases must not have rc_canceled, pre_head_missing, pre_index_head_class_mismatch
-non_race_prohibited=(rc_canceled pre_head_missing pre_index_head_class_mismatch)
+# 4. Legacy row* decisions are prohibited everywhere; non-race cases must not have rc_ok_unfenced, pre_head_missing, pre_index_head_class_mismatch
+non_race_prohibited=(rc_ok_unfenced pre_head_missing pre_index_head_class_mismatch)
 for ((i=0; i<TOTAL_RESULTS; i++)); do
   cid="$(jq -r ".results[$i].id" "$MANIFEST")"
   c_dir="$EV_DIR/$cid"
@@ -507,7 +507,7 @@ for ((i=0; i<TOTAL_RESULTS; i++)); do
 
   is_race=false
   case "$cid" in
-    R*|H8b|N2|N3|N4|A1|X05|X06|TC02|TC03|TC04|NP03) is_race=true ;;
+    R*|H8b|N2|N3|N4|A1|X05|X06) is_race=true ;;
   esac
 
   if [ "$is_race" = false ]; then
