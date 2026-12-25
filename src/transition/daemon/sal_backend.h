@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Ceph SAL backend interface for discovery and native transition.
 // Inputs/Outputs: Config -> SalContext; Request -> Response via Ceph SAL.
 // Ownership: Manages Driver lifecycle and invokes native RGW transitions.

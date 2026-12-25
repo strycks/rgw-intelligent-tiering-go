@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Implementation of test hook pause points for race testing.
 // Inputs/Outputs: Environment variable -> pause/release file synchronization.
 // Ownership: Test instrumentation; only compiled when TRANSITIOND_TEST_HOOKS is defined.

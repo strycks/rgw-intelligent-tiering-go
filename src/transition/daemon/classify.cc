@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Implementation of errno mapping and native transition classification.
 // Inputs/Outputs: Evaluates transition return code strictly in order.
 // Ownership: Pure decision logic.

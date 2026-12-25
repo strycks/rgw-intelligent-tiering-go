@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package inflight provides duplicate job suppression for objects currently being evaluated.
 // Spec: docs/PLANS/agent/PLAN_v1.md §12.2
 // Invariant: At most one worker or queued job exists for a given InflightKey at any moment.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Integration test cases for RADOS atomic compare-and-swap (radosop).
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 8.4 (I-CAS-01..04).
 # Key Invariant: Verifies atomic CAS absent, CAS update, CAS conflict, and binary key isolation.

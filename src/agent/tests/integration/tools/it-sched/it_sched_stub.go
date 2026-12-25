@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Stub for it-sched tool when built without librados build tag.
 // Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §9.1.
 // Key Invariant: Allows go test ./... to build cleanly without system librados libraries.

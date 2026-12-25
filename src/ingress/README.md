@@ -1,7 +1,7 @@
 # RGW Tiering Access Ingress (v3)
 
 This directory contains the implementation of the RGW Tiering Access Ingress pipeline (v3)
-according to [PLAN_v3](../../docs/PLANS/ingress/PLAN_v3.md).
+according to `docs/PLANS/ingress/PLAN_v3.md`.
 
 > [!NOTE]
 > Updated by `docs/PLANS/agent/PLAN_v1.md` (moves to discrete DayIndex/EffectiveNamespace, ParseBucketControl, and filters GET 200/206 + PUT 200).

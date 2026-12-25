@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Record validation provenance, secret scanning/redaction, and report generation.
 # Spec reference: docs/PLANS/gc/FIX_v2.md §6.4.
 # Key Invariant: Verbatim transcription; no fabricated claims; exact P1-P8 provenance sections.

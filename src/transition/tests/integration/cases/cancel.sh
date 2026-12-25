@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # cancel.sh — Canceled final publication race cases TC01–TC05 per docs/PLANS/transition-cancel/PLAN_v1.md §3.
 #
 # Responsibility: Races a client PUT/DELETE against the final head write of a native transition of a

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package artifact tests typed schema serialization, presence checking, and validation.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §9.5, §10, docs/PLANS/algo/FIX_v2.md §7.1, §10.3
 // Key Invariant: Fail-closed presence checking on raw JSON tree; strict type decoding; typed semantic validation.

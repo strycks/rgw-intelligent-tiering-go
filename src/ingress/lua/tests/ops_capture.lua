@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: LGPL-2.1-or-later
 -- Purpose: Operation-matrix capture helper for the native access sender (U-LUA-OPS-01).
 -- Spec reference: docs/PLANS/ingress/PLAN_v4.md §5.2.
 -- Key Invariant: Sends every request of CASES in order and prints one line "<name> <ok> <code>" per request.

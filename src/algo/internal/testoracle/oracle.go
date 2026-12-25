@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package testoracle provides a ground-truth reference implementation of Layer A simulation.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §6.1, §11.4
 // Key Invariant: Independent daily simulation calling ewma.Update, policy.Desired, and cost directly.

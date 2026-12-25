@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Atomic counters, gauge metrics, and stable JSON formatters for metrics and logs.
 // Inputs/Outputs: Operation outcomes -> updated atomics; metrics snapshot -> single-line JSON.
 // Ownership: Thread-safe metrics repository.

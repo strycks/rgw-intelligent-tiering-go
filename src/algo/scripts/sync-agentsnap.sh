@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Synchronize agent source files into algo agentsnap directory
 # Spec reference: docs/PLANS/algo/PLAN_v1.md §5.2
 # Key Invariant: Exact byte-identical copies of agent snapshot files with deterministic SNAPSHOT.json

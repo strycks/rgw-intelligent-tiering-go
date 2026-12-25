@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package client provides the Go client for communicating with rgw-tier-transitiond
 // over a local Unix domain stream socket.
 //

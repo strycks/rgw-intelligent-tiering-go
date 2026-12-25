@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Shared Python library and CLI tool for integration tests (FIX_v1 section 8.3).
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 8.3, FIX_v2 section 8.2.
 # Key Invariant: Exact key/OID calculations, strict decimal parsing, and checked arithmetic.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Best-effort, bounded, asynchronous line logger for stdout JSON records.
 // Inputs/Outputs: try_emit(line) from any thread -> a single writer thread writes line + '\n' to fd.
 // Ownership: Owns the record queue and the writer thread.

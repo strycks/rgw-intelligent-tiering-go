@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package aggregate tests trace aggregation invariants and memory bounds.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §14.1, docs/PLANS/algo/FIX_v1.md §5.4, §11.2, docs/PLANS/algo/FIX_v2.md §5.2, §10.2
 // Key Invariant: L2: Every object created by PUT on day 0, lives in [0, n); fail-closed on limits.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # null_v2.sh — Null identity test cases N1–N7, N1t per FIX_v4 §7.3.
 #
 # Responsibility: Verifies null version behavior under versioned/suspended buckets,

@@ -1,0 +1,34 @@
+RGW Intelligent Tiering (Go)
+Copyright (c) 2026 strycks
+
+Unless a file says otherwise, this project is licensed under the GNU Lesser
+General Public License, version 2.1 or (at your option) any later version.
+See LICENSE.
+
+This project is not affiliated with or endorsed by the Ceph project.
+
+Ceph
+----
+Some parts are derived from Ceph (https://github.com/ceph/ceph), release
+v18.2.5 "Reef", commit a5b0e13f9c96f3b45f596a95ad098f51ca0ccce1.
+Copyright (c) 2004-2010 Sage Weil <sage@newdream.net> and the Ceph
+contributors. Ceph licenses these files under LGPL-2.1 or LGPL-3; see COPYING
+in the Ceph source tree.
+
+  src/transition/ceph-patches/*.patch
+      Modifications of src/rgw/driver/rados/rgw_rados.cc, under Ceph's license.
+
+  src/transition/daemon/sal_backend.cc
+      compute_zonegroup_lc_plain() is adapted from zonegroup_lc_check() in
+      src/rgw/rgw_lc.cc.
+
+  src/transition/daemon/index_lookup.{h,cc}
+      Reimplements the bucket index key encoding defined in
+      src/cls/rgw/cls_rgw.cc.
+
+The rgw-tier-transitiond binary statically links Ceph RGW libraries. To rebuild
+it with a modified Ceph, follow src/transition/README.md and
+src/transition/ceph-patches/README.md.
+
+Go dependencies are downloaded at build time and are not included here; each
+one keeps its own license. See the go.mod files.

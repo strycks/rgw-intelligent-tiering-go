@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # extra_cases.sh — Protocol robustness and edge-case tests X01–X06 per FIX_v4 §7.9.
 #
 # Responsibility: Verifies wire header validation, payload limits, config parsing,

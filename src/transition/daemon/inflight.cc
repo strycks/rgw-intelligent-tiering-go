@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Implementation of in-flight deduplication set and RAII guard.
 // Inputs/Outputs: Guard release logic and synchronized key tracking.
 // Ownership: Manages keys_ membership safely under std::mutex.

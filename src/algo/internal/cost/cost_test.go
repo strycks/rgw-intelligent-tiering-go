@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package cost tests storage and transition cost evaluation, validation, and invariants.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §8, §14.2
 // Key Invariant: A4: Cost is evaluated strictly through package cost without hardcoded price constants.

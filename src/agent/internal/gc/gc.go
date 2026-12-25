@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Garbage collection due-day calculation for tombstones.
 // Spec reference: docs/PLANS/gc/PLAN_v1.md section 8.3.
 // Key Invariant: spreadDays >= 1 and afterDays >= 1; uses FNV-1a 64-bit on inflightKey.

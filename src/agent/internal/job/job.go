@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package job defines the unit of work and in-flight identity representation for rgw-tiering-agent.
 // Spec: docs/PLANS/agent/PLAN_v1.md §11.1
 // Invariant: InflightKey uniquely distinguishes (Tenant, BucketInstance, ShardVersion, Shard, Key) without collision.

@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: LGPL-2.1-or-later
 -- RGW Lua postrequest access tracking adapter (v3)
 --
 -- This script executes in Ceph RGW Lua postrequest context.

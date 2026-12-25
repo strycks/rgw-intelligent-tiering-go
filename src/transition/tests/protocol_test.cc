@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Unit tests for protocol encoding, decoding, golden vectors, bounds, and K splitting.
 // Inputs/Outputs: Runs test cases and returns 0 if all pass or non-zero on failure.
 // Ownership: Test program.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package gen tests synthetic trace generator properties, statistical models, and invariants.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §14.2, docs/PLANS/algo/FIX_v2.md §5.4, §10.2
 // Key Invariant: A9: Byte-identical determinism; statistical adherence of Poisson, Zipf, periodic, and burst models.

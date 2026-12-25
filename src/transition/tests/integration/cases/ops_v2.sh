@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # ops_v2.sh — Operational and stress tests (T1, L1–L3, S1) per FIX_v4 §7.5.
 #
 # Responsibility: Verifies non-blocking logging, slow client timeout,

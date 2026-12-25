@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Scheduler integration test cases (open day gating, multi-day catchup, daemon lifecycle).
 # Spec reference: docs/PLANS/agent/FIX_v1.md §8.4 (I-SCH-01..04).
 # Key Invariant: Enqueues strictly ascending days; open days never scanned or deleted without flag; clean SIGTERM shutdown.

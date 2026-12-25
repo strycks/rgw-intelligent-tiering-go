@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Workaround for GCC 11 / Ubuntu 22.04 libtsan missing pthread_cond_clockwait.
 // Inputs/Outputs: Pre-included in TSan builds to undefine _GLIBCXX_USE_PTHREAD_COND_CLOCKWAIT.
 // Ownership: Build configuration header.

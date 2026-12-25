@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for Worker optimizations (parallel reads/deletes, early defer, cache, lane).
 // Spec reference: docs/PLANS/worker-v1/PLAN_v1.md §4, §5, §6, §7, §8, §9.1 (U-WO-03..22); docs/PLANS/worker-v1/FIX_v2.md §2.1.
 // Key Invariant: Barrier-proven concurrency for counter reads and GC deletes; CAS1 and lease ordering.

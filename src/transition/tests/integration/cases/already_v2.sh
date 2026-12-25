@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # already_v2.sh — ALREADY_IN_TARGET regression test cases A1–A3 per FIX_v4 §7.4.
 #
 # Responsibility: Verifies idempotent transition behavior, generation mismatch

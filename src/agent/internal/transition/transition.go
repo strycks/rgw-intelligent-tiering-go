@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Transitioner interface and client adapter for communication with rgw-tier-transitiond.
 // Spec reference: PLAN_v1.md §4.1, §11.2.
 // Key Invariant: Direct delegation to transition client protocol; exposes mockable interface for worker.

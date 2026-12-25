@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: No-op stub for test hooks when compiled without testhooks build tag.
 // Spec reference: PLAN_v1.md section 21.3; docs/PLANS/gc/FIX_v1.md section 5.5; docs/PLANS/gc/FIX_v2.md §5.
 // Key Invariant: In production builds, test hooks are compiled out completely and have zero overhead.

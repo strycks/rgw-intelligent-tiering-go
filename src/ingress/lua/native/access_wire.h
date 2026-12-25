@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 #ifndef RGW_TIERING_ACCESS_WIRE_H
 #define RGW_TIERING_ACCESS_WIRE_H
 

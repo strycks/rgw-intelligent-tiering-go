@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Validation report generator for Ceph RGW Tiering Algorithm Simulator.
 # Spec reference: docs/PLANS/algo/FIX_v1.md §12.2, docs/PLANS/algo/FIX_v2.md §11.2
 # Key Invariant: F19: Separate normal/race evaluation strictly from JSON logs and registry; fail-closed reporting.

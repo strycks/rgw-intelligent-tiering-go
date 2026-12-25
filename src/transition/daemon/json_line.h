@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Atomically serialized line-delimited JSON output to file descriptors.
 // Inputs/Outputs: JSON string_view -> atomically written line terminated by '\n' to fd/stdout.
 // Ownership: Pure utility library; owns process-wide write mutex for serialized records.

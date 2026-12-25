@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # spike_v2.sh — Spike D7 probe tests SP1–SP4 per FIX_v4 §7.6.
 #
 # Responsibility: Collects read-only head probe lines for non-current null versions

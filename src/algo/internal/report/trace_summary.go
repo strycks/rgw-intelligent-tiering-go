@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package report generates simulation summaries and reports from typed artifacts.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §9.2, docs/PLANS/algo/FIX_v2.md §7.3
 // Key Invariant: Exact count sum invariants: sum(class_counts)=n_objects, sum(accesses_by_class)=total_accesses=warmup+train+test.

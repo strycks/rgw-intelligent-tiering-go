@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Offline harness validation for rgw-tiering-agent integration test runner (no Ceph required).
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 8.5 and docs/PLANS/gc/FIX_v1.md section 7.5.
 # Key Invariant: Tests runner validation, exit codes, and result enforcement across all failure/success modes.

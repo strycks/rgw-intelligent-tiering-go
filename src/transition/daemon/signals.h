@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Signal masking and process-wide signal configuration.
 // Inputs/Outputs: Masks shutdown signals and ignores SIGPIPE in caller.
 // Ownership: Pure POSIX signal operations.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
 FROM ubuntu:22.04
 
 ARG DEBIAN_FRONTEND=noninteractive

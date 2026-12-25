@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package gen implements statistical distributions and random variable sampling.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §7.2
 // Key Invariant: Deterministic Poisson, Lognormal, and Pareto sampling via math/rand/v2 PCG.

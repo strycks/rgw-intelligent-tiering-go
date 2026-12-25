@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package main provides the command-line interface for the RGW tiering simulator.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3, §9.5, docs/PLANS/algo/FIX_v2.md §5.1, §6.1, §6.2, §7.7, docs/PLANS/algo/FIX_v3.md §6
 // Key Invariant: Independent size category pipelines; fail-closed on unknown categories and missing inputs.

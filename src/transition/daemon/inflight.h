@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: In-flight deduplication set and RAII guard per object identity.
 // Inputs/Outputs: Identity key -> engaged Guard or empty optional if already in-flight.
 // Ownership: Thread-safe synchronized container; Guard cleans up on destruction.

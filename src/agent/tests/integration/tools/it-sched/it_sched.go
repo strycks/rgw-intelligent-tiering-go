@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Schedule inspection and manipulation tool for integration tests (it-sched).
 // Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §9.1; docs/PLANS/sched-scale/FIX_v1.md §3.6.
 // Key Invariant: Output single-line JSON with sorted keys; error to stderr with exit code 1.

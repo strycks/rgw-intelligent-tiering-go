@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Errno mapping and native transition classification without post-check.
 // Inputs/Outputs: Transition return code + id_tag_real flag -> final Outcome, error code, and decision.
 // Ownership: Pure decision logic; no state or network operations.

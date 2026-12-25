@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # lookup_compare.py — Compare discover responses between point and list modes.
 #
 # Responsibility: Compares response fields, exit codes, and lookup paths between point and list modes.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Implementation of line-delimited JSON writer with atomic record serialization.
 // Inputs/Outputs: String lines -> formatted JSON strings and serialized writes to fd.
 // Ownership: Pure utility implementation.

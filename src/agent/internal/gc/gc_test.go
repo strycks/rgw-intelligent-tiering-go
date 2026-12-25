@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for the GC due day (U-GCD-01..03).
 // Spec reference: docs/PLANS/gc/PLAN_v1.md section 8.3, section 15.3.
 // Key Invariant: Golden InflightKey/FNV-1a vectors and spread bounds are asserted exactly.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Service entry point, signal handling, thread pool, accept loop, and lifecycle supervision.
 // Inputs/Outputs: Parses CLI flags, opens listen socket, dispatches connections to worker threads,
 //                 and emits stdout JSON events.

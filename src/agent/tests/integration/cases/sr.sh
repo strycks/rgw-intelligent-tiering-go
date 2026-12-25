@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Integration test cases for scheduler due OID cache and reconcile page merge (I-SR-01, I-SR-02).
 # Spec reference: docs/PLANS/sched-recon/PLAN_v1.md §9.1; docs/PLANS/sched-recon/FIX_v1.md §3.1
 # Key Invariant: Scheduler caches due OIDs between listings (SRI1); Reconciler multi-way merges counter/state pages (SRI3).

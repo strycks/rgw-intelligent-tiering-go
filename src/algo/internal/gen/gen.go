@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package gen implements synthetic access trace generation with seeded determinism.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §7, docs/PLANS/algo/FIX_v1.md §5.5, docs/PLANS/algo/FIX_v2.md §5.4
 // Key Invariant: A9: Same input config and seed produces byte-identical trace output.

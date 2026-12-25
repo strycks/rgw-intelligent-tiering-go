@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Generate evidence/manifest.json per FIX_v1 §9.1 and FIX_v2 §6.2.
 # Spec reference: docs/PLANS/agent/FIX_v1.md §9.1; docs/PLANS/gc/FIX_v2.md §6.2.
 # Key Invariant: Exact sha256 of binaries and harness files; real Ceph commit read from CEPH_SOURCE.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for Scheduler service covering U-DAY-02, U-OID-01, and U-SC-01..U-SC-05.
 // Spec reference: PLAN_v1.md §21.1.
 // Key Invariant: Enforces strict closed day indexing, schedule OID parsing, and job dispatch guarantees.

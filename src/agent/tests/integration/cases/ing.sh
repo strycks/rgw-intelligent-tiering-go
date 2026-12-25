@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Ingress integration test cases (sender filter, operations, multipart, versioning).
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 8.4 (I-ING-01..04, O-01); docs/PLANS/ingress/PLAN_v4.md §7; docs/PLANS/agent/FIX_v2.md §8.3.
 # Key Invariant: Counts only successful GET 200/206, PUT 200, CopyObject destination and CompleteMultipartUpload; ignores every other operation.

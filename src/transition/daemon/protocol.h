@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Header and payload codecs, limits, storage key splitting, and wire enums.
 // Inputs/Outputs: Encodes/decodes wire protocol v1 frames to/from byte buffers.
 // Ownership: Pure utility module; no global state, no memory ownership outside return values.

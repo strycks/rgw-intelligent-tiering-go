@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for Reconciler service covering U-RC-01.
 // Spec reference: PLAN_v1.md section 16, section 21.1 (U-RC-01).
 // Key Invariant: Hints inserted only for unindexed deltas; unknown ingress IDs and already evaluated counts skipped.

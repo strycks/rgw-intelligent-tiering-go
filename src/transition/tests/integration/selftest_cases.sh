@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # selftest_cases.sh — Stub cases for runner and harness self-validation per FIX_v5 §6.7.
 #
 # Responsibility: Provides simulated test cases exercising pass, fail, error,

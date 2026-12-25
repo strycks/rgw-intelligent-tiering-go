@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Mode subcommand and namespace isolation integration test cases.
 # Spec reference: docs/PLANS/agent/FIX_v1.md §8.4 (I-MODE-01, I-MODE-02).
 # Key Invariant: Mode change switches effective namespace; old namespace remains completely immutable.

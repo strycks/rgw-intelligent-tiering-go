@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Standalone unit test for block_shutdown_signals.
 // Inputs/Outputs: Signal mask verification across threads, SIGPIPE check, kill-sigtimedwait check.
 // Ownership: Unit test.

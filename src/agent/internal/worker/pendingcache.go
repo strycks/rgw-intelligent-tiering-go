@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: In-process negative cache for leased pending identities.
 // Spec reference: docs/PLANS/worker-v1/PLAN_v1.md §5.2.
 // Key Invariant: WI3: Early defer_pending (state or cache) writes nothing; cache never holds lease_until greater than the value this process read or wrote.

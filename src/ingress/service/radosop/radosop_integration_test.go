@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Integration tests for radosop compound operations with librados.
 // Spec reference: PLAN_v1.md section 21.6 (I-CAS-01, I-CAS-02, I-CAS-03, I-CAS-04); docs/PLANS/gc/PLAN_v1.md section 5.
 // Key Invariant: Verifies atomic compare-and-swap behavior against a live RADOS cluster.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Unit tests and concurrent stress tests for LogSink module.
 // Inputs/Outputs: Runs test cases and returns 0 on success.
 // Ownership: Test program.

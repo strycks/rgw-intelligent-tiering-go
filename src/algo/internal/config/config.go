@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package config handles fail-closed parsing and validation for experiment specifications.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §9.2, §13.2, docs/PLANS/algo/FIX_v1.md §5.2, docs/PLANS/algo/FIX_v2.md §5.3
 // Key Invariant: Fail-closed validation; unknown fields rejected; mutual exclusivity enforced.

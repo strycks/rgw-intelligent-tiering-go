@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package viterbi tests the Viterbi dynamic programming lower bound and its invariants.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §10, docs/PLANS/algo/FIX_v1.md §5.6, §11.2, docs/PLANS/algo/FIX_v2.md §10.2
 // Key Invariant: A6: OPT <= cost of any causal policy; exact agreement with brute-force state search.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Integration test cases for scheduler scale, oid reaper and agent shards (I-SS-01..I-SS-03).
 # Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §9.2; docs/PLANS/sched-scale/FIX_v1.md §3.7.
 # Key Invariant: I-SS-01 has no OBSERVED path; I-SS-02 (a_dispatch_fast) and I-SS-03 (all_committed) have single-assertion OBSERVED downgrade.

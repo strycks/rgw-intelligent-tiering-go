@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Tiering agent Reconciler service (discovering lost hints and repairing schedule entries).
 // Spec reference: docs/PLANS/agent/FIX_v1.md section 5.11, section 5.8, PLAN_v1.md section 16; docs/PLANS/agent/FIX_v2.md §5.3; docs/PLANS/agent/FIX_v3.md §5.6, §6; docs/PLANS/sched-recon/PLAN_v1.md §5, §6.
 // Key Invariant: Inserts hints only for un-evaluated or un-indexed delta; rate-limited token budget on all RADOS boundaries; SRI3, SRI4, SRI5.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package queue provides a bounded blocking job queue connecting Scheduler and Workers.
 // Spec: docs/PLANS/agent/PLAN_v1.md §4.1, §14.2
 // Invariant: Push blocks when queue is full; Pop returns ErrClosed only when closed and drained.

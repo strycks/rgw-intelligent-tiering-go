@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Token bucket rate limiter for scheduler job dispatch.
 // Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §4, §4.1; docs/PLANS/agent-backoff/FIX_v1.md §3.1
 // Key Invariant: ABI6: in-memory dispatch guards only; agent does not write State or Schedule Store for backoff.

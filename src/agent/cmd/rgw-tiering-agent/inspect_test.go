@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit test for inspectObject CLI functionality (U-INS-01).
 // Spec reference: docs/PLANS/agent/FIX_v1.md §5.8, §6.4 (U-INS-01).
 // Key Invariant: inspectObject returns correct step-based error and strictly sorted schedule_days for matching identity.

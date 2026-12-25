@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit test for daemon startup log serialization.
 // Spec reference: docs/PLANS/worker-v1/PLAN_v1.md §8.1; docs/PLANS/worker-v1/FIX_v1.md §2.3, §3.2; docs/PLANS/agent-backoff/PLAN_v1.md §5.3, §6.3, §9.1; docs/PLANS/sched-scale/PLAN_v1.md §7, §8; docs/PLANS/sched-scale/FIX_v1.md §3.5.4.
 // Key Invariant: JSON startup log contains transition_lane_size and transition_lane_capacity matching resolved config; dispatch guard fields serialized at end.

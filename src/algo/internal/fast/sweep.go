@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package fast implements candidate generation, alpha grid refinement, and coordinate descent search.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §9, §11, docs/PLANS/algo/FIX_v1.md §6.7, §7, docs/PLANS/algo/FIX_v2.md §6.3, §6.4, docs/PLANS/algo/FIX_v3.md §4, §5
 // Key Invariant: A5: Candidate cost in fast sweep equals brute force; deterministic tie-breaking.

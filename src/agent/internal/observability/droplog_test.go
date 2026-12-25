@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for DropLogLimiter and DropSummary logging (U-AB-23, U-AB-24).
 // Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §7.2, §9.1.
 // Key Invariant: Enforces strict drop count thresholds, alphabetical summary flush, and key ordering in JSON.

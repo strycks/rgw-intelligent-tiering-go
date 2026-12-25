@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: librados backed store implementations for State, Schedule, Counter, Control, and Mode.
 // Spec reference: PLAN_v1.md section 5.1, section 8.1, section 8.3; docs/PLANS/agent/FIX_v3.md §5.5; docs/PLANS/sched-recon/PLAN_v1.md §6.1; docs/PLANS/sched-scale/PLAN_v1.md §4.2; docs/PLANS/sched-scale/FIX_v1.md §3.3.
 // Key Invariant: Dedicated ioctx per worker/scheduler/reconciler; strict error mapping and CAS semantics.

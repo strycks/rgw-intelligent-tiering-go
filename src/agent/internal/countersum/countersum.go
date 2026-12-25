@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Aggregate cumulative access counters across ingress instances.
 // Spec reference: docs/PLANS/agent/FIX_v1.md section 5.8, PLAN_v1.md section 7.3; docs/PLANS/worker-v1/PLAN_v1.md §4.1.
 // Key Invariant: Checked addition over ingress IDs in file order; overflow returns ErrCounterOverflow.

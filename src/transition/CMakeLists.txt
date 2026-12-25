@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Spec: docs/PLANS/transition-lookup/PLAN_v1.md §3, §7
 cmake_minimum_required(VERSION 3.18)
 

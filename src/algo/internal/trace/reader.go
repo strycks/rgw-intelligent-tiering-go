@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package trace implements count trace reading and fail-closed validation.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §6.2, docs/PLANS/algo/FIX_v1.md §5.3, docs/PLANS/algo/FIX_v2.md §5.1
 // Key Invariant: Fail-closed reading with line-numbered error reporting and sha256 verification.

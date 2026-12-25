@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Low-level socket I/O, absolute timeouts, listen socket preparation, and inode-safe cleanup.
 // Inputs/Outputs: File descriptors, byte buffers, deadlines, socket path/mode, and SocketIdentity.
 // Ownership: Pure POSIX socket helper functions.

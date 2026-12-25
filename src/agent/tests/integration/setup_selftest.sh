@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Offline selftest for setup.sh logic without Ceph.
 # Spec reference: docs/PLANS/agent/FIX_v2.md §8.1.
 # Key Invariant: Verifies failure propagation, pipefail sensitivity, and fail-closed step behavior.

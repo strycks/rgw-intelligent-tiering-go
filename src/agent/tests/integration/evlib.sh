@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Shared step recording and environment logging library for build-host and host validation.
 # Spec reference: docs/PLANS/gc/FIX_v2.md §6.1; docs/PLANS/ingress/PLAN_v4.md §8.2.
 # Key Invariant: Exact command transcription without eval; subshell cwd isolation; strict timestamps and rc recording.

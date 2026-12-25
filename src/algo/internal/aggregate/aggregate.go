@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package aggregate processes daily count traces into object profiles.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §6.5, docs/PLANS/algo/FIX_v1.md §5.4, docs/PLANS/algo/FIX_v2.md §5.2
 // Key Invariant: L2 (FIX_v2 §2): every object is created by a PUT on day 0 and lives in [0, n).

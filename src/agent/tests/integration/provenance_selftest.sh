@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Selftest script for provenance.py and evlib.sh functions.
 # Spec reference: docs/PLANS/gc/FIX_v2.md §6.5.
 # Key Invariant: Strict assertion verification for step recording, secret scan/redaction, and report rendering.

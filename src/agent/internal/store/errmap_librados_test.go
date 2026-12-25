@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for store error mapping with real go-ceph error sentinels (U-ERR-03).
 // Spec reference: docs/PLANS/agent/FIX_v2.md §5.1.4.
 // Key Invariant: Real go-ceph error types are correctly classified and retain syscall errno matching.

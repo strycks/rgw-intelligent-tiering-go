@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package fast implements Layer A fast threshold filtering via sort, prefix sums, and difference arrays.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §11, docs/PLANS/algo/FIX_v1.md §6, docs/PLANS/algo/FIX_v2.md §7.1, docs/PLANS/algo/FIX_v3.md §5
 // Key Invariant: A1 (FIX_v1 §6.6): fast table evaluates via tierOfBucket on integer indices; exact evaluation delegates to policy.Desired.

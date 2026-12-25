@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package agentsnap tests agent source snapshot integrity and drift.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §5.3, §14.1
 // Key Invariant: Snapshot files remain byte-identical with the agent codebase.

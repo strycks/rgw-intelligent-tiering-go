@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for scheduler scaling covering U-SS-05, U-SS-06, U-SS-11..U-SS-16.
 // Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §6.1, §6.3, §6.4, §8; docs/PLANS/sched-scale/FIX_v1.md §3.4, §3.5.
 // Key Invariant: SSI2, SSI3, SSI5, SSI6: Pipelined ordered dispatch, sharded filtering, bounded window, crash recovery.

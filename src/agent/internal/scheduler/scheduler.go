@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Tiering agent Scheduler service (time indexing, schedule scanning, and job dispatch).
 // Spec reference: PLAN_v1.md §5.3, §12.1, §12.2, §12.3; docs/PLANS/sched-recon/PLAN_v1.md §4; docs/PLANS/sched-recon/FIX_v1.md §3.2; docs/PLANS/sched-recon/FIX_v2.md §2.3; docs/PLANS/agent-backoff/PLAN_v1.md §6.1; docs/PLANS/sched-scale/PLAN_v1.md §6.1, §6.3, §6.4; docs/PLANS/sched-scale/FIX_v1.md §3.2.
 // Key Invariant: Enqueues jobs in ascending day order; suppresses in-flight duplicates; removes only empty closed OIDs; SRI1, SRI2, SSI1, SSI2, SSI3, SSI5, SSI6.

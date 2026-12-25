@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: CLI entrypoint and subcommand dispatch for rgw-tiering-agent.
 // Spec reference: PLAN_v1.md §5.1, §13, §14.1, §14.2, §15, §16; docs/PLANS/worker-v1/PLAN_v1.md §8.1; docs/PLANS/worker-v1/FIX_v1.md §2.3; docs/PLANS/agent-backoff/PLAN_v1.md §6.3; docs/PLANS/sched-scale/PLAN_v1.md §5.3, §6.5; docs/PLANS/sched-scale/FIX_v1.md §3.5.4.
 // Key Invariant: Strict adherence to exit codes (0=success, 1=runtime, 2=usage/config/mode); structured JSON outputs.

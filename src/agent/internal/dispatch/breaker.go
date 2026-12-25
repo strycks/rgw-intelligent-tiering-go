@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Circuit breaker for transitiond RPC availability.
 // Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §4, §4.2; docs/PLANS/agent-backoff/FIX_v1.md §3.2
 // Key Invariant: ABI6: in-memory dispatch guards only; agent does not write State or Schedule Store for backoff.

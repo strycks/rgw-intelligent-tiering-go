@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Interruptible wait used by periodic background threads.
 // Inputs/Outputs: Wait with timeout -> wakes on stop requested or timeout expiration.
 // Ownership: Synchronization primitive.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package fast tests EWMA step equivalence, lazy updates, and boundary conditions.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §11.1, §14.2, docs/PLANS/algo/FIX_v2.md §10.2
 // Key Invariant: A1: Identical discrete EWMA update values between daily loop and closed-form intervals.

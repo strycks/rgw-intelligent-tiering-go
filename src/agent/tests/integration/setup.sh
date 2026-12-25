@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Environment setup for rgw-tiering-agent integration tests on build-host/vstart.
 # Spec reference: docs/PLANS/agent/FIX_v1.md §8.1; docs/PLANS/agent/FIX_v2.md §8.1.
 # Key Invariant: Strict sequential execution; logs every step to evidence/setup/NN-name.{cmd,out,err,rc}; aborts on failure.

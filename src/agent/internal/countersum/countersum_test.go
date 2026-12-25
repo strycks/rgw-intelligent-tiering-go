@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for countersum.Total and TakeSnapshotParallel.
 // Spec reference: docs/PLANS/agent/FIX_v1.md section 5.8, section 6.4 (U-CS-01); docs/PLANS/worker-v1/PLAN_v1.md §4.1, §9.1 (U-WO-01, U-WO-02).
 // Key Invariant: Test absent, normal sum, error category preservation, MaxInt64 overflow, and parallel snapshot aggregation with barrier.

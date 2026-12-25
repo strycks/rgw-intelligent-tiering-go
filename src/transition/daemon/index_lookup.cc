@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Pure index point lookup key builder and entry resolution.
 // Inputs/Outputs: Object index name and instance -> index keys; OMAP entry views -> Resolution.
 // Ownership: Pure algorithm module; no Ceph headers, no network, no state mutation.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: In-memory fake RADOS store implementations for agent unit testing.
 // Spec reference: PLAN_v1.md section 4.1, section 8.1, section 8.3, section 21.1 (U-CAS-F); docs/PLANS/agent/FIX_v3.md §5.7; docs/PLANS/sched-recon/PLAN_v1.md §4.2, §6.1; docs/PLANS/sched-scale/PLAN_v1.md §4.3.
 // Key Invariant: Replicates Ceph OMAP semantics and strict CAS comparison (E6-E8).

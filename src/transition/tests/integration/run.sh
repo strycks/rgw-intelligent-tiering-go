@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # run.sh — Main test runner for rgw-tier-transition integration test harness.
 #
 # Responsibility: Dispatches integration test cases, enforces CLI validation,

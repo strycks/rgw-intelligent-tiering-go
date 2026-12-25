@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # lookup.sh — Index point lookup cases LK01–LK14 per transition-lookup PLAN_v1 §8.
 #
 # Responsibility: Compares point and list index lookup on the same fixtures and checks lookup paths.

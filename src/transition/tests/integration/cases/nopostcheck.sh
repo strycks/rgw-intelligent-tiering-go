@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # nopostcheck.sh — Dedicated tests NP01–NP03 for native transition without postcheck.
 #
 # Responsibility: Tests happy path unversioned (NP01) and versioned (NP02) across

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Unit tests for pure index point lookup key builder and entry resolution.
 // Inputs/Outputs: Runs unit tests U-LK-01 through U-LK-06 and returns 0 on success.
 // Ownership: Test program.

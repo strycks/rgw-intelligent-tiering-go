@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package policy implements tier classification, schedule projection, and transition decision logic.
 // Spec: docs/PLANS/agent/PLAN_v1.md §10
 // Invariant: Tiers are ordered strictly hot-to-cold; last tier min_score is always 0.

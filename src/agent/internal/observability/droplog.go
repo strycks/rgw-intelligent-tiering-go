@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Dropped job log summarization to prevent retry storm log fill.
 // Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §7, §7.2
 // Key Invariant: ABI4: each dropped job is logged once or counted once in suppressed; ABI5: non-dropped jobs always logged in full.

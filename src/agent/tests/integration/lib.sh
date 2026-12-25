@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Shared library helper functions for rgw-tiering-agent integration tests.
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 8.3.
 # Key Invariant: Exact key/OID calculations, atomic evidence logging, and strict error handling.

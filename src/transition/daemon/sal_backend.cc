@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later AND (LGPL-2.1-only OR LGPL-3.0-only)
 // Responsibility: Ceph SAL backend implementation for discovery and native transition.
 // Inputs/Outputs: Requests -> SAL Driver calls -> Response with structured outcomes and snapshots.
 // Ownership: Manages Ceph Driver lifecycle and native RGW transition calls.
@@ -106,7 +107,9 @@ void probe_null_raw_head(const DoutPrefixProvider* dpp, rgw::sal::Bucket* bucket
 }
 #endif
 
-// Mirrors zonegroup_lc_check from rgw_lc.cc (Reef v18.2.5 lines 516-534).
+// Adapted from zonegroup_lc_check() in Ceph's src/rgw/rgw_lc.cc (Reef v18.2.5, lines 516-534).
+// Copyright (c) 2004-2010 Sage Weil <sage@newdream.net> and the Ceph contributors.
+// Licensed under LGPL-2.1 or LGPL-3, see NOTICE.
 // Invariant comment:
 // When all zones in the zonegroup process lifecycle natively (tier_type in {"rgw", "archive", ""}),
 // FLAG_LOG_OP is not needed. If any zone processes lifecycle externally or syncs to cloud,

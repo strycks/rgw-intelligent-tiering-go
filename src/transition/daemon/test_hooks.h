@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Test hook pause points for deterministic concurrency race tests.
 // Inputs/Outputs: Environment variable configuration -> synchronized pause/release via marker files.
 // Ownership: Test instrumentation; completely compiled out in production builds.

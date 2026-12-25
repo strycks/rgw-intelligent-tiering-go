@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Unit tests for strict JSON parser and configuration validation rules.
 // Inputs/Outputs: Runs test cases and returns 0 if all pass, non-zero otherwise.
 // Ownership: Test program.

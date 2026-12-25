@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Crash injection and pause test hooks for concurrency and crash-recovery verification.
 // Spec reference: PLAN_v1.md section 21.3; docs/PLANS/gc/FIX_v1.md section 5.5; docs/PLANS/gc/FIX_v2.md §5.
 // Key Invariant: Triggers at most once for the first matching job in the process; parses env strictly.

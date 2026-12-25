@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Worker integration test cases (concurrency, crash recovery, pause/races, k0 hint moves).
 # Spec reference: docs/PLANS/agent/FIX_v1.md §8.4 (I-WK-03, I-WK-04, I-WK-05, I-WK-07, I-WK-08).
 # Key Invariant: Fenced PENDING states prevent double transitions; expired leases resume safely; late CAS fails gracefully.

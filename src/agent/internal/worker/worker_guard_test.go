@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for Worker dispatch backoff integration (U-AB-15..22).
 // Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §6.2, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.5; docs/PLANS/agent-backoff/FIX_v3.md §3.2
 // Key Invariant: Enforces breaker rejection, failure tracking, and holdoff updates across discover and transition paths.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Metrics recording and stable JSON line formatting.
 // Inputs/Outputs: Operation outcomes -> updated atomics; metrics snapshot -> single-line JSON.
 // Ownership: Pure metrics implementation.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # gc_races.sh — Row 8 ENOENT test cases H8a and H8b per FIX_v6 §9.
 #
 # Responsibility: Tests native transition ENOENT behavior on deleted RADOS tail (H8a)

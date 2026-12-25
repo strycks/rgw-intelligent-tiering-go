@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # copy_proof.py — Verify in-progress transition via daemon metrics and absence of completion.
 #
 # Responsibility: Reads daemon stdout to prove busy workers during a copy and checks job status.

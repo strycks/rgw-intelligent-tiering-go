@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Comprehensive unit tests for Worker execution logic covering U-WK-01 through U-WK-43 and GC.
 // Spec reference: PLAN_v1.md section 21.2, FIX_v1.md section 6, FIX_v2.md section 6; docs/PLANS/agent/FIX_v3.md §7.2; docs/PLANS/worker-v1/FIX_v2.md §2.3.
 // Key Invariant: Verifies path, result, state mutation, schedule entries, and metrics across all scenarios.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package report generates Markdown simulation reports from typed artifacts.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §9.4, docs/PLANS/algo/FIX_v2.md §7.5, docs/PLANS/algo/FIX_v3.md §7.1, §7.2
 // Key Invariant: F18: Build info for revision, no hardcoded SHA; embed agentsnap snapshot.

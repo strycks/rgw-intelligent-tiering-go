@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package tests implements end-to-end and integration verification across the pipeline.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §11.3, §12.2, docs/PLANS/algo/FIX_v2.md §10.4
 // Key Invariant: Exact byte identity between independent runs across size categories; production binary entrypoint.

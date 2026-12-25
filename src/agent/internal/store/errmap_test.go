@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for store and radosop error mapping (U-ERR-01, U-ERR-02).
 // Spec reference: docs/PLANS/agent/FIX_v1.md section 5.9(a), (b), section 6.4 (U-ERR-01), PLAN_v1.md section 8.1; docs/PLANS/agent/FIX_v2.md §5.1.4.
 // Key Invariant: errors.Is must return true for both category sentinel and underlying errno.

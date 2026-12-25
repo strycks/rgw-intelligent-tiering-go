@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: LGPL-2.1-or-later
 -- Contract tests for Lua postrequest adapter and native C sender boundary (v3)
 
 local function create_mock_request(opts)

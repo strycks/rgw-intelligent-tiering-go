@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Stub implementation of compound RADOS write operations for non-librados builds.
 // Spec reference: PLAN_v1.md section 8.2, section 18.1; docs/PLANS/gc/PLAN_v1.md section 5.
 // Key Invariant: Allows packages importing radosop to build without cgo/librados.

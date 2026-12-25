@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Unit tests for itlib.py (FIX_v1 section 8.5, FIX_v2 section 8.2).
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 8.5, FIX_v2 section 8.2.
 # Key Invariant: Verifies decimal parsing, boundary checks, exact OID parsing, and golden hash vectors.

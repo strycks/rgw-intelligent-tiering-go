@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for ingress MapStoreError with go-ceph errno structures (U-ING-ERR-02).
 // Spec reference: docs/PLANS/agent/FIX_v2.md §5.1.4.
 // Key Invariant: Preserves category, op, original error, and syscall.Errno across wrapping shapes.

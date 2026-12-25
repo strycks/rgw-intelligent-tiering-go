@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package fast tests the fundamental lower bound invariant of Viterbi OPT against Layer A policies.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §10, §14.3, docs/PLANS/algo/FIX_v1.md §6, §11.2, docs/PLANS/algo/FIX_v2.md §5.2
 // Key Invariant: A6: OPT <= cost of any Layer A policy across all grid candidates on the same trace and window.

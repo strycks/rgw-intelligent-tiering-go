@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package artifact manages typed input and output JSON artifacts for the tiering simulator.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §9.5, §10, docs/PLANS/algo/FIX_v2.md §7.1, §7.2, docs/PLANS/algo/FIX_v3.md §4, §7.1, §7.2, §7.3
 // Key Invariant: Fail-closed presence checking on raw JSON tree; strict type decoding; typed semantic validation.

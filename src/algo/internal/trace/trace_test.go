@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package trace tests count trace parsing and validation invariants.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §14.1, docs/PLANS/algo/FIX_v1.md §5.3, §11.2, docs/PLANS/algo/FIX_v2.md §5.1, §10.2
 // Key Invariant: Fail-closed reading with line-numbered errors and sha256 verification.

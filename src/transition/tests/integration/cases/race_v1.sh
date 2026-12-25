@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # race_v1.sh — Postcheck concurrent race test cases R0–R6, R2x, R3x per FIX_v4 §7.4.
 #
 # Responsibility: Exercises RGW native fence and post-check classification under

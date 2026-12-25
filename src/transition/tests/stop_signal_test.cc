@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Unit tests for StopSignal synchronization primitive.
 // Inputs/Outputs: Runs test cases and returns 0 on success.
 // Ownership: Test program.

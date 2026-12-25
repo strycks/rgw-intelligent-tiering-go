@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: RADOS inspection tool for integration tests (it-omap).
 // Spec reference: docs/PLANS/agent/FIX_v1.md §8.3.
 // Key Invariant: Read-only CLI outputting single-line JSON with strictly sorted keys and error exits.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for agent config parsing, validation, and ingress IDs file parsing.
 // Spec reference: PLAN_v1.md section 21.1 (U-CFG-01, U-IDS-01); docs/PLANS/sched-recon/PLAN_v1.md §4.1, §8.1 (U-SR-10); docs/PLANS/agent-backoff/PLAN_v1.md §5.1, §9.1 (U-AB-10); docs/PLANS/sched-scale/PLAN_v1.md §5.1, §8.
 // Key Invariant: Rejects unknown fields, invalid values, and invalid IDs with proper errors.

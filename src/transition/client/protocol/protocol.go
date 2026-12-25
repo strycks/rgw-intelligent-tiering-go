@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package protocol implements the wire framing, codecs, and validation rules for
 // the Ceph Reef native transition daemon (rgw-tier-transitiond).
 //

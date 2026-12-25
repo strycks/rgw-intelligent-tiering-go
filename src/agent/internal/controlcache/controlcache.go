@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: In-memory bucket-control cache for tiering agent workers.
 // Spec reference: PLAN_v1.md section 9; docs/PLANS/gc/PLAN_v1.md section 9.4; docs/PLANS/gc/FIX_v1.md section 5.2.
 // Key Invariant: Successful reads are cached until invalidated; a read that started before an invalidation is never published; errors and missing objects are never cached.

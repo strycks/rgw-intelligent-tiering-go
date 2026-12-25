@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Command rgw-tier-transition-ramp provides a concurrency measurement and load ramp tool
 // for benchmarking rgw-tier-transitiond.
 //

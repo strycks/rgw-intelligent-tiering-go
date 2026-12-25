@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Tests for Go protocol codecs matching daemon/protocol.h and protocol.md.
 package protocol
 

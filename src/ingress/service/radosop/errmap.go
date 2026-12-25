@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Pure errno mapping for radosop compound operations without librados cgo.
 // Spec reference: docs/PLANS/agent/FIX_v1.md section 5.9(a), (b), PLAN_v1.md section 8.1; docs/PLANS/gc/PLAN_v1.md section 5; docs/PLANS/agent/FIX_v2.md §5.1.
 // Key Invariant: Wraps category sentinel and underlying errno using fmt.Errorf with %w: %w.

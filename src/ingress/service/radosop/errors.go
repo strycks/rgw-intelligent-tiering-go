@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Common error variables for radosop compound operations.
 // Spec reference: PLAN_v1.md section 8.1; docs/PLANS/gc/PLAN_v1.md section 5.
 // Key Invariant: Independent error sentinels preventing circular imports between store and radosop.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Test runner and dispatcher for rgw-tiering-agent integration tests.
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 8.2, section 8.4; docs/PLANS/sched-recon/PLAN_v1.md §9.1; docs/PLANS/sched-recon/FIX_v1.md §3.1.5; docs/PLANS/agent-backoff/PLAN_v1.md §9.2; docs/PLANS/agent-backoff/FIX_v1.md §3.7; docs/PLANS/sched-scale/PLAN_v1.md §9.2
 # Key Invariant: Enforces strict registry validation, subshell isolation, timeout, and result validation.

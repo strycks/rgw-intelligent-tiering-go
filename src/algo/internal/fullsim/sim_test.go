@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package fullsim tests Layer B agent simulator semantics against theoretical and hand-calculated expectations.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §4.1, §14.3, docs/PLANS/algo/FIX_v2.md §5.2, §6.2
 // Key Invariant: A1: Calls agentsnap/ewma.Update, agentsnap/policy.Policy.Desired, NextEvalDay, Decide; N1..N13 schedule replication.

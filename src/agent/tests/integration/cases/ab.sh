@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Integration test cases for dispatch guard, breaker, holdoff and drop logging (I-AB-01, I-AB-02).
 # Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §9.2; docs/PLANS/agent-backoff/FIX_v1.md §3.7
 # Key Invariant: I-AB-01 is OBSERVED only when recovery_bounded is its sole false assertion; I-AB-02 has no OBSERVED path.

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # wire_decode.py — Wire framing and payload decoder for rgw-tier-transition protocol.
 # Responsibility: Decodes and validates request and response frames per protocol.md.
 # Ownership: Integration test suite decoder helper.

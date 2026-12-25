@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Implementation of signal masking and process-wide signal configuration.
 // Inputs/Outputs: Sets SIGPIPE to SIG_IGN and blocks SIGTERM, SIGINT, SIGHUP.
 // Ownership: Signal helper.

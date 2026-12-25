@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Inject rgw-tier-transitiond into the Ceph v18.2.5 CMake build graph without modifying Ceph.
 # Evaluated globally via CMAKE_PROJECT_ceph_INCLUDE or CMAKE_PROJECT_INCLUDE.
 

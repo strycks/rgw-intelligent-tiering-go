@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: In-memory fake Transitioner implementation for worker unit testing.
 // Spec reference: PLAN_v1.md §4.1, §21.2; docs/PLANS/agent/FIX_v3.md §7.1.
 // Key Invariant: Records invocations and returns configured responses or errors.

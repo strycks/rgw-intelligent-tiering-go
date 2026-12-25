@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Lifecycle coordination for daemon run and once subcommand.
 // Spec reference: docs/PLANS/agent/FIX_v1.md §5.1, §5.2, PLAN_v1.md §13, §14.2; docs/PLANS/worker-v1/PLAN_v1.md §8.2; docs/PLANS/agent-backoff/PLAN_v1.md §7.3; docs/PLANS/sched-scale/PLAN_v1.md §6.5.
 // Key Invariant: Strict shutdown ordering: stop scheduler, stop reaper, close queue, drain workers under grace, stop metrics.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Pure error mapping for ingress librados store operations without cgo.
 // Spec reference: docs/PLANS/agent/FIX_v2.md §5.1.3; PLAN_v3.md §25.3, §29.5.
 // Key Invariant: Preserves category, op, original error, and extracted syscall.Errno in error chain.

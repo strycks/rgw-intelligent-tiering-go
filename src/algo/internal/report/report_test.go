@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package report tests report generation, typed artifacts, and policy proposal.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §9, §10, §11.2, docs/PLANS/algo/FIX_v2.md §7.3, §7.4, §7.6, §10.2, §10.3
 // Key Invariant: A7: Report numbers match JSON outputs; A8: proposed_policy passes policy.Validate; cross-checking fail-closed.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package trace defines access count trace primitives, metadata, and validation.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §6, docs/PLANS/algo/FIX_v1.md §5.3, docs/PLANS/algo/FIX_v2.md §5.1
 // Key Invariant: L1, L2 (FIX_v2 §2): Daily access count matrix; y_0 >= 1; strictly increasing object_id.

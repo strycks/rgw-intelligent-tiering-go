@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for reconcile OID splitting, map matching, and page merging (U-SR-13..U-SR-21).
 // Spec reference: docs/PLANS/sched-recon/PLAN_v1.md §5, §6, §8.1.
 // Key Invariant: SRI3, SRI4, SRI5; Invariant I9.

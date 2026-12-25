@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for observability log format and metrics (U-OBS-01).
 // Spec reference: PLAN_v1.md section 15.1, section 15.2, section 21.1 (U-OBS-01); docs/PLANS/sched-recon/PLAN_v1.md §4.4, §8.1 (U-SR-11); docs/PLANS/agent-backoff/PLAN_v1.md §5.2, §8; docs/PLANS/sched-scale/PLAN_v1.md §5.2, §8.
 // Key Invariant: JSON keys match exact specified ordering; key_hex correctly encodes raw bytes including 0xFF.

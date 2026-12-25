@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 //go:build sendercapture
 
 // Purpose: Matrix test exercising the native sender with real AF_UNIX datagram reception (U-LUA-OPS-01).

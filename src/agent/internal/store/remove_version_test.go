@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for classifyRemoveIfVersion covering U-SS-20.
 // Spec reference: docs/PLANS/sched-scale/FIX_v1.md §3.3, §3.4.
 // Key Invariant: Precise errno classification distinguishing ERANGE, EOVERFLOW with Stat, ENOENT, and backend errors.

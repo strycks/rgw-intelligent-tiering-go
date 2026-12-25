@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package viterbi computes the theoretical optimal (OPT) cost lower bound via dynamic programming.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §10, docs/PLANS/algo/FIX_v1.md §5.6, docs/PLANS/algo/FIX_v2.md §5.2
 // Key Invariant: A6: OPT <= cost of any causal policy on the same trace, window, and cost model.

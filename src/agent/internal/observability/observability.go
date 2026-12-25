@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Structured JSON logging and cumulative atomic metrics for agent observability.
 // Spec reference: PLAN_v1.md section 15.1, section 15.2; docs/PLANS/worker-v1/PLAN_v1.md §8.8; docs/PLANS/sched-recon/PLAN_v1.md §4.4; docs/PLANS/agent-backoff/PLAN_v1.md §5.2; docs/PLANS/sched-scale/PLAN_v1.md §5.2.
 // Key Invariant: JSON log keys follow exact specification order; metrics use thread-safe atomics.

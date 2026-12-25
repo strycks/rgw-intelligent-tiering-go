@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package recency implements the recency baseline (AWS S3 Intelligent-Tiering style).
 // Spec reference: docs/PLANS/algo-recency/PLAN_v1.md §2, §3.1
 // Key Invariant: Independent fixed recency baseline with demotion at idle_days and next-day promotion.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Strict flat-JSON configuration parsing, validation, and data model.
 // Inputs/Outputs: File path or JSON text -> validated Config struct.
 // Ownership: Configuration data model; pure POSIX/C++ without Ceph headers.

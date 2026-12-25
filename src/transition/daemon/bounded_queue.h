@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Bounded thread-safe blocking queue with non-blocking try_push and close/drain support.
 // Inputs/Outputs: Enqueues and dequeues elements across producer and worker threads.
 // Ownership: Pure header-only container template; manages enclosed element lifetimes.

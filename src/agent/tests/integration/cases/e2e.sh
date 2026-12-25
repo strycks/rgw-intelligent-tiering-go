@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: End-to-end integration test cases (evaluation, transitions, promotion, overwrite, tombstone).
 # Spec reference: docs/PLANS/agent/FIX_v1.md §8.4 (I-E2E-01..05).
 # Key Invariant: Verifies complete transition lifecycle, CAS monotonicity, and tombstone revival.

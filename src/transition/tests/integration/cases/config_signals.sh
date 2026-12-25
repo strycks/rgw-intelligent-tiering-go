@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # config_signals.sh — Configuration overrides and signal tests per FIX_v4 §7.1.
 #
 # Responsibility: Tests hostile ceph.conf overrides (C1, C2) and process signal mask (G1).

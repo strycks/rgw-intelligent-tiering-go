@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Garbage collection and deleted-bucket purge integration cases (I-GC-01..06).
 # Spec reference: docs/PLANS/gc/FIX_v1.md section 7.4 (supersedes docs/PLANS/gc/PLAN_v1.md section 16.3 for these IDs).
 # Key Invariant: GC assertions are evaluated over every once pass of a drain; helper errors abort the case (ERROR) and are never read as absent.

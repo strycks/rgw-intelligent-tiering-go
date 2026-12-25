@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for in-memory bucket-control cache.
 // Spec reference: PLAN_v1.md section 9.
 // Key Invariant: Hits are served from cache; misses fetch once; errors are not cached.

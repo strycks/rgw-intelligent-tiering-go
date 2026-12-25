@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 //go:build sendercapture
 
 // Purpose: Integration test for Lua/native sender PUT capture (U-LUA-PUT-01).

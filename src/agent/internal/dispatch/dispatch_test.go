@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for dispatch limiter, breaker, and holdoff (U-AB-01..09, U-AB-31..32).
 // Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §4, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.1–§3.3; docs/PLANS/agent-backoff/FIX_v3.md §3.2
 // Key Invariant: ABI6: in-memory dispatch guards only; agent does not write State or Schedule Store for backoff.

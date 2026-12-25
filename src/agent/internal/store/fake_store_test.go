@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for FakeStateStore CAS semantics (U-CAS-F).
 // Spec reference: PLAN_v1.md section 21.1 (U-CAS-F), section 8.2 (E6-E8); docs/PLANS/sched-recon/PLAN_v1.md §6.1, §8.1.
 // Key Invariant: Matches Ceph OMAP CMP2 semantics: empty old matches absent only; mismatch yields ErrCASConflict.

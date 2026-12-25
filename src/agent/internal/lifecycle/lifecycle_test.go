@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for lifecycle coordination (U-LC-01..U-LC-04), the dropped-log summary (U-AB-26..U-AB-28), and reaper shutdown (U-SS-17).
 // Spec reference: docs/PLANS/agent/FIX_v1.md section 5.1, section 5.2, section 6.4; docs/PLANS/agent/FIX_v3.md §7.1; docs/PLANS/worker-v1/FIX_v2.md §2.2; docs/PLANS/agent-backoff/PLAN_v1.md §7.3, §9.1; docs/PLANS/agent-backoff/FIX_v1.md §3.4; docs/PLANS/agent-backoff/FIX_v3.md §3.2; docs/PLANS/sched-scale/PLAN_v1.md §6.4; docs/PLANS/sched-scale/FIX_v1.md §3.5.
 // Key Invariant: Verifies graceful shutdown, queue draining under grace, Once single-pass execution, and SSI6: Lifecycle integration and clean shutdown.

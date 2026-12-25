@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # matrix.sh — Functional test matrix cases F01–F21 per FIX_v4 §7.2.
 #
 # Responsibility: Verifies functional transition matrix, versioning behaviors,

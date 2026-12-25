@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for test hooks parsing and stub behavior (U-HOOK-01).
 // Spec reference: PLAN_v1.md section 21.1 (U-HOOK-01), section 21.3.
 // Key Invariant: Valid specs parse correctly, invalid specs reject, stub is no-op.

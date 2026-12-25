@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package state implements binary encoding and decoding for tiering_state v1.
 // Spec: docs/PLANS/agent/PLAN_v1.md section 6
 // Invariant: Encode output is deterministic and always >= 44 bytes; Decode rejects all corrupt or unaligned bytes.

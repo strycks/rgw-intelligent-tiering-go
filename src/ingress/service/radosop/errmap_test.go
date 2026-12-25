@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for radosop.Errno extracting positive syscall.Errno from various error shapes (U-RADOS-ERRNO-01).
 // Spec reference: docs/PLANS/agent/FIX_v2.md §5.1.4.
 // Key Invariant: Extracts positive errno from syscall.Errno, negative ErrorCode(), wrapped and multi-error chains.

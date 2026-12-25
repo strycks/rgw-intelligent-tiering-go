@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for Scheduler dispatch guards (U-AB-11..14).
 // Spec reference: docs/PLANS/agent-backoff/PLAN_v1.md §6.1, §9.1.
 // Key Invariant: Enforces holdoff, circuit breaker, and rate limiter ordering before job queue push.

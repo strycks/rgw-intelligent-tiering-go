@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for versioned schedule store operations (U-SS-01, U-SS-02).
 // Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §4.3, §8.
 // Key Invariant: SSI5: Store version tracking matches RADOS assert_version semantics.

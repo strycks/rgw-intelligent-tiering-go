@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: LGPL-2.1-or-later
 -- Purpose: Test helper for sender PUT capture (FIX_v1 §6.5)
 -- Sends 2 PUT requests: (1) versioned with instance="abc", (2) unversioned without instance
 -- Exits with non-zero if record_access fails.

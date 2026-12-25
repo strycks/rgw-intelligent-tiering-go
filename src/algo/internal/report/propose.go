@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package report generates Markdown simulation reports and proposed policies.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.3, docs/PLANS/algo/FIX_v2.md §7.2, §7.6, docs/PLANS/algo/FIX_v3.md §7.4
 // Key Invariant: A7: All numbers derived from JSON output; A8: proposed_policy.json passes policy.Validate.

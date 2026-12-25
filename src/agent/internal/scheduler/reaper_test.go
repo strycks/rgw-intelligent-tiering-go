@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for background Reaper covering U-SS-07..U-SS-10.
 // Spec reference: docs/PLANS/sched-scale/PLAN_v1.md §6.2, §8; docs/PLANS/sched-scale/FIX_v1.md §3.4, §3.5.
 // Key Invariant: SSI1, SSI4, SSI5: Safe background deletion with version check, bounded queue, per-worker store.

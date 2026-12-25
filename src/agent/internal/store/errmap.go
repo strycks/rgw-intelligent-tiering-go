@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Pure errno mapping for store read/write operations without librados cgo.
 // Spec reference: docs/PLANS/agent/FIX_v1.md §5.9(a), (b), PLAN_v1.md §8.1; docs/PLANS/agent/FIX_v2.md §5.1; docs/PLANS/sched-scale/FIX_v1.md §3.3.
 // Key Invariant: Wraps category sentinel and underlying error using fmt.Errorf with %w: %w.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Worker optimization integration test cases (parallel reads, transition lane, overloaded lease requeue).
 # Spec reference: docs/PLANS/worker-v1/PLAN_v1.md §9.2 (I-WO-01, I-WO-02, I-WO-03).
 # Key Invariant: Parallel counter reads & GC deletes; transition lane decouples fast worker; OVERLOADED shortens lease.

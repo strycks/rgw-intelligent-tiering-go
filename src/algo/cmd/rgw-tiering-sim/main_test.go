@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package main tests CLI entrypoint subcommands, output isolation, and error propagation.
 // Spec reference: docs/PLANS/algo/FIX_v1.md §9.1, §9.5, §11.2, docs/PLANS/algo/FIX_v2.md §5.3, §10.3
 // Key Invariant: Subcommands only write --out or into --out-dir; fail-closed on invalid input.

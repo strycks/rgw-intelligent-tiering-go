@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Offline validation for report.py (FIX_v1 section 9.2).
 # Spec reference: docs/PLANS/agent/FIX_v1.md section 9.2.
 # Key Invariant: Verifies that report.py correctly renders missing, failing, skipping, and invalid states without fabrication.

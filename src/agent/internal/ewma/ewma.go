@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package ewma implements the discrete Exponentially Weighted Moving Average (EWMA) algorithm.
 // Spec: docs/PLANS/agent/PLAN_v1.md §10.1
 // Invariant: Score is always non-negative and finite; score decay strictly respects elapsed day intervals k.

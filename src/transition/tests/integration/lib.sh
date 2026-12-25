@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # lib.sh — Common helpers for rgw-tier-transition integration test harness.
 #
 # Responsibility: Provides daemon lifecycle, resource tracking, S3 operations,

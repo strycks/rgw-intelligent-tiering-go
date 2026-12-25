@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package fast tests window partitioning, score continuity, and split validation rules.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §11.4, §14.3, docs/PLANS/algo/FIX_v1.md §5.2, §11.2, docs/PLANS/algo/FIX_v2.md §5.3, §10.2
 // Key Invariant: Warmup-train-test cost additivity; score continuity across split boundaries.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package tests provides unit test registry and end-to-end regression tests.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §14, §14.4, docs/PLANS/algo/FIX_v1.md §11.1, docs/PLANS/algo/FIX_v2.md §10.1
 // Key Invariant: Exact two-way correspondence between unit_registry.tsv and TestU_* test functions; deferred tests have no code.

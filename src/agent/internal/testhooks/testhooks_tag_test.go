@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for test hooks parsing under testhooks build tag.
 // Spec reference: PLAN_v1.md section 21.1 (U-HOOK-01), section 21.3.
 // Key Invariant: Strict syntax enforcement for test hook specifications.

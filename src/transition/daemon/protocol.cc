@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Serialization, deserialization, and validation of wire protocol v1.
 // Inputs/Outputs: Byte vectors for outgoing frames, typed structs for incoming frames.
 // Ownership: Pure utility implementation; no static mutable state.

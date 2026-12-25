@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Test-only CLI that prepares or cancels a pending entry in one bucket index shard.
 // Inputs/Outputs: CLI flags + daemon config -> one cls_rgw prepare/cancel op -> one JSON result line on stdout.
 // Ownership: Integration test tooling; run only on the disposable vstart test cluster.

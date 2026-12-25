@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # selftest.sh — Integration harness self-test suite per FIX_v5 §6.7.
 #
 # Responsibility: Verifies run.sh execution model, exit code semantics,

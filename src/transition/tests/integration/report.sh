@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # report.sh — Generates markdown test execution report from harness evidence.
 #
 # Responsibility: Reads manifest.json and per-case evidence files to produce

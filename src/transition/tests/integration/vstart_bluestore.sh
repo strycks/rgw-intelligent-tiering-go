@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # vstart_bluestore.sh — Starts a fresh BlueStore vstart cluster for rgw-tier-transition tests.
 #
 # Responsibility: Sets up a 1-MON, 1-OSD (BlueStore), 1-RGW Ceph cluster on /scratch/vstart.

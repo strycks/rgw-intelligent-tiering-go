@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Fault-injection tests verifying LogSink zero-allocation guarantees.
 // Inputs/Outputs: Memory allocation failure injection -> checks process survival and zero allocations under mutex.
 // Ownership: Unit test.

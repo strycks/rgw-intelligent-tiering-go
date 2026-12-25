@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package fullsim simulates the intelligent tiering agent with full schedule and event semantics.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §4.1, §12, docs/PLANS/algo/FIX_v2.md §6.2
 // Key Invariant: A1: Calls agentsnap/ewma.Update, agentsnap/policy.Policy.Desired, NextEvalDay, Decide; N1..N13 schedule replication.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package fast tests Layer A threshold sweeping, difference arrays, and constraint evaluations.
 // Spec reference: docs/PLANS/algo/PLAN_v1.md §11, docs/PLANS/algo/FIX_v1.md §6, §11.2, §11.5, docs/PLANS/algo/FIX_v2.md §5.2, §6.3, §6.4, §10.2, §10.3
 // Key Invariant: A5: Fast table cost and constraint metrics agree with oracle reference; exact integer tie-breaking.

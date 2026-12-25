@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Transition lane for concurrency-bounded transition execution.
 // Spec reference: docs/PLANS/worker-v1/PLAN_v1.md §8.2; docs/PLANS/worker-v1/FIX_v1.md §2.2.
 // Key Invariant: Backpressure on fast workers via bounded capacity channel; independent RNG per lane goroutine.

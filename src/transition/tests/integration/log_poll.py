@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # log_poll.py — Poll daemon stdout log for transition event records or metrics drop.
 #
 # Responsibility: Inspects daemon stdout for a specific job_id in transition events,

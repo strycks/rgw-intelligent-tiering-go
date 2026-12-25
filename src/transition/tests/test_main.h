@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Minimal assertion macros and lightweight test harness without third-party dependencies.
 // Inputs/Outputs: Standard console error logging and non-zero exit code on failure.
 // Ownership: Test utility header; included by standalone test programs.

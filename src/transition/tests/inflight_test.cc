@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Responsibility: Unit tests for InflightSet and RAII Guard concurrency.
 // Inputs/Outputs: Runs test cases and returns 0 if all pass.
 // Ownership: Test program.

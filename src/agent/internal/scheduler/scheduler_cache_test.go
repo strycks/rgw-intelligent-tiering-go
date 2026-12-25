@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Unit tests for scheduler due OID caching (U-SR-01..U-SR-09).
 // Spec reference: docs/PLANS/sched-recon/PLAN_v1.md §4, §8.1; docs/PLANS/sched-recon/FIX_v2.md §2.1.
 // Key Invariant: SRI1, SRI2.

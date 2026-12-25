@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Command rgw-tier-transition-cli provides a command-line interface for communicating
 // with rgw-tier-transitiond.
 //

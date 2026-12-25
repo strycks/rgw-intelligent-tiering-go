@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # package_evidence.sh — Packages test evidence into distributable tarball per FIX_v6 §13.2.
 # Responsibility: Staging, file filtering, symlink validation, secret scrubbing, archive creation, verification.
 # Ownership: Integration test evidence packaging.

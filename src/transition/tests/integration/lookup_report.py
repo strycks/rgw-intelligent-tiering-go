@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # lookup_report.py — Generate markdown report for lookup integration tests (LK01–LK14).
 #
 # Responsibility: Formats comparison tables and ramp metrics from test evidence into markdown.

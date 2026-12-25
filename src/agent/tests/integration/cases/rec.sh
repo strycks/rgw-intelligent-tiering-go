@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Reconciler integration test cases (repairing missing schedule hints).
 # Spec reference: docs/PLANS/agent/FIX_v1.md §8.4 (I-REC-01).
 # Key Invariant: Reconciler discovers un-indexed counter deltas and restores schedule hints without modifying counters.

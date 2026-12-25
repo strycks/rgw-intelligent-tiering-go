@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Purpose: Agent configuration parsing, validation, and ingress IDs file parsing.
 // Spec reference: PLAN_v1.md section 5.4, section 7.2, section 14.1; docs/PLANS/agent/FIX_v3.md §5.4; docs/PLANS/worker-v1/PLAN_v1.md §7.1; docs/PLANS/sched-recon/PLAN_v1.md §4.1; docs/PLANS/agent-backoff/PLAN_v1.md §5.1; docs/PLANS/sched-scale/PLAN_v1.md §5.1.
 // Key Invariant: Unknown fields, invalid bounds, non-canonical numbers, or missing files are rejected.

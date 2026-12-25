@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 // Package clock provides abstraction for system and virtual time in rgw-tiering-agent.
 // Spec: docs/PLANS/agent/PLAN_v1.md §4.1, §5.3
 // Invariant: System time is monotonic or UTC; fake clock transitions are thread-safe.

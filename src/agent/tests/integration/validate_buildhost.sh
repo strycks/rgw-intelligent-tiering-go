@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
 # Purpose: Build-VM validation workflow driver for prepare, build, unit, selftest, integration, and finalize phases.
 # Spec reference: docs/PLANS/gc/FIX_v2.md §6.3; docs/PLANS/ingress/PLAN_v4.md §5.5; docs/PLANS/ingress/PLAN_v4.md §8.2.
 # Key Invariant: Full transcript recording via evlib; exact build tags and step sequencing; atomic status tracking.
